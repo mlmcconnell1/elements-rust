@@ -1,7 +1,63 @@
 //! Normalized architecture model, loading, indexes, and analysis.
 
+use std::{error::Error, fmt};
+
+/// Stable categories for failures produced by architecture domain services.
+///
+/// Human-readable context belongs in [`DomainError::message`]. Callers must
+/// branch on this enum rather than parsing that prose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainErrorKind {
+    InvalidInput,
+    NotFound,
+    Conflict,
+    StaleState,
+    Internal,
+}
+
+/// A typed domain failure independent of CLI, JSON, or session transports.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainError {
+    pub kind: DomainErrorKind,
+    pub message: String,
+    pub recoverable: bool,
+}
+
+impl DomainError {
+    #[must_use]
+    pub fn new(kind: DomainErrorKind, message: impl Into<String>, recoverable: bool) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            recoverable,
+        }
+    }
+}
+
+impl fmt::Display for DomainError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for DomainError {}
+
 /// Returns the schema crate identity, proving the intended dependency direction.
 #[must_use]
 pub const fn schema_crate_name() -> &'static str {
     arch_schema::CRATE_NAME
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DomainError, DomainErrorKind};
+
+    #[test]
+    fn display_is_prose_while_kind_remains_typed() {
+        let error = DomainError::new(DomainErrorKind::NotFound, "node was not found", true);
+
+        assert_eq!(error.to_string(), "node was not found");
+        assert_eq!(error.kind, DomainErrorKind::NotFound);
+        assert!(error.recoverable);
+    }
 }
