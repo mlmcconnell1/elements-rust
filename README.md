@@ -23,6 +23,13 @@ cross-repository issue ownership is established. The dependency-ordered roadmap
 is stored in that repository's `.beads` database under the `rust-port` labels;
 cross-repository compatibility contracts live in [`docs/compatibility`](docs/compatibility).
 
+Contributor guidance:
+
+- [`docs/development.md`](docs/development.md) — local workflow, quality gates,
+  compatibility captures, fixture updates, and cross-repository Beads handling
+- [`docs/releases.md`](docs/releases.md) — versioning, milestone evidence, and
+  paired Rust-engine/Go-viewer releases
+
 ## Repository policy
 
 - The default and development branch is `main`.
