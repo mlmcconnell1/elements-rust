@@ -3,9 +3,9 @@
   "normalization_version": "1",
   "reference": {
     "repository": "arch-viewer",
-    "commit": "8a5577d5e558baffc12b7c73b98fdf71b6af50ed",
+    "commit": "e319a577f7417ba126bb4182a37f68c197b73de7",
     "go_version": "go version go1.24.4 linux/amd64",
-    "binary_sha256": "9c7a464ce985ec1405278db459ece669fa288cbbc4260700634ed7f5c88fdd14",
+    "binary_sha256": "4f67356e23b8c4fc194ddc7b29d42be1f803b50b184e2a8cc7827077007ec290",
     "build_command": "go build -trimpath -o <OUTPUT_DIR>/.reference-binary ./cmd/archv"
   },
   "cases": [
@@ -19,7 +19,7 @@
       "exit_code": 0,
       "stdout": {
         "file": "robot-help.stdout",
-        "sha256": "aa2c34c2a4726093ee210ec5fabef2d452a17c599f915e9158b867e66172835f"
+        "sha256": "cb314070b0d442428a65f0a408751eb245b079b59e0e7c8168a19feccb21e4d7"
       },
       "stderr": {
         "file": "robot-help.stderr",
@@ -27,7 +27,7 @@
       },
       "normalized": {
         "file": "robot-help.normalized",
-        "sha256": "aa2c34c2a4726093ee210ec5fabef2d452a17c599f915e9158b867e66172835f"
+        "sha256": "cb314070b0d442428a65f0a408751eb245b079b59e0e7c8168a19feccb21e4d7"
       }
     },
     {
@@ -184,6 +184,58 @@
       "normalized": {
         "file": "minimal-rollup.normalized",
         "sha256": "cc298c4a4716e84cdc884b166c3123446be52822ee30c3c38dda834dd71e1d0b"
+      }
+    },
+    {
+      "id": "minimal-hotspots",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-hotspots testdata/ccsm_minimal.jsonl --limit=3 --compact",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "minimal-hotspots.stdout",
+        "sha256": "1d24e2b4d662893083f0b26dfd6e9ee42b1dd49de66631c380265d77ed2e3cf9"
+      },
+      "stderr": {
+        "file": "minimal-hotspots.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "minimal-hotspots.normalized",
+        "sha256": "10a9cff6850b365d196dcb6cada32a8ed76fbd994d1862461fc23cb9571981e4"
+      }
+    },
+    {
+      "id": "minimal-layers",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-layers testdata/ccsm_minimal.jsonl --limit=3 --compact",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "minimal-layers.stdout",
+        "sha256": "58fd20c50872260e16d99c5551573a4ac8368703ccf200cd93e83a8695e6b0d1"
+      },
+      "stderr": {
+        "file": "minimal-layers.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "minimal-layers.normalized",
+        "sha256": "acd4520742b78edd7e171dde9b5b2bb80a0898fa06fea924251484c59392b6c7"
       }
     },
     {
@@ -364,6 +416,66 @@
       "normalized": {
         "file": "selfhost-rollup.normalized",
         "sha256": "a9a8dcdd85c86d39a425c08fbe67ecc0854e1e83cfb61181f7c39b57b0da7c67"
+      }
+    },
+    {
+      "id": "selfhost-hotspots",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-hotspots testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact",
+      "inputs": [
+        {
+          "path": "testdata/selfhost/arch.scaffold.jsonl",
+          "sha256": "a40b638c7e6c11f1be594c0e7161078d513c529a10fd42eb6a4a61fbc47e2bec"
+        },
+        {
+          "path": "testdata/selfhost/arch.annotations.jsonl",
+          "sha256": "d33150dfde8de01653d3dae9c0ed2b5c4315f847975ac5d080a123297a26d1ae"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "selfhost-hotspots.stdout",
+        "sha256": "1d233c36c526d33db9571bec96054e8f4a767e6f49315ca221c65bd194949eea"
+      },
+      "stderr": {
+        "file": "selfhost-hotspots.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "selfhost-hotspots.normalized",
+        "sha256": "5366b5bc5d01052fc979837836834e9b0701fd90045c88e5300f8b87abbc05d7"
+      }
+    },
+    {
+      "id": "selfhost-layers",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-layers testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact",
+      "inputs": [
+        {
+          "path": "testdata/selfhost/arch.scaffold.jsonl",
+          "sha256": "a40b638c7e6c11f1be594c0e7161078d513c529a10fd42eb6a4a61fbc47e2bec"
+        },
+        {
+          "path": "testdata/selfhost/arch.annotations.jsonl",
+          "sha256": "d33150dfde8de01653d3dae9c0ed2b5c4315f847975ac5d080a123297a26d1ae"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "selfhost-layers.stdout",
+        "sha256": "d300275bba454a252c485aa025c61ee2105d8f1ff73e6acb84a4dc110b991950"
+      },
+      "stderr": {
+        "file": "selfhost-layers.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "selfhost-layers.normalized",
+        "sha256": "5bb5dbece088eb3a9d814d4bd6fb55d3e9bedf348f0aaa6fa791d21f9d2586fb"
       }
     },
     {

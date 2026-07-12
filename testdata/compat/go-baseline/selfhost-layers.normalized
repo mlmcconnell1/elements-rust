@@ -1,0 +1,375 @@
+{
+  "architectural_node_covered": 28,
+  "architectural_node_total": 55,
+  "coverage_mode": "effective_layer_assignment",
+  "direct_annotated": 14,
+  "inherited_covered": 14,
+  "kinds": [
+    "file",
+    "package"
+  ],
+  "layers": [
+    {
+      "count": 2,
+      "layer": "analysis",
+      "node_ids": [
+        "el:file-analysis-go-qavaa5tgg1hw",
+        "el:package-analysis-4b6x1vpqtqs0"
+      ],
+      "nodes": [
+        {
+          "display_name": "analysis.go",
+          "id": "el:file-analysis-go-qavaa5tgg1hw",
+          "kind": "file",
+          "path": "pkg/analysis/analysis.go"
+        },
+        {
+          "display_name": "analysis",
+          "id": "el:package-analysis-4b6x1vpqtqs0",
+          "kind": "package",
+          "path": "pkg/analysis"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "core",
+      "node_ids": [
+        "el:file-graph-go-8dxxmp2camna",
+        "el:package-graph-cqj84zqsagb8"
+      ],
+      "nodes": [
+        {
+          "display_name": "graph.go",
+          "id": "el:file-graph-go-8dxxmp2camna",
+          "kind": "file",
+          "path": "pkg/graph/graph.go"
+        },
+        {
+          "display_name": "graph",
+          "id": "el:package-graph-cqj84zqsagb8",
+          "kind": "package",
+          "path": "pkg/graph"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "data_access",
+      "node_ids": [
+        "el:file-loader-go-v3ak2cmqjb1k",
+        "el:package-loader-z2r5ey117nkj"
+      ],
+      "nodes": [
+        {
+          "display_name": "loader.go",
+          "id": "el:file-loader-go-v3ak2cmqjb1k",
+          "kind": "file",
+          "path": "pkg/loader/loader.go"
+        },
+        {
+          "display_name": "loader",
+          "id": "el:package-loader-z2r5ey117nkj",
+          "kind": "package",
+          "path": "pkg/loader"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 4,
+      "layer": "domain",
+      "node_ids": [
+        "el:file-model-go-3k3hnwk1f8zn",
+        "el:file-policy-go-zqt0a29akq0d",
+        "el:package-model-0my9c91qs264",
+        "el:package-policy-9ycsz9z4hhy1"
+      ],
+      "nodes": [
+        {
+          "display_name": "model.go",
+          "id": "el:file-model-go-3k3hnwk1f8zn",
+          "kind": "file",
+          "path": "pkg/model/model.go"
+        },
+        {
+          "display_name": "policy.go",
+          "id": "el:file-policy-go-zqt0a29akq0d",
+          "kind": "file",
+          "path": "pkg/policy/policy.go"
+        },
+        {
+          "display_name": "model",
+          "id": "el:package-model-0my9c91qs264",
+          "kind": "package",
+          "path": "pkg/model"
+        },
+        {
+          "display_name": "policy",
+          "id": "el:package-policy-9ycsz9z4hhy1",
+          "kind": "package",
+          "path": "pkg/policy"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "entrypoint",
+      "node_ids": [
+        "el:file-main-go-4kfr7dbd7dk6",
+        "el:package-archv-eye3j0gj2t0y"
+      ],
+      "nodes": [
+        {
+          "display_name": "main.go",
+          "id": "el:file-main-go-4kfr7dbd7dk6",
+          "kind": "file",
+          "path": "cmd/archv/main.go"
+        },
+        {
+          "display_name": "archv",
+          "id": "el:package-archv-eye3j0gj2t0y",
+          "kind": "package",
+          "path": "cmd/archv"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "cmd"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "extraction",
+      "node_ids": [
+        "el:file-scaffold-go-bw094e5vg1wf",
+        "el:package-scaffold-dg0q0pe5km1c"
+      ],
+      "nodes": [
+        {
+          "display_name": "scaffold.go",
+          "id": "el:file-scaffold-go-bw094e5vg1wf",
+          "kind": "file",
+          "path": "pkg/scaffold/scaffold.go"
+        },
+        {
+          "display_name": "scaffold",
+          "id": "el:package-scaffold-dg0q0pe5km1c",
+          "kind": "package",
+          "path": "pkg/scaffold"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "infrastructure",
+      "node_ids": [
+        "el:file-datasource-go-30qwr11bq9k3",
+        "el:package-datasource-bca55mptbyf1"
+      ],
+      "nodes": [
+        {
+          "display_name": "datasource.go",
+          "id": "el:file-datasource-go-30qwr11bq9k3",
+          "kind": "file",
+          "path": "internal/datasource/datasource.go"
+        },
+        {
+          "display_name": "datasource",
+          "id": "el:package-datasource-bca55mptbyf1",
+          "kind": "package",
+          "path": "internal/datasource"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "internal"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "merge",
+      "node_ids": [
+        "el:file-merge-go-mjh8anqm7g8w",
+        "el:package-merge-q4kx5cx86gg6"
+      ],
+      "nodes": [
+        {
+          "display_name": "merge.go",
+          "id": "el:file-merge-go-mjh8anqm7g8w",
+          "kind": "file",
+          "path": "pkg/merge/merge.go"
+        },
+        {
+          "display_name": "merge",
+          "id": "el:package-merge-q4kx5cx86gg6",
+          "kind": "package",
+          "path": "pkg/merge"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "output",
+      "node_ids": [
+        "el:file-robot-go-vhz0992smwd0",
+        "el:package-robot-9q3wqjr75ka6"
+      ],
+      "nodes": [
+        {
+          "display_name": "robot.go",
+          "id": "el:file-robot-go-vhz0992smwd0",
+          "kind": "file",
+          "path": "pkg/robot/robot.go"
+        },
+        {
+          "display_name": "robot",
+          "id": "el:package-robot-9q3wqjr75ka6",
+          "kind": "package",
+          "path": "pkg/robot"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "plugin_implementation",
+      "node_ids": [
+        "el:file-goextract-go-11df1ygbphbe",
+        "el:package-goextract-x00cj3zhyweg"
+      ],
+      "nodes": [
+        {
+          "display_name": "goextract.go",
+          "id": "el:file-goextract-go-11df1ygbphbe",
+          "kind": "file",
+          "path": "pkg/plugins/goextract/goextract.go"
+        },
+        {
+          "display_name": "goextract",
+          "id": "el:package-goextract-x00cj3zhyweg",
+          "kind": "package",
+          "path": "pkg/plugins/goextract"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "plugin_interface",
+      "node_ids": [
+        "el:file-api-go-gkag8qzvv9qq",
+        "el:package-api-f6xbjgnhmwe8"
+      ],
+      "nodes": [
+        {
+          "display_name": "api.go",
+          "id": "el:file-api-go-gkag8qzvv9qq",
+          "kind": "file",
+          "path": "pkg/plugins/api/api.go"
+        },
+        {
+          "display_name": "api",
+          "id": "el:package-api-f6xbjgnhmwe8",
+          "kind": "package",
+          "path": "pkg/plugins/api"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "presentation",
+      "node_ids": [
+        "el:file-ui-go-379zagd73jpg",
+        "el:package-ui-1hhbmewcgnch"
+      ],
+      "nodes": [
+        {
+          "display_name": "ui.go",
+          "id": "el:file-ui-go-379zagd73jpg",
+          "kind": "file",
+          "path": "pkg/ui/ui.go"
+        },
+        {
+          "display_name": "ui",
+          "id": "el:package-ui-1hhbmewcgnch",
+          "kind": "package",
+          "path": "pkg/ui"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    },
+    {
+      "count": 2,
+      "layer": "schema",
+      "node_ids": [
+        "el:file-schema-go-4q15zfpt3qcp",
+        "el:package-schema-sgh9m5ynhnd1"
+      ],
+      "nodes": [
+        {
+          "display_name": "schema.go",
+          "id": "el:file-schema-go-4q15zfpt3qcp",
+          "kind": "file",
+          "path": "pkg/schema/schema.go"
+        },
+        {
+          "display_name": "schema",
+          "id": "el:package-schema-sgh9m5ynhnd1",
+          "kind": "package",
+          "path": "pkg/schema"
+        }
+      ],
+      "source": "ai",
+      "top_dirs": [
+        "pkg"
+      ]
+    }
+  ],
+  "scope": "production",
+  "total_layers": 13,
+  "total_nodes": 55,
+  "unlabeled": [
+    "el:file-annotation-go-4bxgj5p2p1h0",
+    "el:file-annotation-go-pf4pvpzg1kvh",
+    "el:file-ccsm-go-d8hp3khh09pz",
+    "el:file-ccsm-go-yn2ty8jr6c0a",
+    "el:file-ccsm-go-ypnbvv94haen"
+  ]
+}

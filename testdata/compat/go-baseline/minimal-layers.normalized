@@ -1,0 +1,19 @@
+{
+  "architectural_node_covered": 0,
+  "architectural_node_total": 4,
+  "coverage_mode": "effective_layer_assignment",
+  "direct_annotated": 0,
+  "inherited_covered": 0,
+  "kinds": [
+    "all"
+  ],
+  "layers": [],
+  "scope": "all",
+  "total_layers": 0,
+  "total_nodes": 4,
+  "unlabeled": [
+    "file:pkg/loader/ccsm.go",
+    "file:pkg/schema/ccsm.go",
+    "pkg:pkg/loader"
+  ]
+}

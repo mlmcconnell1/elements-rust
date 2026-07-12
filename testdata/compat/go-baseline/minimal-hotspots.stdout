@@ -1,0 +1,37 @@
+{
+  "hotspots": [
+    {
+      "id": "file:pkg/loader/ccsm.go",
+      "path": "pkg/loader/ccsm.go",
+      "kind": "file",
+      "display_name": "ccsm.go",
+      "fan_in": 0,
+      "fan_out": 1,
+      "rolled_up_fan_in": 0,
+      "rolled_up_fan_out": 1,
+      "score": 1
+    },
+    {
+      "id": "file:pkg/schema/ccsm.go",
+      "path": "pkg/schema/ccsm.go",
+      "kind": "file",
+      "display_name": "ccsm.go",
+      "fan_in": 1,
+      "fan_out": 0,
+      "rolled_up_fan_in": 1,
+      "rolled_up_fan_out": 0,
+      "score": 1
+    },
+    {
+      "id": "pkg:pkg/loader",
+      "path": "pkg/loader",
+      "kind": "package",
+      "display_name": "loader",
+      "fan_in": 0,
+      "fan_out": 0,
+      "rolled_up_fan_in": 0,
+      "rolled_up_fan_out": 1,
+      "score": 1
+    }
+  ]
+}

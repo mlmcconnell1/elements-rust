@@ -1,0 +1,59 @@
+{
+  "hotspots": [
+    {
+      "id": "el:file-main-go-4kfr7dbd7dk6",
+      "path": "cmd/archv/main.go",
+      "kind": "file",
+      "display_name": "main.go",
+      "fan_in": 0,
+      "fan_out": 23,
+      "rolled_up_fan_in": 0,
+      "rolled_up_fan_out": 23,
+      "score": 23
+    },
+    {
+      "id": "el:file-annotation-go-pf4pvpzg1kvh",
+      "path": "pkg/schema/annotation.go",
+      "kind": "file",
+      "display_name": "annotation.go",
+      "fan_in": 15,
+      "fan_out": 0,
+      "rolled_up_fan_in": 15,
+      "rolled_up_fan_out": 0,
+      "score": 15
+    },
+    {
+      "id": "el:file-ccsm-go-yn2ty8jr6c0a",
+      "path": "pkg/schema/ccsm.go",
+      "kind": "file",
+      "display_name": "ccsm.go",
+      "fan_in": 15,
+      "fan_out": 0,
+      "rolled_up_fan_in": 15,
+      "rolled_up_fan_out": 0,
+      "score": 15
+    },
+    {
+      "id": "el:file-ccsm-validate-go-avtmvm67gts3",
+      "path": "pkg/schema/ccsm_validate.go",
+      "kind": "file",
+      "display_name": "ccsm_validate.go",
+      "fan_in": 15,
+      "fan_out": 0,
+      "rolled_up_fan_in": 15,
+      "rolled_up_fan_out": 0,
+      "score": 15
+    },
+    {
+      "id": "el:file-schema-go-4q15zfpt3qcp",
+      "path": "pkg/schema/schema.go",
+      "kind": "file",
+      "display_name": "schema.go",
+      "fan_in": 15,
+      "fan_out": 0,
+      "rolled_up_fan_in": 15,
+      "rolled_up_fan_out": 0,
+      "score": 15
+    }
+  ]
+}

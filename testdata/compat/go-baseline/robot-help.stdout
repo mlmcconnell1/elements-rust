@@ -1,6 +1,6 @@
 {
   "manifest_version": "1",
-  "archv_version": "archv 0.102 revision=8a5577d5e558baffc12b7c73b98fdf71b6af50ed dirty",
+  "archv_version": "archv 0.102 revision=e319a577f7417ba126bb4182a37f68c197b73de7 dirty",
   "discovery_command": "archv --robot-help",
   "robot_shared_filters": [
     {
