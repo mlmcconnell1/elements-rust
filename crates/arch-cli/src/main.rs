@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 use arch_app::robot_graph::{GraphFilter, cycles_response, graph_response, hotspots_response};
+use arch_app::robot_impact::{ChangeMode, ImpactService};
 use arch_app::robot_layers::{
     LayersOptions, RollupOptions, layers as layers_response, rollup as rollup_response,
 };
@@ -131,11 +132,20 @@ enum RobotCommand {
     Violations,
     Search(String),
     TopoSort,
-    ShortestPath { from: String, to: String },
-    Diff { old: PathBuf, new: PathBuf },
+    ShortestPath {
+        from: String,
+        to: String,
+    },
+    Diff {
+        old: PathBuf,
+        new: PathBuf,
+    },
     Progress,
     Rollup,
-    Impact,
+    Impact {
+        mode: ChangeMode,
+        max_depth: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -195,7 +205,26 @@ impl Cli {
         } else if self.robot_rollup {
             RobotCommand::Rollup
         } else {
-            RobotCommand::Impact
+            if self.staged && self.base_ref.is_some() {
+                return Err(invalid("--staged conflicts with --base-ref"));
+            }
+            if self.head_ref.is_some() && self.base_ref.is_none() {
+                return Err(invalid("--head-ref requires --base-ref"));
+            }
+            let mode = if self.staged {
+                ChangeMode::Staged
+            } else if let Some(base) = &self.base_ref {
+                ChangeMode::RefPair {
+                    base: base.clone(),
+                    head: self.head_ref.clone().unwrap_or_else(|| "HEAD".into()),
+                }
+            } else {
+                ChangeMode::Worktree
+            };
+            RobotCommand::Impact {
+                mode,
+                max_depth: self.max_depth,
+            }
         };
         Ok(command)
     }
@@ -275,6 +304,14 @@ fn dispatch(invocation: &Invocation, stdout: &mut impl io::Write) -> Result<(), 
                 compact: invocation.options.compact,
             },
         ))),
+        RobotCommand::Impact {
+            ref mode,
+            max_depth,
+        } => Some(serde_json::to_value(ImpactService::default().analyze(
+            context.expect("dataset initialized"),
+            mode,
+            max_depth,
+        )?)),
         _ => None,
     };
     if let Some(value) = value {

@@ -14,6 +14,7 @@ use arch_core::{
 use arch_schema::Annotation;
 
 pub mod robot_graph;
+pub mod robot_impact;
 pub mod robot_layers;
 pub mod robot_read;
 
