@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  quality:
+    name: Rust quality gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned workspace toolchain
+        run: rustup show active-toolchain
+      - name: Verify lockfile is usable without resolution changes
+        run: cargo fetch --locked
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint all targets and features
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test all features
+        run: cargo test --locked --workspace --all-features
+      - name: Build all features
+        run: cargo build --locked --workspace --all-features
+
+  compatibility-baseline:
+    name: Compatibility fixture integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify captured Go baseline
+        run: tools/compat/verify-go-baseline.sh
+
+  dependencies:
+    name: Dependency policy and audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned dependency tools
+        run: |
+          cargo install --locked cargo-deny --version 0.20.2
+          cargo install --locked cargo-audit --version 0.22.2
+      - name: Check dependency policy
+        run: cargo deny --locked check
+      - name: Audit locked dependencies
+        run: cargo audit --deny warnings

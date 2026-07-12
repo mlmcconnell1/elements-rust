@@ -1,5 +1,6 @@
 /target/
 *.profraw
 .DS_Store
+__pycache__/
 testdata/compat/go-baseline/.reference-binary
 testdata/compat/go-baseline/.manifest-rows.jsonl

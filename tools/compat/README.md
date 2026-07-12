@@ -33,3 +33,58 @@ Normalization version 1 has two modes:
 
 Raw stdout and stderr are always retained. Normalization never removes fields,
 timestamps, ordering within arrays, or diagnostics.
+
+## Validate and compare captures
+
+The conformance harness validates the manifest structure, supported versions,
+unique case IDs, safe artifact paths, artifact hashes, and JSON-normalized
+payloads. It has no Rust build dependency and is useful before the Rust robot
+commands exist:
+
+```sh
+tools/compat/check-conformance.sh
+```
+
+The harness compares any candidate capture that uses the same versioned
+manifest format. This is the interface a future Rust shipped-binary runner and
+session-protocol fixture runner should emit; neither requires new comparison
+logic:
+
+```sh
+tools/compat/check-conformance.sh \
+  testdata/compat/go-baseline/manifest.json \
+  path/to/rust-capture/manifest.json
+```
+
+Comparison requires the same case set, format and normalization versions,
+comparison tiers, normalization modes, exit codes, and normalized artifact
+hashes. Raw stdout and stderr remain available beside each manifest for useful
+failure diagnosis. Exit status `0` means validation/conformance passed, `1`
+means valid captures differ, and `2` means a manifest or artifact is invalid.
+
+## CI verification and repeatability
+
+CI runs `verify-go-baseline.sh` without needing access to the private sibling
+repository. The verifier checks the manifest version and structure, unique case
+IDs, safe fixture paths, and every captured stdout, stderr, and normalized hash:
+
+```sh
+tools/compat/verify-go-baseline.sh
+```
+
+To prove a capture is repeatable after an intentional Go change, capture twice
+from the same clean Go commit into two temporary directories and compare them:
+
+```sh
+first=$(mktemp -d)
+second=$(mktemp -d)
+ARCHV_COMPAT_OUTPUT="$first" tools/compat/capture-go-baseline.sh
+ARCHV_COMPAT_OUTPUT="$second" tools/compat/capture-go-baseline.sh
+diff -ru "$first" "$second"
+```
+
+This live cross-repository capture is deliberately not part of ordinary CI:
+GitHub's token for this private repository cannot read a private sibling
+repository. A future integration workflow may check out both repositories with
+a narrowly scoped read-only token. The committed fixture verifier remains the
+required, credential-free compatibility baseline.

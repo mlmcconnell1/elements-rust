@@ -1,0 +1,34 @@
+[graph]
+all-features = true
+
+[advisories]
+# Transitive unmaintained dependencies remain visible without making early
+# workspace development impossible. Direct workspace dependencies still fail.
+unmaintained = "workspace"
+
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+# Workspace crates currently use path-only dependencies. Cargo treats those as
+# wildcard requirements even though they cannot resolve from a registry.
+wildcards = "allow"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
