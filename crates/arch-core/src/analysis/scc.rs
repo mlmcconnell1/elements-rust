@@ -42,41 +42,68 @@ pub fn strongly_connected_components(graph: &ArchitectureGraph) -> Vec<Vec<Strin
 
     impl Tarjan<'_> {
         fn connect(&mut self, node: &str) {
+            struct Frame {
+                node: String,
+                neighbors: Vec<String>,
+                next_neighbor: usize,
+            }
+
+            self.discover(node);
+            let mut frames = vec![Frame {
+                node: node.to_owned(),
+                neighbors: dependency_targets(self.graph, node),
+                next_neighbor: 0,
+            }];
+            while let Some(frame) = frames.last_mut() {
+                if let Some(neighbor) = frame.neighbors.get(frame.next_neighbor).cloned() {
+                    frame.next_neighbor += 1;
+                    if !self.indices.contains_key(&neighbor) {
+                        self.discover(&neighbor);
+                        frames.push(Frame {
+                            node: neighbor.clone(),
+                            neighbors: dependency_targets(self.graph, &neighbor),
+                            next_neighbor: 0,
+                        });
+                    } else if self.on_stack.contains(&neighbor) {
+                        let neighbor_index = self.indices[&neighbor];
+                        self.lower(&frame.node, neighbor_index);
+                    }
+                    continue;
+                }
+
+                let completed = frames.pop().expect("active DFS frame").node;
+                if self.lowlinks[&completed] == self.indices[&completed] {
+                    let mut component = Vec::new();
+                    loop {
+                        let member = self.stack.pop().expect("SCC root remains on Tarjan stack");
+                        self.on_stack.remove(&member);
+                        let is_root = member == completed;
+                        component.push(member);
+                        if is_root {
+                            break;
+                        }
+                    }
+                    self.components.push(component);
+                }
+                if let Some(parent) = frames.last() {
+                    self.lower(&parent.node, self.lowlinks[&completed]);
+                }
+            }
+        }
+
+        fn discover(&mut self, node: &str) {
             let index = self.next_index;
             self.next_index += 1;
             self.indices.insert(node.to_owned(), index);
             self.lowlinks.insert(node.to_owned(), index);
             self.stack.push(node.to_owned());
             self.on_stack.insert(node.to_owned());
+        }
 
-            for neighbor in dependency_targets(self.graph, node) {
-                if !self.indices.contains_key(&neighbor) {
-                    self.connect(&neighbor);
-                    let neighbor_lowlink = self.lowlinks[&neighbor];
-                    self.lowlinks
-                        .entry(node.to_owned())
-                        .and_modify(|value| *value = (*value).min(neighbor_lowlink));
-                } else if self.on_stack.contains(&neighbor) {
-                    let neighbor_index = self.indices[&neighbor];
-                    self.lowlinks
-                        .entry(node.to_owned())
-                        .and_modify(|value| *value = (*value).min(neighbor_index));
-                }
-            }
-
-            if self.lowlinks[node] == self.indices[node] {
-                let mut component = Vec::new();
-                loop {
-                    let member = self.stack.pop().expect("SCC root remains on Tarjan stack");
-                    self.on_stack.remove(&member);
-                    let is_root = member == node;
-                    component.push(member);
-                    if is_root {
-                        break;
-                    }
-                }
-                self.components.push(component);
-            }
+        fn lower(&mut self, node: &str, candidate: usize) {
+            self.lowlinks
+                .entry(node.to_owned())
+                .and_modify(|value| *value = (*value).min(candidate));
         }
     }
 
