@@ -1,5 +1,19 @@
 # Go compatibility baseline
 
+The Rust shipped-binary candidate uses the exact same 20-case matrix:
+
+```sh
+tools/compat/capture-rust-candidate.sh
+python3 tools/compat/conformance.py testdata/compat/go-baseline/manifest.json \
+  target/compat/rust-candidate/manifest.json
+```
+
+Pass an output directory as the first argument, or set `ARCHV_COMPAT_OUTPUT`.
+
+The capture records stdout, stderr, status, input digests, and normalized
+artifacts. Its manifest remains independently valid while parity differences
+are being resolved.
+
 `capture-go-baseline.sh` builds the reference binary from the current tracked
 `arch-viewer` checkout and captures a bounded set of observable contracts. It
 does not use an installed `archv`. The script refuses a Go checkout with tracked

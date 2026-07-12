@@ -1,5 +1,14 @@
-use std::{collections::BTreeSet, ffi::OsString, io, path::PathBuf, process::ExitCode};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    io,
+    path::PathBuf,
+    process::{Command, ExitCode, Stdio},
+};
 
+use arch_app::robot_analysis::{
+    shortest_path_response, topological_sort_response, violations_response,
+};
 use arch_app::robot_graph::{GraphFilter, cycles_response, graph_response, hotspots_response};
 use arch_app::robot_impact::{ChangeMode, ImpactService};
 use arch_app::robot_layers::{
@@ -258,10 +267,15 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
 
 /// Dispatch shell. Robot output implementations plug into this typed invocation.
 #[allow(clippy::unnecessary_wraps)] // implementations will return typed failures
-fn dispatch(invocation: &Invocation, stdout: &mut impl io::Write) -> Result<(), MachineError> {
+fn dispatch(
+    invocation: &Invocation,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> Result<(), MachineError> {
     let filter = graph_filter(&invocation.options);
     let context = invocation.dataset.as_ref();
     let value = match invocation.command {
+        RobotCommand::Help => Some(Ok(capability_manifest())),
         RobotCommand::Summary => Some(serde_json::to_value(summary(
             context.expect("dataset initialized"),
             &read_filter(&invocation.options),
@@ -302,7 +316,7 @@ fn dispatch(invocation: &Invocation, stdout: &mut impl io::Write) -> Result<(), 
             context.expect("dataset initialized"),
             &RollupOptions {
                 scope: scope_name(invocation.options.scope).into(),
-                kinds: filter.kinds.clone(),
+                kinds: explicit_kinds(&invocation.options.kinds),
                 limit: invocation.options.limit,
                 compact: invocation.options.compact,
             },
@@ -315,6 +329,13 @@ fn dispatch(invocation: &Invocation, stdout: &mut impl io::Write) -> Result<(), 
             mode,
             max_depth,
         )?)),
+        RobotCommand::ShortestPath { ref from, ref to } => Some(serde_json::to_value(
+            shortest_path_response(context.expect("dataset initialized"), from, to),
+        )),
+        RobotCommand::TopoSort => Some(serde_json::to_value(topological_sort_response(
+            context.expect("dataset initialized"),
+        ))),
+        RobotCommand::Violations => Some(serde_json::to_value(violations_response())),
         _ => None,
     };
     if let Some(value) = value {
@@ -325,22 +346,115 @@ fn dispatch(invocation: &Invocation, stdout: &mut impl io::Write) -> Result<(), 
                 false,
             )
         })?;
-        serde_json::to_writer_pretty(&mut *stdout, &value).map_err(|e| {
-            MachineError::new(
-                arch_app::ErrorKind::Internal,
-                format!("write robot response: {e}"),
-                true,
-            )
-        })?;
-        writeln!(stdout).map_err(|e| {
-            MachineError::new(
-                arch_app::ErrorKind::Internal,
-                format!("write robot response: {e}"),
-                true,
-            )
-        })?;
+        write_output(&value, invocation.options.format, stdout, stderr)?;
     }
     Ok(())
+}
+
+fn write_output(
+    value: &serde_json::Value,
+    format: OutputFormat,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let json = serde_json::to_vec_pretty(value).map_err(|e| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize robot response: {e}"),
+            false,
+        )
+    })?;
+    if format == OutputFormat::Toon {
+        let mut command = Command::new("tru");
+        command
+            .arg("--encode")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Ok(value) = std::env::var("TOON_KEY_FOLDING") {
+            command.args(["--key-folding", &value]);
+        }
+        if let Ok(value) = std::env::var("TOON_INDENT")
+            && let Ok(indent) = value.parse::<u8>()
+        {
+            command.args(["--indent", &indent.min(16).to_string()]);
+        }
+        match command.spawn() {
+            Ok(mut child) => {
+                if let Some(mut input) = child.stdin.take() {
+                    io::Write::write_all(&mut input, &json).map_err(|e| output_error(&e))?;
+                }
+                let output = child.wait_with_output().map_err(|e| output_error(&e))?;
+                if output.status.success() {
+                    stdout
+                        .write_all(&output.stdout)
+                        .map_err(|e| output_error(&e))?;
+                    if !output.stdout.ends_with(b"\n") {
+                        writeln!(stdout).map_err(|e| output_error(&e))?;
+                    }
+                    return Ok(());
+                }
+                writeln!(
+                    stderr,
+                    "arch-rust: tru encoding failed; falling back to JSON"
+                )
+                .map_err(|e| output_error(&e))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                writeln!(stderr, "arch-rust: tru not found; falling back to JSON")
+                    .map_err(|e| output_error(&e))?;
+            }
+            Err(error) => {
+                return Err(MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("start tru: {error}"),
+                    true,
+                ));
+            }
+        }
+    }
+    stdout.write_all(&json).map_err(|e| output_error(&e))?;
+    writeln!(stdout).map_err(|e| output_error(&e))?;
+    Ok(())
+}
+
+fn output_error(error: &io::Error) -> MachineError {
+    MachineError::new(
+        arch_app::ErrorKind::Internal,
+        format!("write robot response: {error}"),
+        true,
+    )
+}
+
+fn capability_manifest() -> serde_json::Value {
+    let commands = [
+        ("--robot-help", "capability.manifest"),
+        ("--robot-summary", "robot.summary"),
+        ("--robot-node", "robot.node"),
+        ("--robot-search", "robot.search"),
+        ("--robot-graph", "robot.graph"),
+        ("--robot-cycles", "robot.cycles"),
+        ("--robot-hotspots", "robot.hotspots"),
+        ("--robot-layers", "robot.layers"),
+        ("--robot-rollup", "robot.rollup"),
+        ("--robot-impact", "robot.impact"),
+        ("--robot-shortest-path", "robot.shortest_path"),
+        ("--robot-topo-sort", "robot.topo_sort"),
+        ("--robot-violations", "robot.violations"),
+    ];
+    serde_json::json!({
+        "manifest_version":"1", "engine":{"name":"arch-rust","version":env!("CARGO_PKG_VERSION")},
+        "discovery_command":"arch-rust --robot-help",
+        "robot_shared_filters":[
+            {"name":"--scope","type":"string","values":["all","production","tests"]},
+            {"name":"--kinds","type":"string","values":["file,package,symbol,module,crate_target"]},
+            {"name":"--limit","type":"integer"}, {"name":"--compact","type":"boolean"},
+            {"name":"--format","type":"string","values":["json","toon"]}
+        ],
+        "commands":commands.into_iter().map(|(name,schema)| serde_json::json!({
+            "name":format!("arch-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"]
+        })).collect::<Vec<_>>()
+    })
 }
 
 fn read_filter(options: &CommonOptions) -> RobotFilter {
@@ -390,6 +504,21 @@ const fn scope_name(scope: Scope) -> &'static str {
     }
 }
 
+fn explicit_kinds(kinds: &KindSet) -> BTreeSet<ElementKind> {
+    kinds
+        .0
+        .iter()
+        .filter_map(|value| match value.as_str() {
+            "file" => Some(ElementKind::File),
+            "package" => Some(ElementKind::Package),
+            "symbol" => Some(ElementKind::Function),
+            "module" => Some(ElementKind::Module),
+            "crate_target" => Some(ElementKind::CrateTarget),
+            _ => None,
+        })
+        .collect()
+}
+
 fn run_from<I, T>(
     arguments: I,
     working_directory: &std::path::Path,
@@ -416,7 +545,7 @@ where
             };
         }
     };
-    match initialize(cli, working_directory).and_then(|value| dispatch(&value, stdout)) {
+    match initialize(cli, working_directory).and_then(|value| dispatch(&value, stdout, stderr)) {
         Ok(()) => ExitStatus::Success,
         Err(error) => {
             let _ = writeln!(stderr, "arch-rust: {}", error.message);

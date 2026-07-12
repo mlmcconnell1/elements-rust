@@ -20,6 +20,9 @@ Compatibility comparisons distinguish:
   ordering may differ.
 - **Diagnostic:** exit status and structured error category agree; prose may be
   intentionally improved.
+- **Intentional:** a decision-logged product-boundary or diagnostic-presentation
+  difference. Capture structure, normalization, and exit status still agree;
+  only the documented normalized bytes are exempt.
 - **Invariant:** properties such as containment, reachability, or determinism are
   asserted where a single golden output would be too brittle.
 
@@ -99,3 +102,16 @@ schema, protocol, CLI, extraction, or semantic behavior must update the relevant
 matrix row and expected artifact in the same review. Differences are classified
 as required parity, intentional deviation, nondeterminism defect, or existing Go
 defect; undocumented drift fails CI.
+
+## Intentional deviation decisions
+
+| Case | Decision | Preserved contract |
+|---|---|---|
+| `robot-help` | Rust advertises only callable headless/session engine commands; Go also lists enrichment and viewer-owned surfaces. | Versioned stdout manifest, success, stable command/schema discovery. |
+| `failure-missing-input` | Rust includes the resolved path and typed dataset-discovery wording. | Failure, empty stdout, `not_found` meaning. |
+| `failure-node-not-found` | Rust uses typed lookup wording instead of the legacy Go query shape. | Failure, empty stdout, `not_found` meaning and queried identity. |
+| `failure-malformed-jsonl` | Rust uses typed JSONL location/validation wording rather than Go decoder prose. | Failure, empty stdout, `invalid_input` meaning and source location. |
+
+Successful semantic robot outputs receive no exemption. New intentional cases
+require both a decision row here and an explicit case-tier change; the comparator
+never infers an exemption from a mismatch.

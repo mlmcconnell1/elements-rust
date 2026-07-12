@@ -1,5 +1,5 @@
 # case_id	comparison_tier	normalization	cwd	input_paths	arguments
-robot-help	exact	text-v1	go_repo	-	--robot-help
+robot-help	intentional	text-v1	go_repo	-	--robot-help
 minimal-summary	semantic	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-summary testdata/ccsm_minimal.jsonl --compact
 minimal-node	semantic	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-node file:pkg/loader/ccsm.go testdata/ccsm_minimal.jsonl --compact
 minimal-graph	semantic	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-graph testdata/ccsm_minimal.jsonl
@@ -16,6 +16,6 @@ selfhost-search	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,t
 selfhost-rollup	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-rollup testdata/selfhost/arch.scaffold.jsonl --scope=production --limit=5 --compact
 selfhost-hotspots	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-hotspots testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact
 selfhost-layers	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-layers testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact
-failure-missing-input	diagnostic	text-v1	go_repo	-	--robot-summary testdata/does-not-exist.jsonl
-failure-node-not-found	diagnostic	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-node file:missing.go testdata/ccsm_minimal.jsonl
-failure-malformed-jsonl	diagnostic	text-v1	go_repo	../arch-rust/testdata/compat/malformed.jsonl	--robot-summary ../arch-rust/testdata/compat/malformed.jsonl
+failure-missing-input	intentional	text-v1	go_repo	-	--robot-summary testdata/does-not-exist.jsonl
+failure-node-not-found	intentional	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-node file:missing.go testdata/ccsm_minimal.jsonl
+failure-malformed-jsonl	intentional	text-v1	go_repo	../arch-rust/testdata/compat/malformed.jsonl	--robot-summary ../arch-rust/testdata/compat/malformed.jsonl

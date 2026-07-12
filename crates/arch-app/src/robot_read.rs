@@ -53,6 +53,7 @@ pub struct Entrypoint {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub has_main: bool,
     #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(serialize_with = "serialize_number")]
     pub entry_point_score: f64,
 }
 #[derive(Debug, Serialize)]
@@ -112,6 +113,10 @@ pub struct NodeResponse {
     pub total_reverse_dependencies: usize,
     pub total_parents: usize,
     pub total_children: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source_file: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct Facts {
@@ -127,6 +132,7 @@ pub struct RelatedDependency {
     pub target_display_name: String,
     pub kind: String,
     pub source: String,
+    #[serde(serialize_with = "serialize_number")]
     pub confidence: f64,
 }
 #[derive(Debug, Serialize)]
@@ -135,6 +141,7 @@ pub struct RelatedNode {
     pub kind: String,
     pub path: String,
     pub source: String,
+    #[serde(serialize_with = "serialize_number")]
     pub confidence: f64,
     pub is_primary: bool,
 }
@@ -217,14 +224,8 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             .collect::<Vec<_>>();
         let t = files.iter().filter(|e| is_test(e)).count();
         let pr = files.len() - t;
-        let rfi = files
-            .iter()
-            .map(|e| graph.dependencies_to(&e.common.id).len())
-            .sum();
-        let rfo = files
-            .iter()
-            .map(|e| graph.dependencies_from(&e.common.id).len())
-            .sum();
+        let rfi = rolled_package_fan(ctx, &graph, p, &files, true);
+        let rfo = rolled_package_fan(ctx, &graph, p, &files, false);
         let a = ctx.overlay.projection_for(&p.common.id);
         packages.push(PackageSummary {
             id: p.common.id.clone(),
@@ -252,6 +253,13 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             total_children: 0,
         });
     }
+    packages.sort_by(|left, right| {
+        left.is_test_only
+            .cmp(&right.is_test_only)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    hierarchy.sort_by(|left, right| left.path.cmp(&right.path));
+    hierarchy.truncate(f.limit.unwrap_or(if f.compact { 10 } else { usize::MAX }));
     let cycle_groups = cycles(&graph);
     let mut cycle_highlights = cycle_groups.iter().flatten().cloned().collect::<Vec<_>>();
     cycle_highlights.sort();
@@ -295,7 +303,11 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             f.kinds.clone()
         },
         coverage_mode: "effective_architecture",
-        scaffold_status: "unknown",
+        scaffold_status: if ctx.model.model().is_none() {
+            "stale"
+        } else {
+            "unknown"
+        },
         follow_ups: vec![],
     }
 }
@@ -304,6 +316,7 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
 ///
 /// # Errors
 /// Returns `not_found` when the lookup is missing, ambiguous, or filtered out.
+#[allow(clippy::too_many_lines)]
 pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeResponse, MachineError> {
     let e = ctx
         .model
@@ -321,6 +334,10 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
     let rev = ctx.model.dependencies_to(&e.common.id);
     let parents = ctx.model.presentation_parents(&e.common.id);
     let children = ctx.model.children_of_parent(&e.common.id);
+    let cap = f.limit.unwrap_or(usize::MAX);
+    let truncated = [deps.len(), rev.len(), parents.len(), children.len()]
+        .into_iter()
+        .any(|length| length > cap);
     let a = ctx
         .overlay
         .projection_for(&e.common.id)
@@ -330,6 +347,24 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         .model
         .primary_parent(&e.common.id)
         .map_or_else(String::new, |c| c.parent.clone());
+    let mut related_dependencies = deps
+        .iter()
+        .map(|d| related_dependency(ctx, d, &d.target))
+        .collect::<Vec<_>>();
+    let mut related_reverse = rev
+        .iter()
+        .map(|d| related_dependency(ctx, d, &d.source))
+        .collect::<Vec<_>>();
+    related_dependencies.sort_by(|left, right| {
+        left.target_display_name
+            .cmp(&right.target_display_name)
+            .then_with(|| left.target_id.cmp(&right.target_id))
+    });
+    related_reverse.sort_by(|left, right| {
+        left.target_display_name
+            .cmp(&right.target_display_name)
+            .then_with(|| left.target_id.cmp(&right.target_id))
+    });
     let provenance = if a.provenance.direct_fields.is_empty() {
         Value::Object(Map::new())
     } else {
@@ -361,20 +396,16 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
             is_test: is_test(e),
             is_generated: is_generated(e),
         },
-        dependencies: deps
-            .iter()
-            .map(|d| related_dependency(ctx, d, &d.target))
-            .collect(),
-        reverse_dependencies: rev
-            .iter()
-            .map(|d| related_dependency(ctx, d, &d.source))
-            .collect(),
+        dependencies: related_dependencies.into_iter().take(cap).collect(),
+        reverse_dependencies: related_reverse.into_iter().take(cap).collect(),
         parents: parents
             .iter()
+            .take(cap)
             .map(|c| related_node(ctx, c, &c.parent))
             .collect(),
         children: children
             .iter()
+            .take(cap)
             .map(|c| related_node(ctx, c, &c.child))
             .collect(),
         primary_parent_id: primary,
@@ -386,6 +417,15 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         total_reverse_dependencies: rev.len(),
         total_parents: parents.len(),
         total_children: children.len(),
+        source_file: if f.compact && e.kind == ElementKind::File {
+            e.common
+                .source
+                .as_ref()
+                .map_or_else(String::new, |source| source.file.clone())
+        } else {
+            String::new()
+        },
+        truncated,
     })
 }
 #[allow(clippy::many_single_char_names)]
@@ -546,6 +586,52 @@ fn child_files<'a>(ctx: &'a DatasetContext, e: &Element) -> Vec<&'a Element> {
         .filter(|child| child.kind == ElementKind::File)
         .collect()
 }
+fn rolled_package_fan(
+    ctx: &DatasetContext,
+    graph: &ArchitectureGraph,
+    package: &Element,
+    files: &[&Element],
+    inbound: bool,
+) -> usize {
+    let own_files = files
+        .iter()
+        .map(|file| file.common.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut peers = BTreeSet::new();
+    for file in files {
+        let edges = if inbound {
+            graph.dependencies_to(&file.common.id)
+        } else {
+            graph.dependencies_from(&file.common.id)
+        };
+        for edge in edges {
+            let endpoint = if inbound {
+                edge.source()
+            } else {
+                edge.target()
+            };
+            if own_files.contains(endpoint) {
+                continue;
+            }
+            let peer = package_ancestor(ctx, endpoint).unwrap_or(endpoint);
+            if peer != package.common.id {
+                peers.insert(peer.to_owned());
+            }
+        }
+    }
+    peers.len()
+}
+fn package_ancestor<'a>(ctx: &'a DatasetContext, id: &'a str) -> Option<&'a str> {
+    let mut current = id;
+    for _ in 0..8 {
+        let element = ctx.model.element(current)?;
+        if element.kind == ElementKind::Package {
+            return Some(current);
+        }
+        current = &ctx.model.primary_parent(current)?.parent;
+    }
+    None
+}
 fn element_has_main(e: &Element) -> bool {
     bool_ext(e, "has_main")
         || e.functions.iter().any(|function| function.name == "main")
@@ -608,12 +694,45 @@ fn related_node(ctx: &DatasetContext, c: &Containment, id: &str) -> RelatedNode 
     let e = ctx.model.element(id);
     RelatedNode {
         related_id: id.into(),
-        kind: e.map_or_else(String::new, |e| kind(e.kind)),
-        path: e.map_or_else(String::new, path),
+        kind: e.map_or_else(String::new, presentation_kind),
+        path: e.map_or_else(String::new, presentation_path),
         source: source(c.common.provenance),
         confidence: c.common.confidence.unwrap_or(1.0),
         is_primary: c.is_primary,
     }
+}
+fn presentation_kind(element: &Element) -> String {
+    if matches!(
+        element.structural_level,
+        Some(arch_schema::StructuralLevel::Declaration | arch_schema::StructuralLevel::Member)
+    ) {
+        "symbol".into()
+    } else {
+        kind(element.kind)
+    }
+}
+fn presentation_path(element: &Element) -> String {
+    let base = path(element);
+    if presentation_kind(element) != "symbol" {
+        return base;
+    }
+    element
+        .semantic_locator
+        .as_ref()
+        .map_or(base.clone(), |locator| {
+            if locator.qualified_name.is_empty() {
+                base
+            } else {
+                format!(
+                    "{base}#{}",
+                    locator
+                        .qualified_name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&locator.qualified_name)
+                )
+            }
+        })
 }
 fn lookup_error(e: &LookupError) -> MachineError {
     MachineError::new(ErrorKind::NotFound, e.to_string(), true)
@@ -645,4 +764,18 @@ fn weak_components(g: &ArchitectureGraph) -> usize {
         }
     }
     n
+}
+
+#[allow(clippy::float_cmp, clippy::trivially_copy_pass_by_ref)] // exact protocol numbers; serde callback signature
+fn serialize_number<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if *value == 1.0 {
+        serializer.serialize_u8(1)
+    } else if *value == 0.0 {
+        serializer.serialize_u8(0)
+    } else {
+        serializer.serialize_f64(*value)
+    }
 }

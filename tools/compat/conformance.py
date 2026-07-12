@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
-SUPPORTED_TIERS = {"exact", "semantic", "diagnostic"}
+SUPPORTED_TIERS = {"exact", "semantic", "diagnostic", "intentional"}
 SUPPORTED_NORMALIZATIONS = {"json-v1", "text-v1"}
 ARTIFACT_KEYS = ("stdout", "stderr", "normalized")
 
@@ -176,7 +176,10 @@ def compare(reference: Capture, candidate: Capture) -> list[str]:
                 errors.append(f"{case_id}.{key}: expected {expected[key]!r}, got {actual[key]!r}")
         expected_hash = expected["normalized"]["sha256"]
         actual_hash = actual["normalized"]["sha256"]
-        if expected_hash != actual_hash:
+        # Intentional deviations remain structurally validated and must keep
+        # the same normalization and exit status; only their decision-logged
+        # normalized bytes are exempt from equality.
+        if expected["comparison_tier"] != "intentional" and expected_hash != actual_hash:
             errors.append(f"{case_id}.normalized: expected {expected_hash}, got {actual_hash}")
     return errors
 

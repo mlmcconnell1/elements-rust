@@ -101,8 +101,25 @@ pub struct Subsystem {
 pub struct Entrypoint {
     pub id: String,
     pub path: String,
+    #[serde(serialize_with = "serialize_score")]
     pub entry_point_score: f64,
     pub has_main: bool,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn serialize_score<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if value.fract() == 0.0 && *value >= 0.0 && *value <= u32::MAX.into() {
+        serializer.serialize_u32(*value as u32)
+    } else {
+        serializer.serialize_f64(*value)
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Bridge {
@@ -229,11 +246,17 @@ fn in_scope(node: &Element, scope: &str) -> bool {
     }
 }
 fn is_test(node: &Element) -> bool {
+    let value = path(node);
     node.extensions
         .get("is_test")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
-        || path(node).ends_with("_test.go")
+        || node.tags.iter().any(|tag| tag == "test")
+        || value.ends_with("_test.go")
+        || value.starts_with("testdata/")
+        || value.contains("/testdata/")
+        || value == "tests"
+        || value.contains("/tests/")
 }
 fn is_generated(node: &Element) -> bool {
     node.extensions
@@ -316,6 +339,7 @@ pub fn rollup(context: &DatasetContext, options: &RollupOptions) -> RollupRespon
         &graph,
         &ids,
         &entrypoints,
+        &bridges,
         &subsystems,
         inspection_cap,
     );
@@ -335,6 +359,7 @@ pub fn rollup(context: &DatasetContext, options: &RollupOptions) -> RollupRespon
     }
 }
 
+#[allow(clippy::too_many_lines)] // sequential bucketing mirrors the compatibility contract's precedence
 fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Subsystem> {
     let mut result = Vec::new();
     for package in context
@@ -352,17 +377,34 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             .filter(|n| !is_test(n) && !is_generated(n))
             .count();
         let test_files = files.iter().filter(|n| is_test(n)).count();
+        let projection = context.overlay.projection_for(&package.common.id);
+        let inherited_layer = projection.is_some_and(|p| {
+            !p.ai.architectural_layer.is_empty()
+                && p.provenance
+                    .inherited_fields
+                    .contains_key("architectural_layer")
+        });
+        let label = if inherited_layer {
+            format!("layer:{}", projection.unwrap().ai.architectural_layer)
+        } else {
+            subsystem_label(path(package))
+        };
+        let summary = projection.map_or_else(|| package.summary.clone(), |p| p.summary.clone());
         result.push(Subsystem {
-            label: path(package).into(),
+            label,
             package_ids: vec![package.common.id.clone()],
             boundary_ids: vec![package.common.id.clone()],
-            evidence: vec!["package_boundary".into()],
+            evidence: vec![if inherited_layer {
+                "inherited_layer".into()
+            } else {
+                "package_boundary".into()
+            }],
             file_count: files.len(),
             production_files,
             test_files,
             loc: files.iter().map(|n| n.loc).sum(),
             key_package: package.common.id.clone(),
-            summary: package.summary.clone(),
+            summary,
         });
     }
     let claimed = result
@@ -396,6 +438,43 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             key_package: String::new(),
             summary: String::new(),
         });
+    }
+    let mut merged: BTreeMap<String, Subsystem> = BTreeMap::new();
+    for subsystem in result {
+        let entry = merged
+            .entry(subsystem.label.clone())
+            .or_insert_with(|| Subsystem {
+                label: subsystem.label.clone(),
+                package_ids: Vec::new(),
+                boundary_ids: Vec::new(),
+                evidence: Vec::new(),
+                file_count: 0,
+                production_files: 0,
+                test_files: 0,
+                loc: 0,
+                key_package: String::new(),
+                summary: String::new(),
+            });
+        entry.package_ids.extend(subsystem.package_ids);
+        entry.boundary_ids.extend(subsystem.boundary_ids);
+        entry.evidence.extend(subsystem.evidence);
+        entry.file_count += subsystem.file_count;
+        entry.production_files += subsystem.production_files;
+        entry.test_files += subsystem.test_files;
+        entry.loc += subsystem.loc;
+        if entry.key_package.is_empty() {
+            entry.key_package = subsystem.key_package;
+            entry.summary = subsystem.summary;
+        }
+    }
+    let mut result = merged.into_values().collect::<Vec<_>>();
+    for subsystem in &mut result {
+        subsystem.package_ids.sort();
+        subsystem.package_ids.dedup();
+        subsystem.boundary_ids.sort();
+        subsystem.boundary_ids.dedup();
+        subsystem.evidence.sort();
+        subsystem.evidence.dedup();
     }
     result.sort_by(|a, b| {
         b.production_files
@@ -446,6 +525,10 @@ fn collect_entrypoints(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<
                 .get("has_main")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
+                || node
+                    .functions
+                    .iter()
+                    .any(|function| function.name == "main")
                 || node.tags.iter().any(|t| {
                     matches!(
                         t.as_str(),
@@ -471,20 +554,13 @@ fn collect_bridges(
     let mut result = context
         .model
         .elements()
-        .filter(|n| {
-            ids.contains(&n.common.id) && matches!(n.kind, ElementKind::File | ElementKind::Package)
+        .filter(|node| {
+            ids.contains(&node.common.id)
+                && matches!(node.kind, ElementKind::File | ElementKind::Package)
         })
         .filter_map(|node| {
-            let fan_in = graph
-                .dependencies_to(&node.common.id)
-                .iter()
-                .filter(|e| ids.contains(e.source()))
-                .count();
-            let fan_out = graph
-                .dependencies_from(&node.common.id)
-                .iter()
-                .filter(|e| ids.contains(e.target()))
-                .count();
+            let fan_in = graph.dependencies_to(&node.common.id).len();
+            let fan_out = graph.dependencies_from(&node.common.id).len();
             (fan_in > 0 && fan_out > 0).then(|| Bridge {
                 id: node.common.id.clone(),
                 path: path(node).into(),
@@ -510,6 +586,7 @@ fn inspection(
     graph: &ArchitectureGraph,
     ids: &BTreeSet<String>,
     entrypoints: &[Entrypoint],
+    bridges: &[Bridge],
     subsystems: &[Subsystem],
     cap: usize,
 ) -> Vec<InspectionStep> {
@@ -524,26 +601,52 @@ fn inspection(
             ids.contains(&n.common.id) && matches!(n.kind, ElementKind::File | ElementKind::Package)
         })
         .filter_map(|node| {
-            let fan_in = graph
-                .dependencies_to(&node.common.id)
+            let raw_fan_in = graph.dependencies_to(&node.common.id).len();
+            let raw_fan_out = graph.dependencies_from(&node.common.id).len();
+            let (fan_in, fan_out) = bridges
                 .iter()
-                .filter(|e| ids.contains(e.source()))
-                .count();
-            let fan_out = graph
-                .dependencies_from(&node.common.id)
-                .iter()
-                .filter(|e| ids.contains(e.target()))
-                .count();
+                .find(|b| b.id == node.common.id)
+                .map_or((raw_fan_in, raw_fan_out), |b| (b.fan_in, b.fan_out));
             let mut reasons = Vec::new();
             let mut score = fan_in * 3 + fan_out + fan_in * fan_out;
-            if entry.contains(node.common.id.as_str()) {
-                reasons.push("has_main".into());
+            if let Some(entrypoint) = entrypoints
+                .iter()
+                .find(|entrypoint| entrypoint.id == node.common.id)
+            {
+                if entrypoint.has_main {
+                    reasons.push("has_main".into());
+                }
+                if entrypoint.entry_point_score > 0.0 {
+                    reasons.push(format!(
+                        "ai_entry_point_score:{:.2}",
+                        entrypoint.entry_point_score
+                    ));
+                }
                 score += 1000;
             }
             if let Some(p) = context.overlay.projection_for(&node.common.id)
                 && !p.ai.architectural_layer.is_empty()
             {
-                reasons.push(format!("architectural_layer:{}", p.ai.architectural_layer));
+                let inherited_only = p
+                    .provenance
+                    .inherited_fields
+                    .contains_key("architectural_layer")
+                    && !p
+                        .provenance
+                        .direct_fields
+                        .iter()
+                        .any(|field| field == "architectural_layer");
+                if !inherited_only {
+                    score += if matches!(
+                        p.ai.architectural_layer.as_str(),
+                        "entrypoint" | "interface" | "api"
+                    ) {
+                        25
+                    } else {
+                        5
+                    };
+                    reasons.push(format!("architectural_layer:{}", p.ai.architectural_layer));
+                }
             }
             if fan_in > 0 || entry.contains(node.common.id.as_str()) {
                 reasons.push(format!("centrality:fan_in={fan_in},fan_out={fan_out}"));

@@ -11,7 +11,7 @@
   "cases": [
     {
       "id": "robot-help",
-      "comparison_tier": "exact",
+      "comparison_tier": "intentional",
       "normalization": "text-v1",
       "cwd": "go_repo",
       "command": "archv --robot-help",
@@ -480,7 +480,7 @@
     },
     {
       "id": "failure-missing-input",
-      "comparison_tier": "diagnostic",
+      "comparison_tier": "intentional",
       "normalization": "text-v1",
       "cwd": "go_repo",
       "command": "archv --robot-summary testdata/does-not-exist.jsonl",
@@ -501,7 +501,7 @@
     },
     {
       "id": "failure-node-not-found",
-      "comparison_tier": "diagnostic",
+      "comparison_tier": "intentional",
       "normalization": "json-v1",
       "cwd": "go_repo",
       "command": "archv --robot-node file:missing.go testdata/ccsm_minimal.jsonl",
@@ -527,7 +527,7 @@
     },
     {
       "id": "failure-malformed-jsonl",
-      "comparison_tier": "diagnostic",
+      "comparison_tier": "intentional",
       "normalization": "text-v1",
       "cwd": "go_repo",
       "command": "archv --robot-summary ../arch-rust/testdata/compat/malformed.jsonl",

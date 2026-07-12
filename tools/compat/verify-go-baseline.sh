@@ -21,7 +21,7 @@ jq -e '
   (.cases | type == "array" and length > 0) and
   (all(.cases[];
     (.id | type == "string" and length > 0) and
-    (.comparison_tier == "exact" or .comparison_tier == "semantic" or .comparison_tier == "diagnostic") and
+    (.comparison_tier == "exact" or .comparison_tier == "semantic" or .comparison_tier == "diagnostic" or .comparison_tier == "intentional") and
     (.normalization == "json-v1" or .normalization == "text-v1") and
     (.exit_code | type == "number") and
     ([.stdout, .stderr, .normalized] | all(.[];

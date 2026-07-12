@@ -104,3 +104,86 @@ fn exact_file_path_wins_over_declarations_and_summary_computes_cycles_and_main()
     assert_eq!(summary["cycle_count"], 1);
     assert_eq!(summary["entrypoints"][0]["id"], "file:a.go");
 }
+
+#[test]
+fn parallel_selfhost_matches_twenty_pinned_go_projections() {
+    let fixture = root().join("../arch-viewer/testdata/selfhost/arch.scaffold.jsonl");
+    if !fixture.is_file() {
+        return;
+    } // the parallel-repository differential is additive in standalone clones
+    let expected_node: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root().join("testdata/compat/go-baseline/selfhost-node.normalized"))
+            .unwrap(),
+    )
+    .unwrap();
+    let expected_summary: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root().join("testdata/compat/go-baseline/selfhost-summary.normalized"))
+            .unwrap(),
+    )
+    .unwrap();
+    let actual_node = run(&[
+        fixture.to_str().unwrap(),
+        "--robot-node",
+        "pkg/loader/loader.go",
+        "--limit=5",
+        "--compact",
+    ]);
+    let actual_summary = run(&[
+        fixture.to_str().unwrap(),
+        "--robot-summary",
+        "--scope=production",
+        "--kinds=file,package",
+        "--compact",
+    ]);
+    let projections = [
+        (&actual_summary, &expected_summary, "/hierarchy"),
+        (&actual_summary, &expected_summary, "/total_nodes"),
+        (&actual_summary, &expected_summary, "/total_edges"),
+        (&actual_summary, &expected_summary, "/node_kinds"),
+        (&actual_summary, &expected_summary, "/top_level_dirs"),
+        (&actual_node, &expected_node, "/id"),
+        (&actual_node, &expected_node, "/kind"),
+        (&actual_node, &expected_node, "/path"),
+        (&actual_node, &expected_node, "/display_name"),
+        (&actual_node, &expected_node, "/children"),
+        (&actual_node, &expected_node, "/dependencies"),
+        (&actual_node, &expected_node, "/reverse_dependencies"),
+        (&actual_node, &expected_node, "/parents"),
+        (&actual_node, &expected_node, "/primary_parent_id"),
+        (&actual_node, &expected_node, "/total_children"),
+        (&actual_node, &expected_node, "/total_dependencies"),
+        (&actual_node, &expected_node, "/total_reverse_dependencies"),
+        (&actual_node, &expected_node, "/source_file"),
+        (&actual_node, &expected_node, "/truncated"),
+        (&actual_node, &expected_node, "/facts"),
+    ];
+    assert_eq!(projections.len(), 20);
+    for (actual, expected, pointer) in projections {
+        assert_eq!(
+            actual.pointer(pointer),
+            expected.pointer(pointer),
+            "projection {pointer}"
+        );
+    }
+    assert_eq!(
+        actual_summary, expected_summary,
+        "full selfhost summary baseline"
+    );
+    assert_eq!(actual_node, expected_node, "full selfhost node baseline");
+}
+
+#[test]
+fn minimal_compact_node_matches_full_normalized_go_json() {
+    let fixture = root().join("testdata/ccsm/minimal.jsonl");
+    let actual = run(&[
+        fixture.to_str().unwrap(),
+        "--robot-node",
+        "file:pkg/loader/ccsm.go",
+        "--compact",
+    ]);
+    let expected: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root().join("testdata/compat/go-baseline/minimal-node.normalized")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+}
