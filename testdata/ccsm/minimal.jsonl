@@ -1,0 +1,12 @@
+{"record_type":"model","id":"ccsm-model","name":"arch-viewer test fixture","version":"0.1.0","provenance":"declared","confidence":1.0}
+{"record_type":"element","id":"repo","kind":"codebase","name":"test-repo","semantic_locator":{"kind":"codebase"},"provenance":"declared","confidence":1.0}
+{"record_type":"element","id":"pkg:pkg/loader","kind":"package","name":"loader","language":"go","origin":"handwritten","semantic_locator":{"kind":"package","language":"go","package_path":"pkg/loader"},"provenance":"extracted","confidence":1.0}
+{"record_type":"element","id":"pkg:pkg/schema","kind":"package","name":"schema","language":"go","origin":"handwritten","semantic_locator":{"kind":"package","language":"go","package_path":"pkg/schema"},"provenance":"extracted","confidence":1.0}
+{"record_type":"element","id":"file:pkg/loader/ccsm.go","kind":"file","name":"ccsm.go","language":"go","origin":"handwritten","semantic_locator":{"kind":"file","language":"go","repo_relative_path":"pkg/loader/ccsm.go"},"loc":220,"provenance":"extracted","confidence":1.0}
+{"record_type":"element","id":"file:pkg/schema/ccsm.go","kind":"file","name":"ccsm.go","language":"go","origin":"handwritten","semantic_locator":{"kind":"file","language":"go","repo_relative_path":"pkg/schema/ccsm.go"},"loc":280,"provenance":"extracted","confidence":1.0}
+{"record_type":"containment","id":"c:repo->pkg:pkg/loader","parent":"repo","child":"pkg:pkg/loader","containment_type":"physical","is_primary":true,"provenance":"derived","confidence":1.0}
+{"record_type":"containment","id":"c:repo->pkg:pkg/schema","parent":"repo","child":"pkg:pkg/schema","containment_type":"physical","is_primary":true,"provenance":"derived","confidence":1.0}
+{"record_type":"containment","id":"c:pkg:pkg/loader->file:pkg/loader/ccsm.go","parent":"pkg:pkg/loader","child":"file:pkg/loader/ccsm.go","containment_type":"physical","is_primary":true,"provenance":"derived","confidence":1.0}
+{"record_type":"containment","id":"c:pkg:pkg/schema->file:pkg/schema/ccsm.go","parent":"pkg:pkg/schema","child":"file:pkg/schema/ccsm.go","containment_type":"physical","is_primary":true,"provenance":"derived","confidence":1.0}
+{"record_type":"dependency","id":"d:file:pkg/loader/ccsm.go->file:pkg/schema/ccsm.go:import","source":"file:pkg/loader/ccsm.go","target":"file:pkg/schema/ccsm.go","kind":"import","provenance":"extracted","confidence":1.0}
+{"record_type":"role_definition","id":"role:test","name":"test","description":"Test file role","provenance":"declared","confidence":1.0}

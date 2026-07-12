@@ -76,6 +76,7 @@ string_enum!(StructuralLevel {
 });
 
 string_enum!(ContainmentType {
+    Physical => "physical",
     Package => "package",
     File => "file",
     Declaration => "declaration",
