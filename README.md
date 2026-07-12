@@ -19,4 +19,13 @@ then exchanges typed requests, responses, and events over a versioned local
 protocol.
 
 Implementation work is tracked in the sibling `arch-viewer` repository until
-cross-repository issue ownership is established.
+cross-repository issue ownership is established. The dependency-ordered roadmap
+is stored in that repository's `.beads` database under the `rust-port` labels;
+cross-repository compatibility contracts live in [`docs/compatibility`](docs/compatibility).
+
+## Repository policy
+
+- The default and development branch is `main`.
+- This repository is private during the initial port.
+- Product and migration issues are coordinated in the sibling Go repository.
+- Rust releases must satisfy the documented compatibility milestone gates.
