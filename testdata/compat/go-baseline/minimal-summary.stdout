@@ -1,0 +1,108 @@
+{
+  "scope": "all",
+  "kinds": [
+    "all"
+  ],
+  "coverage_mode": "effective_architecture",
+  "total_nodes": 4,
+  "total_edges": 1,
+  "scaffold_status": "unknown",
+  "languages": {
+    "go": 4
+  },
+  "top_level_dirs": [
+    "pkg"
+  ],
+  "node_kinds": {
+    "file": 2,
+    "package": 2
+  },
+  "hierarchy": [
+    {
+      "id": "pkg:pkg/loader",
+      "kind": "package",
+      "path": "pkg/loader",
+      "display_name": "loader",
+      "children": null,
+      "total_children": 0
+    },
+    {
+      "id": "pkg:pkg/schema",
+      "kind": "package",
+      "path": "pkg/schema",
+      "display_name": "schema",
+      "children": null,
+      "total_children": 0
+    }
+  ],
+  "production_files": 2,
+  "test_files": 0,
+  "generated_files": 0,
+  "components": 3,
+  "cycle_count": 0,
+  "packages": [
+    {
+      "id": "pkg:pkg/loader",
+      "path": "pkg/loader",
+      "file_count": 1,
+      "production_files": 1,
+      "test_files": 0,
+      "loc": 0,
+      "fan_in": 0,
+      "fan_out": 0,
+      "rolled_up_fan_in": 0,
+      "rolled_up_fan_out": 1,
+      "has_tests": false,
+      "is_test_only": false,
+      "in_cycle": false
+    },
+    {
+      "id": "pkg:pkg/schema",
+      "path": "pkg/schema",
+      "file_count": 1,
+      "production_files": 1,
+      "test_files": 0,
+      "loc": 0,
+      "fan_in": 0,
+      "fan_out": 0,
+      "rolled_up_fan_in": 1,
+      "rolled_up_fan_out": 0,
+      "has_tests": false,
+      "is_test_only": false,
+      "in_cycle": false
+    }
+  ],
+  "entrypoints": null,
+  "hotspots": [
+    {
+      "id": "file:pkg/loader/ccsm.go",
+      "path": "pkg/loader/ccsm.go",
+      "fan_in": 0,
+      "fan_out": 1,
+      "score": 1
+    },
+    {
+      "id": "file:pkg/schema/ccsm.go",
+      "path": "pkg/schema/ccsm.go",
+      "fan_in": 1,
+      "fan_out": 0,
+      "score": 1
+    },
+    {
+      "id": "pkg:pkg/loader",
+      "path": "pkg/loader",
+      "fan_in": 0,
+      "fan_out": 0,
+      "score": 0
+    },
+    {
+      "id": "pkg:pkg/schema",
+      "path": "pkg/schema",
+      "fan_in": 0,
+      "fan_out": 0,
+      "score": 0
+    }
+  ],
+  "cycle_highlights": [],
+  "follow_ups": []
+}

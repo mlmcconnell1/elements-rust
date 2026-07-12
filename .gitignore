@@ -1,3 +1,5 @@
 /target/
 *.profraw
 .DS_Store
+testdata/compat/go-baseline/.reference-binary
+testdata/compat/go-baseline/.manifest-rows.jsonl

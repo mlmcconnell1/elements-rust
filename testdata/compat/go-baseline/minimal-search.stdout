@@ -1,0 +1,23 @@
+{
+  "results": [
+    {
+      "id": "file:pkg/loader/ccsm.go",
+      "kind": "file",
+      "primary_parent_id": "pkg:pkg/loader",
+      "path": "pkg/loader/ccsm.go",
+      "display_name": "ccsm.go",
+      "summary": "",
+      "match_field": "path"
+    },
+    {
+      "id": "pkg:pkg/loader",
+      "kind": "package",
+      "path": "pkg/loader",
+      "display_name": "loader",
+      "summary": "",
+      "match_field": "path"
+    }
+  ],
+  "query": "loader",
+  "total_matches": 2
+}

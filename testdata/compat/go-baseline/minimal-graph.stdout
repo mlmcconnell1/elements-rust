@@ -1,0 +1,55 @@
+{
+  "nodes": [
+    {
+      "id": "file:pkg/loader/ccsm.go",
+      "kind": "file",
+      "path": "pkg/loader/ccsm.go",
+      "language": "go",
+      "primary_parent_id": "pkg:pkg/loader"
+    },
+    {
+      "id": "file:pkg/schema/ccsm.go",
+      "kind": "file",
+      "path": "pkg/schema/ccsm.go",
+      "language": "go",
+      "primary_parent_id": "pkg:pkg/schema"
+    },
+    {
+      "id": "pkg:pkg/loader",
+      "kind": "package",
+      "path": "pkg/loader",
+      "language": "go"
+    },
+    {
+      "id": "pkg:pkg/schema",
+      "kind": "package",
+      "path": "pkg/schema",
+      "language": "go"
+    }
+  ],
+  "edges": [
+    {
+      "source_id": "file:pkg/loader/ccsm.go",
+      "target_id": "file:pkg/schema/ccsm.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    }
+  ],
+  "containments": [
+    {
+      "parent_id": "pkg:pkg/loader",
+      "child_id": "file:pkg/loader/ccsm.go",
+      "is_primary": true,
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "parent_id": "pkg:pkg/schema",
+      "child_id": "file:pkg/schema/ccsm.go",
+      "is_primary": true,
+      "confidence": 1,
+      "source": "deterministic"
+    }
+  ]
+}

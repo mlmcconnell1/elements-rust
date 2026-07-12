@@ -1,0 +1,292 @@
+{
+  "total_nodes": 1816,
+  "total_packages": 18,
+  "hierarchy": [
+    {
+      "id": "el:package-archv-eye3j0gj2t0y",
+      "kind": "package",
+      "path": "cmd/archv",
+      "display_name": "archv",
+      "children": null,
+      "total_children": 0
+    },
+    {
+      "id": "el:package-datasource-bca55mptbyf1",
+      "kind": "package",
+      "path": "internal/datasource",
+      "display_name": "datasource",
+      "children": null,
+      "total_children": 0
+    },
+    {
+      "id": "el:package-analysis-4b6x1vpqtqs0",
+      "kind": "package",
+      "path": "pkg/analysis",
+      "display_name": "analysis",
+      "children": null,
+      "total_children": 0
+    },
+    {
+      "id": "el:package-enrich-z9ymsns4vtkm",
+      "kind": "package",
+      "path": "pkg/enrich",
+      "display_name": "enrich",
+      "children": null,
+      "total_children": 0
+    },
+    {
+      "id": "el:package-graph-cqj84zqsagb8",
+      "kind": "package",
+      "path": "pkg/graph",
+      "display_name": "graph",
+      "children": null,
+      "total_children": 0
+    }
+  ],
+  "subsystems": [
+    {
+      "label": "layer:entrypoint",
+      "package_ids": [
+        "el:package-archv-eye3j0gj2t0y"
+      ],
+      "boundary_ids": [
+        "el:package-archv-eye3j0gj2t0y"
+      ],
+      "evidence": [
+        "inherited_layer"
+      ],
+      "file_count": 6,
+      "production_files": 6,
+      "test_files": 0,
+      "loc": 7112,
+      "key_package": "el:package-archv-eye3j0gj2t0y",
+      "summary": "CLI entrypoint that dispatches scaffold, merge, robot, and TUI commands based on flags and arguments."
+    },
+    {
+      "label": "layer:domain",
+      "package_ids": [
+        "el:package-model-0my9c91qs264",
+        "el:package-policy-9ycsz9z4hhy1"
+      ],
+      "boundary_ids": [
+        "el:package-model-0my9c91qs264",
+        "el:package-policy-9ycsz9z4hhy1"
+      ],
+      "evidence": [
+        "inherited_layer"
+      ],
+      "file_count": 4,
+      "production_files": 4,
+      "test_files": 0,
+      "loc": 979,
+      "key_package": "el:package-model-0my9c91qs264",
+      "summary": "Normalized in-memory representation of architecture nodes, edges, and datasets after loading from JSONL."
+    },
+    {
+      "label": "layer:schema",
+      "package_ids": [
+        "el:package-schema-sgh9m5ynhnd1"
+      ],
+      "boundary_ids": [
+        "el:package-schema-sgh9m5ynhnd1"
+      ],
+      "evidence": [
+        "inherited_layer"
+      ],
+      "file_count": 4,
+      "production_files": 4,
+      "test_files": 0,
+      "loc": 1269,
+      "key_package": "el:package-schema-sgh9m5ynhnd1",
+      "summary": "Defines the JSONL record types, edge kinds, node kinds, and validation rules for the architecture data format."
+    },
+    {
+      "label": "pkg/registry",
+      "package_ids": [
+        "el:package-registry-94cggbbn266k"
+      ],
+      "boundary_ids": [
+        "el:package-registry-94cggbbn266k"
+      ],
+      "evidence": [
+        "package_boundary"
+      ],
+      "file_count": 4,
+      "production_files": 4,
+      "test_files": 0,
+      "loc": 1192,
+      "key_package": "el:package-registry-94cggbbn266k"
+    },
+    {
+      "label": "layer:data_access",
+      "package_ids": [
+        "el:package-loader-z2r5ey117nkj"
+      ],
+      "boundary_ids": [
+        "el:package-loader-z2r5ey117nkj"
+      ],
+      "evidence": [
+        "inherited_layer"
+      ],
+      "file_count": 3,
+      "production_files": 3,
+      "test_files": 0,
+      "loc": 768,
+      "key_package": "el:package-loader-z2r5ey117nkj",
+      "summary": "Parses JSONL input into a normalized model dataset, validating each record and reporting line-level errors."
+    },
+    {
+      "label": "pkg/plugins",
+      "package_ids": [
+        "el:package-pyextract-qbepefjx2te7"
+      ],
+      "boundary_ids": [
+        "el:package-pyextract-qbepefjx2te7"
+      ],
+      "evidence": [
+        "package_boundary"
+      ],
+      "file_count": 3,
+      "production_files": 3,
+      "test_files": 0,
+      "loc": 1456,
+      "key_package": "el:package-pyextract-qbepefjx2te7"
+    },
+    {
+      "label": "layer:extraction",
+      "package_ids": [
+        "el:package-scaffold-dg0q0pe5km1c"
+      ],
+      "boundary_ids": [
+        "el:package-scaffold-dg0q0pe5km1c"
+      ],
+      "evidence": [
+        "inherited_layer"
+      ],
+      "file_count": 2,
+      "production_files": 2,
+      "test_files": 0,
+      "loc": 1939,
+      "key_package": "el:package-scaffold-dg0q0pe5km1c",
+      "summary": "Two-pass deterministic extractor that walks a repository, invokes language plugins, and produces scaffold JSONL with resolved internal dependencies."
+    },
+    {
+      "label": "pkg/enrich",
+      "package_ids": [
+        "el:package-enrich-z9ymsns4vtkm"
+      ],
+      "boundary_ids": [
+        "el:package-enrich-z9ymsns4vtkm"
+      ],
+      "evidence": [
+        "package_boundary"
+      ],
+      "file_count": 2,
+      "production_files": 2,
+      "test_files": 0,
+      "loc": 585,
+      "key_package": "el:package-enrich-z9ymsns4vtkm"
+    }
+  ],
+  "entrypoints": [
+    {
+      "id": "el:file-main-go-4kfr7dbd7dk6",
+      "path": "cmd/archv/main.go",
+      "has_main": true,
+      "entry_point_score": 1
+    }
+  ],
+  "bridges": [
+    {
+      "id": "el:file-graph-go-8dxxmp2camna",
+      "path": "pkg/graph/graph.go",
+      "kind": "file",
+      "fan_in": 16,
+      "fan_out": 7,
+      "score": 112
+    },
+    {
+      "id": "el:file-view-go-rnxbfbaakpqp",
+      "path": "pkg/loader/view.go",
+      "kind": "file",
+      "fan_in": 14,
+      "fan_out": 8,
+      "score": 112
+    },
+    {
+      "id": "el:file-ccsm-go-ypnbvv94haen",
+      "path": "pkg/loader/ccsm.go",
+      "kind": "file",
+      "fan_in": 14,
+      "fan_out": 7,
+      "score": 98
+    },
+    {
+      "id": "el:file-index-go-am2f5kwkw3yt",
+      "path": "pkg/model/index.go",
+      "kind": "file",
+      "fan_in": 24,
+      "fan_out": 4,
+      "score": 96
+    },
+    {
+      "id": "el:file-index-query-go-kfyqe0v3ss3q",
+      "path": "pkg/model/index_query.go",
+      "kind": "file",
+      "fan_in": 24,
+      "fan_out": 4,
+      "score": 96
+    }
+  ],
+  "inspection_order": [
+    {
+      "rank": 1,
+      "id": "el:file-main-go-4kfr7dbd7dk6",
+      "path": "cmd/archv/main.go",
+      "kind": "file",
+      "reasons": [
+        "has_main",
+        "ai_entry_point_score:1.00",
+        "architectural_layer:entrypoint",
+        "centrality:fan_in=0,fan_out=23"
+      ]
+    },
+    {
+      "rank": 2,
+      "id": "el:file-graph-go-8dxxmp2camna",
+      "path": "pkg/graph/graph.go",
+      "kind": "file",
+      "reasons": [
+        "architectural_layer:core",
+        "centrality:fan_in=16,fan_out=7"
+      ]
+    },
+    {
+      "rank": 3,
+      "id": "el:file-index-go-am2f5kwkw3yt",
+      "path": "pkg/model/index.go",
+      "kind": "file",
+      "reasons": [
+        "centrality:fan_in=24,fan_out=4"
+      ]
+    },
+    {
+      "rank": 4,
+      "id": "el:file-index-query-go-kfyqe0v3ss3q",
+      "path": "pkg/model/index_query.go",
+      "kind": "file",
+      "reasons": [
+        "centrality:fan_in=24,fan_out=4"
+      ]
+    },
+    {
+      "rank": 5,
+      "id": "el:file-view-go-rnxbfbaakpqp",
+      "path": "pkg/loader/view.go",
+      "kind": "file",
+      "reasons": [
+        "centrality:fan_in=14,fan_out=8"
+      ]
+    }
+  ]
+}

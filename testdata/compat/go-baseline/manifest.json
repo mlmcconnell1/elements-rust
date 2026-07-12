@@ -1,0 +1,443 @@
+{
+  "format_version": "1",
+  "normalization_version": "1",
+  "reference": {
+    "repository": "arch-viewer",
+    "commit": "8a5577d5e558baffc12b7c73b98fdf71b6af50ed",
+    "go_version": "go version go1.24.4 linux/amd64",
+    "binary_sha256": "9c7a464ce985ec1405278db459ece669fa288cbbc4260700634ed7f5c88fdd14",
+    "build_command": "go build -trimpath -o <OUTPUT_DIR>/.reference-binary ./cmd/archv"
+  },
+  "cases": [
+    {
+      "id": "robot-help",
+      "comparison_tier": "exact",
+      "normalization": "text-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-help",
+      "inputs": [],
+      "exit_code": 0,
+      "stdout": {
+        "file": "robot-help.stdout",
+        "sha256": "aa2c34c2a4726093ee210ec5fabef2d452a17c599f915e9158b867e66172835f"
+      },
+      "stderr": {
+        "file": "robot-help.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "robot-help.normalized",
+        "sha256": "aa2c34c2a4726093ee210ec5fabef2d452a17c599f915e9158b867e66172835f"
+      }
+    },
+    {
+      "id": "minimal-summary",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-summary testdata/ccsm_minimal.jsonl --compact",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "minimal-summary.stdout",
+        "sha256": "5d6d5bec1ce2196ae575ffc2f5362562e4a138f5269724261cdf88d0118b947a"
+      },
+      "stderr": {
+        "file": "minimal-summary.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "minimal-summary.normalized",
+        "sha256": "2f6ba26aa5a6d88951a5367fabafa11185572d8d1402cf212c2854b736f92411"
+      }
+    },
+    {
+      "id": "minimal-node",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-node file:pkg/loader/ccsm.go testdata/ccsm_minimal.jsonl --compact",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "minimal-node.stdout",
+        "sha256": "8ce5d1b0d2be1be5d823808790cc3ec35cf3d5e7f270fa3f860cf8e51d376015"
+      },
+      "stderr": {
+        "file": "minimal-node.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "minimal-node.normalized",
+        "sha256": "20d74c240fa3a16f2ce08c58e67d96a8c96be75c6232075aa2be60b5bdea0c5a"
+      }
+    },
+    {
+      "id": "minimal-graph",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-graph testdata/ccsm_minimal.jsonl",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "minimal-graph.stdout",
+        "sha256": "0fc58d2123005c31ecdd9599c6af2eca57748817547c7de0110046bc0ec246e0"
+      },
+      "stderr": {
+        "file": "minimal-graph.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "minimal-graph.normalized",
+        "sha256": "23d652443ecba86f1deb39e7de00480eb8bac51c6c29e19d6edb1e20fe11c0ce"
+      }
+    },
+    {
+      "id": "minimal-cycles",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-cycles testdata/ccsm_minimal.jsonl",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "minimal-cycles.stdout",
+        "sha256": "c57d187875f7bd5105fa72897079cb9e57f8ca8243c82216c0427904a62b8663"
+      },
+      "stderr": {
+        "file": "minimal-cycles.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "minimal-cycles.normalized",
+        "sha256": "76480325fe1238c44bd3ffc170329db51b1d362ffd668934a96bf8528e86dfd3"
+      }
+    },
+    {
+      "id": "minimal-search",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-search loader testdata/ccsm_minimal.jsonl --limit=3 --compact",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "minimal-search.stdout",
+        "sha256": "337491a53988cff6d5e7ab75cde0fcff8bcf9e6bf82a0a451f7d96ec2b51988e"
+      },
+      "stderr": {
+        "file": "minimal-search.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "minimal-search.normalized",
+        "sha256": "2c035e41da38528316495c59ab98667a5fa7520dcce82c555de32b86be89313a"
+      }
+    },
+    {
+      "id": "minimal-rollup",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-rollup testdata/ccsm_minimal.jsonl --limit=3 --compact",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "minimal-rollup.stdout",
+        "sha256": "e03ccc6ab18bdf9f441bd680a88060c3525a48600a677c1ea0fdf7ee338171a9"
+      },
+      "stderr": {
+        "file": "minimal-rollup.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "minimal-rollup.normalized",
+        "sha256": "cc298c4a4716e84cdc884b166c3123446be52822ee30c3c38dda834dd71e1d0b"
+      }
+    },
+    {
+      "id": "selfhost-summary",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-summary testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --compact",
+      "inputs": [
+        {
+          "path": "testdata/selfhost/arch.scaffold.jsonl",
+          "sha256": "a40b638c7e6c11f1be594c0e7161078d513c529a10fd42eb6a4a61fbc47e2bec"
+        },
+        {
+          "path": "testdata/selfhost/arch.annotations.jsonl",
+          "sha256": "d33150dfde8de01653d3dae9c0ed2b5c4315f847975ac5d080a123297a26d1ae"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "selfhost-summary.stdout",
+        "sha256": "edc36e52339610cf35708cc6eca1858d13ba40e323bdce5e274d33aa449ca787"
+      },
+      "stderr": {
+        "file": "selfhost-summary.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "selfhost-summary.normalized",
+        "sha256": "fe4a7d14dd9af4178aa47a2a8205820665f1830c37dd955e23dae080442605c6"
+      }
+    },
+    {
+      "id": "selfhost-node",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-node pkg/loader/loader.go testdata/selfhost/arch.scaffold.jsonl --limit=5 --compact",
+      "inputs": [
+        {
+          "path": "testdata/selfhost/arch.scaffold.jsonl",
+          "sha256": "a40b638c7e6c11f1be594c0e7161078d513c529a10fd42eb6a4a61fbc47e2bec"
+        },
+        {
+          "path": "testdata/selfhost/arch.annotations.jsonl",
+          "sha256": "d33150dfde8de01653d3dae9c0ed2b5c4315f847975ac5d080a123297a26d1ae"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "selfhost-node.stdout",
+        "sha256": "9f6e1d96d5af639690051ef320ac2888bf0fec4f778ca8af53c463582a168a3e"
+      },
+      "stderr": {
+        "file": "selfhost-node.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "selfhost-node.normalized",
+        "sha256": "5a3112b5d38db3d8cd5e00a1da960e6dc41766a9f66884f2826ff578fe7c3648"
+      }
+    },
+    {
+      "id": "selfhost-graph",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-graph testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=package",
+      "inputs": [
+        {
+          "path": "testdata/selfhost/arch.scaffold.jsonl",
+          "sha256": "a40b638c7e6c11f1be594c0e7161078d513c529a10fd42eb6a4a61fbc47e2bec"
+        },
+        {
+          "path": "testdata/selfhost/arch.annotations.jsonl",
+          "sha256": "d33150dfde8de01653d3dae9c0ed2b5c4315f847975ac5d080a123297a26d1ae"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "selfhost-graph.stdout",
+        "sha256": "3899d56292cf4c5a34a6d49f11619ac30107867e5c9d3ccf25e903c7b7fac7da"
+      },
+      "stderr": {
+        "file": "selfhost-graph.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "selfhost-graph.normalized",
+        "sha256": "2433b88aced94c331e8e7311ad1154d0fa24ad343d49c59da1093b9816f93ef5"
+      }
+    },
+    {
+      "id": "selfhost-cycles",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-cycles testdata/selfhost/arch.scaffold.jsonl",
+      "inputs": [
+        {
+          "path": "testdata/selfhost/arch.scaffold.jsonl",
+          "sha256": "a40b638c7e6c11f1be594c0e7161078d513c529a10fd42eb6a4a61fbc47e2bec"
+        },
+        {
+          "path": "testdata/selfhost/arch.annotations.jsonl",
+          "sha256": "d33150dfde8de01653d3dae9c0ed2b5c4315f847975ac5d080a123297a26d1ae"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "selfhost-cycles.stdout",
+        "sha256": "c0c9231038f55578d473c3096269f230a6e5f471e49b27bb5207fb7a740fb343"
+      },
+      "stderr": {
+        "file": "selfhost-cycles.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "selfhost-cycles.normalized",
+        "sha256": "141a11045931c54b2793c0f3900a7a95031c9fcdef11d68220f11e775d08f8bf"
+      }
+    },
+    {
+      "id": "selfhost-search",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-search loader testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact",
+      "inputs": [
+        {
+          "path": "testdata/selfhost/arch.scaffold.jsonl",
+          "sha256": "a40b638c7e6c11f1be594c0e7161078d513c529a10fd42eb6a4a61fbc47e2bec"
+        },
+        {
+          "path": "testdata/selfhost/arch.annotations.jsonl",
+          "sha256": "d33150dfde8de01653d3dae9c0ed2b5c4315f847975ac5d080a123297a26d1ae"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "selfhost-search.stdout",
+        "sha256": "43c11ecf8baeecd4caa18987d53426fef1cc8ed4823430c3fbaf08558750bf83"
+      },
+      "stderr": {
+        "file": "selfhost-search.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "selfhost-search.normalized",
+        "sha256": "8167353c6e40ffb540aae9cad3f6127fc3d84092e49a533de87e36c3818d239a"
+      }
+    },
+    {
+      "id": "selfhost-rollup",
+      "comparison_tier": "semantic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-rollup testdata/selfhost/arch.scaffold.jsonl --scope=production --limit=5 --compact",
+      "inputs": [
+        {
+          "path": "testdata/selfhost/arch.scaffold.jsonl",
+          "sha256": "a40b638c7e6c11f1be594c0e7161078d513c529a10fd42eb6a4a61fbc47e2bec"
+        },
+        {
+          "path": "testdata/selfhost/arch.annotations.jsonl",
+          "sha256": "d33150dfde8de01653d3dae9c0ed2b5c4315f847975ac5d080a123297a26d1ae"
+        }
+      ],
+      "exit_code": 0,
+      "stdout": {
+        "file": "selfhost-rollup.stdout",
+        "sha256": "d3105e5e9d7f7be7bbca600f5c7a792be6c6409c5b758259d12837ff4872e7b8"
+      },
+      "stderr": {
+        "file": "selfhost-rollup.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "normalized": {
+        "file": "selfhost-rollup.normalized",
+        "sha256": "a9a8dcdd85c86d39a425c08fbe67ecc0854e1e83cfb61181f7c39b57b0da7c67"
+      }
+    },
+    {
+      "id": "failure-missing-input",
+      "comparison_tier": "diagnostic",
+      "normalization": "text-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-summary testdata/does-not-exist.jsonl",
+      "inputs": [],
+      "exit_code": 1,
+      "stdout": {
+        "file": "failure-missing-input.stdout",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "file": "failure-missing-input.stderr",
+        "sha256": "ad21fbab285d848f1731fa08f9c41853edf3357531a98320cde1683748a76bed"
+      },
+      "normalized": {
+        "file": "failure-missing-input.normalized",
+        "sha256": "ad21fbab285d848f1731fa08f9c41853edf3357531a98320cde1683748a76bed"
+      }
+    },
+    {
+      "id": "failure-node-not-found",
+      "comparison_tier": "diagnostic",
+      "normalization": "json-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-node file:missing.go testdata/ccsm_minimal.jsonl",
+      "inputs": [
+        {
+          "path": "testdata/ccsm_minimal.jsonl",
+          "sha256": "8726c1abc744538edf977685cdddebdac673ee02db51c45fab088b84c72dee50"
+        }
+      ],
+      "exit_code": 1,
+      "stdout": {
+        "file": "failure-node-not-found.stdout",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "file": "failure-node-not-found.stderr",
+        "sha256": "1ab5d86276f676bbe840c7d8c0777e5291b5d0b1aa6f2e67581bf28d3b481ba1"
+      },
+      "normalized": {
+        "file": "failure-node-not-found.normalized",
+        "sha256": "1ab5d86276f676bbe840c7d8c0777e5291b5d0b1aa6f2e67581bf28d3b481ba1"
+      }
+    },
+    {
+      "id": "failure-malformed-jsonl",
+      "comparison_tier": "diagnostic",
+      "normalization": "text-v1",
+      "cwd": "go_repo",
+      "command": "archv --robot-summary ../arch-rust/testdata/compat/malformed.jsonl",
+      "inputs": [
+        {
+          "path": "../arch-rust/testdata/compat/malformed.jsonl",
+          "sha256": "b5bcf6d5ce1264b2eaf165995bf27e490af33f5568d04ee52675cdca08d67a1b"
+        }
+      ],
+      "exit_code": 1,
+      "stdout": {
+        "file": "failure-malformed-jsonl.stdout",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "file": "failure-malformed-jsonl.stderr",
+        "sha256": "b8e782d5839826a94573e3cdf8de637cef809a4272c7411daa5dbfdd49aa30ed"
+      },
+      "normalized": {
+        "file": "failure-malformed-jsonl.normalized",
+        "sha256": "b8e782d5839826a94573e3cdf8de637cef809a4272c7411daa5dbfdd49aa30ed"
+      }
+    }
+  ]
+}

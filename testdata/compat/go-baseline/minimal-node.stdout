@@ -1,0 +1,53 @@
+{
+  "id": "file:pkg/loader/ccsm.go",
+  "kind": "file",
+  "path": "pkg/loader/ccsm.go",
+  "language": "go",
+  "display_name": "ccsm.go",
+  "package": "",
+  "module": "",
+  "summary": "",
+  "responsibilities": [],
+  "facts": {
+    "loc": 220,
+    "is_test": false,
+    "is_generated": false
+  },
+  "ai": {},
+  "annotation_provenance": {},
+  "dependencies": [
+    {
+      "target_id": "file:pkg/schema/ccsm.go",
+      "target_path": "pkg/schema/ccsm.go",
+      "target_kind": "file",
+      "target_display_name": "ccsm.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    }
+  ],
+  "reverse_dependencies": [],
+  "parents": [
+    {
+      "related_id": "pkg:pkg/loader",
+      "kind": "package",
+      "path": "pkg/loader",
+      "is_primary": true,
+      "confidence": 1,
+      "source": "deterministic"
+    }
+  ],
+  "children": [],
+  "primary_parent_id": "pkg:pkg/loader",
+  "fan_in": 0,
+  "fan_out": 1,
+  "rolled_up_fan_in": 0,
+  "rolled_up_fan_out": 1,
+  "tags": [
+    "scaffold"
+  ],
+  "total_parents": 1,
+  "total_children": 0,
+  "total_dependencies": 1,
+  "total_reverse_dependencies": 0
+}

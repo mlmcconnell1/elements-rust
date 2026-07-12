@@ -1,0 +1,89 @@
+{
+  "total_nodes": 4,
+  "total_packages": 2,
+  "hierarchy": [
+    {
+      "id": "pkg:pkg/loader",
+      "kind": "package",
+      "path": "pkg/loader",
+      "display_name": "loader",
+      "children": null,
+      "total_children": 0
+    },
+    {
+      "id": "pkg:pkg/schema",
+      "kind": "package",
+      "path": "pkg/schema",
+      "display_name": "schema",
+      "children": null,
+      "total_children": 0
+    }
+  ],
+  "subsystems": [
+    {
+      "label": "pkg/loader",
+      "package_ids": [
+        "pkg:pkg/loader"
+      ],
+      "boundary_ids": [
+        "pkg:pkg/loader"
+      ],
+      "evidence": [
+        "package_boundary"
+      ],
+      "file_count": 1,
+      "production_files": 1,
+      "test_files": 0,
+      "loc": 220,
+      "key_package": "pkg:pkg/loader"
+    },
+    {
+      "label": "pkg/schema",
+      "package_ids": [
+        "pkg:pkg/schema"
+      ],
+      "boundary_ids": [
+        "pkg:pkg/schema"
+      ],
+      "evidence": [
+        "package_boundary"
+      ],
+      "file_count": 1,
+      "production_files": 1,
+      "test_files": 0,
+      "loc": 280,
+      "key_package": "pkg:pkg/schema"
+    }
+  ],
+  "entrypoints": [],
+  "bridges": [],
+  "inspection_order": [
+    {
+      "rank": 1,
+      "id": "file:pkg/schema/ccsm.go",
+      "path": "pkg/schema/ccsm.go",
+      "kind": "file",
+      "reasons": [
+        "centrality:fan_in=1,fan_out=0"
+      ]
+    },
+    {
+      "rank": 2,
+      "id": "pkg:pkg/loader",
+      "path": "pkg/loader",
+      "kind": "package",
+      "reasons": [
+        "subsystem:pkg/loader"
+      ]
+    },
+    {
+      "rank": 3,
+      "id": "pkg:pkg/schema",
+      "path": "pkg/schema",
+      "kind": "package",
+      "reasons": [
+        "subsystem:pkg/schema"
+      ]
+    }
+  ]
+}

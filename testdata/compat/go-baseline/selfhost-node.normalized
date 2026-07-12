@@ -1,0 +1,158 @@
+{
+  "ai": {
+    "architectural_layer": "data_access",
+    "confidence": 0.92,
+    "notes": "Tolerates partial loads; collects errors without aborting."
+  },
+  "annotation_provenance": {
+    "direct_fields": [
+      "summary",
+      "responsibilities",
+      "architectural_layer"
+    ]
+  },
+  "children": [
+    {
+      "confidence": 1,
+      "is_primary": true,
+      "kind": "symbol",
+      "path": "pkg/loader/loader.go#LoadFile",
+      "related_id": "el:function-loadfile-jxgp5mkt09cg",
+      "source": "deterministic"
+    },
+    {
+      "confidence": 1,
+      "is_primary": true,
+      "kind": "symbol",
+      "path": "pkg/loader/loader.go#LoadError",
+      "related_id": "el:type-loaderror-5f4vaa4qc562",
+      "source": "deterministic"
+    },
+    {
+      "confidence": 1,
+      "is_primary": true,
+      "kind": "symbol",
+      "path": "pkg/loader/loader.go#LineError",
+      "related_id": "el:type-lineerror-pkbb5hh0ga8x",
+      "source": "deterministic"
+    }
+  ],
+  "dependencies": [
+    {
+      "confidence": 1,
+      "kind": "direct_import",
+      "source": "deterministic",
+      "target_display_name": "index.go",
+      "target_id": "el:file-index-go-am2f5kwkw3yt",
+      "target_kind": "file",
+      "target_path": "pkg/model/index.go"
+    },
+    {
+      "confidence": 1,
+      "kind": "direct_import",
+      "source": "deterministic",
+      "target_display_name": "index_query.go",
+      "target_id": "el:file-index-query-go-kfyqe0v3ss3q",
+      "target_kind": "file",
+      "target_path": "pkg/model/index_query.go"
+    },
+    {
+      "confidence": 1,
+      "kind": "direct_import",
+      "source": "deterministic",
+      "target_display_name": "model.go",
+      "target_id": "el:file-model-go-3k3hnwk1f8zn",
+      "target_kind": "file",
+      "target_path": "pkg/model/model.go"
+    }
+  ],
+  "display_name": "loader.go",
+  "facts": {
+    "is_generated": false,
+    "is_test": false,
+    "loc": 53
+  },
+  "fan_in": 14,
+  "fan_out": 3,
+  "id": "el:file-loader-go-v3ak2cmqjb1k",
+  "kind": "file",
+  "language": "go",
+  "module": "",
+  "package": "",
+  "parents": [
+    {
+      "confidence": 1,
+      "is_primary": true,
+      "kind": "package",
+      "path": "pkg/loader",
+      "related_id": "el:package-loader-z2r5ey117nkj",
+      "source": "deterministic"
+    }
+  ],
+  "path": "pkg/loader/loader.go",
+  "primary_parent_id": "el:package-loader-z2r5ey117nkj",
+  "responsibilities": [
+    "JSONL parsing",
+    "Record validation",
+    "Schema-to-model conversion"
+  ],
+  "reverse_dependencies": [
+    {
+      "confidence": 1,
+      "kind": "direct_import",
+      "source": "deterministic",
+      "target_display_name": "annotation_fixtures_test.go",
+      "target_id": "el:file-annotation-fixtures-test-go-0bcr4jf6kdme",
+      "target_kind": "file",
+      "target_path": "tests/annotation_fixtures_test.go"
+    },
+    {
+      "confidence": 1,
+      "kind": "direct_import",
+      "source": "deterministic",
+      "target_display_name": "ccsm_integration_test.go",
+      "target_id": "el:file-ccsm-integration-test-go-xyr028eh7xjx",
+      "target_kind": "file",
+      "target_path": "tests/ccsm_integration_test.go"
+    },
+    {
+      "confidence": 1,
+      "kind": "direct_import",
+      "source": "deterministic",
+      "target_display_name": "ccsm_test.go",
+      "target_id": "el:file-ccsm-test-go-azb88kbccb0z",
+      "target_kind": "file",
+      "target_path": "pkg/scaffold/ccsm_test.go"
+    },
+    {
+      "confidence": 1,
+      "kind": "direct_import",
+      "source": "deterministic",
+      "target_display_name": "enrich.go",
+      "target_id": "el:file-enrich-go-bdzka8gfwtx3",
+      "target_kind": "file",
+      "target_path": "cmd/archv/enrich.go"
+    },
+    {
+      "confidence": 1,
+      "kind": "direct_import",
+      "source": "deterministic",
+      "target_display_name": "enrich_select.go",
+      "target_id": "el:file-enrich-select-go-zx0n2t3j7d6q",
+      "target_kind": "file",
+      "target_path": "cmd/archv/enrich_select.go"
+    }
+  ],
+  "rolled_up_fan_in": 14,
+  "rolled_up_fan_out": 3,
+  "source_file": "pkg/loader/loader.go",
+  "summary": "Parses JSONL input into a normalized model dataset, validating each record and reporting line-level errors.",
+  "tags": [
+    "scaffold"
+  ],
+  "total_children": 3,
+  "total_dependencies": 3,
+  "total_parents": 1,
+  "total_reverse_dependencies": 14,
+  "truncated": true
+}

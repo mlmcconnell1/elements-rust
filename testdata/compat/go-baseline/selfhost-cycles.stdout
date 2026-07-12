@@ -1,0 +1,63 @@
+{
+  "cycles": [
+    [
+      "el:file-y-go-jnb8yfjn2r02",
+      "el:file-x-go-vj812gq1qtb4"
+    ],
+    [
+      "el:package-y-rr51rkxzfkb8",
+      "el:package-x-ye7kex4tzadb"
+    ]
+  ],
+  "cycle_entries": [
+    {
+      "node_ids": [
+        "el:file-y-go-jnb8yfjn2r02",
+        "el:file-x-go-vj812gq1qtb4"
+      ],
+      "nodes": [
+        {
+          "id": "el:file-y-go-jnb8yfjn2r02",
+          "path": "testdata/fixtures/cyclic/pkg/y/y.go",
+          "kind": "file",
+          "display_name": "y.go"
+        },
+        {
+          "id": "el:file-x-go-vj812gq1qtb4",
+          "path": "testdata/fixtures/cyclic/pkg/x/x.go",
+          "kind": "file",
+          "display_name": "x.go"
+        }
+      ],
+      "length": 2,
+      "top_dirs": [
+        "testdata"
+      ]
+    },
+    {
+      "node_ids": [
+        "el:package-y-rr51rkxzfkb8",
+        "el:package-x-ye7kex4tzadb"
+      ],
+      "nodes": [
+        {
+          "id": "el:package-y-rr51rkxzfkb8",
+          "path": "testdata/fixtures/cyclic/pkg/y",
+          "kind": "package",
+          "display_name": "y"
+        },
+        {
+          "id": "el:package-x-ye7kex4tzadb",
+          "path": "testdata/fixtures/cyclic/pkg/x",
+          "kind": "package",
+          "display_name": "x"
+        }
+      ],
+      "length": 2,
+      "top_dirs": [
+        "testdata"
+      ]
+    }
+  ],
+  "cycle_count": 2
+}

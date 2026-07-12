@@ -1,0 +1,158 @@
+{
+  "id": "el:file-loader-go-v3ak2cmqjb1k",
+  "kind": "file",
+  "path": "pkg/loader/loader.go",
+  "language": "go",
+  "display_name": "loader.go",
+  "package": "",
+  "module": "",
+  "summary": "Parses JSONL input into a normalized model dataset, validating each record and reporting line-level errors.",
+  "responsibilities": [
+    "JSONL parsing",
+    "Record validation",
+    "Schema-to-model conversion"
+  ],
+  "source_file": "pkg/loader/loader.go",
+  "facts": {
+    "loc": 53,
+    "is_test": false,
+    "is_generated": false
+  },
+  "ai": {
+    "architectural_layer": "data_access",
+    "confidence": 0.92,
+    "notes": "Tolerates partial loads; collects errors without aborting."
+  },
+  "annotation_provenance": {
+    "direct_fields": [
+      "summary",
+      "responsibilities",
+      "architectural_layer"
+    ]
+  },
+  "dependencies": [
+    {
+      "target_id": "el:file-index-go-am2f5kwkw3yt",
+      "target_path": "pkg/model/index.go",
+      "target_kind": "file",
+      "target_display_name": "index.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "target_id": "el:file-index-query-go-kfyqe0v3ss3q",
+      "target_path": "pkg/model/index_query.go",
+      "target_kind": "file",
+      "target_display_name": "index_query.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "target_id": "el:file-model-go-3k3hnwk1f8zn",
+      "target_path": "pkg/model/model.go",
+      "target_kind": "file",
+      "target_display_name": "model.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    }
+  ],
+  "reverse_dependencies": [
+    {
+      "target_id": "el:file-annotation-fixtures-test-go-0bcr4jf6kdme",
+      "target_path": "tests/annotation_fixtures_test.go",
+      "target_kind": "file",
+      "target_display_name": "annotation_fixtures_test.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "target_id": "el:file-ccsm-integration-test-go-xyr028eh7xjx",
+      "target_path": "tests/ccsm_integration_test.go",
+      "target_kind": "file",
+      "target_display_name": "ccsm_integration_test.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "target_id": "el:file-ccsm-test-go-azb88kbccb0z",
+      "target_path": "pkg/scaffold/ccsm_test.go",
+      "target_kind": "file",
+      "target_display_name": "ccsm_test.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "target_id": "el:file-enrich-go-bdzka8gfwtx3",
+      "target_path": "cmd/archv/enrich.go",
+      "target_kind": "file",
+      "target_display_name": "enrich.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "target_id": "el:file-enrich-select-go-zx0n2t3j7d6q",
+      "target_path": "cmd/archv/enrich_select.go",
+      "target_kind": "file",
+      "target_display_name": "enrich_select.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    }
+  ],
+  "parents": [
+    {
+      "related_id": "el:package-loader-z2r5ey117nkj",
+      "kind": "package",
+      "path": "pkg/loader",
+      "is_primary": true,
+      "confidence": 1,
+      "source": "deterministic"
+    }
+  ],
+  "children": [
+    {
+      "related_id": "el:function-loadfile-jxgp5mkt09cg",
+      "kind": "symbol",
+      "path": "pkg/loader/loader.go#LoadFile",
+      "is_primary": true,
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "related_id": "el:type-loaderror-5f4vaa4qc562",
+      "kind": "symbol",
+      "path": "pkg/loader/loader.go#LoadError",
+      "is_primary": true,
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "related_id": "el:type-lineerror-pkbb5hh0ga8x",
+      "kind": "symbol",
+      "path": "pkg/loader/loader.go#LineError",
+      "is_primary": true,
+      "confidence": 1,
+      "source": "deterministic"
+    }
+  ],
+  "primary_parent_id": "el:package-loader-z2r5ey117nkj",
+  "fan_in": 14,
+  "fan_out": 3,
+  "rolled_up_fan_in": 14,
+  "rolled_up_fan_out": 3,
+  "tags": [
+    "scaffold"
+  ],
+  "total_parents": 1,
+  "total_children": 3,
+  "total_dependencies": 3,
+  "total_reverse_dependencies": 14,
+  "truncated": true
+}

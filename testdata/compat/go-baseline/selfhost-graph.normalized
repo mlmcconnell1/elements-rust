@@ -1,0 +1,451 @@
+{
+  "containments": [],
+  "edges": [
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-analysis-4b6x1vpqtqs0",
+      "target_id": "el:package-graph-cqj84zqsagb8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-analysis-4b6x1vpqtqs0",
+      "target_id": "el:package-model-0my9c91qs264"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-ui-1hhbmewcgnch"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-goextract-x00cj3zhyweg"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-pyextract-qbepefjx2te7"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-model-0my9c91qs264"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-scaffold-dg0q0pe5km1c"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-merge-q4kx5cx86gg6"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-datasource-bca55mptbyf1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-enrich-z9ymsns4vtkm"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-graph-cqj84zqsagb8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-robot-9q3wqjr75ka6"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-loader-z2r5ey117nkj"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-api-f6xbjgnhmwe8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-policy-9ycsz9z4hhy1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-enrich-z9ymsns4vtkm",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-goextract-x00cj3zhyweg",
+      "target_id": "el:package-api-f6xbjgnhmwe8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-graph-cqj84zqsagb8",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-graph-cqj84zqsagb8",
+      "target_id": "el:package-model-0my9c91qs264"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-loader-z2r5ey117nkj",
+      "target_id": "el:package-model-0my9c91qs264"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-loader-z2r5ey117nkj",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-loader-z2r5ey117nkj",
+      "target_id": "el:package-overlay-m6a1xejcme28"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-merge-q4kx5cx86gg6",
+      "target_id": "el:package-loader-z2r5ey117nkj"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-merge-q4kx5cx86gg6",
+      "target_id": "el:package-overlay-m6a1xejcme28"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-model-0my9c91qs264",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-overlay-m6a1xejcme28",
+      "target_id": "el:package-model-0my9c91qs264"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-overlay-m6a1xejcme28",
+      "target_id": "el:package-enrich-z9ymsns4vtkm"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-overlay-m6a1xejcme28",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-pyextract-qbepefjx2te7",
+      "target_id": "el:package-api-f6xbjgnhmwe8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-robot-9q3wqjr75ka6",
+      "target_id": "el:package-graph-cqj84zqsagb8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-robot-9q3wqjr75ka6",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-robot-9q3wqjr75ka6",
+      "target_id": "el:package-analysis-4b6x1vpqtqs0"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-robot-9q3wqjr75ka6",
+      "target_id": "el:package-model-0my9c91qs264"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-robot-9q3wqjr75ka6",
+      "target_id": "el:package-policy-9ycsz9z4hhy1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-api-f6xbjgnhmwe8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-pyextract-qbepefjx2te7"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-model-0my9c91qs264"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-registry-94cggbbn266k"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-goextract-x00cj3zhyweg"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-datasource-bca55mptbyf1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-graph-cqj84zqsagb8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-loader-z2r5ey117nkj"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-model-0my9c91qs264"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-graph-cqj84zqsagb8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-analysis-4b6x1vpqtqs0"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "el:package-analysis-4b6x1vpqtqs0",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/analysis"
+    },
+    {
+      "id": "el:package-api-f6xbjgnhmwe8",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/plugins/api"
+    },
+    {
+      "id": "el:package-archv-eye3j0gj2t0y",
+      "kind": "package",
+      "language": "go",
+      "path": "cmd/archv"
+    },
+    {
+      "id": "el:package-datasource-bca55mptbyf1",
+      "kind": "package",
+      "language": "go",
+      "path": "internal/datasource"
+    },
+    {
+      "id": "el:package-enrich-z9ymsns4vtkm",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/enrich"
+    },
+    {
+      "id": "el:package-goextract-x00cj3zhyweg",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/plugins/goextract"
+    },
+    {
+      "id": "el:package-graph-cqj84zqsagb8",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/graph"
+    },
+    {
+      "id": "el:package-loader-z2r5ey117nkj",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/loader"
+    },
+    {
+      "id": "el:package-merge-q4kx5cx86gg6",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/merge"
+    },
+    {
+      "id": "el:package-model-0my9c91qs264",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/model"
+    },
+    {
+      "id": "el:package-overlay-m6a1xejcme28",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/overlay"
+    },
+    {
+      "id": "el:package-policy-9ycsz9z4hhy1",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/policy"
+    },
+    {
+      "id": "el:package-pyextract-qbepefjx2te7",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/plugins/pyextract"
+    },
+    {
+      "id": "el:package-registry-94cggbbn266k",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/registry"
+    },
+    {
+      "id": "el:package-robot-9q3wqjr75ka6",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/robot"
+    },
+    {
+      "id": "el:package-scaffold-dg0q0pe5km1c",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/scaffold"
+    },
+    {
+      "id": "el:package-schema-sgh9m5ynhnd1",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/schema"
+    },
+    {
+      "id": "el:package-ui-1hhbmewcgnch",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/ui"
+    }
+  ]
+}

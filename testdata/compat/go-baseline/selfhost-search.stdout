@@ -1,0 +1,41 @@
+{
+  "results": [
+    {
+      "id": "el:file-ccsm-go-ypnbvv94haen",
+      "kind": "file",
+      "primary_parent_id": "el:package-loader-z2r5ey117nkj",
+      "path": "pkg/loader/ccsm.go",
+      "display_name": "ccsm.go",
+      "summary": "",
+      "match_field": "path"
+    },
+    {
+      "id": "el:file-loader-go-v3ak2cmqjb1k",
+      "kind": "file",
+      "primary_parent_id": "el:package-loader-z2r5ey117nkj",
+      "path": "pkg/loader/loader.go",
+      "display_name": "loader.go",
+      "summary": "Parses JSONL input into a normalized model dataset, validating each record and reporting line-level errors.",
+      "match_field": "path"
+    },
+    {
+      "id": "el:file-view-go-rnxbfbaakpqp",
+      "kind": "file",
+      "primary_parent_id": "el:package-loader-z2r5ey117nkj",
+      "path": "pkg/loader/view.go",
+      "display_name": "view.go",
+      "summary": "",
+      "match_field": "path"
+    },
+    {
+      "id": "el:package-loader-z2r5ey117nkj",
+      "kind": "package",
+      "path": "pkg/loader",
+      "display_name": "loader",
+      "summary": "Parses JSONL input into a normalized model dataset, validating each record and reporting line-level errors.",
+      "match_field": "path"
+    }
+  ],
+  "query": "loader",
+  "total_matches": 4
+}

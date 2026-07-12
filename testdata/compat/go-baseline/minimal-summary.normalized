@@ -1,0 +1,108 @@
+{
+  "components": 3,
+  "coverage_mode": "effective_architecture",
+  "cycle_count": 0,
+  "cycle_highlights": [],
+  "entrypoints": null,
+  "follow_ups": [],
+  "generated_files": 0,
+  "hierarchy": [
+    {
+      "children": null,
+      "display_name": "loader",
+      "id": "pkg:pkg/loader",
+      "kind": "package",
+      "path": "pkg/loader",
+      "total_children": 0
+    },
+    {
+      "children": null,
+      "display_name": "schema",
+      "id": "pkg:pkg/schema",
+      "kind": "package",
+      "path": "pkg/schema",
+      "total_children": 0
+    }
+  ],
+  "hotspots": [
+    {
+      "fan_in": 0,
+      "fan_out": 1,
+      "id": "file:pkg/loader/ccsm.go",
+      "path": "pkg/loader/ccsm.go",
+      "score": 1
+    },
+    {
+      "fan_in": 1,
+      "fan_out": 0,
+      "id": "file:pkg/schema/ccsm.go",
+      "path": "pkg/schema/ccsm.go",
+      "score": 1
+    },
+    {
+      "fan_in": 0,
+      "fan_out": 0,
+      "id": "pkg:pkg/loader",
+      "path": "pkg/loader",
+      "score": 0
+    },
+    {
+      "fan_in": 0,
+      "fan_out": 0,
+      "id": "pkg:pkg/schema",
+      "path": "pkg/schema",
+      "score": 0
+    }
+  ],
+  "kinds": [
+    "all"
+  ],
+  "languages": {
+    "go": 4
+  },
+  "node_kinds": {
+    "file": 2,
+    "package": 2
+  },
+  "packages": [
+    {
+      "fan_in": 0,
+      "fan_out": 0,
+      "file_count": 1,
+      "has_tests": false,
+      "id": "pkg:pkg/loader",
+      "in_cycle": false,
+      "is_test_only": false,
+      "loc": 0,
+      "path": "pkg/loader",
+      "production_files": 1,
+      "rolled_up_fan_in": 0,
+      "rolled_up_fan_out": 1,
+      "test_files": 0
+    },
+    {
+      "fan_in": 0,
+      "fan_out": 0,
+      "file_count": 1,
+      "has_tests": false,
+      "id": "pkg:pkg/schema",
+      "in_cycle": false,
+      "is_test_only": false,
+      "loc": 0,
+      "path": "pkg/schema",
+      "production_files": 1,
+      "rolled_up_fan_in": 1,
+      "rolled_up_fan_out": 0,
+      "test_files": 0
+    }
+  ],
+  "production_files": 2,
+  "scaffold_status": "unknown",
+  "scope": "all",
+  "test_files": 0,
+  "top_level_dirs": [
+    "pkg"
+  ],
+  "total_edges": 1,
+  "total_nodes": 4
+}
