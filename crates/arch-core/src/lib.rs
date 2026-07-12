@@ -2,12 +2,20 @@
 
 use std::{error::Error, fmt};
 
+pub mod analysis;
 mod graph;
 pub mod jsonl;
 mod model;
+mod overlay;
+pub mod registry;
 
+pub use analysis::*;
 pub use graph::{ArchitectureGraph, GraphEdge, RelationKind};
 pub use model::{ArchitectureModel, LookupError, ModelBuildError, SemanticLocatorKey};
+pub use overlay::{
+    AnnotationProvenance, ElementView, OrphanMode, Overlay, OverlayBuildError, ProjectedAnnotation,
+    adjacent_annotation_path,
+};
 
 /// Stable categories for failures produced by architecture domain services.
 ///

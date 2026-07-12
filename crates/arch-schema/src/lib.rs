@@ -1,7 +1,9 @@
 //! Versioned architecture record types and validation.
 
+mod annotation;
 mod ccsm;
 
+pub use annotation::*;
 pub use ccsm::*;
 
 /// Stable crate identity used by initial workspace dependency checks.
