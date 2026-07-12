@@ -60,3 +60,47 @@ fn search_orders_files_before_packages_and_limit_keeps_total() {
     assert_eq!(value["results"].as_array().unwrap().len(), 1);
     assert_eq!(value["results"][0]["kind"], "file");
 }
+
+#[test]
+fn pinned_selfhost_production_matches_go_scope_and_package_loc_semantics() {
+    let fixture = root().join("testdata/ccsm/selfhost-slice.jsonl");
+    let value = run(&[
+        fixture.to_str().unwrap(),
+        "--robot-summary",
+        "--scope=production",
+    ]);
+    assert_eq!(value["total_nodes"], 2);
+    assert_eq!(value["node_kinds"]["package"], 2);
+    assert_eq!(value["languages"]["go"], 2);
+    let packages = value["packages"].as_array().unwrap();
+    assert_eq!(
+        packages
+            .iter()
+            .map(|package| package["loc"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [13_660, 1_874]
+    );
+    assert!(
+        packages
+            .iter()
+            .all(|package| !package["path"].as_str().unwrap().contains("testdata"))
+    );
+}
+
+#[test]
+fn exact_file_path_wins_over_declarations_and_summary_computes_cycles_and_main() {
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = temporary.path().join("model.jsonl");
+    std::fs::write(&fixture, concat!(
+        "{\"record_type\":\"element\",\"id\":\"file:a.go\",\"kind\":\"file\",\"name\":\"a.go\",\"language\":\"go\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"go\",\"repo_relative_path\":\"a.go\"},\"functions\":[{\"name\":\"main\",\"arity\":0,\"is_public\":false}]}\n",
+        "{\"record_type\":\"element\",\"id\":\"fn:main\",\"kind\":\"function\",\"name\":\"main\",\"language\":\"go\",\"semantic_locator\":{\"kind\":\"function\",\"language\":\"go\",\"repo_relative_path\":\"a.go\",\"qualified_name\":\"main\"}}\n",
+        "{\"record_type\":\"element\",\"id\":\"file:b.go\",\"kind\":\"file\",\"name\":\"b.go\",\"language\":\"go\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"go\",\"repo_relative_path\":\"b.go\"}}\n",
+        "{\"record_type\":\"dependency\",\"id\":\"a-b\",\"source\":\"file:a.go\",\"target\":\"file:b.go\",\"kind\":\"call\"}\n",
+        "{\"record_type\":\"dependency\",\"id\":\"b-a\",\"source\":\"file:b.go\",\"target\":\"file:a.go\",\"kind\":\"call\"}\n"
+    )).unwrap();
+    let node = run(&[fixture.to_str().unwrap(), "--robot-node", "a.go"]);
+    assert_eq!(node["id"], "file:a.go");
+    let summary = run(&[fixture.to_str().unwrap(), "--robot-summary"]);
+    assert_eq!(summary["cycle_count"], 1);
+    assert_eq!(summary["entrypoints"][0]["id"], "file:a.go");
+}

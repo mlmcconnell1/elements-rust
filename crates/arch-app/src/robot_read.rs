@@ -1,7 +1,7 @@
 //! Stable summary, node, and search services shared by CLI and session clients.
 
 use crate::{DatasetContext, ErrorKind, MachineError};
-use arch_core::{ArchitectureGraph, LookupError};
+use arch_core::{ArchitectureGraph, LookupError, cycles};
 use arch_schema::{Containment, Dependency, Element, ElementKind, Origin, Provenance};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -31,7 +31,7 @@ pub struct SummaryResponse {
     pub hotspots: Vec<Hotspot>,
     pub packages: Vec<PackageSummary>,
     pub hierarchy: Vec<HierarchyItem>,
-    pub entrypoints: Option<Vec<Value>>,
+    pub entrypoints: Option<Vec<Entrypoint>>,
     pub scope: String,
     pub kinds: Vec<String>,
     pub coverage_mode: &'static str,
@@ -45,6 +45,15 @@ pub struct Hotspot {
     pub fan_in: usize,
     pub fan_out: usize,
     pub score: usize,
+}
+#[derive(Debug, Serialize)]
+pub struct Entrypoint {
+    pub id: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_main: bool,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub entry_point_score: f64,
 }
 #[derive(Debug, Serialize)]
 pub struct PackageSummary {
@@ -163,15 +172,22 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         if e.kind == ElementKind::File {
             if is_test(e) {
                 tests += 1;
+            } else if is_generated(e) {
+                generated += 1;
             } else {
                 prod += 1;
             }
-            if is_generated(e) {
-                generated += 1;
-            }
         }
-        if let Some(d) = path(e).split('/').next().filter(|v| !v.is_empty()) {
-            dirs.insert(d.to_owned());
+        if e.kind == ElementKind::File {
+            let element_path = path(e);
+            if element_path.contains('/')
+                && let Some(directory) = element_path
+                    .split('/')
+                    .next()
+                    .filter(|value| !value.is_empty() && *value != ".")
+            {
+                dirs.insert(directory.to_owned());
+            }
         }
     }
     let mut hotspots = elements
@@ -197,7 +213,7 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             .children_of_parent(&p.common.id)
             .iter()
             .filter_map(|c| ctx.model.element(&c.child))
-            .filter(|e| e.kind == ElementKind::File)
+            .filter(|e| e.kind == ElementKind::File && ids.contains(e.common.id.as_str()))
             .collect::<Vec<_>>();
         let t = files.iter().filter(|e| is_test(e)).count();
         let pr = files.len() - t;
@@ -218,7 +234,7 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             test_files: t,
             has_tests: t > 0,
             is_test_only: !files.is_empty() && pr == 0,
-            loc: files.iter().map(|e| e.loc).sum(),
+            loc: p.loc,
             fan_in: graph.dependencies_to(&p.common.id).len(),
             fan_out: graph.dependencies_from(&p.common.id).len(),
             rolled_up_fan_in: rfi,
@@ -236,6 +252,26 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             total_children: 0,
         });
     }
+    let cycle_groups = cycles(&graph);
+    let mut cycle_highlights = cycle_groups.iter().flatten().cloned().collect::<Vec<_>>();
+    cycle_highlights.sort();
+    cycle_highlights.dedup();
+    cycle_highlights.truncate(if f.compact { 3 } else { 10 });
+    let mut entrypoints = elements
+        .iter()
+        .filter_map(|element| {
+            let annotation = ctx.overlay.projection_for(&element.common.id);
+            let score = annotation.map_or(0.0, |value| value.ai.entry_point_score);
+            let has_main = element_has_main(element);
+            (has_main || score >= 0.7).then(|| Entrypoint {
+                id: element.common.id.clone(),
+                path: path(element),
+                has_main,
+                entry_point_score: score,
+            })
+        })
+        .collect::<Vec<_>>();
+    entrypoints.sort_by(|left, right| left.path.cmp(&right.path));
     SummaryResponse {
         total_nodes: elements.len(),
         total_edges: graph.dependency_edges().count(),
@@ -246,12 +282,12 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         test_files: tests,
         generated_files: generated,
         top_level_dirs: dirs.into_iter().collect(),
-        cycle_count: 0,
-        cycle_highlights: vec![],
+        cycle_count: cycle_groups.len(),
+        cycle_highlights: cycle_highlights.into_iter().map(Value::String).collect(),
         hotspots,
         packages,
         hierarchy,
-        entrypoints: None,
+        entrypoints: (!entrypoints.is_empty()).then_some(entrypoints),
         scope: f.scope.clone(),
         kinds: if f.kinds.is_empty() {
             vec!["all".into()]
@@ -272,9 +308,9 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
     let e = ctx
         .model
         .element(q)
-        .map_or_else(|| ctx.model.element_by_path(q), Ok)
+        .map_or_else(|| resolve_path(ctx, q), Ok)
         .map_err(|error| lookup_error(&error))?;
-    if !included(e, f) {
+    if !included(ctx, e, f) {
         return Err(MachineError::new(
             ErrorKind::NotFound,
             format!("node not found: {q}"),
@@ -411,14 +447,17 @@ pub fn search(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> SearchResponse 
 }
 
 fn filtered<'a>(ctx: &'a DatasetContext, f: &RobotFilter) -> Vec<&'a Element> {
-    ctx.model.elements().filter(|e| included(e, f)).collect()
+    ctx.model
+        .elements()
+        .filter(|e| included(ctx, e, f))
+        .collect()
 }
-fn included(e: &Element, f: &RobotFilter) -> bool {
+fn included(ctx: &DatasetContext, e: &Element, f: &RobotFilter) -> bool {
     let k = kind(e.kind);
     (f.kinds.is_empty() || f.kinds.iter().any(|v| v == &k))
         && match f.scope.as_str() {
-            "production" => !is_test(e) && !is_generated(e),
-            "tests" => is_test(e),
+            "production" => !node_is_test_or_generated(ctx, e),
+            "tests" => node_is_test_only(ctx, e),
             _ => true,
         }
         && e.kind != ElementKind::Codebase
@@ -455,7 +494,92 @@ fn is_test(e: &Element) -> bool {
     bool_ext(e, "is_test") || path(e).ends_with("_test.go")
 }
 fn is_generated(e: &Element) -> bool {
-    bool_ext(e, "is_generated") || e.origin == Some(Origin::Generated)
+    bool_ext(e, "is_generated")
+        || e.origin == Some(Origin::Generated)
+        || e.tags.iter().any(|tag| tag == "generated")
+}
+
+fn fixture_path(value: &str) -> bool {
+    value.split('/').any(|part| part == "testdata")
+}
+fn node_is_test_or_generated(ctx: &DatasetContext, e: &Element) -> bool {
+    if is_test(e) || is_generated(e) || fixture_path(&path(e)) {
+        return true;
+    }
+    if e.kind == ElementKind::Package {
+        let files = child_files(ctx, e);
+        return !files.is_empty()
+            && files
+                .iter()
+                .all(|child| node_is_test_or_generated(ctx, child));
+    }
+    if !matches!(e.kind, ElementKind::File | ElementKind::Codebase)
+        && let Some(parent) = ctx
+            .model
+            .primary_parent(&e.common.id)
+            .and_then(|relation| ctx.model.element(&relation.parent))
+    {
+        return node_is_test_or_generated(ctx, parent);
+    }
+    false
+}
+fn node_is_test_only(ctx: &DatasetContext, e: &Element) -> bool {
+    if e.kind == ElementKind::Package {
+        let files = child_files(ctx, e);
+        return !files.is_empty() && files.iter().all(|child| node_is_test_only(ctx, child));
+    }
+    if !matches!(e.kind, ElementKind::File | ElementKind::Codebase)
+        && let Some(parent) = ctx
+            .model
+            .primary_parent(&e.common.id)
+            .and_then(|relation| ctx.model.element(&relation.parent))
+    {
+        return node_is_test_only(ctx, parent);
+    }
+    is_test(e)
+}
+fn child_files<'a>(ctx: &'a DatasetContext, e: &Element) -> Vec<&'a Element> {
+    ctx.model
+        .children_of_parent(&e.common.id)
+        .into_iter()
+        .filter_map(|relation| ctx.model.element(&relation.child))
+        .filter(|child| child.kind == ElementKind::File)
+        .collect()
+}
+fn element_has_main(e: &Element) -> bool {
+    bool_ext(e, "has_main")
+        || e.functions.iter().any(|function| function.name == "main")
+        || e.top_level_symbols.iter().any(|symbol| symbol == "main")
+}
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip predicate requires a reference
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+fn resolve_path<'a>(ctx: &'a DatasetContext, query: &str) -> Result<&'a Element, LookupError> {
+    let exact_files = ctx
+        .model
+        .elements()
+        .filter(|element| {
+            element
+                .semantic_locator
+                .as_ref()
+                .is_some_and(|locator| locator.repo_relative_path == query)
+                && element.kind == ElementKind::File
+        })
+        .collect::<Vec<_>>();
+    match exact_files.as_slice() {
+        [element] => Ok(element),
+        [] => ctx.model.element_by_path(query),
+        candidates => Err(LookupError::Ambiguous {
+            lookup: "path",
+            value: query.into(),
+            candidates: candidates
+                .iter()
+                .map(|element| element.common.id.clone())
+                .collect(),
+        }),
+    }
 }
 fn source(p: Option<Provenance>) -> String {
     match p {

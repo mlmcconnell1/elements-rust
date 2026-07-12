@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use arch_core::{ArchitectureGraph, ArchitectureModel, cycles, hotspots_where};
+use arch_core::{ArchitectureGraph, ArchitectureModel, cycles, degree_metrics};
 use arch_schema::{Element, ElementKind, Provenance};
 use serde::Serialize;
 
@@ -20,8 +20,10 @@ impl GraphFilter {
             return false;
         }
         let path = element_path(element);
-        let is_test = path.contains("/testdata/")
+        let is_test = element.tags.iter().any(|tag| tag == "test")
+            || path.contains("/testdata/")
             || path.starts_with("testdata/")
+            || path == "tests"
             || path.ends_with("_test.go")
             || path.contains("/tests/");
         (!self.production_only || !is_test) && (!self.tests_only || is_test)
@@ -55,6 +57,7 @@ pub struct DependencyRef {
     pub source_id: String,
     pub target_id: String,
     pub kind: String,
+    #[serde(serialize_with = "serialize_number")]
     pub confidence: f64,
     pub source: String,
 }
@@ -63,6 +66,7 @@ pub struct ContainmentRef {
     pub parent_id: String,
     pub child_id: String,
     pub is_primary: bool,
+    #[serde(serialize_with = "serialize_number")]
     pub confidence: f64,
     pub source: String,
 }
@@ -126,7 +130,7 @@ pub fn graph_response(model: &ArchitectureModel, filter: &GraphFilter) -> GraphR
                 .map(|c| c.parent.clone()),
         })
         .collect();
-    let edges = graph
+    let mut edges = graph
         .dependency_edges()
         .filter(|e| allowed.contains(e.source()) && allowed.contains(e.target()))
         .filter_map(|e| model.dependency(e.id()))
@@ -137,8 +141,11 @@ pub fn graph_response(model: &ArchitectureModel, filter: &GraphFilter) -> GraphR
             confidence: e.common.confidence.unwrap_or(1.0),
             source: provenance(e.common.provenance),
         })
-        .collect();
-    let containments = graph
+        .collect::<Vec<_>>();
+    // Go emits dependency groups in visible source-node order. The graph's
+    // edge-ID order remains the stable tie-breaker within each source group.
+    edges.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    let mut containments = graph
         .containment_edges()
         .filter(|e| allowed.contains(e.source()) && allowed.contains(e.target()))
         .filter_map(|e| model.containment(e.id()))
@@ -149,7 +156,12 @@ pub fn graph_response(model: &ArchitectureModel, filter: &GraphFilter) -> GraphR
             confidence: e.common.confidence.unwrap_or(1.0),
             source: provenance(e.common.provenance),
         })
-        .collect();
+        .collect::<Vec<_>>();
+    containments.sort_by(|a, b| {
+        a.parent_id
+            .cmp(&b.parent_id)
+            .then_with(|| a.child_id.cmp(&b.child_id))
+    });
     GraphResponse {
         nodes,
         edges,
@@ -205,25 +217,29 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
 pub fn hotspots_response(model: &ArchitectureModel, filter: &GraphFilter) -> HotspotsResponse {
     let graph = ArchitectureGraph::from_model(model);
     let limit = filter.limit.unwrap_or(10);
-    let metrics = hotspots_where(&graph, 0, |id| {
-        graph.node(id).is_some_and(|n| filter.includes(n))
-    });
-    let mut hotspots = metrics
-        .iter()
-        .filter_map(|h| {
-            let n = graph.node(&h.id)?;
-            let descendants = descendants(&graph, &h.id);
-            let (rolled_in, rolled_out) = metrics
-                .iter()
-                .filter(|m| m.id == h.id || descendants.contains(&m.id))
-                .fold((0, 0), |sum, m| (sum.0 + m.fan_in, sum.1 + m.fan_out));
+    let keep = graph
+        .nodes()
+        .filter(|node| filter.includes(node))
+        .map(|node| node.common.id.as_str())
+        .collect::<Vec<_>>();
+    let induced = graph.subgraph(keep);
+    let mut hotspots = induced
+        .node_ids()
+        .filter_map(|id| {
+            let metrics = degree_metrics(&induced, id)?;
+            let n = induced.node(id)?;
+            let (rolled_in, rolled_out) = if n.kind == ElementKind::File {
+                (metrics.fan_in, metrics.fan_out)
+            } else {
+                rolled_degree(model, &graph, id, n.kind, filter)
+            };
             Some(HotspotEntry {
-                id: h.id.clone(),
+                id: id.to_owned(),
                 path: element_path(n),
                 kind: n.kind,
                 display_name: display_name(n),
-                fan_in: h.fan_in,
-                fan_out: h.fan_out,
+                fan_in: metrics.fan_in,
+                fan_out: metrics.fan_out,
                 rolled_up_fan_in: rolled_in,
                 rolled_up_fan_out: rolled_out,
                 score: rolled_in + rolled_out,
@@ -233,6 +249,64 @@ pub fn hotspots_response(model: &ArchitectureModel, filter: &GraphFilter) -> Hot
     hotspots.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
     hotspots.truncate(limit);
     HotspotsResponse { hotspots }
+}
+
+fn rolled_degree(
+    model: &ArchitectureModel,
+    graph: &ArchitectureGraph,
+    root: &str,
+    kind: ElementKind,
+    filter: &GraphFilter,
+) -> (usize, usize) {
+    let mut members = descendants(graph, root);
+    members.insert(root.to_owned());
+    let mut incoming = BTreeSet::new();
+    let mut outgoing = BTreeSet::new();
+    for edge in graph.dependency_edges() {
+        let source_inside = members.contains(edge.source());
+        let target_inside = members.contains(edge.target());
+        if source_inside == target_inside {
+            continue;
+        }
+        if source_inside {
+            if let Some(target) = ancestor_of_kind(model, graph, edge.target(), kind, filter) {
+                outgoing.insert(target);
+            }
+        } else if let Some(source) = ancestor_of_kind(model, graph, edge.source(), kind, filter) {
+            incoming.insert(source);
+        }
+    }
+    (incoming.len(), outgoing.len())
+}
+
+fn ancestor_of_kind(
+    model: &ArchitectureModel,
+    graph: &ArchitectureGraph,
+    start: &str,
+    kind: ElementKind,
+    filter: &GraphFilter,
+) -> Option<String> {
+    let mut current = start;
+    loop {
+        let node = graph.node(current)?;
+        if node.kind == kind && filter.includes(node) {
+            return Some(current.to_owned());
+        }
+        current = &model.primary_parent(current)?.parent;
+    }
+}
+
+fn descendants(graph: &ArchitectureGraph, root: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(parent) = pending.pop() {
+        for edge in graph.containments_from(&parent) {
+            if found.insert(edge.target().to_owned()) {
+                pending.push(edge.target().to_owned());
+            }
+        }
+    }
+    found
 }
 
 fn node_ref(n: &Element) -> NodeRef {
@@ -306,17 +380,21 @@ fn dependency_kind(e: &arch_schema::Dependency) -> String {
         )
 }
 
-fn descendants(graph: &ArchitectureGraph, root: &str) -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(parent) = pending.pop() {
-        for edge in graph.containments_from(&parent) {
-            if found.insert(edge.target().to_owned()) {
-                pending.push(edge.target().to_owned());
-            }
-        }
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)] // serde requires a reference; guarded conversion preserves Go's integer JSON contract
+fn serialize_number<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if value.fract() == 0.0 && *value >= 0.0 && *value <= u64::MAX as f64 {
+        serializer.serialize_u64(*value as u64)
+    } else {
+        serializer.serialize_f64(*value)
     }
-    found
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use arch_core::{ArchitectureGraph, architecture_rollup};
+use arch_core::ArchitectureGraph;
 use arch_schema::{Element, ElementKind};
 use serde::Serialize;
 
@@ -10,6 +10,8 @@ use crate::DatasetContext;
 
 #[derive(Clone, Debug, Default)]
 pub struct LayersOptions {
+    pub scope: String,
+    pub kind_names: Vec<String>,
     pub kinds: BTreeSet<ElementKind>,
     pub limit: Option<usize>,
     pub compact: bool,
@@ -20,31 +22,38 @@ pub struct LayerNode {
     pub id: String,
     pub kind: ElementKind,
     pub path: String,
-    pub layer: String,
-    pub assignment: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inherited_from: Option<String>,
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-pub struct LayerCoverage {
-    pub eligible: usize,
-    pub covered: usize,
-    pub direct: usize,
-    pub inherited: usize,
-    pub unresolved: usize,
+pub struct LayerGroup {
+    pub layer: String,
+    pub source: String,
+    pub node_ids: Vec<String>,
+    pub nodes: Vec<LayerNode>,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub top_dirs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LayersResponse {
-    pub coverage: LayerCoverage,
-    pub layers: BTreeMap<String, Vec<LayerNode>>,
-    pub unlabeled: Vec<LayerNode>,
-    pub truncated: bool,
+    pub scope: String,
+    pub kinds: Vec<String>,
+    pub coverage_mode: &'static str,
+    pub direct_annotated: usize,
+    pub inherited_covered: usize,
+    pub architectural_node_total: usize,
+    pub architectural_node_covered: usize,
+    pub layers: Vec<LayerGroup>,
+    pub unlabeled: Vec<String>,
+    pub total_nodes: usize,
+    pub total_layers: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct RollupOptions {
+    pub scope: String,
     pub kinds: BTreeSet<ElementKind>,
     pub limit: Option<usize>,
     pub compact: bool,
@@ -57,7 +66,6 @@ pub struct HierarchyNode {
     pub path: String,
     pub display_name: String,
     pub total_children: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<HierarchyNode>>,
 }
 
@@ -66,11 +74,52 @@ pub struct RollupResponse {
     pub total_nodes: usize,
     pub total_packages: usize,
     pub hierarchy: Vec<HierarchyNode>,
-    pub subsystems: Vec<arch_core::Subsystem>,
-    pub entrypoints: Vec<arch_core::Entrypoint>,
-    pub bridges: Vec<arch_core::Bridge>,
-    pub inspection_order: Vec<arch_core::InspectionStep>,
-    pub truncated: bool,
+    pub subsystems: Vec<Subsystem>,
+    pub entrypoints: Vec<Entrypoint>,
+    pub bridges: Vec<Bridge>,
+    pub inspection_order: Vec<InspectionStep>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Subsystem {
+    pub label: String,
+    pub package_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub boundary_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    pub file_count: usize,
+    pub production_files: usize,
+    pub test_files: usize,
+    pub loc: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key_package: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Entrypoint {
+    pub id: String,
+    pub path: String,
+    pub entry_point_score: f64,
+    pub has_main: bool,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Bridge {
+    pub id: String,
+    pub path: String,
+    pub kind: ElementKind,
+    pub fan_in: usize,
+    pub fan_out: usize,
+    pub score: usize,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct InspectionStep {
+    pub rank: usize,
+    pub id: String,
+    pub path: String,
+    pub kind: ElementKind,
+    pub reasons: Vec<String>,
 }
 
 #[must_use]
@@ -78,41 +127,151 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
     let mut nodes = context
         .model
         .elements()
-        .filter(|n| permits(n, &options.kinds))
-        .map(|n| effective_layer(context, n))
+        .filter(|n| permits(n, &options.kinds) && in_scope(n, &options.scope))
+        .map(|n| (n, effective_layer(context, n)))
         .collect::<Vec<_>>();
-    nodes.sort_by(|a, b| a.path.cmp(&b.path).then(a.id.cmp(&b.id)));
-    let eligible = nodes.len();
-    let direct = nodes.iter().filter(|n| n.assignment == "direct").count();
-    let inherited = nodes.iter().filter(|n| n.assignment == "inherited").count();
-    let unresolved = eligible - direct - inherited;
+    nodes.sort_by(|a, b| a.0.common.id.cmp(&b.0.common.id));
+    let total_nodes = nodes.len();
+    let architectural_node_total = nodes.iter().filter(|(n, _)| architectural(n)).count();
+    let direct_annotated = nodes.iter().filter(|(_, n)| n.1 == "direct").count();
+    let inherited_covered = nodes.iter().filter(|(_, n)| n.1 == "inherited").count();
+    let architectural_node_covered = nodes
+        .iter()
+        .filter(|(n, v)| architectural(n) && !v.0.is_empty())
+        .count();
     let cap = options.limit.unwrap_or(usize::MAX);
-    let truncated = nodes.len() > cap;
-    nodes.truncate(cap);
-    let mut layers: BTreeMap<String, Vec<LayerNode>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, (String, Vec<LayerNode>)> = BTreeMap::new();
     let mut unlabeled = Vec::new();
-    for mut node in nodes {
-        if options.compact {
-            node.inherited_from = None;
+    for (element, (layer, _, source)) in nodes {
+        if layer.is_empty() {
+            unlabeled.push(element.common.id.clone());
+            continue;
         }
-        if node.layer.is_empty() {
-            unlabeled.push(node);
-        } else {
-            layers.entry(node.layer.clone()).or_default().push(node);
+        let entry = grouped
+            .entry(layer)
+            .or_insert_with(|| (source.clone(), Vec::new()));
+        if source == "policy" {
+            entry.0 = source;
         }
+        entry.1.push(LayerNode {
+            id: element.common.id.clone(),
+            kind: element.kind,
+            path: path(element).into(),
+            display_name: element.name.clone(),
+        });
+    }
+    let total_layers = grouped.len();
+    let layers = grouped
+        .into_iter()
+        .map(|(layer, (source, all))| {
+            let count = all.len();
+            let top_dirs = all
+                .iter()
+                .map(|n| n.path.split('/').next().unwrap_or("").to_owned())
+                .filter(|v| !v.is_empty())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let nodes = all.into_iter().take(cap).collect::<Vec<_>>();
+            let node_ids = nodes.iter().map(|n| n.id.clone()).collect();
+            LayerGroup {
+                layer,
+                source,
+                node_ids,
+                nodes,
+                count,
+                top_dirs,
+            }
+        })
+        .collect();
+    if cap != usize::MAX {
+        unlabeled.truncate(cap);
     }
     LayersResponse {
-        coverage: LayerCoverage {
-            eligible,
-            covered: direct + inherited,
-            direct,
-            inherited,
-            unresolved,
+        scope: normalized_scope(&options.scope),
+        kinds: if options.kind_names.is_empty() {
+            vec!["all".into()]
+        } else {
+            options.kind_names.clone()
         },
+        coverage_mode: "effective_layer_assignment",
+        direct_annotated,
+        inherited_covered,
+        architectural_node_total,
+        architectural_node_covered,
         layers,
         unlabeled,
-        truncated,
+        total_nodes,
+        total_layers,
     }
+}
+
+fn architectural(node: &Element) -> bool {
+    matches!(
+        node.kind,
+        ElementKind::File | ElementKind::Package | ElementKind::Module | ElementKind::CrateTarget
+    )
+}
+
+fn normalized_scope(scope: &str) -> String {
+    if scope.is_empty() {
+        "all".into()
+    } else {
+        scope.into()
+    }
+}
+
+fn in_scope(node: &Element, scope: &str) -> bool {
+    match scope {
+        "production" => !is_test(node) && !is_generated(node),
+        "tests" => is_test(node),
+        _ => true,
+    }
+}
+fn is_test(node: &Element) -> bool {
+    node.extensions
+        .get("is_test")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || path(node).ends_with("_test.go")
+}
+fn is_generated(node: &Element) -> bool {
+    node.extensions
+        .get("is_generated")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || node.origin == Some(arch_schema::Origin::Generated)
+}
+
+/// Returns `(effective layer, assignment provenance, source)`; policy always wins.
+fn effective_layer(context: &DatasetContext, node: &Element) -> (String, &'static str, String) {
+    if let Some(policy) = node
+        .extensions
+        .get("policy_layer")
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| !v.is_empty())
+    {
+        return (policy.into(), "direct", "policy".into());
+    }
+    if let Some(p) = context.overlay.projection_for(&node.common.id)
+        && !p.ai.architectural_layer.is_empty()
+    {
+        let inherited = p
+            .provenance
+            .inherited_fields
+            .contains_key("architectural_layer")
+            && !p
+                .provenance
+                .direct_fields
+                .iter()
+                .any(|v| v == "architectural_layer");
+        return (
+            p.ai.architectural_layer.clone(),
+            if inherited { "inherited" } else { "direct" },
+            "ai".into(),
+        );
+    }
+    (String::new(), "unresolved", String::new())
 }
 
 #[must_use]
@@ -121,78 +280,305 @@ pub fn rollup(context: &DatasetContext, options: &RollupOptions) -> RollupRespon
     let ids = context
         .model
         .elements()
-        .filter(|n| permits(n, &options.kinds))
+        .filter(|n| permits(n, &options.kinds) && in_scope(n, &options.scope))
         .map(|n| n.common.id.clone())
         .collect::<BTreeSet<_>>();
-    let selected = (!options.kinds.is_empty()).then_some(&ids);
-    let cap = options
+    let bridge_cap = options
         .limit
-        .unwrap_or(if options.compact { 5 } else { 12 });
-    let mut result = architecture_rollup(&graph, &context.overlay, selected, cap);
-    let subsystem_truncated = result.subsystems.len() > cap;
-    result.subsystems.truncate(cap);
-    result.entrypoints.truncate(cap);
-    let mut hierarchy = roots(context, &ids, options.kinds.is_empty());
-    let truncated = subsystem_truncated || hierarchy.len() > cap;
-    hierarchy.truncate(cap);
-    let total_nodes = if options.kinds.is_empty() {
-        context.model.elements().len()
-    } else {
-        ids.len()
-    };
+        .unwrap_or(if options.compact { 5 } else { 10 });
+    let inspection_cap = options
+        .limit
+        .unwrap_or(if options.compact { 7 } else { 12 });
+    let mut hierarchy = roots(context, &ids, false);
+    // Go's rollup is an orientation view: only the top level is emitted.
+    for node in &mut hierarchy {
+        node.children = None;
+        node.total_children = 0;
+    }
+    if let Some(limit) = options.limit {
+        hierarchy.truncate(limit);
+    }
+    let total_nodes = ids.len();
     let total_packages = context
         .model
         .elements_by_kind(ElementKind::Package)
         .into_iter()
-        .filter(|n| options.kinds.is_empty() || ids.contains(&n.common.id))
+        .filter(|n| ids.contains(&n.common.id))
         .count();
+    let mut subsystems = build_subsystems(context, &ids);
+    if options.compact {
+        subsystems.truncate(8);
+    }
+    let mut entrypoints = collect_entrypoints(context, &ids);
+    let bridges = collect_bridges(&graph, context, &ids, bridge_cap);
+    let inspection_order = inspection(
+        context,
+        &graph,
+        &ids,
+        &entrypoints,
+        &subsystems,
+        inspection_cap,
+    );
+    entrypoints.sort_by(|a, b| {
+        b.entry_point_score
+            .total_cmp(&a.entry_point_score)
+            .then(a.path.cmp(&b.path))
+    });
     RollupResponse {
         total_nodes,
         total_packages,
         hierarchy,
-        subsystems: result.subsystems,
-        entrypoints: result.entrypoints,
-        bridges: result.bridges,
-        inspection_order: result.inspection_order,
-        truncated,
+        subsystems,
+        entrypoints,
+        bridges,
+        inspection_order,
     }
 }
 
-fn effective_layer(context: &DatasetContext, node: &Element) -> LayerNode {
-    if let Some(p) = context.overlay.projection_for(&node.common.id)
-        && !p.ai.architectural_layer.is_empty()
+fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Subsystem> {
+    let mut result = Vec::new();
+    for package in context
+        .model
+        .elements_by_kind(ElementKind::Package)
+        .into_iter()
+        .filter(|n| ids.contains(&n.common.id))
     {
-        return layer_node(node, &p.ai.architectural_layer, "direct", None);
+        let files = descendants(context, &package.common.id, ids);
+        if files.is_empty() {
+            continue;
+        }
+        let production_files = files
+            .iter()
+            .filter(|n| !is_test(n) && !is_generated(n))
+            .count();
+        let test_files = files.iter().filter(|n| is_test(n)).count();
+        result.push(Subsystem {
+            label: path(package).into(),
+            package_ids: vec![package.common.id.clone()],
+            boundary_ids: vec![package.common.id.clone()],
+            evidence: vec!["package_boundary".into()],
+            file_count: files.len(),
+            production_files,
+            test_files,
+            loc: files.iter().map(|n| n.loc).sum(),
+            key_package: package.common.id.clone(),
+            summary: package.summary.clone(),
+        });
     }
-    // Primary containment precedes all other parents; this is the stable inheritance policy.
-    for relation in context.model.presentation_parents(&node.common.id) {
-        if let Some(p) = context.overlay.projection_for(&relation.parent)
-            && !p.ai.architectural_layer.is_empty()
-        {
-            return layer_node(
-                node,
-                &p.ai.architectural_layer,
-                "inherited",
-                Some(relation.parent.clone()),
-            );
+    let claimed = result
+        .iter()
+        .flat_map(|s| s.boundary_ids.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    for file in context
+        .model
+        .elements_by_kind(ElementKind::File)
+        .into_iter()
+        .filter(|n| ids.contains(&n.common.id))
+    {
+        let has_package = context
+            .model
+            .presentation_parents(&file.common.id)
+            .iter()
+            .any(|p| claimed.contains(&p.parent));
+        if has_package {
+            continue;
+        }
+        let label = subsystem_label(path(file));
+        result.push(Subsystem {
+            label,
+            package_ids: Vec::new(),
+            boundary_ids: Vec::new(),
+            evidence: vec!["filesystem_fallback".into()],
+            file_count: 1,
+            production_files: usize::from(!is_test(file) && !is_generated(file)),
+            test_files: usize::from(is_test(file)),
+            loc: file.loc,
+            key_package: String::new(),
+            summary: String::new(),
+        });
+    }
+    result.sort_by(|a, b| {
+        b.production_files
+            .cmp(&a.production_files)
+            .then(a.label.cmp(&b.label))
+    });
+    result
+}
+
+fn descendants<'a>(
+    context: &'a DatasetContext,
+    root: &str,
+    ids: &BTreeSet<String>,
+) -> Vec<&'a Element> {
+    let mut seen = BTreeSet::from([root.to_owned()]);
+    let mut todo = vec![root.to_owned()];
+    let mut files = Vec::new();
+    while let Some(id) = todo.pop() {
+        for edge in context.model.children_of_parent(&id) {
+            if !seen.insert(edge.child.clone()) || !ids.contains(&edge.child) {
+                continue;
+            }
+            if let Some(node) = context.model.element(&edge.child) {
+                if node.kind == ElementKind::File {
+                    files.push(node);
+                } else {
+                    todo.push(edge.child.clone());
+                }
+            }
         }
     }
-    layer_node(node, "", "unresolved", None)
+    files.sort_by(|a, b| a.common.id.cmp(&b.common.id));
+    files
 }
 
-fn layer_node(
-    node: &Element,
-    layer: &str,
-    assignment: &str,
-    inherited_from: Option<String>,
-) -> LayerNode {
-    LayerNode {
-        id: node.common.id.clone(),
-        kind: node.kind,
-        path: path(node).into(),
-        layer: layer.into(),
-        assignment: assignment.into(),
-        inherited_from,
+fn collect_entrypoints(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Entrypoint> {
+    context
+        .model
+        .elements()
+        .filter(|n| ids.contains(&n.common.id))
+        .filter_map(|node| {
+            let score = context
+                .overlay
+                .projection_for(&node.common.id)
+                .map_or(0.0, |p| p.ai.entry_point_score);
+            let has_main = node
+                .extensions
+                .get("has_main")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                || node.tags.iter().any(|t| {
+                    matches!(
+                        t.as_str(),
+                        "role:runtime_binary" | "role:runtime_entrypoint" | "role:cli"
+                    )
+                });
+            (has_main || score > 0.0).then(|| Entrypoint {
+                id: node.common.id.clone(),
+                path: path(node).into(),
+                entry_point_score: score,
+                has_main,
+            })
+        })
+        .collect()
+}
+
+fn collect_bridges(
+    graph: &ArchitectureGraph,
+    context: &DatasetContext,
+    ids: &BTreeSet<String>,
+    cap: usize,
+) -> Vec<Bridge> {
+    let mut result = context
+        .model
+        .elements()
+        .filter(|n| {
+            ids.contains(&n.common.id) && matches!(n.kind, ElementKind::File | ElementKind::Package)
+        })
+        .filter_map(|node| {
+            let fan_in = graph
+                .dependencies_to(&node.common.id)
+                .iter()
+                .filter(|e| ids.contains(e.source()))
+                .count();
+            let fan_out = graph
+                .dependencies_from(&node.common.id)
+                .iter()
+                .filter(|e| ids.contains(e.target()))
+                .count();
+            (fan_in > 0 && fan_out > 0).then(|| Bridge {
+                id: node.common.id.clone(),
+                path: path(node).into(),
+                kind: node.kind,
+                fan_in,
+                fan_out,
+                score: fan_in * fan_out,
+            })
+        })
+        .collect::<Vec<_>>();
+    result.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(a.path.cmp(&b.path))
+            .then(a.id.cmp(&b.id))
+    });
+    result.truncate(cap);
+    result
+}
+
+fn inspection(
+    context: &DatasetContext,
+    graph: &ArchitectureGraph,
+    ids: &BTreeSet<String>,
+    entrypoints: &[Entrypoint],
+    subsystems: &[Subsystem],
+    cap: usize,
+) -> Vec<InspectionStep> {
+    let entry = entrypoints
+        .iter()
+        .map(|e| e.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut values = context
+        .model
+        .elements()
+        .filter(|n| {
+            ids.contains(&n.common.id) && matches!(n.kind, ElementKind::File | ElementKind::Package)
+        })
+        .filter_map(|node| {
+            let fan_in = graph
+                .dependencies_to(&node.common.id)
+                .iter()
+                .filter(|e| ids.contains(e.source()))
+                .count();
+            let fan_out = graph
+                .dependencies_from(&node.common.id)
+                .iter()
+                .filter(|e| ids.contains(e.target()))
+                .count();
+            let mut reasons = Vec::new();
+            let mut score = fan_in * 3 + fan_out + fan_in * fan_out;
+            if entry.contains(node.common.id.as_str()) {
+                reasons.push("has_main".into());
+                score += 1000;
+            }
+            if let Some(p) = context.overlay.projection_for(&node.common.id)
+                && !p.ai.architectural_layer.is_empty()
+            {
+                reasons.push(format!("architectural_layer:{}", p.ai.architectural_layer));
+            }
+            if fan_in > 0 || entry.contains(node.common.id.as_str()) {
+                reasons.push(format!("centrality:fan_in={fan_in},fan_out={fan_out}"));
+            }
+            if let Some(s) = subsystems.iter().find(|s| s.key_package == node.common.id) {
+                reasons.push(format!("subsystem:{}", s.label));
+            }
+            (!reasons.is_empty()).then_some((score, node, reasons))
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(|(sa, a, _), (sb, b, _)| {
+        sb.cmp(sa)
+            .then(path(a).cmp(path(b)))
+            .then(a.common.id.cmp(&b.common.id))
+    });
+    values
+        .into_iter()
+        .take(cap)
+        .enumerate()
+        .map(|(i, (_, n, reasons))| InspectionStep {
+            rank: i + 1,
+            id: n.common.id.clone(),
+            path: path(n).into(),
+            kind: n.kind,
+            reasons,
+        })
+        .collect()
+}
+
+fn subsystem_label(value: &str) -> String {
+    let parts = value.trim_matches('/').split('/').collect::<Vec<_>>();
+    if parts.len() > 1 && matches!(parts[0], "cmd" | "pkg" | "internal") {
+        format!("{}/{}", parts[0], parts[1])
+    } else {
+        parts.first().unwrap_or(&"").to_string()
     }
 }
 
@@ -250,7 +636,7 @@ fn hierarchy_leaf(node: &Element, children: Vec<HierarchyNode>) -> HierarchyNode
     }
 }
 fn permits(node: &Element, kinds: &BTreeSet<ElementKind>) -> bool {
-    kinds.is_empty() || kinds.contains(&node.kind)
+    node.kind != ElementKind::Codebase && (kinds.is_empty() || kinds.contains(&node.kind))
 }
 fn path(node: &Element) -> &str {
     node.semantic_locator
@@ -288,26 +674,18 @@ mod tests {
     fn direct_and_inherited_coverage_are_explicit() {
         let (_root, context) = fixture();
         let value = layers(&context, &LayersOptions::default());
-        assert_eq!(
-            value.coverage,
-            LayerCoverage {
-                eligible: 2,
-                covered: 2,
-                direct: 1,
-                inherited: 1,
-                unresolved: 0
-            }
-        );
-        assert_eq!(
-            value.layers["domain"][1].inherited_from.as_deref(),
-            Some("pkg")
-        );
+        assert_eq!(value.direct_annotated, 1);
+        assert_eq!(value.inherited_covered, 0);
+        assert_eq!(value.architectural_node_covered, 1);
+        assert_eq!(value.layers[0].layer, "domain");
+        assert_eq!(value.layers[0].count, 1);
     }
     #[test]
     fn rollup_contains_hierarchy() {
         let (_root, context) = fixture();
         let value = rollup(&context, &RollupOptions::default());
         assert_eq!(value.total_packages, 1);
-        assert_eq!(value.hierarchy[0].children.as_ref().unwrap()[0].id, "file");
+        assert_eq!(value.hierarchy[0].id, "pkg");
+        assert!(value.hierarchy[0].children.is_none());
     }
 }

@@ -291,6 +291,8 @@ fn dispatch(invocation: &Invocation, stdout: &mut impl io::Write) -> Result<(), 
         RobotCommand::Layers => Some(serde_json::to_value(layers_response(
             context.expect("dataset initialized"),
             &LayersOptions {
+                scope: scope_name(invocation.options.scope).into(),
+                kind_names: invocation.options.kinds.0.clone(),
                 kinds: filter.kinds.clone(),
                 limit: invocation.options.limit,
                 compact: invocation.options.compact,
@@ -299,6 +301,7 @@ fn dispatch(invocation: &Invocation, stdout: &mut impl io::Write) -> Result<(), 
         RobotCommand::Rollup => Some(serde_json::to_value(rollup_response(
             context.expect("dataset initialized"),
             &RollupOptions {
+                scope: scope_name(invocation.options.scope).into(),
                 kinds: filter.kinds.clone(),
                 limit: invocation.options.limit,
                 compact: invocation.options.compact,
@@ -376,6 +379,14 @@ fn graph_filter(options: &CommonOptions) -> GraphFilter {
         tests_only: options.scope == Scope::Tests,
         kinds,
         limit: options.limit,
+    }
+}
+
+const fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::All => "all",
+        Scope::Production => "production",
+        Scope::Tests => "tests",
     }
 }
 
