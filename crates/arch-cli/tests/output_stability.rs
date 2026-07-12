@@ -85,8 +85,13 @@ fn toon_uses_tru_and_falls_back_to_json_when_it_is_unavailable() {
         "--compact",
     ]);
     assert!(toon.status.success());
-    assert!(toon.stderr.is_empty());
-    assert!(serde_json::from_slice::<serde_json::Value>(&toon.stdout).is_err());
+    if Command::new("tru").arg("--version").output().is_ok() {
+        assert!(toon.stderr.is_empty());
+        assert!(serde_json::from_slice::<serde_json::Value>(&toon.stdout).is_err());
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&toon.stdout).expect("JSON fallback");
+        assert!(String::from_utf8_lossy(&toon.stderr).contains("falling back to JSON"));
+    }
 
     let empty = tempfile::tempdir().unwrap();
     let fallback = Command::new(binary())
