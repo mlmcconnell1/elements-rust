@@ -18,6 +18,25 @@ The Go viewer starts an `arch-rust` session, initializes a repository once,
 then exchanges typed requests, responses, and events over a versioned local
 protocol.
 
+## Canonical scaffold and agent workflow
+
+`arch-rust` is the canonical writer of deterministic architecture artifacts.
+Generate and inspect a repository without invoking the Go implementation:
+
+```bash
+arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+arch-rust .arch/arch.scaffold.jsonl --robot-summary
+arch-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
+arch-rust .arch/arch.scaffold.jsonl --robot-cycles
+```
+
+The persistent identity registry is updated at `.arch/arch.registry.jsonl` by
+default. Robot commands consume the same typed Rust model and analysis services
+as future session clients. The Go viewer may render Rust artifacts or session
+responses, but must not silently regenerate them or fall back to independent Go
+architecture semantics. Go-produced fixtures remain only as pinned differential
+compatibility evidence during the cutover.
+
 Implementation work is tracked in the sibling `arch-viewer` repository until
 cross-repository issue ownership is established. The dependency-ordered roadmap
 is stored in that repository's `.beads` database under the `rust-port` labels;

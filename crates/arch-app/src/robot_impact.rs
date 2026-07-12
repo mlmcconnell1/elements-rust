@@ -419,18 +419,19 @@ fn element_path(e: &Element) -> Option<String> {
         })
 }
 fn is_test(e: &Element) -> bool {
-    e.extensions
-        .get("is_test")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or_else(|| {
-            element_path(e).is_some_and(|p| {
-                p.ends_with("_test.go")
-                    || p.starts_with("tests/")
-                    || p.contains("/tests/")
-                    || p.starts_with("testdata/")
-                    || p.contains("/testdata/")
+    e.tags.iter().any(|tag| tag == "test")
+        || e.extensions
+            .get("is_test")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(|| {
+                element_path(e).is_some_and(|p| {
+                    p.ends_with("_test.go")
+                        || p.starts_with("tests/")
+                        || p.contains("/tests/")
+                        || p.starts_with("testdata/")
+                        || p.contains("/testdata/")
+                })
             })
-        })
 }
 
 #[must_use]

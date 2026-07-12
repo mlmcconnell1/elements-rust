@@ -1,0 +1,1726 @@
+//! Deterministic repository-to-CCSM scaffold generation.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use arch_core::{
+    datasource::Walker,
+    extraction::{ExtractionResult, ExtractorRegistry, SymbolKind},
+    goextract::GoExtractor,
+    pyextract::PythonExtractor,
+    registry::{Kind, Locator, Registry, RegistryError},
+    rustextract::RustExtractor,
+};
+use arch_schema::{
+    CommonFields, Containment, ContainmentType, Dependency, DependencyKind, Element, ElementKind,
+    FunctionFact, Model, Origin, Provenance, Record, RecordType, SemanticLocator, SourceTrace,
+    StructuralLevel,
+};
+use serde::Deserialize;
+
+#[derive(Debug, Default, Deserialize)]
+struct CargoManifest {
+    package: Option<CargoPackage>,
+    workspace: Option<CargoWorkspace>,
+    lib: Option<CargoTarget>,
+    #[serde(default)]
+    bin: Vec<CargoTarget>,
+    #[serde(default)]
+    test: Vec<CargoTarget>,
+    #[serde(default)]
+    bench: Vec<CargoTarget>,
+    #[serde(default)]
+    example: Vec<CargoTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoPackage {
+    name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CargoWorkspace {
+    #[serde(default)]
+    members: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CargoTarget {
+    name: Option<String>,
+    path: Option<String>,
+}
+
+pub const DEFAULT_OUTPUT: &str = ".arch/arch.scaffold.jsonl";
+pub const DEFAULT_REGISTRY: &str = ".arch/arch.registry.jsonl";
+
+/// Detect the Git repository owning an artifact or source path.
+///
+/// # Errors
+/// Returns an error when no ancestor contains a `.git` entry or inspection fails.
+pub fn repository_root(path: &Path) -> Result<PathBuf, ScaffoldError> {
+    arch_core::datasource::detect_repo_root(path)
+        .map_err(|error| ScaffoldError::Extraction(error.to_string()))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScaffoldOptions {
+    pub languages: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+pub enum ScaffoldError {
+    Io { path: PathBuf, source: io::Error },
+    Registry(RegistryError),
+    Extraction(String),
+    UnsupportedLanguages(Vec<String>),
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for ScaffoldError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(formatter, "access {}: {source}", path.display()),
+            Self::Registry(error) => error.fmt(formatter),
+            Self::Extraction(message) => formatter.write_str(message),
+            Self::UnsupportedLanguages(values) => {
+                write!(formatter, "unsupported languages: {}", values.join(", "))
+            }
+            Self::Json(error) => write!(formatter, "encode scaffold: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ScaffoldError {}
+
+impl From<RegistryError> for ScaffoldError {
+    fn from(error: RegistryError) -> Self {
+        Self::Registry(error)
+    }
+}
+
+impl From<serde_json::Error> for ScaffoldError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+pub struct ScaffoldOutput {
+    pub records: Vec<Record>,
+    pub warnings: Vec<String>,
+}
+
+impl ScaffoldOutput {
+    /// Write canonical one-record-per-line JSON in the already deterministic record order.
+    ///
+    /// # Errors
+    /// Returns an error if serialization or writing fails.
+    pub fn write_jsonl(&self, mut writer: impl Write) -> Result<(), ScaffoldError> {
+        for record in &self.records {
+            serde_json::to_writer(&mut writer, record)?;
+            writer
+                .write_all(b"\n")
+                .map_err(|source| ScaffoldError::Io {
+                    path: PathBuf::from("<output>"),
+                    source,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Return the canonical serialized scaffold.
+    ///
+    /// # Errors
+    /// Returns an error if JSON serialization fails.
+    pub fn to_jsonl(&self) -> Result<Vec<u8>, ScaffoldError> {
+        let mut bytes = Vec::new();
+        self.write_jsonl(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+#[must_use]
+/// Construct the validated built-in extractor registry.
+///
+/// # Panics
+/// Panics only when a compile-time built-in extractor violates the registry contract.
+pub fn default_extractors() -> ExtractorRegistry {
+    let mut registry = ExtractorRegistry::new();
+    registry
+        .register(Arc::new(GoExtractor))
+        .expect("built-in Go extractor contract is valid");
+    registry
+        .register(Arc::new(PythonExtractor))
+        .expect("built-in Python extractor contract is valid");
+    registry
+        .register(Arc::new(RustExtractor))
+        .expect("built-in Rust extractor contract is valid");
+    registry
+}
+
+/// Generate a deterministic CCSM scaffold while resolving all element IDs through `identities`.
+///
+/// # Errors
+/// Returns an error for repository traversal, extraction, unsupported languages, or identity resolution.
+pub fn generate(
+    repo_root: &Path,
+    options: &ScaffoldOptions,
+    extractors: &ExtractorRegistry,
+    identities: &mut Registry,
+) -> Result<ScaffoldOutput, ScaffoldError> {
+    let available: BTreeSet<_> = extractors.names().into_iter().map(str::to_owned).collect();
+    let unsupported: Vec<_> = options.languages.difference(&available).cloned().collect();
+    if !unsupported.is_empty() {
+        return Err(ScaffoldError::UnsupportedLanguages(unsupported));
+    }
+
+    let files = Walker::default()
+        .include_generated(true)
+        .walk(repo_root)
+        .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
+    let mut extracted = Vec::new();
+    let mut warnings = Vec::new();
+    for file in files {
+        let candidates = extractors.candidates(&file.relative_path);
+        if candidates.is_empty() {
+            continue;
+        }
+        if !options.languages.is_empty()
+            && !candidates
+                .iter()
+                .any(|plugin| options.languages.contains(plugin.name()))
+        {
+            continue;
+        }
+        if candidates.iter().any(|plugin| plugin.name() == "rust")
+            && !workspace_allows_rust_file(repo_root, &file.relative_path)
+        {
+            continue;
+        }
+        let content = fs::read(&file.absolute_path).map_err(|source| ScaffoldError::Io {
+            path: file.absolute_path.clone(),
+            source,
+        })?;
+        let input = arch_core::extraction::ExtractionInput {
+            repo_root,
+            relative_path: &file.relative_path,
+            content: &content,
+        };
+        let result = extractors
+            .dispatch(input)
+            .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
+        warnings.extend(
+            result
+                .warnings
+                .iter()
+                .map(|warning| format!("{}: {}", warning.path, warning.message)),
+        );
+        extracted.push(result);
+    }
+    extracted.sort_by(|left, right| left.facts.path.cmp(&right.facts.path));
+    records_from_facts(repo_root, &extracted, warnings, identities)
+}
+
+fn workspace_allows_rust_file(repo_root: &Path, file: &Path) -> bool {
+    let Ok(manifest) = fs::read_to_string(repo_root.join("Cargo.toml")) else {
+        return true;
+    };
+    let Ok(manifest) = toml::from_str::<CargoManifest>(&manifest) else {
+        return true;
+    };
+    let Some(workspace) = manifest.workspace else {
+        return true;
+    };
+    let package = nearest_cargo_package(repo_root, file);
+    let Some(package) = package else {
+        return true;
+    };
+    if package == "." {
+        return true;
+    }
+    !workspace
+        .exclude
+        .iter()
+        .any(|pattern| cargo_path_matches(pattern, &package))
+        && (workspace.members.is_empty()
+            || workspace
+                .members
+                .iter()
+                .any(|pattern| cargo_path_matches(pattern, &package)))
+}
+
+fn nearest_cargo_package(repo_root: &Path, file: &Path) -> Option<String> {
+    let mut directory = repo_root.join(file).parent()?.to_path_buf();
+    loop {
+        if fs::read_to_string(directory.join("Cargo.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<CargoManifest>(&text).ok())
+            .is_some_and(|manifest| manifest.package.is_some())
+        {
+            let path = directory
+                .strip_prefix(repo_root)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            return Some(if path.is_empty() { ".".into() } else { path });
+        }
+        if directory == repo_root || !directory.pop() {
+            return None;
+        }
+    }
+}
+
+fn cargo_path_matches(pattern: &str, path: &str) -> bool {
+    glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches_path(Path::new(path)))
+}
+
+#[allow(clippy::too_many_lines)]
+fn records_from_facts(
+    repo_root: &Path,
+    extracted: &[ExtractionResult],
+    mut warnings: Vec<String>,
+    identities: &mut Registry,
+) -> Result<ScaffoldOutput, ScaffoldError> {
+    let codebase_id = identities
+        .resolve(
+            Kind::Codebase,
+            Locator {
+                kind: Some(Kind::Codebase),
+                ..Locator::default()
+            },
+            "",
+        )?
+        .0
+        .id
+        .clone();
+    let repo_name = repo_root.file_name().map_or_else(
+        || "repository".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let mut records = vec![
+        Record::Model(Model {
+            common: common(RecordType::Model, format!("model:{codebase_id}"), "", 1.0),
+            name: repo_name.clone(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            extensions: BTreeMap::new(),
+        }),
+        Record::Element(Box::new(Element {
+            common: common(RecordType::Element, codebase_id.clone(), "", 1.0),
+            kind: ElementKind::Codebase,
+            name: repo_name,
+            language: String::new(),
+            origin: Some(Origin::Handwritten),
+            stability: None,
+            structural_level: Some(StructuralLevel::Codebase),
+            tags: vec![],
+            semantic_locator: Some(semantic_locator(&Locator {
+                kind: Some(Kind::Codebase),
+                ..Locator::default()
+            })),
+            summary: String::new(),
+            loc: extracted
+                .iter()
+                .map(|result| result.facts.lines_of_code)
+                .sum(),
+            public_symbol_count: 0,
+            child_count: extracted.len(),
+            dependency_count: 0,
+            parse_confidence: Some(1.0),
+            warnings: vec![],
+            top_level_symbols: vec![],
+            exports: vec![],
+            classes: vec![],
+            functions: vec![],
+            extensions: BTreeMap::new(),
+        })),
+    ];
+    let mut file_ids = BTreeMap::new();
+    let mut package_ids = BTreeMap::new();
+    let rust_module_overrides: BTreeMap<String, String> = extracted
+        .iter()
+        .filter(|result| result.facts.language == "rust")
+        .flat_map(|result| {
+            result.facts.imports.iter().filter_map(|import| {
+                if import.raw.contains("::") {
+                    return None;
+                }
+                let target = import.resolved_path.clone()?;
+                let parent = result.facts.module_name.as_deref().unwrap_or("crate");
+                let module = if parent == "crate" {
+                    import.raw.clone()
+                } else {
+                    format!("{parent}::{}", import.raw)
+                };
+                Some((target, module))
+            })
+        })
+        .collect();
+    let mut dependency_ids = BTreeSet::new();
+    for result in extracted {
+        let facts = &result.facts;
+        let package_path = package_path(repo_root, facts);
+        let key = (facts.language.clone(), package_path.clone());
+        if package_ids.contains_key(&key) {
+            continue;
+        }
+        let locator = Locator {
+            kind: Some(Kind::Package),
+            language: facts.language.clone(),
+            package_path: package_path.clone(),
+            ..Locator::default()
+        };
+        let package_id = identities
+            .resolve(Kind::Package, locator.clone(), "")?
+            .0
+            .id
+            .clone();
+        package_ids.insert(key, package_id.clone());
+        records.push(Record::Element(Box::new(basic_element(
+            &package_id,
+            ElementKind::Package,
+            StructuralLevel::Package,
+            package_path.rsplit('/').next().unwrap_or(".").to_owned(),
+            facts.language.clone(),
+            semantic_locator(&locator),
+        ))));
+        records.push(containment(
+            &codebase_id,
+            &package_id,
+            ContainmentType::Package,
+            true,
+            "",
+        ));
+    }
+    for result in extracted {
+        let facts = &result.facts;
+        let package_path = package_path(repo_root, facts);
+        let package_id = package_ids[&(facts.language.clone(), package_path.clone())].clone();
+        let locator = Locator {
+            kind: Some(Kind::File),
+            language: facts.language.clone(),
+            repo_relative_path: facts.path.clone(),
+            ..Locator::default()
+        };
+        let file_id = identities
+            .resolve(Kind::File, locator.clone(), "")?
+            .0
+            .id
+            .clone();
+        file_ids.insert(facts.path.clone(), file_id.clone());
+        let symbol_names: Vec<_> = facts
+            .symbols
+            .iter()
+            .map(|symbol| symbol.qualified_name.clone())
+            .collect();
+        let exports: Vec<_> = facts
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.exported)
+            .map(|symbol| symbol.qualified_name.clone())
+            .collect();
+        let functions = facts
+            .symbols
+            .iter()
+            .filter(|symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method))
+            .map(|symbol| FunctionFact {
+                name: symbol.qualified_name.clone(),
+                kind: format!("{:?}", symbol.kind).to_lowercase(),
+                arity: symbol.arity.unwrap_or(0),
+                is_async: false,
+                is_public: symbol.exported,
+            })
+            .collect();
+        records.push(Record::Element(Box::new(Element {
+            common: common(
+                RecordType::Element,
+                file_id.clone(),
+                &facts.path,
+                facts.parse_confidence.get(),
+            ),
+            kind: ElementKind::File,
+            name: Path::new(&facts.path)
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+            language: facts.language.clone(),
+            origin: Some(if facts.is_generated {
+                Origin::Generated
+            } else {
+                Origin::Handwritten
+            }),
+            stability: None,
+            structural_level: Some(StructuralLevel::File),
+            tags: if facts.is_test {
+                vec!["test".into()]
+            } else {
+                vec![]
+            },
+            semantic_locator: Some(semantic_locator(&locator)),
+            summary: String::new(),
+            loc: facts.lines_of_code,
+            public_symbol_count: exports.len(),
+            child_count: facts.symbols.len(),
+            dependency_count: facts.imports.len(),
+            parse_confidence: Some(facts.parse_confidence.get()),
+            warnings: result
+                .warnings
+                .iter()
+                .map(|warning| warning.message.clone())
+                .collect(),
+            top_level_symbols: symbol_names,
+            exports,
+            classes: vec![],
+            functions,
+            extensions: BTreeMap::new(),
+        })));
+        records.push(containment(
+            &package_id,
+            &file_id,
+            ContainmentType::File,
+            true,
+            &facts.path,
+        ));
+        emit_declarations(facts, &file_id, &package_path, identities, &mut records)?;
+        emit_relations(facts, &package_path, identities, &mut records)?;
+        if facts.language == "rust" {
+            emit_rust_structure(
+                repo_root,
+                facts,
+                rust_module_overrides.get(&facts.path).map(String::as_str),
+                &package_id,
+                &file_id,
+                &package_path,
+                identities,
+                &mut records,
+                &mut warnings,
+            )?;
+        }
+    }
+    let rust_modules: Vec<_> = extracted
+        .iter()
+        .filter(|result| result.facts.language == "rust")
+        .filter_map(|result| {
+            Some(RustModuleTarget {
+                package: result.facts.package_name.clone()?,
+                module: rust_module_overrides
+                    .get(&result.facts.path)
+                    .cloned()
+                    .or_else(|| result.facts.module_name.clone())?,
+                path: result.facts.path.clone(),
+                id: file_ids.get(&result.facts.path)?.clone(),
+            })
+        })
+        .collect();
+    for result in extracted {
+        let source = &file_ids[&result.facts.path];
+        for import in &result.facts.imports {
+            if let Some((target_path, target)) =
+                resolve_internal_import(&result.facts, import, &file_ids, &rust_modules)
+            {
+                let dependency_id = format!("dependency:{source}:{target}:{}", import.raw);
+                if !dependency_ids.insert(dependency_id.clone()) {
+                    continue;
+                }
+                records.push(Record::Dependency(Dependency {
+                    common: common(
+                        RecordType::Dependency,
+                        dependency_id,
+                        &result.facts.path,
+                        import.confidence.get(),
+                    ),
+                    source: source.clone(),
+                    target: target.clone(),
+                    kind: DependencyKind::Import,
+                    direction: "outbound".into(),
+                    optional: false,
+                    extensions: BTreeMap::from([(
+                        "import_path".into(),
+                        serde_json::Value::String(target_path),
+                    )]),
+                }));
+            }
+        }
+    }
+    records[2..].sort_by_key(record_key);
+    Ok(ScaffoldOutput { records, warnings })
+}
+
+fn emit_relations(
+    facts: &arch_core::extraction::FileFacts,
+    package_path: &str,
+    identities: &mut Registry,
+    records: &mut Vec<Record>,
+) -> Result<(), ScaffoldError> {
+    for relation in &facts.relations {
+        let Some(source_symbol) = facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == relation.source && symbol.kind == SymbolKind::Type)
+        else {
+            continue;
+        };
+        let Some(target_symbol) = facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == relation.target && symbol.kind == SymbolKind::Interface)
+        else {
+            continue;
+        };
+        let locator = |symbol: &arch_core::extraction::SymbolFact, kind| Locator {
+            kind: Some(kind),
+            language: facts.language.clone(),
+            package_path: package_path.into(),
+            repo_relative_path: facts.path.clone(),
+            qualified_name: symbol.qualified_name.clone(),
+            ..Locator::default()
+        };
+        let source = identities
+            .resolve(Kind::Type, locator(source_symbol, Kind::Type), "")?
+            .0
+            .id
+            .clone();
+        let target = identities
+            .resolve(Kind::Interface, locator(target_symbol, Kind::Interface), "")?
+            .0
+            .id
+            .clone();
+        records.push(Record::Dependency(Dependency {
+            common: common(
+                RecordType::Dependency,
+                format!("dependency:{source}:{target}:implements"),
+                &facts.path,
+                1.0,
+            ),
+            source,
+            target,
+            kind: DependencyKind::Implements,
+            direction: "outbound".into(),
+            optional: false,
+            extensions: BTreeMap::new(),
+        }));
+    }
+    Ok(())
+}
+
+struct RustModuleTarget {
+    package: String,
+    module: String,
+    path: String,
+    id: String,
+}
+
+fn package_path(repo_root: &Path, facts: &arch_core::extraction::FileFacts) -> String {
+    if facts.language == "rust" {
+        let mut directory = repo_root.join(&facts.path).parent().map(Path::to_path_buf);
+        while let Some(current) = directory {
+            if fs::read_to_string(current.join("Cargo.toml"))
+                .is_ok_and(|text| text.lines().any(|line| line.trim() == "[package]"))
+            {
+                return current.strip_prefix(repo_root).ok().map_or_else(
+                    || ".".into(),
+                    |path| {
+                        let value = path.to_string_lossy().replace('\\', "/");
+                        if value.is_empty() { ".".into() } else { value }
+                    },
+                );
+            }
+            if current == repo_root {
+                break;
+            }
+            directory = current.parent().map(Path::to_path_buf);
+        }
+    }
+    Path::new(&facts.path).parent().map_or_else(
+        || ".".into(),
+        |path| {
+            let value = path.to_string_lossy().replace('\\', "/");
+            if value.is_empty() { ".".into() } else { value }
+        },
+    )
+}
+
+fn basic_element(
+    id: &str,
+    kind: ElementKind,
+    level: StructuralLevel,
+    name: String,
+    language: String,
+    locator: SemanticLocator,
+) -> Element {
+    Element {
+        common: common(RecordType::Element, id.into(), "", 1.0),
+        kind,
+        name,
+        language,
+        origin: Some(Origin::Handwritten),
+        stability: None,
+        structural_level: Some(level),
+        tags: vec![],
+        semantic_locator: Some(locator),
+        summary: String::new(),
+        loc: 0,
+        public_symbol_count: 0,
+        child_count: 0,
+        dependency_count: 0,
+        parse_confidence: Some(1.0),
+        warnings: vec![],
+        top_level_symbols: vec![],
+        exports: vec![],
+        classes: vec![],
+        functions: vec![],
+        extensions: BTreeMap::new(),
+    }
+}
+
+fn containment(
+    parent: &str,
+    child: &str,
+    kind: ContainmentType,
+    primary: bool,
+    path: &str,
+) -> Record {
+    Record::Containment(Containment {
+        common: common(
+            RecordType::Containment,
+            format!("containment:{parent}:{child}:{kind:?}"),
+            path,
+            1.0,
+        ),
+        parent: parent.into(),
+        child: child.into(),
+        containment_type: Some(kind),
+        is_primary: primary,
+        extensions: BTreeMap::new(),
+    })
+}
+
+fn emit_declarations(
+    facts: &arch_core::extraction::FileFacts,
+    file_id: &str,
+    package_path: &str,
+    identities: &mut Registry,
+    records: &mut Vec<Record>,
+) -> Result<(), ScaffoldError> {
+    let mut top_ids = BTreeMap::new();
+    let mut emitted_ids = BTreeSet::new();
+    for symbol in facts
+        .symbols
+        .iter()
+        .filter(|symbol| !matches!(symbol.kind, SymbolKind::Method | SymbolKind::Field))
+    {
+        let kind = registry_symbol_kind(&symbol.kind);
+        let locator = Locator {
+            kind: Some(kind),
+            language: facts.language.clone(),
+            package_path: package_path.into(),
+            repo_relative_path: facts.path.clone(),
+            qualified_name: symbol.qualified_name.clone(),
+            ..Locator::default()
+        };
+        let id = identities.resolve(kind, locator.clone(), "")?.0.id.clone();
+        top_ids.insert(symbol.name.clone(), id.clone());
+        if !emitted_ids.insert(id.clone()) {
+            continue;
+        }
+        records.push(Record::Element(Box::new(basic_element(
+            &id,
+            element_symbol_kind(&symbol.kind),
+            StructuralLevel::Declaration,
+            symbol.name.clone(),
+            facts.language.clone(),
+            semantic_locator(&locator),
+        ))));
+        records.push(containment(
+            file_id,
+            &id,
+            ContainmentType::Declaration,
+            true,
+            &facts.path,
+        ));
+    }
+    for symbol in facts
+        .symbols
+        .iter()
+        .filter(|symbol| matches!(symbol.kind, SymbolKind::Method | SymbolKind::Field))
+    {
+        let receiver = symbol
+            .qualified_name
+            .split('.')
+            .rev()
+            .nth(1)
+            .unwrap_or_default();
+        let receiver_type = receiver.split("::").next().unwrap_or(receiver);
+        let Some(parent) = top_ids.get(receiver_type) else {
+            continue;
+        };
+        let kind = registry_symbol_kind(&symbol.kind);
+        let locator = Locator {
+            kind: Some(kind),
+            language: facts.language.clone(),
+            package_path: package_path.into(),
+            repo_relative_path: facts.path.clone(),
+            qualified_name: symbol.qualified_name.clone(),
+            receiver_type: receiver_type.into(),
+            ..Locator::default()
+        };
+        let id = identities.resolve(kind, locator.clone(), "")?.0.id.clone();
+        if !emitted_ids.insert(id.clone()) {
+            continue;
+        }
+        records.push(Record::Element(Box::new(basic_element(
+            &id,
+            element_symbol_kind(&symbol.kind),
+            StructuralLevel::Member,
+            symbol.name.clone(),
+            facts.language.clone(),
+            semantic_locator(&locator),
+        ))));
+        records.push(containment(
+            parent,
+            &id,
+            ContainmentType::Member,
+            true,
+            &facts.path,
+        ));
+    }
+    Ok(())
+}
+
+fn registry_symbol_kind(kind: &SymbolKind) -> Kind {
+    match kind {
+        SymbolKind::Type => Kind::Type,
+        SymbolKind::Interface => Kind::Interface,
+        SymbolKind::Class => Kind::Class,
+        SymbolKind::Function => Kind::Function,
+        SymbolKind::Method => Kind::Method,
+        SymbolKind::Constant => Kind::Const,
+        SymbolKind::Variable => Kind::Var,
+        SymbolKind::Field => Kind::Field,
+    }
+}
+fn element_symbol_kind(kind: &SymbolKind) -> ElementKind {
+    match kind {
+        SymbolKind::Type => ElementKind::Type,
+        SymbolKind::Interface => ElementKind::Interface,
+        SymbolKind::Class => ElementKind::Class,
+        SymbolKind::Function => ElementKind::Function,
+        SymbolKind::Method => ElementKind::Method,
+        SymbolKind::Constant => ElementKind::Const,
+        SymbolKind::Variable => ElementKind::Var,
+        SymbolKind::Field => ElementKind::Field,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
+fn emit_rust_structure(
+    repo_root: &Path,
+    facts: &arch_core::extraction::FileFacts,
+    module_override: Option<&str>,
+    package_id: &str,
+    file_id: &str,
+    package_path: &str,
+    identities: &mut Registry,
+    records: &mut Vec<Record>,
+    warnings: &mut Vec<String>,
+) -> Result<(), ScaffoldError> {
+    let relative = Path::new(&facts.path)
+        .strip_prefix(package_path)
+        .unwrap_or_else(|_| Path::new(&facts.path));
+    let explicit_target = explicit_cargo_target(repo_root, package_path, relative);
+    let (target_kind, target_name) = if let Some(target) = explicit_target {
+        target
+    } else if relative == Path::new("src/lib.rs") {
+        (
+            "lib",
+            facts.package_name.clone().unwrap_or_else(|| "lib".into()),
+        )
+    } else if relative == Path::new("src/main.rs") || facts.has_main {
+        (
+            "bin",
+            facts.package_name.clone().unwrap_or_else(|| "bin".into()),
+        )
+    } else if relative.starts_with("tests") {
+        (
+            "integration_test",
+            relative
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        (
+            "lib",
+            facts
+                .package_name
+                .clone()
+                .unwrap_or_else(|| "unknown".into()),
+        )
+    };
+    let target_locator = Locator {
+        kind: Some(Kind::CrateTarget),
+        language: "rust".into(),
+        package_path: package_path.into(),
+        target_kind: target_kind.into(),
+        target_name: target_name.clone(),
+        ..Locator::default()
+    };
+    let target_id = identities
+        .resolve(Kind::CrateTarget, target_locator.clone(), "")?
+        .0
+        .id
+        .clone();
+    if !records
+        .iter()
+        .any(|record| matches!(record, Record::Element(element) if element.common.id == target_id))
+    {
+        records.push(Record::Element(Box::new(basic_element(
+            &target_id,
+            ElementKind::CrateTarget,
+            StructuralLevel::CrateTarget,
+            target_name,
+            "rust".into(),
+            semantic_locator(&target_locator),
+        ))));
+        records.push(containment(
+            package_id,
+            &target_id,
+            ContainmentType::CrateTarget,
+            false,
+            &facts.path,
+        ));
+    }
+    let module_path = module_override
+        .or(facts.module_name.as_deref())
+        .map_or_else(|| "crate".into(), canonical_rust_module_path);
+    let module_locator = Locator {
+        kind: Some(Kind::Module),
+        language: "rust".into(),
+        package_path: package_path.into(),
+        target_kind: target_kind.into(),
+        target_name: target_locator.target_name.clone(),
+        module_path: module_path.clone(),
+        ..Locator::default()
+    };
+    let module_id = identities
+        .resolve(Kind::Module, module_locator.clone(), "")?
+        .0
+        .id
+        .clone();
+    if records
+        .iter()
+        .any(|record| matches!(record, Record::Element(element) if element.common.id == module_id))
+    {
+        warnings.push(format!(
+            "{}: ambiguous Rust module ownership for {}",
+            facts.path, module_locator.module_path
+        ));
+    } else {
+        records.push(Record::Element(Box::new(basic_element(
+            &module_id,
+            ElementKind::Module,
+            StructuralLevel::Module,
+            module_path,
+            "rust".into(),
+            semantic_locator(&module_locator),
+        ))));
+        records.push(containment(
+            &target_id,
+            &module_id,
+            ContainmentType::Module,
+            false,
+            &facts.path,
+        ));
+    }
+    records.push(containment(
+        &module_id,
+        file_id,
+        ContainmentType::ModuleFile,
+        false,
+        &facts.path,
+    ));
+    if let Ok(content) = fs::read(repo_root.join(&facts.path)) {
+        for inline_path in
+            arch_core::rustextract::inline_module_paths(&content, &module_locator.module_path)
+        {
+            let inline_locator = Locator {
+                module_path: inline_path.clone(),
+                ..module_locator.clone()
+            };
+            let inline_id = identities
+                .resolve(Kind::Module, inline_locator.clone(), "")?
+                .0
+                .id
+                .clone();
+            if records.iter().any(|record| matches!(record, Record::Element(element) if element.common.id == inline_id)) { continue; }
+            let parent_path = inline_path
+                .rsplit_once("::")
+                .map_or("crate", |(parent, _)| parent);
+            let parent_locator = Locator {
+                module_path: parent_path.into(),
+                ..module_locator.clone()
+            };
+            let parent_id = identities
+                .resolve(Kind::Module, parent_locator, "")?
+                .0
+                .id
+                .clone();
+            records.push(Record::Element(Box::new(basic_element(
+                &inline_id,
+                ElementKind::Module,
+                StructuralLevel::Module,
+                inline_path.clone(),
+                "rust".into(),
+                semantic_locator(&inline_locator),
+            ))));
+            records.push(containment(
+                &parent_id,
+                &inline_id,
+                ContainmentType::Module,
+                false,
+                &facts.path,
+            ));
+            records.push(containment(
+                &inline_id,
+                file_id,
+                ContainmentType::ModuleFile,
+                false,
+                &facts.path,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn explicit_cargo_target(
+    repo_root: &Path,
+    package_path: &str,
+    relative: &Path,
+) -> Option<(&'static str, String)> {
+    let contents = fs::read_to_string(repo_root.join(package_path).join("Cargo.toml")).ok()?;
+    let manifest: CargoManifest = toml::from_str(&contents).ok()?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let mut targets = Vec::new();
+    if let Some(target) = manifest.lib {
+        push_cargo_target(&mut targets, "lib", target, manifest.package.as_ref());
+    }
+    for target in manifest.bin {
+        push_cargo_target(&mut targets, "bin", target, manifest.package.as_ref());
+    }
+    for target in manifest.test {
+        push_cargo_target(
+            &mut targets,
+            "integration_test",
+            target,
+            manifest.package.as_ref(),
+        );
+    }
+    for target in manifest.bench {
+        push_cargo_target(&mut targets, "bench", target, manifest.package.as_ref());
+    }
+    for target in manifest.example {
+        push_cargo_target(&mut targets, "example", target, manifest.package.as_ref());
+    }
+    targets
+        .into_iter()
+        .find(|(_, _, path)| path == &relative)
+        .map(|(kind, name, _)| (kind, name))
+}
+
+fn push_cargo_target(
+    targets: &mut Vec<(&'static str, String, String)>,
+    kind: &'static str,
+    target: CargoTarget,
+    package: Option<&CargoPackage>,
+) {
+    if let Some(path) = target.path {
+        let fallback = if kind == "lib" {
+            package.map_or_else(|| "lib".into(), |package| package.name.clone())
+        } else {
+            Path::new(&path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        targets.push((kind, target.name.unwrap_or(fallback), path));
+    }
+}
+
+fn canonical_rust_module_path(module: &str) -> String {
+    if module == "crate" || module.starts_with("crate::") {
+        module.to_owned()
+    } else {
+        format!("crate::{module}")
+    }
+}
+
+fn resolve_internal_import<'a>(
+    facts: &arch_core::extraction::FileFacts,
+    import: &arch_core::extraction::ImportFact,
+    files: &'a BTreeMap<String, String>,
+    rust_modules: &'a [RustModuleTarget],
+) -> Option<(String, &'a String)> {
+    if facts.language == "rust" {
+        return resolve_rust_import(facts, &import.raw, rust_modules).or_else(|| {
+            let path = import.resolved_path.as_ref()?;
+            Some((path.clone(), files.get(path)?))
+        });
+    }
+    if let Some(path) = import.resolved_path.as_ref()
+        && let Some(id) = files.get(path)
+    {
+        return Some((path.clone(), id));
+    }
+    let module = facts.module_name.as_deref()?;
+    let package = import.raw.strip_prefix(module)?.trim_start_matches('/');
+    files
+        .iter()
+        .find(|(path, _)| {
+            let parent = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+            parent == Path::new(package)
+                || (facts.language == "python"
+                    && path
+                        .trim_end_matches("/__init__.py")
+                        .trim_end_matches(".py")
+                        == package.replace('.', "/"))
+        })
+        .map(|(path, id)| (path.clone(), id))
+}
+
+fn resolve_rust_import<'a>(
+    facts: &arch_core::extraction::FileFacts,
+    raw: &str,
+    modules: &'a [RustModuleTarget],
+) -> Option<(String, &'a String)> {
+    let current_package = facts.package_name.as_deref()?;
+    let current_module = facts.module_name.as_deref().unwrap_or("crate");
+    let segments: Vec<_> = raw
+        .split("::")
+        .filter(|segment| !segment.is_empty() && *segment != "*")
+        .collect();
+    let first = *segments.first()?;
+    let (package, module_segments) = match first {
+        "crate" | "self" => (current_package, &segments[1..]),
+        "super" => {
+            let mut base: Vec<_> = current_module
+                .split("::")
+                .filter(|segment| *segment != "crate")
+                .collect();
+            let mut offset = 0;
+            while segments.get(offset) == Some(&"super") {
+                base.pop();
+                offset += 1;
+            }
+            base.extend_from_slice(&segments[offset..]);
+            return longest_rust_module(current_package, &base, modules);
+        }
+        external => {
+            let package = modules
+                .iter()
+                .find(|target| rust_name_eq(&target.package, external))
+                .map(|target| target.package.as_str())?;
+            (package, &segments[1..])
+        }
+    };
+    let mut base: Vec<_> = if first == "self" {
+        current_module
+            .split("::")
+            .filter(|segment| *segment != "crate")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    base.extend_from_slice(module_segments);
+    longest_rust_module(package, &base, modules)
+}
+
+fn longest_rust_module<'a>(
+    package: &str,
+    segments: &[&str],
+    modules: &'a [RustModuleTarget],
+) -> Option<(String, &'a String)> {
+    (0..=segments.len()).rev().find_map(|length| {
+        let module = if length == 0 {
+            "crate".to_owned()
+        } else {
+            format!("crate::{}", segments[..length].join("::"))
+        };
+        modules
+            .iter()
+            .find(|target| {
+                rust_name_eq(&target.package, package)
+                    && target
+                        .module
+                        .strip_prefix("crate::")
+                        .unwrap_or(&target.module)
+                        == module.strip_prefix("crate::").unwrap_or(&module)
+            })
+            .map(|target| (target.path.clone(), &target.id))
+    })
+}
+
+fn rust_name_eq(left: &str, right: &str) -> bool {
+    left.replace('-', "_") == right.replace('-', "_")
+}
+
+fn common(record_type: RecordType, id: String, path: &str, confidence: f64) -> CommonFields {
+    CommonFields {
+        record_type,
+        id,
+        provenance: Some(Provenance::Extracted),
+        confidence: Some(confidence),
+        source: (!path.is_empty()).then(|| SourceTrace {
+            file: path.into(),
+            extractor: "arch-rust".into(),
+            ..SourceTrace::default()
+        }),
+    }
+}
+
+fn semantic_locator(locator: &Locator) -> SemanticLocator {
+    SemanticLocator {
+        kind: locator.kind.map_or_else(String::new, |kind| {
+            match kind {
+                Kind::Codebase => "codebase",
+                Kind::Package => "package",
+                Kind::File => "file",
+                Kind::CrateTarget => "crate_target",
+                Kind::Module => "module",
+                Kind::Type => "type",
+                Kind::Interface => "interface",
+                Kind::Class => "class",
+                Kind::Function => "function",
+                Kind::Const => "const",
+                Kind::Var => "var",
+                Kind::Method => "method",
+                Kind::Field => "field",
+            }
+            .into()
+        }),
+        language: locator.language.clone(),
+        package_path: locator.package_path.clone(),
+        qualified_name: locator.qualified_name.clone(),
+        receiver_type: locator.receiver_type.clone(),
+        repo_relative_path: locator.repo_relative_path.clone(),
+        target_kind: locator.target_kind.clone(),
+        target_name: locator.target_name.clone(),
+        module_path: locator.module_path.clone(),
+        fingerprint: String::new(),
+    }
+}
+
+fn record_key(record: &Record) -> (u8, String) {
+    match record {
+        Record::Element(element) => (0, element.common.id.clone()),
+        Record::Containment(relation) => (1, relation.common.id.clone()),
+        Record::Dependency(relation) => (2, relation.common.id.clone()),
+        _ => (3, format!("{:?}", record.record_type())),
+    }
+}
+
+/// Compare a freshly generated canonical scaffold with an existing artifact.
+///
+/// # Errors
+/// Returns an error when the artifact cannot be read or output cannot be serialized.
+pub fn is_fresh(output: &ScaffoldOutput, artifact: &Path) -> Result<bool, ScaffoldError> {
+    let expected = output.to_jsonl()?;
+    match fs::read(artifact) {
+        Ok(actual) => Ok(actual == expected),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ScaffoldError::Io {
+            path: artifact.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Load the persistent identity registry, generate a scaffold, and persist any newly resolved IDs.
+///
+/// A missing registry starts empty. Callers decide where and whether to write the scaffold artifact.
+///
+/// # Errors
+/// Returns an error when the registry cannot be loaded/saved or generation fails.
+pub fn generate_with_registry(
+    repo_root: &Path,
+    options: &ScaffoldOptions,
+    registry_path: &Path,
+) -> Result<ScaffoldOutput, ScaffoldError> {
+    let mut identities = match fs::File::open(registry_path) {
+        Ok(file) => Registry::load(file)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Registry::new(),
+        Err(source) => {
+            return Err(ScaffoldError::Io {
+                path: registry_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let output = generate(repo_root, options, &default_extractors(), &mut identities)?;
+    if identities.is_dirty() || !registry_path.exists() {
+        if let Some(parent) = registry_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let mut bytes = Vec::new();
+        identities.save(&mut bytes)?;
+        atomic_write(registry_path, &bytes)?;
+    }
+    Ok(output)
+}
+
+/// Persist a generated scaffold, creating its parent directory when needed.
+///
+/// # Errors
+/// Returns an error when serialization, directory creation, or writing fails.
+pub fn write_artifact(output: &ScaffoldOutput, path: &Path) -> Result<(), ScaffoldError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    atomic_write(path, &output.to_jsonl()?)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|source| ScaffoldError::Io {
+            path: temporary.clone(),
+            source,
+        })?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| ScaffoldError::Io {
+            path: temporary.clone(),
+            source,
+        })?;
+    fs::rename(&temporary, path).map_err(|source| ScaffoldError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if let Ok(directory) = fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+/// Inspect freshness using relevant source and manifest modification times.
+/// Returns `unknown` when the artifact or repository cannot be inspected.
+#[must_use]
+pub fn freshness_status(repo_root: Option<&Path>, artifact: &Path) -> &'static str {
+    let Some(repo_root) = repo_root else {
+        return "unknown";
+    };
+    let Ok(artifact_time) = fs::metadata(artifact).and_then(|metadata| metadata.modified()) else {
+        return "unknown";
+    };
+    for manifest in [
+        "go.mod",
+        "go.sum",
+        "Cargo.toml",
+        "Cargo.lock",
+        "pyproject.toml",
+        "requirements.txt",
+        ".arch/layers.yaml",
+    ] {
+        if fs::metadata(repo_root.join(manifest))
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified > artifact_time)
+        {
+            return "stale";
+        }
+    }
+    let extractors = default_extractors();
+    let Ok(files) = Walker::default().include_generated(true).walk(repo_root) else {
+        return "unknown";
+    };
+    for file in files {
+        if extractors.candidates(&file.relative_path).is_empty() {
+            continue;
+        }
+        match fs::metadata(&file.absolute_path).and_then(|metadata| metadata.modified()) {
+            Ok(modified) if modified > artifact_time => return "stale",
+            Ok(_) => {}
+            Err(_) => return "unknown",
+        }
+    }
+    "fresh"
+}
+
+/// Inspect an artifact using an explicit repository when available, otherwise
+/// falling back to `.git` ancestor discovery.
+#[must_use]
+pub fn artifact_freshness_status(repo_root: Option<&Path>, artifact: &Path) -> &'static str {
+    if let Some(repo_root) = repo_root {
+        return freshness_status(Some(repo_root), artifact);
+    }
+    repository_root(artifact).map_or("unknown", |root| freshness_status(Some(&root), artifact))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn generation_is_byte_stable_filtered_and_registry_stable() {
+        let repo = TempDir::new().expect("temp repo");
+        fs::write(repo.path().join("go.mod"), "module example.com/app\n").expect("go.mod");
+        fs::create_dir_all(repo.path().join("cmd/app")).expect("source dir");
+        fs::write(
+            repo.path().join("cmd/app/main.go"),
+            "package main\nfunc main() {}\n",
+        )
+        .expect("source");
+        fs::write(repo.path().join("ignored.txt"), "not source\n").expect("ignored");
+        let options = ScaffoldOptions {
+            languages: BTreeSet::from(["go".into()]),
+        };
+        let mut identities = Registry::new();
+        let first = generate(
+            repo.path(),
+            &options,
+            &default_extractors(),
+            &mut identities,
+        )
+        .expect("generate");
+        let first_bytes = first.to_jsonl().expect("serialize");
+        let second = generate(
+            repo.path(),
+            &options,
+            &default_extractors(),
+            &mut identities,
+        )
+        .expect("regenerate");
+        assert_eq!(first_bytes, second.to_jsonl().expect("serialize"));
+        assert!(
+            first
+                .records
+                .iter()
+                .all(|record| !record.validate().has_errors())
+        );
+        arch_core::ArchitectureModel::from_records(first.records.clone())
+            .expect("generated records form a valid architecture model");
+        assert!(first.records.iter().any(|record| matches!(record, Record::Element(element) if element.kind == ElementKind::Package)));
+        assert!(first.records.iter().any(|record| matches!(record, Record::Element(element) if element.kind == ElementKind::Function)));
+    }
+
+    #[test]
+    fn unsupported_language_is_explicit() {
+        let repo = TempDir::new().expect("temp repo");
+        let error = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["zig".into()]),
+            },
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .err()
+        .expect("error");
+        assert!(matches!(error, ScaffoldError::UnsupportedLanguages(_)));
+    }
+
+    #[test]
+    fn built_in_python_extractor_generates_deterministic_records() {
+        let repo = TempDir::new().expect("temp repo");
+        fs::create_dir_all(repo.path().join("sample")).expect("package");
+        fs::write(repo.path().join("sample/__init__.py"), "").expect("init");
+        fs::write(
+            repo.path().join("sample/main.py"),
+            "import json\ndef main(value):\n    return json.dumps(value)\n",
+        )
+        .expect("source");
+        let options = ScaffoldOptions {
+            languages: BTreeSet::from(["python".into()]),
+        };
+        let mut identities = Registry::new();
+        let first = generate(
+            repo.path(),
+            &options,
+            &default_extractors(),
+            &mut identities,
+        )
+        .expect("generate Python scaffold");
+        let second = generate(
+            repo.path(),
+            &options,
+            &default_extractors(),
+            &mut identities,
+        )
+        .expect("regenerate Python scaffold");
+        assert_eq!(first.to_jsonl().unwrap(), second.to_jsonl().unwrap());
+        assert!(first.records.iter().any(|record| matches!(record,
+            Record::Element(element) if element.name == "main.py"
+        )));
+    }
+
+    #[test]
+    fn freshness_is_content_based() {
+        let repo = TempDir::new().expect("temp repo");
+        fs::write(repo.path().join("x.go"), "package x\n").expect("source");
+        let output = generate(
+            repo.path(),
+            &ScaffoldOptions::default(),
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .expect("generate");
+        let artifact = repo.path().join("scaffold.jsonl");
+        fs::write(&artifact, output.to_jsonl().expect("serialize")).expect("artifact");
+        assert!(is_fresh(&output, &artifact).expect("freshness"));
+        fs::write(&artifact, "stale\n").expect("stale artifact");
+        assert!(!is_fresh(&output, &artifact).expect("freshness"));
+    }
+
+    #[test]
+    fn moved_checkout_reuses_persistent_file_identities() {
+        let first = TempDir::new().expect("first checkout");
+        let second = TempDir::new().expect("second checkout");
+        for repo in [first.path(), second.path()] {
+            fs::write(repo.join("go.mod"), "module example.com/moved\n").expect("go.mod");
+            fs::write(repo.join("main.go"), "package main\nfunc main() {}\n").expect("source");
+        }
+        let first_registry = first.path().join(DEFAULT_REGISTRY);
+        let first_output =
+            generate_with_registry(first.path(), &ScaffoldOptions::default(), &first_registry)
+                .expect("first scaffold");
+        let second_registry = second.path().join(DEFAULT_REGISTRY);
+        fs::create_dir_all(second_registry.parent().expect("registry parent"))
+            .expect("registry dir");
+        fs::copy(&first_registry, &second_registry).expect("copy persistent registry");
+        let second_output =
+            generate_with_registry(second.path(), &ScaffoldOptions::default(), &second_registry)
+                .expect("moved scaffold");
+        let ids = |output: &ScaffoldOutput| {
+            output
+                .records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Element(element) if element.kind == ElementKind::File => {
+                        Some(element.common.id.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first_output), ids(&second_output));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rust_scaffold_emits_structure_and_resolves_internal_imports() {
+        let repo = TempDir::new().expect("repo");
+        fs::create_dir_all(repo.path().join("crates/core/src")).unwrap();
+        fs::create_dir_all(repo.path().join("crates/app/src")).unwrap();
+        fs::write(
+            repo.path().join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/core\",\"crates/app\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("crates/core/Cargo.toml"),
+            "[package]\nname=\"fixture-core\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("crates/core/src/lib.rs"),
+            "pub mod model;\n#[path = \"platform/unix.rs\"] mod system;\nmod inline { pub mod nested {} }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.path().join("crates/core/src/platform")).unwrap();
+        fs::write(
+            repo.path().join("crates/core/src/platform/unix.rs"),
+            "pub fn platform() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("crates/core/src/model.rs"),
+            "pub struct Node;\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.path().join("crates/core/src/collision")).unwrap();
+        fs::write(
+            repo.path().join("crates/core/src/collision.rs"),
+            "pub fn first() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("crates/core/src/collision/mod.rs"),
+            "pub fn second() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("crates/app/Cargo.toml"),
+            "[package]\nname=\"fixture-app\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("crates/app/src/lib.rs"),
+            "use fixture_core::model::Node;\npub fn load(_: Node) {}\n",
+        )
+        .unwrap();
+        let output = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["rust".into()]),
+            },
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .unwrap();
+        let validation = arch_schema::validate_records(&output.records);
+        assert!(!validation.has_errors(), "{:#?}", validation.issues);
+        arch_core::ArchitectureModel::from_records(output.records.clone())
+            .expect("generated Rust scaffold builds a normalized model");
+        assert!(output.warnings.iter().any(|warning| {
+            warning.contains("ambiguous Rust module ownership") && warning.contains("collision")
+        }));
+        let module_paths: BTreeSet<_> = output
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Element(element) if element.kind == ElementKind::Module => element
+                    .semantic_locator
+                    .as_ref()
+                    .map(|locator| locator.module_path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(module_paths.contains("crate::system"));
+        assert!(module_paths.contains("crate::inline"));
+        assert!(module_paths.contains("crate::inline::nested"));
+        let count = |kind| {
+            output
+                .records
+                .iter()
+                .filter(|record| matches!(record, Record::Element(element) if element.kind == kind))
+                .count()
+        };
+        assert_eq!(count(ElementKind::Package), 2);
+        assert!(count(ElementKind::CrateTarget) >= 2);
+        assert!(count(ElementKind::Module) >= 3);
+        let dependencies: Vec<_> = output
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Dependency(edge) => Some(edge),
+                _ => None,
+            })
+            .collect();
+        assert!(!dependencies.is_empty());
+        let source = output
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::Element(element)
+                    if element.name == "lib.rs"
+                        && element
+                            .semantic_locator
+                            .as_ref()
+                            .is_some_and(|locator| locator.repo_relative_path.contains("app")) =>
+                {
+                    Some(element.common.id.as_str())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let target = output
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::Element(element) if element.name == "model.rs" => {
+                    Some(element.common.id.as_str())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            dependencies
+                .iter()
+                .any(|edge| edge.source == source && edge.target == target),
+            "source={source} target={target} dependencies={dependencies:#?}"
+        );
+    }
+
+    #[test]
+    fn rust_workspace_globs_excludes_and_explicit_targets_are_authoritative() {
+        let repo = TempDir::new().unwrap();
+        fs::write(
+            repo.path().join("Cargo.toml"),
+            "[workspace]\n# multiline arrays and Cargo-style nested globs\nmembers = [\n  \"crates/**/a?p\",\n  \"crates/**/[s]kip\",\n]\nexclude = [\n  \"crates/**/[s]kip\", # exclusion wins\n]\n",
+        )
+        .unwrap();
+        for name in ["app", "skip"] {
+            fs::create_dir_all(repo.path().join(format!("crates/nested/{name}/src/bin"))).unwrap();
+            fs::write(repo.path().join(format!("crates/nested/{name}/Cargo.toml")), format!("# target fields may be reordered and commented\n[package]\nname = \"{name}\"\n\n[[bin]]\npath = \"src/bin/entry.rs\" # explicit non-default path\nname = \"custom-{name}\"\n")).unwrap();
+            fs::write(
+                repo.path()
+                    .join(format!("crates/nested/{name}/src/bin/entry.rs")),
+                "fn main() {}\n",
+            )
+            .unwrap();
+        }
+        let output = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["rust".into()]),
+            },
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .unwrap();
+        let files: Vec<_> = output
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Element(element) if element.kind == ElementKind::File => element
+                    .semantic_locator
+                    .as_ref()
+                    .map(|locator| locator.repo_relative_path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(files, ["crates/nested/app/src/bin/entry.rs"]);
+        let target = output
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::Element(element) if element.kind == ElementKind::CrateTarget => {
+                    Some(element)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(target.name, "custom-app");
+        let locator = target.semantic_locator.as_ref().unwrap();
+        assert_eq!(
+            (locator.target_kind.as_str(), locator.target_name.as_str()),
+            ("bin", "custom-app")
+        );
+        assert!(!arch_schema::validate_records(&output.records).has_errors());
+    }
+}

@@ -19,6 +19,21 @@ use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
 use clap::{ArgGroup, Parser, ValueEnum};
 
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust scaffold")]
+struct ScaffoldCli {
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[arg(long, default_value = arch_app::scaffold::DEFAULT_OUTPUT)]
+    out: PathBuf,
+    #[arg(long, default_value = arch_app::scaffold::DEFAULT_REGISTRY)]
+    registry: PathBuf,
+    #[arg(long, value_delimiter = ',')]
+    language: Vec<String>,
+    #[arg(long)]
+    check: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Scope {
     All,
@@ -30,6 +45,13 @@ enum Scope {
 enum OutputFormat {
     Json,
     Toon,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ScaffoldCheck {
+    Warn,
+    Refresh,
+    Off,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,6 +139,8 @@ struct Cli {
     limit: Option<usize>,
     #[arg(long)]
     compact: bool,
+    #[arg(long, value_enum, default_value_t = ScaffoldCheck::Warn)]
+    scaffold_check: ScaffoldCheck,
     #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
     format: OutputFormat,
     #[arg(long)]
@@ -537,6 +561,13 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    let arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+    if arguments
+        .get(1)
+        .is_some_and(|argument| argument == "scaffold")
+    {
+        return run_scaffold(arguments, working_directory, stdout, stderr);
+    }
     let cli = match Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error) => {
@@ -553,10 +584,158 @@ where
             };
         }
     };
+    if let Err(error) = prepare_scaffold(&cli, working_directory, stderr) {
+        let _ = writeln!(stderr, "arch-rust: {error}");
+        return ExitStatus::Failure;
+    }
     match initialize(cli, working_directory).and_then(|value| dispatch(&value, stdout, stderr)) {
         Ok(()) => ExitStatus::Success,
         Err(error) => {
             let _ = writeln!(stderr, "arch-rust: {}", error.message);
+            ExitStatus::Failure
+        }
+    }
+}
+
+fn prepare_scaffold(
+    cli: &Cli,
+    working_directory: &std::path::Path,
+    stderr: &mut impl io::Write,
+) -> Result<(), String> {
+    if cli.scaffold_check == ScaffoldCheck::Off
+        || cli.robot_help
+        || cli.robot_diff
+        || cli.robot_impact
+    {
+        return Ok(());
+    }
+    let artifact = if let Some(dataset) = &cli.dataset {
+        let path = if dataset.is_absolute() {
+            dataset.clone()
+        } else {
+            working_directory.join(dataset)
+        };
+        (path
+            .file_name()
+            .is_some_and(|name| name == "arch.scaffold.jsonl"))
+        .then_some(path)
+    } else {
+        working_directory
+            .ancestors()
+            .map(|directory| directory.join(arch_app::DEFAULT_SCAFFOLD))
+            .find(|path| path.is_file())
+    };
+    let Some(artifact) = artifact else {
+        return Ok(());
+    };
+    let repo = if let Some(repo) = &cli.repo {
+        if repo.is_absolute() {
+            repo.clone()
+        } else {
+            working_directory.join(repo)
+        }
+    } else {
+        let Ok(repo) = arch_app::scaffold::repository_root(&artifact) else {
+            return Ok(());
+        };
+        repo
+    };
+    if arch_app::scaffold::freshness_status(Some(&repo), &artifact) != "stale" {
+        return Ok(());
+    }
+    match cli.scaffold_check {
+        ScaffoldCheck::Warn => writeln!(
+            stderr,
+            "arch-rust: warning: scaffold {} looks stale; re-run with --scaffold-check refresh",
+            artifact.display()
+        )
+        .map_err(|error| error.to_string()),
+        ScaffoldCheck::Refresh => {
+            writeln!(
+                stderr,
+                "arch-rust: refreshing stale scaffold {}",
+                artifact.display()
+            )
+            .map_err(|error| error.to_string())?;
+            let registry = repo.join(arch_app::scaffold::DEFAULT_REGISTRY);
+            let output = arch_app::scaffold::generate_with_registry(
+                &repo,
+                &arch_app::scaffold::ScaffoldOptions::default(),
+                &registry,
+            )
+            .map_err(|error| error.to_string())?;
+            arch_app::scaffold::write_artifact(&output, &artifact)
+                .map_err(|error| error.to_string())?;
+            writeln!(stderr, "arch-rust: refreshed {}", artifact.display())
+                .map_err(|error| error.to_string())
+        }
+        ScaffoldCheck::Off => Ok(()),
+    }
+}
+
+fn run_scaffold(
+    mut arguments: Vec<OsString>,
+    working_directory: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    arguments.remove(1);
+    let cli = match ScaffoldCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let failed = error.use_stderr();
+            let _ = if failed {
+                write!(stderr, "{error}")
+            } else {
+                write!(stdout, "{error}")
+            };
+            return if failed {
+                ExitStatus::Failure
+            } else {
+                ExitStatus::Success
+            };
+        }
+    };
+    let resolve = |path: PathBuf, root: &std::path::Path| {
+        if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        }
+    };
+    let repo = resolve(cli.repo, working_directory);
+    let out = resolve(cli.out, &repo);
+    let registry = resolve(cli.registry, &repo);
+    let options = arch_app::scaffold::ScaffoldOptions {
+        languages: cli.language.into_iter().collect(),
+    };
+    match arch_app::scaffold::generate_with_registry(&repo, &options, &registry) {
+        Ok(output) if cli.check => match arch_app::scaffold::is_fresh(&output, &out) {
+            Ok(true) => {
+                let _ = writeln!(stdout, "scaffold is fresh");
+                ExitStatus::Success
+            }
+            Ok(false) => {
+                let _ = writeln!(stderr, "arch-rust: scaffold is stale: {}", out.display());
+                ExitStatus::Failure
+            }
+            Err(error) => {
+                let _ = writeln!(stderr, "arch-rust: {error}");
+                ExitStatus::Failure
+            }
+        },
+        Ok(output) => match arch_app::scaffold::write_artifact(&output, &out) {
+            Ok(()) => {
+                let _ = writeln!(stdout, "{}", out.display());
+                ExitStatus::Success
+            }
+            Err(error) => {
+                let _ = writeln!(stderr, "arch-rust: {error}");
+                ExitStatus::Failure
+            }
+        },
+        Err(error) => {
+            let _ = writeln!(stderr, "arch-rust: {error}");
             ExitStatus::Failure
         }
     }
@@ -707,5 +886,148 @@ mod tests {
         );
         assert!(!stdout.is_empty());
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn scaffold_writes_artifact_and_check_detects_staleness() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("go.mod"), "module example.com/app\n").unwrap();
+        fs::write(
+            root.path().join("main.go"),
+            "package main\nfunc main() {}\n",
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "scaffold", "--repo", root.path().to_str().unwrap()],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert!(root.path().join(".arch/arch.scaffold.jsonl").is_file());
+        assert!(root.path().join(".arch/arch.registry.jsonl").is_file());
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "scaffold",
+                    "--repo",
+                    root.path().to_str().unwrap(),
+                    "--check"
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        fs::write(
+            root.path().join("main.go"),
+            "package main\nfunc main() {}\nfunc Added() {}\n",
+        )
+        .unwrap();
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "scaffold",
+                    "--repo",
+                    root.path().to_str().unwrap(),
+                    "--check"
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Failure
+        );
+        assert!(String::from_utf8(stderr).unwrap().contains("stale"));
+    }
+
+    #[test]
+    fn scaffold_check_warn_refresh_and_off_keep_machine_output_clean() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".git")).unwrap();
+        fs::write(root.path().join("go.mod"), "module example.com/check\n").unwrap();
+        fs::write(
+            root.path().join("main.go"),
+            "package main\nfunc main() {}\n",
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "scaffold", "--repo", root.path().to_str().unwrap()],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::write(
+            root.path().join("main.go"),
+            "package main\nfunc main() {}\nfunc New() {}\n",
+        )
+        .unwrap();
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "--robot-summary", "--scaffold-check=warn"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let warning_summary: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(warning_summary["scaffold_status"], "stale");
+        assert!(String::from_utf8_lossy(&stderr).contains("warning"));
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "--robot-summary", "--scaffold-check=off"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "--robot-summary", "--scaffold-check=refresh"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let refreshed_summary: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(refreshed_summary["scaffold_status"], "fresh");
+        assert!(String::from_utf8_lossy(&stderr).contains("refreshed"));
+        assert_eq!(
+            arch_app::scaffold::freshness_status(
+                Some(root.path()),
+                &root.path().join(arch_app::DEFAULT_SCAFFOLD)
+            ),
+            "fresh"
+        );
     }
 }

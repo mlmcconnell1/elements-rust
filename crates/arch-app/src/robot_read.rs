@@ -303,11 +303,10 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             f.kinds.clone()
         },
         coverage_mode: "effective_architecture",
-        scaffold_status: if ctx.model.model().is_none() {
-            "stale"
-        } else {
-            "unknown"
-        },
+        scaffold_status: crate::scaffold::artifact_freshness_status(
+            ctx.repository_root.as_deref(),
+            &ctx.dataset_path,
+        ),
         follow_ups: vec![],
     }
 }
@@ -531,7 +530,9 @@ fn bool_ext(e: &Element, k: &str) -> bool {
         .unwrap_or(false)
 }
 fn is_test(e: &Element) -> bool {
-    bool_ext(e, "is_test") || path(e).ends_with("_test.go")
+    bool_ext(e, "is_test")
+        || e.tags.iter().any(|tag| tag == "test")
+        || path(e).ends_with("_test.go")
 }
 fn is_generated(e: &Element) -> bool {
     bool_ext(e, "is_generated")

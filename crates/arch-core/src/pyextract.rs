@@ -1,0 +1,462 @@
+//! Conservative deterministic Python source extraction.
+use crate::extraction::{
+    Confidence, ExtractionInput, ExtractionResult, ExtractionWarning, Extractor, ExtractorError,
+    FileFacts, ImportFact, ImportKind, SymbolFact, SymbolKind,
+};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PythonExtractor;
+impl Extractor for PythonExtractor {
+    fn name(&self) -> &'static str {
+        "python"
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["py"]
+    }
+    fn detect(&self, i: ExtractionInput<'_>) -> bool {
+        i.relative_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+    }
+    fn extract(&self, i: ExtractionInput<'_>) -> Result<ExtractionResult, ExtractorError> {
+        let path = norm(i.relative_path);
+        let src = String::from_utf8_lossy(i.content);
+        let module = module_name(i.repo_root, i.relative_path);
+        let mut warnings = syntax_warnings(&path, &src);
+        let imports = imports(i.repo_root, i.relative_path, &module, &src, &mut warnings);
+        let symbols = symbols(&module, &src);
+        let confidence = if warnings.is_empty() {
+            Confidence::CERTAIN
+        } else {
+            Confidence::new(0.5).expect("valid")
+        };
+        Ok(ExtractionResult {
+            facts: FileFacts {
+                path,
+                language: "python".into(),
+                package_name: module
+                    .split('.')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                module_name: Some(module),
+                imports,
+                symbols,
+                relations: vec![],
+                has_main: i
+                    .relative_path
+                    .file_name()
+                    .is_some_and(|n| n == "__main__.py")
+                    || src
+                        .lines()
+                        .any(|l| l.contains("__name__") && l.contains("__main__")),
+                is_test: is_test(i.relative_path),
+                is_generated: is_generated(i.relative_path, i.content),
+                lines_of_code: if i.content.is_empty() {
+                    0
+                } else {
+                    i.content.split(|byte| *byte == b'\n').count()
+                },
+                parse_confidence: confidence,
+            },
+            warnings,
+        })
+    }
+}
+fn norm(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+fn module_name(root: &Path, p: &Path) -> String {
+    let p = if root.join("src").is_dir() {
+        p.strip_prefix("src").unwrap_or(p)
+    } else {
+        p
+    };
+    let mut v = p
+        .iter()
+        .map(|x| x.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if let Some(x) = v.last_mut() {
+        *x = x.strip_suffix(".py").unwrap_or(x).into();
+    }
+    if v.last().is_some_and(|x| x == "__init__") {
+        v.pop();
+    }
+    v.join(".")
+}
+fn imports(
+    root: &Path,
+    path: &Path,
+    module: &str,
+    src: &str,
+    w: &mut Vec<ExtractionWarning>,
+) -> Vec<ImportFact> {
+    let mut out = Vec::new();
+    for (n, line) in src.lines().enumerate() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if let Some(s) = code.strip_prefix("import ") {
+            for raw in s.split(',').filter_map(|x| x.split_whitespace().next()) {
+                out.push(import(root, path, module, raw, n + 1, w));
+            }
+        } else if let Some(s) = code.strip_prefix("from ")
+            && let Some((raw, names)) = s.split_once(" import ")
+        {
+            let raw = raw.trim();
+            if raw.chars().all(|c| c == '.') {
+                for name in names.split(',').filter_map(|v| v.split_whitespace().next()) {
+                    out.push(import(
+                        root,
+                        path,
+                        module,
+                        &format!("{raw}{name}"),
+                        n + 1,
+                        w,
+                    ));
+                }
+            } else {
+                out.push(import(root, path, module, raw, n + 1, w));
+            }
+        }
+    }
+    out
+}
+fn import(
+    root: &Path,
+    path: &Path,
+    module: &str,
+    raw: &str,
+    line: usize,
+    w: &mut Vec<ExtractionWarning>,
+) -> ImportFact {
+    let absolute = resolve(module, raw);
+    let resolved = module_file(root, &absolute);
+    let (kind, c) = if raw.starts_with('.') && resolved.is_none() {
+        w.push(ExtractionWarning {
+            code: "python.import_unresolved".into(),
+            message: format!("could not resolve relative import {raw:?}"),
+            path: norm(path),
+            line: Some(line),
+        });
+        (ImportKind::Unresolved, 0.4)
+    } else if raw.starts_with('.') {
+        (ImportKind::Relative, 0.9)
+    } else if resolved.is_some() {
+        (ImportKind::Internal, 0.9)
+    } else if is_stdlib(absolute.split('.').next().unwrap_or("")) {
+        (ImportKind::StandardLibrary, 1.0)
+    } else {
+        (ImportKind::External, 0.7)
+    };
+    ImportFact {
+        raw: raw.into(),
+        resolved_path: resolved,
+        kind,
+        confidence: Confidence::new(c).expect("valid"),
+    }
+}
+fn resolve(module: &str, raw: &str) -> String {
+    let dots = raw.chars().take_while(|c| *c == '.').count();
+    if dots == 0 {
+        return raw.into();
+    }
+    let mut v = module.split('.').collect::<Vec<_>>();
+    v.pop();
+    for _ in 1..dots {
+        v.pop();
+    }
+    let tail = raw.trim_start_matches('.');
+    if !tail.is_empty() {
+        v.extend(tail.split('.'));
+    }
+    v.join(".")
+}
+fn module_file(root: &Path, module: &str) -> Option<String> {
+    if module.is_empty() {
+        return None;
+    }
+    let rel = module.replace('.', "/");
+    for base in [root.join("src"), root.to_path_buf()] {
+        for suffix in [format!("{rel}.py"), format!("{rel}/__init__.py")] {
+            let p = base.join(suffix);
+            if p.is_file() {
+                return p.strip_prefix(root).ok().map(norm);
+            }
+        }
+    }
+    None
+}
+fn symbols(module: &str, src: &str) -> Vec<SymbolFact> {
+    let mut out = Vec::new();
+    let mut class: Option<(String, usize)> = None;
+    for (n, line) in src.lines().enumerate() {
+        let indent = line.len() - line.trim_start().len();
+        let t = line.trim();
+        if let Some((owner, owner_indent)) = &class {
+            if !t.is_empty() && indent <= *owner_indent {
+                class = None;
+            } else if let Some(rest) = t
+                .strip_prefix("async def ")
+                .or_else(|| t.strip_prefix("def "))
+                && let Some(name) = ident(rest)
+            {
+                out.push(member_symbol(
+                    module,
+                    owner,
+                    name,
+                    SymbolKind::Method,
+                    n + 1,
+                    Some(arity(rest)),
+                    t.starts_with("async "),
+                ));
+                continue;
+            } else if let Some((left, _)) = t.split_once('=') {
+                let name = left.split(':').next().unwrap_or("").trim();
+                if ident(name) == Some(name) {
+                    out.push(member_symbol(
+                        module,
+                        owner,
+                        name,
+                        SymbolKind::Field,
+                        n + 1,
+                        None,
+                        false,
+                    ));
+                    continue;
+                }
+            }
+        }
+        if indent != 0 {
+            continue;
+        }
+        let (async_, rest) = if let Some(x) = t.strip_prefix("async def ") {
+            (true, x)
+        } else if let Some(x) = t.strip_prefix("def ") {
+            (false, x)
+        } else {
+            (false, "")
+        };
+        if !rest.is_empty() {
+            if let Some(name) = ident(rest) {
+                out.push(symbol(
+                    module,
+                    name,
+                    SymbolKind::Function,
+                    n + 1,
+                    Some(arity(rest)),
+                    async_,
+                ));
+            }
+        } else if let Some(x) = t.strip_prefix("class ") {
+            if let Some(name) = ident(x) {
+                out.push(symbol(module, name, SymbolKind::Class, n + 1, None, false));
+                class = Some((name.into(), indent));
+            }
+        } else if let Some((left, _)) = t.split_once('=') {
+            let name = left.split(':').next().unwrap_or("").trim();
+            if ident(name) == Some(name) {
+                let kind = if name.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()) {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Variable
+                };
+                out.push(symbol(module, name, kind, n + 1, None, false));
+            }
+        }
+    }
+    out
+}
+fn member_symbol(
+    module: &str,
+    owner: &str,
+    name: &str,
+    kind: SymbolKind,
+    line: usize,
+    arity: Option<usize>,
+    is_async: bool,
+) -> SymbolFact {
+    let prefix = if module.is_empty() {
+        owner.into()
+    } else {
+        format!("{module}.{owner}")
+    };
+    SymbolFact {
+        name: name.into(),
+        qualified_name: format!("{prefix}.{name}"),
+        kind,
+        exported: !name.starts_with('_'),
+        line_start: Some(line),
+        line_end: Some(line),
+        arity,
+        is_async,
+    }
+}
+fn symbol(
+    m: &str,
+    n: &str,
+    k: SymbolKind,
+    line: usize,
+    arity: Option<usize>,
+    is_async: bool,
+) -> SymbolFact {
+    SymbolFact {
+        name: n.into(),
+        qualified_name: if m.is_empty() {
+            n.into()
+        } else {
+            format!("{m}.{n}")
+        },
+        kind: k,
+        exported: !n.starts_with('_'),
+        line_start: Some(line),
+        line_end: Some(line),
+        arity,
+        is_async,
+    }
+}
+fn ident(s: &str) -> Option<&str> {
+    let end = s
+        .char_indices()
+        .take_while(|(i, c)| c.is_alphanumeric() || *c == '_' || (*i == 0 && c.is_alphabetic()))
+        .last()
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    (end > 0).then(|| &s[..end])
+}
+fn arity(s: &str) -> usize {
+    let Some(a) = s.find('(') else { return 0 };
+    let Some(b) = s[a + 1..].find(')') else {
+        return 0;
+    };
+    let x = &s[a + 1..a + 1 + b];
+    if x.trim().is_empty() {
+        0
+    } else {
+        x.split(',')
+            .filter(|p| !matches!(p.trim(), "self" | "cls") && !p.trim().starts_with('*'))
+            .count()
+    }
+}
+fn syntax_warnings(path: &str, src: &str) -> Vec<ExtractionWarning> {
+    let mut stack = Vec::new();
+    for c in src.chars() {
+        match c {
+            '(' | '[' | '{' => stack.push(c),
+            ')' if stack.pop() != Some('(') => return vec![warning(path)],
+            ']' if stack.pop() != Some('[') => return vec![warning(path)],
+            '}' if stack.pop() != Some('{') => return vec![warning(path)],
+            _ => {}
+        }
+    }
+    if stack.is_empty() {
+        vec![]
+    } else {
+        vec![warning(path)]
+    }
+}
+fn warning(p: &str) -> ExtractionWarning {
+    ExtractionWarning {
+        code: "python.parse_partial".into(),
+        message: "source contains unbalanced delimiters".into(),
+        path: p.into(),
+        line: None,
+    }
+}
+fn is_test(p: &Path) -> bool {
+    let p = norm(p);
+    p.starts_with("tests/")
+        || p.contains("/tests/")
+        || p.rsplit('/').next().is_some_and(|n| n.starts_with("test_"))
+}
+fn is_generated(p: &Path, c: &[u8]) -> bool {
+    p.file_name()
+        .is_some_and(|n| n.to_string_lossy().contains("_generated.py"))
+        || String::from_utf8_lossy(&c[..c.len().min(2048)])
+            .to_ascii_lowercase()
+            .contains("generated")
+}
+fn is_stdlib(n: &str) -> bool {
+    matches!(
+        n,
+        "abc"
+            | "argparse"
+            | "asyncio"
+            | "collections"
+            | "dataclasses"
+            | "datetime"
+            | "functools"
+            | "io"
+            | "itertools"
+            | "json"
+            | "logging"
+            | "math"
+            | "os"
+            | "pathlib"
+            | "re"
+            | "sys"
+            | "typing"
+            | "unittest"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+    fn run(root: &Path, p: &str, s: &[u8]) -> ExtractionResult {
+        PythonExtractor
+            .extract(ExtractionInput {
+                repo_root: root,
+                relative_path: Path::new(p),
+                content: s,
+            })
+            .unwrap()
+    }
+    #[test]
+    fn complete_facts() {
+        let r = TempDir::new().unwrap();
+        fs::create_dir_all(r.path().join("app")).unwrap();
+        fs::write(r.path().join("app/__init__.py"), "").unwrap();
+        fs::write(r.path().join("app/util.py"), "VALUE=1\n").unwrap();
+        let x=run(r.path(),"app/main.py",b"import os\nfrom . import util\nclass Service:\n pass\nasync def run(value, *, quiet=False):\n return value\nif __name__ == '__main__':\n run(1)\n");
+        assert_eq!(x.facts.module_name.as_deref(), Some("app.main"));
+        assert_eq!(x.facts.imports[0].kind, ImportKind::StandardLibrary);
+        assert_eq!(x.facts.imports[1].kind, ImportKind::Relative);
+        assert!(x.facts.has_main);
+        assert_eq!(x.facts.symbols.len(), 2);
+        assert_eq!(x.facts.symbols[1].arity, Some(2));
+    }
+    #[test]
+    fn conservative_broken_test() {
+        let r = TempDir::new().unwrap();
+        let x = run(
+            r.path(),
+            "tests/test_bad_generated.py",
+            b"# generated file\nfrom ..missing import x\ndef broken(\n",
+        );
+        assert!(x.facts.is_test && x.facts.is_generated);
+        assert_eq!(x.facts.parse_confidence, Confidence::new(0.5).unwrap());
+        assert_eq!(x.warnings.len(), 2);
+    }
+    #[test]
+    fn extracts_class_methods_and_fields_with_qualified_identity() {
+        let r = TempDir::new().unwrap();
+        let x = run(r.path(), "app/service.py", b"class Service:\n    version = 1\n    async def run(self, value):\n        return value\n");
+        let field = x
+            .facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name == "app.service.Service.version")
+            .unwrap();
+        assert_eq!(field.kind, SymbolKind::Field);
+        let method = x
+            .facts
+            .symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name == "app.service.Service.run")
+            .unwrap();
+        assert_eq!(method.kind, SymbolKind::Method);
+        assert_eq!(method.arity, Some(1));
+        assert!(method.is_async);
+    }
+}

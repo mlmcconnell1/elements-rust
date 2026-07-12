@@ -92,6 +92,10 @@ pub struct Subsystem {
     pub production_files: usize,
     pub test_files: usize,
     pub loc: usize,
+    /// Number of visible nodes projected through semantic containment boundaries.
+    pub projected_nodes: usize,
+    /// Visible files assigned only by the deterministic filesystem fallback.
+    pub fallback_nodes: usize,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub key_package: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -362,39 +366,74 @@ pub fn rollup(context: &DatasetContext, options: &RollupOptions) -> RollupRespon
 #[allow(clippy::too_many_lines)] // sequential bucketing mirrors the compatibility contract's precedence
 fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Subsystem> {
     let mut result = Vec::new();
-    for package in context
-        .model
-        .elements_by_kind(ElementKind::Package)
+    let mut claimed_files = BTreeSet::new();
+    // Cargo targets are the strongest available ownership boundary. Packages
+    // follow for other languages; paths are used only for genuinely unowned files.
+    let mut boundaries = [ElementKind::CrateTarget, ElementKind::Package]
         .into_iter()
-        .filter(|n| ids.contains(&n.common.id))
-    {
-        let files = descendants(context, &package.common.id, ids);
+        .flat_map(|kind| context.model.elements_by_kind(kind))
+        .filter(|node| ids.contains(&node.common.id))
+        .collect::<Vec<_>>();
+    boundaries.sort_by(|a, b| {
+        boundary_rank(a.kind)
+            .cmp(&boundary_rank(b.kind))
+            .then_with(|| {
+                containment_depth(context, &b.common.id)
+                    .cmp(&containment_depth(context, &a.common.id))
+            })
+            .then(a.common.id.cmp(&b.common.id))
+    });
+    for boundary in boundaries {
+        let files = descendants(context, &boundary.common.id, ids)
+            .into_iter()
+            .filter(|file| !claimed_files.contains(&file.common.id))
+            .collect::<Vec<_>>();
         if files.is_empty() {
             continue;
         }
+        claimed_files.extend(files.iter().map(|file| file.common.id.clone()));
         let production_files = files
             .iter()
             .filter(|n| !is_test(n) && !is_generated(n))
             .count();
         let test_files = files.iter().filter(|n| is_test(n)).count();
-        let projection = context.overlay.projection_for(&package.common.id);
+        let projection = context.overlay.projection_for(&boundary.common.id);
         let inherited_layer = projection.is_some_and(|p| {
             !p.ai.architectural_layer.is_empty()
                 && p.provenance
                     .inherited_fields
                     .contains_key("architectural_layer")
         });
-        let label = if inherited_layer {
+        let semantic_group = context
+            .overlay
+            .annotation_for(&boundary.common.id)
+            .and_then(|annotation| {
+                annotation
+                    .tags
+                    .iter()
+                    .find_map(|tag| tag.strip_prefix("subsystem:"))
+                    .filter(|label| !label.is_empty())
+            });
+        let label = if let Some(group) = semantic_group {
+            group.to_owned()
+        } else if inherited_layer {
             format!("layer:{}", projection.unwrap().ai.architectural_layer)
         } else {
-            subsystem_label(path(package))
+            subsystem_label(path(boundary))
         };
-        let summary = projection.map_or_else(|| package.summary.clone(), |p| p.summary.clone());
+        let summary = projection.map_or_else(|| boundary.summary.clone(), |p| p.summary.clone());
         result.push(Subsystem {
             label,
-            package_ids: vec![package.common.id.clone()],
-            boundary_ids: vec![package.common.id.clone()],
-            evidence: vec![if inherited_layer {
+            package_ids: (boundary.kind == ElementKind::Package)
+                .then(|| boundary.common.id.clone())
+                .into_iter()
+                .collect(),
+            boundary_ids: vec![boundary.common.id.clone()],
+            evidence: vec![if semantic_group.is_some() {
+                "annotation_subsystem_merge".into()
+            } else if boundary.kind == ElementKind::CrateTarget {
+                "crate_target_boundary".into()
+            } else if inherited_layer {
                 "inherited_layer".into()
             } else {
                 "package_boundary".into()
@@ -403,26 +442,19 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             production_files,
             test_files,
             loc: files.iter().map(|n| n.loc).sum(),
-            key_package: package.common.id.clone(),
+            projected_nodes: files.len() + 1,
+            fallback_nodes: 0,
+            key_package: boundary.common.id.clone(),
             summary,
         });
     }
-    let claimed = result
-        .iter()
-        .flat_map(|s| s.boundary_ids.iter().cloned())
-        .collect::<BTreeSet<_>>();
     for file in context
         .model
         .elements_by_kind(ElementKind::File)
         .into_iter()
         .filter(|n| ids.contains(&n.common.id))
     {
-        let has_package = context
-            .model
-            .presentation_parents(&file.common.id)
-            .iter()
-            .any(|p| claimed.contains(&p.parent));
-        if has_package {
+        if claimed_files.contains(&file.common.id) {
             continue;
         }
         let label = subsystem_label(path(file));
@@ -435,6 +467,8 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             production_files: usize::from(!is_test(file) && !is_generated(file)),
             test_files: usize::from(is_test(file)),
             loc: file.loc,
+            projected_nodes: 0,
+            fallback_nodes: 1,
             key_package: String::new(),
             summary: String::new(),
         });
@@ -452,6 +486,8 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
                 production_files: 0,
                 test_files: 0,
                 loc: 0,
+                projected_nodes: 0,
+                fallback_nodes: 0,
                 key_package: String::new(),
                 summary: String::new(),
             });
@@ -462,6 +498,8 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
         entry.production_files += subsystem.production_files;
         entry.test_files += subsystem.test_files;
         entry.loc += subsystem.loc;
+        entry.projected_nodes += subsystem.projected_nodes;
+        entry.fallback_nodes += subsystem.fallback_nodes;
         if entry.key_package.is_empty() {
             entry.key_package = subsystem.key_package;
             entry.summary = subsystem.summary;
@@ -482,6 +520,23 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             .then(a.label.cmp(&b.label))
     });
     result
+}
+
+fn boundary_rank(kind: ElementKind) -> u8 {
+    u8::from(kind != ElementKind::CrateTarget)
+}
+
+fn containment_depth(context: &DatasetContext, id: &str) -> usize {
+    let mut depth = 0;
+    let mut current = id;
+    let mut seen = BTreeSet::new();
+    while seen.insert(current.to_owned()) {
+        let parents = context.model.presentation_parents(current);
+        let Some(parent) = parents.first() else { break };
+        depth += 1;
+        current = &parent.parent;
+    }
+    depth
 }
 
 fn descendants<'a>(
@@ -790,5 +845,71 @@ mod tests {
         assert_eq!(value.total_packages, 1);
         assert_eq!(value.hierarchy[0].id, "pkg");
         assert!(value.hierarchy[0].children.is_none());
+    }
+
+    #[test]
+    fn crate_boundaries_precede_packages_and_explain_merges_and_fallbacks() {
+        let root = tempfile::tempdir().unwrap();
+        let records = [
+            r#"{"record_type":"element","id":"crate-a","kind":"crate_target","name":"a","semantic_locator":{"kind":"crate_target","language":"rust","package_path":"crates/a","target_kind":"lib","target_name":"a"}}"#,
+            r#"{"record_type":"element","id":"crate-b","kind":"crate_target","name":"b","semantic_locator":{"kind":"crate_target","language":"rust","package_path":"crates/b","target_kind":"lib","target_name":"b"}}"#,
+            r#"{"record_type":"element","id":"nested","kind":"crate_target","name":"nested","semantic_locator":{"kind":"crate_target","language":"rust","package_path":"crates/a/nested","target_kind":"lib","target_name":"nested"}}"#,
+            r#"{"record_type":"element","id":"package-a","kind":"package","name":"package-a","semantic_locator":{"kind":"package","language":"rust","package_path":"crates/a","repo_relative_path":"crates/a","qualified_name":"package-a"}}"#,
+            r#"{"record_type":"element","id":"a-file","kind":"file","name":"lib.rs","loc":10,"semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"crates/a/src/lib.rs"}}"#,
+            r#"{"record_type":"element","id":"b-file","kind":"file","name":"lib.rs","loc":20,"semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"crates/b/src/lib.rs"}}"#,
+            r#"{"record_type":"element","id":"nested-file","kind":"file","name":"nested.rs","loc":30,"semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"crates/a/nested/src/lib.rs"}}"#,
+            r#"{"record_type":"element","id":"shared","kind":"file","name":"shared.rs","loc":5,"semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"shared.rs"}}"#,
+            r#"{"record_type":"element","id":"excluded","kind":"file","name":"tools/excluded.rs","loc":7,"semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"tools/excluded.rs"}}"#,
+            r#"{"record_type":"containment","id":"a-file-c","parent":"crate-a","child":"a-file","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"b-file-c","parent":"crate-b","child":"b-file","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"nested-c","parent":"crate-a","child":"nested","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"nested-file-c","parent":"nested","child":"nested-file","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"shared-a","parent":"crate-a","child":"shared","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"shared-b","parent":"crate-b","child":"shared"}"#,
+            r#"{"record_type":"containment","id":"package-file","parent":"package-a","child":"a-file"}"#,
+        ].join("\n");
+        fs::write(root.path().join("data.jsonl"), format!("{records}\n")).unwrap();
+        fs::write(
+            root.path().join("arch.annotations.jsonl"),
+            concat!(
+                "{\"id\":\"crate-a\",\"tags\":[\"subsystem:runtime\"]}\n",
+                "{\"id\":\"crate-b\",\"tags\":[\"subsystem:runtime\"]}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let value = rollup(&context, &RollupOptions::default());
+        let runtime = value
+            .subsystems
+            .iter()
+            .find(|s| s.label == "runtime")
+            .unwrap();
+        assert_eq!(runtime.boundary_ids, ["crate-a", "crate-b"]);
+        assert_eq!(runtime.file_count, 3); // a, b, and deterministically owned shared file
+        assert!(
+            runtime
+                .evidence
+                .contains(&"annotation_subsystem_merge".into())
+        );
+        assert_eq!(runtime.projected_nodes, 5);
+        let nested = value
+            .subsystems
+            .iter()
+            .find(|s| s.boundary_ids == ["nested"])
+            .unwrap();
+        assert_eq!(nested.file_count, 1);
+        assert!(nested.evidence.contains(&"crate_target_boundary".into()));
+        let fallback = value
+            .subsystems
+            .iter()
+            .find(|s| s.label == "tools")
+            .unwrap();
+        assert_eq!((fallback.projected_nodes, fallback.fallback_nodes), (0, 1));
+        assert!(
+            value
+                .subsystems
+                .iter()
+                .all(|s| !s.boundary_ids.contains(&"package-a".into()))
+        );
     }
 }

@@ -15,6 +15,17 @@ fn minimal() -> DatasetContext {
     let root = root();
     DatasetContext::load(Some(Path::new("testdata/ccsm/minimal.jsonl")), &root).unwrap()
 }
+fn without_r1_projection_explanations(mut value: Value) -> Value {
+    if let Some(subsystems) = value.get_mut("subsystems").and_then(Value::as_array_mut) {
+        for subsystem in subsystems {
+            if let Some(object) = subsystem.as_object_mut() {
+                object.remove("projected_nodes");
+                object.remove("fallback_nodes");
+            }
+        }
+    }
+    value
+}
 
 #[test]
 fn minimal_layers_matches_pinned_go_contract() {
@@ -39,7 +50,8 @@ fn minimal_rollup_matches_pinned_go_baseline() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(actual, expected);
+    // The pinned Go contract predates additive R1 projection explanations.
+    assert_eq!(without_r1_projection_explanations(actual), expected);
 }
 
 #[test]
@@ -97,6 +109,11 @@ fn selfhost_production_layers_and_rollup_match_pinned_go_baselines() {
                 .unwrap(),
         )
         .unwrap();
+        let actual = if name == "selfhost-rollup" {
+            without_r1_projection_explanations(actual)
+        } else {
+            actual
+        };
         assert_eq!(
             actual, expected,
             "{name} drifted from the pinned Go contract"

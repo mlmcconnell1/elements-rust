@@ -3,11 +3,16 @@
 use std::{error::Error, fmt};
 
 pub mod analysis;
+pub mod datasource;
+pub mod extraction;
+pub mod goextract;
 mod graph;
 pub mod jsonl;
 mod model;
 mod overlay;
+pub mod pyextract;
 pub mod registry;
+pub mod rustextract;
 
 pub use analysis::*;
 pub use graph::{ArchitectureGraph, GraphEdge, RelationKind};
