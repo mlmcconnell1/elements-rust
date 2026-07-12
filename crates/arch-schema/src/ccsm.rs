@@ -437,6 +437,348 @@ impl Record {
             Self::FactState(_) => RecordType::FactState,
         }
     }
+
+    /// Validate this record without requiring an index of the other records.
+    #[must_use]
+    pub fn validate(&self) -> ValidationResult {
+        validate_record(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidationIssue {
+    pub severity: Severity,
+    pub record_type: RecordType,
+    pub record_id: String,
+    pub field: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for ValidationIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let context = if self.record_id.is_empty() {
+            format!("{:?}", self.record_type)
+        } else {
+            format!("{:?} {}", self.record_type, self.record_id)
+        };
+        if self.field.is_empty() {
+            write!(f, "{context}: {}", self.message)
+        } else {
+            write!(f, "{context}: {}: {}", self.field, self.message)
+        }
+    }
+}
+
+impl std::error::Error for ValidationIssue {}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ValidationResult {
+    pub issues: Vec<ValidationIssue>,
+}
+
+impl ValidationResult {
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        self.issues
+            .iter()
+            .any(|issue| issue.severity == Severity::Error)
+    }
+
+    pub fn combine(&mut self, mut other: Self) {
+        self.issues.append(&mut other.issues);
+    }
+}
+
+struct Validator<'a> {
+    result: ValidationResult,
+    record_type: RecordType,
+    id: &'a str,
+}
+
+impl Validator<'_> {
+    fn error(&mut self, field: &str, message: impl Into<String>) {
+        self.result.issues.push(ValidationIssue {
+            severity: Severity::Error,
+            record_type: self.record_type,
+            record_id: self.id.to_owned(),
+            field: field.to_owned(),
+            message: message.into(),
+        });
+    }
+
+    fn warning(&mut self, field: &str, message: impl Into<String>) {
+        self.result.issues.push(ValidationIssue {
+            severity: Severity::Warning,
+            record_type: self.record_type,
+            record_id: self.id.to_owned(),
+            field: field.to_owned(),
+            message: message.into(),
+        });
+    }
+}
+
+fn common(common: &CommonFields, expected: RecordType) -> Validator<'_> {
+    let mut validator = Validator {
+        result: ValidationResult::default(),
+        record_type: expected,
+        id: &common.id,
+    };
+    if common.record_type != expected {
+        validator.error(
+            "record_type",
+            format!("expected {expected:?}, got {:?}", common.record_type),
+        );
+    }
+    if common.id.trim().is_empty() {
+        validator.error("id", "is required");
+    }
+    if let Some(confidence) = common.confidence
+        && (!(0.0..=1.0).contains(&confidence) || !confidence.is_finite())
+    {
+        validator.error(
+            "confidence",
+            format!("must be in [0.0, 1.0], got {confidence}"),
+        );
+    }
+    validator
+}
+
+fn required(validator: &mut Validator<'_>, field: &str, value: &str) {
+    if value.trim().is_empty() {
+        validator.error(field, "is required");
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_locator(
+    validator: &mut Validator<'_>,
+    kind: ElementKind,
+    locator: Option<&SemanticLocator>,
+) {
+    let Some(locator) = locator else {
+        validator.error("semantic_locator", "is required");
+        return;
+    };
+    if locator.kind != kind_string(kind) {
+        validator.error(
+            "semantic_locator.kind",
+            format!("must match element kind {:?}", kind_string(kind)),
+        );
+    }
+    match kind {
+        ElementKind::Package => {
+            required(validator, "semantic_locator.language", &locator.language);
+            required(
+                validator,
+                "semantic_locator.package_path",
+                &locator.package_path,
+            );
+            validate_path(
+                validator,
+                "semantic_locator.package_path",
+                &locator.package_path,
+                true,
+            );
+        }
+        ElementKind::File => {
+            required(
+                validator,
+                "semantic_locator.repo_relative_path",
+                &locator.repo_relative_path,
+            );
+            validate_path(
+                validator,
+                "semantic_locator.repo_relative_path",
+                &locator.repo_relative_path,
+                false,
+            );
+        }
+        ElementKind::CrateTarget | ElementKind::Module => {
+            if locator.language != "rust" {
+                validator.error(
+                    "semantic_locator.language",
+                    "must be \"rust\" for Rust hierarchy elements",
+                );
+            }
+            required(
+                validator,
+                "semantic_locator.package_path",
+                &locator.package_path,
+            );
+            required(
+                validator,
+                "semantic_locator.target_kind",
+                &locator.target_kind,
+            );
+            required(
+                validator,
+                "semantic_locator.target_name",
+                &locator.target_name,
+            );
+            if kind == ElementKind::Module {
+                required(
+                    validator,
+                    "semantic_locator.module_path",
+                    &locator.module_path,
+                );
+                if !locator.module_path.starts_with("crate")
+                    || locator.module_path.split("::").any(str::is_empty)
+                {
+                    validator.error(
+                        "semantic_locator.module_path",
+                        "must begin with \"crate\" and contain non-empty segments",
+                    );
+                }
+            } else if !locator.module_path.is_empty() {
+                validator.error(
+                    "semantic_locator.module_path",
+                    "must be empty for crate_target elements",
+                );
+            }
+        }
+        ElementKind::Codebase => {}
+        _ => {
+            required(validator, "semantic_locator.language", &locator.language);
+            required(
+                validator,
+                "semantic_locator.repo_relative_path",
+                &locator.repo_relative_path,
+            );
+            required(
+                validator,
+                "semantic_locator.qualified_name",
+                &locator.qualified_name,
+            );
+            validate_path(
+                validator,
+                "semantic_locator.repo_relative_path",
+                &locator.repo_relative_path,
+                false,
+            );
+            if matches!(kind, ElementKind::Method | ElementKind::Field) {
+                required(
+                    validator,
+                    "semantic_locator.receiver_type",
+                    &locator.receiver_type,
+                );
+            }
+        }
+    }
+}
+
+fn validate_path(validator: &mut Validator<'_>, field: &str, value: &str, allow_dot: bool) {
+    if value.is_empty() {
+        return;
+    }
+    if value.starts_with('/')
+        || value.as_bytes().get(1) == Some(&b':')
+        || value == ".."
+        || value.starts_with("../")
+        || value.contains("/../")
+        || value.contains('\\')
+    {
+        validator.error(field, "must use normalized repo-relative form");
+    } else if !allow_dot && value == "." {
+        validator.error(field, "must identify a file path, not repo root");
+    } else if value.contains("//") || value.starts_with("./") || value.ends_with("/.") {
+        validator.error(field, "must use normalized repo-relative form");
+    }
+}
+
+const fn kind_string(kind: ElementKind) -> &'static str {
+    match kind {
+        ElementKind::Codebase => "codebase",
+        ElementKind::Package => "package",
+        ElementKind::File => "file",
+        ElementKind::CrateTarget => "crate_target",
+        ElementKind::Module => "module",
+        ElementKind::Type => "type",
+        ElementKind::Interface => "interface",
+        ElementKind::Class => "class",
+        ElementKind::Function => "function",
+        ElementKind::Const => "const",
+        ElementKind::Var => "var",
+        ElementKind::Method => "method",
+        ElementKind::Field => "field",
+    }
+}
+
+#[must_use]
+pub fn validate_record(record: &Record) -> ValidationResult {
+    macro_rules! simple { ($r:expr, $ty:expr, $($field:ident),* $(,)?) => {{ let mut v = common(&$r.common, $ty); $(required(&mut v, stringify!($field), &$r.$field);)* v.result }} }
+    match record {
+        Record::Model(r) => {
+            let mut v = common(&r.common, RecordType::Model);
+            if r.version.is_empty() {
+                v.warning(
+                    "version",
+                    "is absent; model compatibility cannot be verified",
+                );
+            } else if r.version != crate::CCSM_VERSION {
+                v.error(
+                    "version",
+                    format!(
+                        "unsupported CCSM model version {:?}; supported version is {:?}",
+                        r.version,
+                        crate::CCSM_VERSION
+                    ),
+                );
+            }
+            v.result
+        }
+        Record::Element(r) => {
+            let mut v = common(&r.common, RecordType::Element);
+            validate_locator(&mut v, r.kind, r.semantic_locator.as_ref());
+            if let Some(x) = r.parse_confidence
+                && (!(0.0..=1.0).contains(&x) || !x.is_finite())
+            {
+                v.error(
+                    "parse_confidence",
+                    format!("must be in [0.0, 1.0], got {x}"),
+                );
+            }
+            v.result
+        }
+        Record::Containment(r) => {
+            let mut v = common(&r.common, RecordType::Containment);
+            required(&mut v, "parent", &r.parent);
+            required(&mut v, "child", &r.child);
+            if !r.parent.is_empty() && r.parent == r.child {
+                v.error("parent", "must not equal child");
+            }
+            if r.containment_type == Some(ContainmentType::ModuleFile) && r.is_primary {
+                v.error("is_primary", "must be false for module_file containment");
+            }
+            v.result
+        }
+        Record::Visibility(r) => simple!(r, RecordType::Visibility, target),
+        Record::InterfaceSurface(r) => simple!(r, RecordType::InterfaceSurface, provider),
+        Record::Dependency(r) => simple!(r, RecordType::Dependency, source, target),
+        Record::Policy(r) => common(&r.common, RecordType::Policy).result,
+        Record::RoleDefinition(r) => simple!(r, RecordType::RoleDefinition, name),
+        Record::RoleAssignment(r) => simple!(r, RecordType::RoleAssignment, target, role),
+        Record::ProfileDefinition(r) => simple!(r, RecordType::ProfileDefinition, name),
+        Record::ProfileApplication(r) => {
+            simple!(r, RecordType::ProfileApplication, target, profile)
+        }
+        Record::LanguageMapping(r) => simple!(r, RecordType::LanguageMapping, language),
+        Record::FactState(r) => simple!(r, RecordType::FactState, subject),
+    }
+}
+
+#[must_use]
+pub fn validate_records<'a>(records: impl IntoIterator<Item = &'a Record>) -> ValidationResult {
+    let mut result = ValidationResult::default();
+    for record in records {
+        result.combine(validate_record(record));
+    }
+    result
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -506,5 +848,110 @@ mod tests {
         .unwrap();
         assert_eq!(record.record_type(), RecordType::Dependency);
         assert_eq!(serde_json::to_value(record).unwrap()["target"], "b");
+    }
+
+    fn fields(result: &ValidationResult) -> Vec<&str> {
+        result
+            .issues
+            .iter()
+            .map(|issue| issue.field.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn validates_every_record_variant_and_aggregates_context() {
+        let inputs = [
+            r#"{"record_type":"visibility","id":"","target":""}"#,
+            r#"{"record_type":"interface_surface","id":"","provider":""}"#,
+            r#"{"record_type":"dependency","id":"","source":"","target":"","kind":"import"}"#,
+            r#"{"record_type":"policy","id":""}"#,
+            r#"{"record_type":"role_definition","id":"","name":""}"#,
+            r#"{"record_type":"role_assignment","id":"","target":"","role":""}"#,
+            r#"{"record_type":"profile_definition","id":"","name":""}"#,
+            r#"{"record_type":"profile_application","id":"","target":"","profile":""}"#,
+            r#"{"record_type":"language_mapping","id":"","language":""}"#,
+            r#"{"record_type":"fact_state","id":"","subject":"","state":"unknown"}"#,
+        ];
+        let records: Vec<Record> = inputs
+            .iter()
+            .map(|json| serde_json::from_str(json).unwrap())
+            .collect();
+        let result = validate_records(&records);
+        assert!(result.has_errors());
+        assert!(result.issues.iter().all(|issue| !issue.field.is_empty()));
+        assert!(result.issues.iter().any(|issue| issue.record_type == RecordType::Dependency && issue.field == "source"));
+        assert!(
+            result
+                .issues
+                .iter()
+                .any(|issue| issue.record_type == RecordType::ProfileApplication
+                    && issue.field == "profile")
+        );
+    }
+
+    #[test]
+    fn model_version_is_checked_and_absence_warns() {
+        let unsupported: Record =
+            serde_json::from_str(r#"{"record_type":"model","id":"m","version":"99.0"}"#).unwrap();
+        let result = unsupported.validate();
+        assert!(result.has_errors());
+        assert_eq!(fields(&result), ["version"]);
+
+        let absent: Record = serde_json::from_str(r#"{"record_type":"model","id":"m"}"#).unwrap();
+        let result = absent.validate();
+        assert!(!result.has_errors());
+        assert_eq!(result.issues[0].severity, Severity::Warning);
+
+        let supported: Record = serde_json::from_str(&format!(
+            r#"{{"record_type":"model","id":"m","version":"{}"}}"#,
+            crate::CCSM_VERSION
+        ))
+        .unwrap();
+        assert!(supported.validate().issues.is_empty());
+    }
+
+    #[test]
+    fn confidence_and_required_references_are_rejected() {
+        let dependency: Record = serde_json::from_str(r#"{"record_type":"dependency","id":"d","confidence":1.25,"source":"","target":"t","kind":"call"}"#).unwrap();
+        let result = dependency.validate();
+        assert_eq!(fields(&result), ["confidence", "source"]);
+        assert!(result.issues[0].to_string().contains("Dependency d"));
+
+        let containment: Record = serde_json::from_str(r#"{"record_type":"containment","id":"c","parent":"x","child":"x","containment_type":"module_file","is_primary":true}"#).unwrap();
+        let result = containment.validate();
+        assert_eq!(fields(&result), ["parent", "is_primary"]);
+    }
+
+    #[test]
+    fn validates_element_locator_structure_and_parse_confidence() {
+        let element: Record = serde_json::from_str(r#"{
+            "record_type":"element","id":"e","kind":"method","parse_confidence":-0.1,
+            "semantic_locator":{"kind":"function","language":"go","repo_relative_path":"../bad.go","qualified_name":"pkg.T.M","receiver_type":""}
+        }"#).unwrap();
+        let result = element.validate();
+        assert_eq!(
+            fields(&result),
+            [
+                "semantic_locator.kind",
+                "semantic_locator.repo_relative_path",
+                "semantic_locator.receiver_type",
+                "parse_confidence"
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_or_unknown_enum_values_fail_deserialization() {
+        for json in [
+            r#"{"id":"x"}"#,
+            r#"{"record_type":"future","id":"x"}"#,
+            r#"{"record_type":"dependency","id":"d","source":"a","target":"b","kind":"future"}"#,
+            r#"{"record_type":"fact_state","id":"f","subject":"x","state":"maybe"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Record>(json).is_err(),
+                "accepted {json}"
+            );
+        }
     }
 }
