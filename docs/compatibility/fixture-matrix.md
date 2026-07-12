@@ -1,0 +1,101 @@
+# Compatibility fixture matrix
+
+This matrix defines the evidence used to compare the existing Go implementation
+with the Rust architecture engine. The Go repository is the source of the initial
+fixtures and observable behavior; captured results become versioned compatibility
+artifacts rather than an obligation to reproduce Go internals.
+
+## Capture rules
+
+Each case records the exact command, working directory, environment relevant to
+the result, exit status, stdout bytes, and stderr bytes. JSON and JSONL are also
+stored in a normalized form that removes only fields explicitly classified as
+nondeterministic. Raw output remains available so normalization cannot conceal a
+contract regression.
+
+Compatibility comparisons distinguish:
+
+- **Exact:** byte-for-byte output, including stable ordering.
+- **Semantic:** parsed records and values agree; documented formatting or field
+  ordering may differ.
+- **Diagnostic:** exit status and structured error category agree; prose may be
+  intentionally improved.
+- **Invariant:** properties such as containment, reachability, or determinism are
+  asserted where a single golden output would be too brittle.
+
+All paths in committed expected output are repository-relative or replaced with
+`<REPO>`. Timestamps, durations, temporary paths, and tool build identifiers must
+be explicitly normalized and listed beside the capture. stdout is reserved for
+machine output; diagnostics belong on stderr.
+
+## Existing representative inputs
+
+| Class | Go repository input | Purpose and required observations |
+|---|---|---|
+| Minimal valid | `testdata/ccsm_minimal.jsonl` | CCSM detection, schema validation, IDs, file/package records, a direct import, summary/node/graph output, and round-trip stability. |
+| Declarations | `testdata/ccsm_declarations.jsonl` | File → declaration → member containment and symbol/declaration lookup. |
+| Small acyclic Go | `testdata/fixtures/acyclic` | Deterministic Go extraction, package/file hierarchy, imports, topological behavior, no cycles, and scaffold → load → robot-summary flow. |
+| Cyclic Go | `testdata/fixtures/cyclic` | SCC membership, cycle listing, deterministic cycle ordering, and graph neighborhood responses. |
+| Go executable | `testdata/fixtures/withmain` | `main` presence, package/module facts, entrypoint representation, and hierarchy. |
+| Unresolved Go | `testdata/fixtures/unresolved` | Conservative unresolved-import handling, warnings, confidence, and successful partial output. |
+| Test/generated mix | `testdata/fixtures/mixed` | `is_test`, `is_generated`, LOC, production/test scope filters, and generated-file exclusion. |
+| Python package | `testdata/fixtures/python_basic` | Modules, classes/functions, imports, tests, and deterministic Python scaffold records. |
+| Python layouts | `python_src`, `python_namespace`, `python_cli`, `python_unresolved` under `testdata/fixtures` | `src` layout, namespace packages, CLI entrypoint, unresolved imports, warnings, and path identity. |
+| Rust hierarchy | `testdata/fixtures/rust_hierarchy` plus `expected_hierarchy.json` | Workspace crates and targets, module containment, aliases, gated modules, collision cases, build/example/bench/test/fuzz targets. |
+| Rust variants | `rust_standalone` and `rust_workspace` under `testdata/fixtures` | Standalone and workspace discovery, exclusions, nonstandard paths, broken/generated/test sources, and stable hierarchy. |
+| Self-host medium/large | `testdata/selfhost/arch.scaffold.jsonl`, `arch.annotations.jsonl`, and `arch.merged.jsonl` | Realistic scale, overlays, reverse dependencies, search/filter/rollup/hotspot/layer output, enrichment, merge, and deterministic repeated runs. |
+
+The self-host fixture is the committed medium fixture. A large-repository case is
+captured from the live `arch-viewer` checkout at a pinned Git commit; its manifest
+records the commit and input hashes. Large outputs need not be committed in full
+when size is prohibitive, but checksums, counts, timings, invariants, and a durable
+artifact location are required.
+
+## Additional synthetic inputs to add
+
+These cases fill gaps not represented by the committed fixture pack:
+
+| Fixture | Minimum contents | Expected contract |
+|---|---|---|
+| `malformed-jsonl` | Invalid JSON, blank line, truncated record, valid record after an error | Stable error category and line number; no panic; documented fail/continue policy; stdout remains parseable. |
+| `invalid-schema` | Unknown schema major, missing required ID/kind/path, invalid edge kind/source, duplicate identity | Validation diagnostics identify record and field; unsupported major is rejected; no silent coercion. |
+| `ambiguous-identity` | Two records sharing a display path plus aliases | Canonical ID succeeds; ambiguous path produces a structured ambiguity error and candidates. |
+| `overlay-conflict` | Scaffold, multiple annotations, stale target, conflicting provenance | Deterministic precedence, confidence/provenance retention, applicability and freshness results. |
+| `intent-policy` | Observed edge allowed by one rule and forbidden by another, missing intended edge, undeclared observed edge | Reconciliation categories and violation IDs are stable and explainable. |
+| `impact-diff` | Git fixture with working-tree, staged, and ref-pair changes | Changed paths map to canonical nodes; blast radius and revision inputs are explicit and deterministic. |
+| `unicode-paths` | Unicode, spaces, and platform-safe punctuation in paths and symbols | Framing/JSON/path identity round trips without corruption. |
+| `empty-repository` | No supported source files and no artifacts | Successful empty summary where appropriate; commands needing a node return a typed not-found result. |
+
+## Output and diagnostic capture matrix
+
+The following baseline is captured from Go before equivalent Rust behavior is
+accepted. Arguments are exercised both before and after the input path where the
+Go CLI currently supports both forms.
+
+| Surface | Fixtures | Evidence |
+|---|---|---|
+| Format detection and loading | minimal, declarations, malformed, invalid schema, self-host | Parsed canonical model or structured diagnostic; exit status; stdout/stderr separation. |
+| `--robot-summary` | minimal, acyclic, mixed, self-host, empty | Exact normalized JSON, scope/kind filters, compact/default shape, freshness state, repeated-run checksum. |
+| `--robot-node` | minimal, declarations, ambiguous identity, self-host | Canonical ID and repo-path lookup, direct/reverse dependencies, provenance; not-found and ambiguous diagnostics. |
+| `--robot-search` | mixed, declarations, self-host | Stable ranking/tie-breaking, kind/scope/limit behavior, enriched searchable fields. |
+| `--robot-graph` | acyclic, cyclic, self-host | Node/edge sets and ordering, filters, truncation metadata, provenance. |
+| `--robot-cycles` and shortest path | acyclic, cyclic, self-host | Empty/non-empty SCCs, deterministic members, paths, unreachable result. |
+| `--robot-hotspots`, `--robot-layers`, `--robot-violations`, `--robot-rollup` | mixed, intent-policy, self-host | Ranked results with reasons, policy status, production filtering, compact output. |
+| `--robot-impact` and `--robot-diff` | impact-diff | Working tree/staged/ref-pair semantics, affected nodes, additions/removals/changes, git diagnostics. |
+| Scaffold | every language fixture, mixed-language aggregate, live pinned repo | Exact normalized JSONL, registry IDs, warnings/confidence, deterministic record order, second-run checksum. |
+| Overlay/merge | self-host, overlay-conflict | Merge precedence, deterministic facts unchanged, annotation provenance, stale/applicability behavior. |
+| Enrichment | minimal writable copy, self-host, overlay-conflict | pending/request/upsert/import/audit/progress contracts, batch partial failure, stderr summaries. |
+| Session protocol | minimal, cyclic, self-host, malformed | Handshake/capabilities, revision on responses, typed errors, cancellation, pagination, progress/model-change events, clean shutdown and crash behavior. |
+
+For every command family, capture `--help`, missing arguments, invalid enum/filter,
+missing file, unreadable repository, and unsupported output format. TOON support is
+captured separately from the documented fallback-to-JSON diagnostic.
+
+## Maintenance
+
+Every compatibility artifact carries an input hash, Go commit, Go binary version,
+capture command, normalization version, and expected comparison tier. A change to
+schema, protocol, CLI, extraction, or semantic behavior must update the relevant
+matrix row and expected artifact in the same review. Differences are classified
+as required parity, intentional deviation, nondeterminism defect, or existing Go
+defect; undocumented drift fails CI.
