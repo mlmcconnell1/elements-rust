@@ -10,5 +10,8 @@ repository.workspace = true
 [dependencies]
 arch-schema = { path = "../arch-schema" }
 
+[dev-dependencies]
+serde_json = "1"
+
 [lints]
 workspace = true

@@ -2,6 +2,10 @@
 
 use std::{error::Error, fmt};
 
+mod model;
+
+pub use model::{ArchitectureModel, LookupError, ModelBuildError, SemanticLocatorKey};
+
 /// Stable categories for failures produced by architecture domain services.
 ///
 /// Human-readable context belongs in [`DomainError::message`]. Callers must
