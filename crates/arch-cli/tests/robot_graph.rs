@@ -26,6 +26,22 @@ fn baseline(name: &str) -> serde_json::Value {
         .expect("baseline is JSON")
 }
 
+fn without_rust_cycle_qualifiers(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(entries) = value
+        .get_mut("cycle_entries")
+        .and_then(|v| v.as_array_mut())
+    {
+        for entry in entries {
+            if let Some(object) = entry.as_object_mut() {
+                object.remove("relation_kinds");
+                object.remove("granularity");
+                object.remove("interpretation");
+            }
+        }
+    }
+    value
+}
+
 #[test]
 fn minimal_graph_cycles_and_hotspots_match_pinned_go_outputs() {
     let dataset = root().join("testdata/ccsm/minimal.jsonl");
@@ -55,9 +71,21 @@ fn selfhost_production_graph_cycles_and_hotspots_match_pinned_go_outputs() {
         ),
         baseline("selfhost-graph")
     );
+    let cycles = run(&dataset, &["--robot-cycles"]);
     assert_eq!(
-        run(&dataset, &["--robot-cycles"]),
+        without_rust_cycle_qualifiers(cycles.clone()),
         baseline("selfhost-cycles")
+    );
+    let entries = cycles["cycle_entries"].as_array().unwrap();
+    assert_eq!(entries[0]["granularity"], "file");
+    assert_eq!(
+        entries[0]["relation_kinds"],
+        serde_json::json!(["direct_import"])
+    );
+    assert_eq!(entries[1]["granularity"], "package");
+    assert_eq!(
+        entries[1]["relation_kinds"],
+        serde_json::json!(["package_reference"])
     );
     assert_eq!(
         run(

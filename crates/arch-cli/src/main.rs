@@ -74,6 +74,10 @@ struct Cli {
     /// Architecture JSONL dataset. Options may appear before or after this value.
     dataset: Option<PathBuf>,
 
+    /// Git worktree for repository-aware commands such as impact analysis.
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
+
     #[arg(long)]
     robot_help: bool,
     #[arg(long)]
@@ -247,9 +251,10 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
     let command = cli.command()?;
     let dataset = match command {
         RobotCommand::Help | RobotCommand::Diff { .. } => None,
-        _ => Some(DatasetContext::load(
+        _ => Some(DatasetContext::load_with_repository(
             cli.dataset.as_deref(),
             working_directory,
+            cli.repo.as_deref(),
         )?),
     };
     Ok(Invocation {
@@ -452,7 +457,10 @@ fn capability_manifest() -> serde_json::Value {
             {"name":"--format","type":"string","values":["json","toon"]}
         ],
         "commands":commands.into_iter().map(|(name,schema)| serde_json::json!({
-            "name":format!("arch-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"]
+            "name":format!("arch-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"],
+            "capabilities": if name == "--robot-cycles" {
+                vec!["cycle_relation_kinds", "cycle_granularity", "cycle_interpretation"]
+            } else { Vec::<&str>::new() }
         })).collect::<Vec<_>>()
     })
 }
@@ -663,7 +671,7 @@ mod tests {
         let cli = Cli::try_parse_from(["x", "--robot-summary"]).unwrap();
         let invocation = initialize(cli, &nested).unwrap();
         let context = invocation.dataset.unwrap();
-        assert_eq!(context.repository_root, root.path());
+        assert_eq!(context.artifact_root, root.path());
         assert_eq!(
             context.annotation_path,
             root.path().join(".arch/arch.annotations.jsonl")

@@ -24,7 +24,10 @@ pub const DEFAULT_SCAFFOLD: &str = ".arch/arch.scaffold.jsonl";
 /// Fully initialized, reusable state for one-shot commands and future sessions.
 #[derive(Debug)]
 pub struct DatasetContext {
-    pub repository_root: PathBuf,
+    /// Directory inferred from the artifact location. This is not necessarily a Git repository.
+    pub artifact_root: PathBuf,
+    /// Verified Git worktree used by repository-aware services.
+    pub repository_root: Option<PathBuf>,
     pub dataset_path: PathBuf,
     pub annotation_path: PathBuf,
     pub model: ArchitectureModel,
@@ -37,7 +40,24 @@ impl DatasetContext {
     /// # Errors
     /// Returns a typed failure for discovery, I/O, decoding, or model errors.
     pub fn load(dataset: Option<&Path>, working_directory: &Path) -> Result<Self, MachineError> {
-        let (repository_root, dataset_path) = discover_dataset(dataset, working_directory)?;
+        Self::load_with_repository(dataset, working_directory, None)
+    }
+
+    /// Load a dataset and optionally bind repository-aware services to an explicit Git worktree.
+    ///
+    /// # Errors
+    /// Returns a typed failure when repository resolution, discovery, decoding, or model loading fails.
+    pub fn load_with_repository(
+        dataset: Option<&Path>,
+        working_directory: &Path,
+        repository: Option<&Path>,
+    ) -> Result<Self, MachineError> {
+        let (artifact_root, dataset_path) = discover_dataset(dataset, working_directory)?;
+        let repository_root = crate::robot_impact::resolve_repository_root(
+            repository,
+            working_directory,
+            &artifact_root,
+        )?;
         let report = jsonl::read_file(&dataset_path)
             .map_err(|error| io_machine_error("read dataset", &dataset_path, &error))?;
         if !report.diagnostics.is_empty() {
@@ -60,6 +80,7 @@ impl DatasetContext {
                 .with_detail("path", annotation_path.display().to_string())
         })?;
         Ok(Self {
+            artifact_root,
             repository_root,
             dataset_path,
             annotation_path,

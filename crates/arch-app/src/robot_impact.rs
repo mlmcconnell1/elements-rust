@@ -220,7 +220,15 @@ impl<S: ChangeSource> ImpactService<S> {
         mode: &ChangeMode,
         max_depth: Option<usize>,
     ) -> Result<ImpactResponse, MachineError> {
-        let changes = self.source.changes(&context.repository_root, mode)?;
+        let root = context.repository_root.as_deref().ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                "impact analysis requires a Git repository; pass --repo <path> or run from a worktree",
+                true,
+            )
+            .with_detail("artifact_root", context.artifact_root.display().to_string())
+        })?;
+        let changes = self.source.changes(root, mode)?;
         Ok(analyze(
             context,
             range(mode),
@@ -427,10 +435,46 @@ fn is_test(e: &Element) -> bool {
 
 #[must_use]
 pub fn repository_root(start: &Path) -> Option<PathBuf> {
-    start
-        .ancestors()
-        .find(|p| p.join(".git").exists())
-        .map(Path::to_path_buf)
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(start)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8(output.stdout).ok()?;
+    let root = PathBuf::from(value.trim());
+    root.is_dir().then_some(root)
+}
+
+/// Resolve an optional explicit worktree, then the invocation directory, then the artifact root.
+/// An explicit invalid path is an error; implicit discovery may legitimately produce no repository.
+///
+/// # Errors
+/// Returns an invalid-input error when an explicit path is not inside a Git worktree.
+pub fn resolve_repository_root(
+    explicit: Option<&Path>,
+    working_directory: &Path,
+    artifact_root: &Path,
+) -> Result<Option<PathBuf>, MachineError> {
+    if let Some(path) = explicit {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            working_directory.join(path)
+        };
+        return repository_root(&candidate).map(Some).ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                format!("repository is not a Git worktree: {}", candidate.display()),
+                true,
+            )
+            .with_detail("repository", candidate.display().to_string())
+        });
+    }
+    Ok(repository_root(working_directory).or_else(|| repository_root(artifact_root)))
 }
 
 #[cfg(test)]

@@ -33,7 +33,7 @@ discovery. Robot loading never writes an absent scaffold: it extracts in memory.
 | `--robot-summary` | — | shared filters |
 | `--robot-node <id-or-path>` | canonical ID, path, or declaration locator | `--limit`, `--compact` |
 | `--robot-graph` | — | `--scope`, `--kinds` |
-| `--robot-cycles` | — | — |
+| `--robot-cycles` | — | —; each cycle entry qualifies its relation kinds, structural granularity, and interpretation so file/module SCCs are not presented as package cycles or policy violations |
 | `--robot-hotspots` | —; default top 20 | `--scope`, `--kinds`, `--limit` |
 | `--robot-layers` | — | `--scope`, `--kinds`, `--limit` per layer, `--compact` |
 | `--robot-violations` | loads policy relative to dataset root | — |

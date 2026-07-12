@@ -83,6 +83,12 @@ pub struct CycleEntry {
     pub nodes: Vec<NodeRef>,
     pub length: usize,
     pub top_dirs: Vec<String>,
+    /// Dependency relations participating in this strongly connected component.
+    pub relation_kinds: Vec<String>,
+    /// Structural level of the nodes in the component (`file`, `package`, or `mixed`).
+    pub granularity: String,
+    /// Explicit semantic qualification; an SCC is not itself a policy violation.
+    pub interpretation: String,
 }
 #[derive(Debug, Serialize, PartialEq)]
 pub struct CyclesResponse {
@@ -198,11 +204,53 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
+            let members = ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
+            let granularities = nodes
+                .iter()
+                .map(|node| match node.kind {
+                    ElementKind::File => "file",
+                    ElementKind::Package => "package",
+                    _ => "other",
+                })
+                .collect::<BTreeSet<_>>();
+            let granularity = if granularities.len() == 1 {
+                granularities.first().copied().unwrap_or("other")
+            } else {
+                "mixed"
+            }
+            .to_owned();
+            let relation_kinds = ids
+                .iter()
+                .flat_map(|id| model.dependencies_from(id))
+                .filter(|edge| members.contains(edge.target.as_str()))
+                .map(|edge| {
+                    if edge.kind == arch_schema::DependencyKind::Import {
+                        if granularity == "file" {
+                            "direct_import".to_owned()
+                        } else {
+                            "package_reference".to_owned()
+                        }
+                    } else {
+                        dependency_kind(edge)
+                    }
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let interpretation = match granularity.as_str() {
+                "file" => "file_dependency_scc;not_a_package_cycle;not_a_policy_violation",
+                "package" => "package_dependency_scc;not_a_policy_violation",
+                _ => "mixed_dependency_scc;not_a_policy_violation",
+            }
+            .to_owned();
             CycleEntry {
                 node_ids: ids.clone(),
                 length: ids.len(),
                 nodes,
                 top_dirs,
+                relation_kinds,
+                granularity,
+                interpretation,
             }
         })
         .collect();
@@ -426,6 +474,28 @@ mod tests {
         let c = cycles_response(&m, &filter);
         assert_eq!(c.cycle_count, 1);
         assert_eq!(c.cycle_entries[0].top_dirs, ["pkg"]);
+        assert_eq!(c.cycle_entries[0].relation_kinds, ["direct_import"]);
+        assert_eq!(c.cycle_entries[0].granularity, "file");
+        assert_eq!(
+            c.cycle_entries[0].interpretation,
+            "file_dependency_scc;not_a_package_cycle;not_a_policy_violation"
+        );
         assert_eq!(hotspots_response(&m, &filter).hotspots[0].score, 2);
+    }
+
+    #[test]
+    fn rust_module_import_scc_is_qualified_as_file_level() {
+        let m = model(&[
+            r#"{"record_type":"element","id":"file:src/lib.rs","kind":"file","name":"lib.rs","semantic_locator":{"repo_relative_path":"src/lib.rs"}}"#,
+            r#"{"record_type":"element","id":"file:src/model.rs","kind":"file","name":"model.rs","semantic_locator":{"repo_relative_path":"src/model.rs"}}"#,
+            r#"{"record_type":"dependency","id":"lib-model","source":"file:src/lib.rs","target":"file:src/model.rs","kind":"import"}"#,
+            r#"{"record_type":"dependency","id":"model-lib","source":"file:src/model.rs","target":"file:src/lib.rs","kind":"import"}"#,
+        ]);
+        let response = cycles_response(&m, &GraphFilter::default());
+        let entry = &response.cycle_entries[0];
+        assert_eq!(entry.granularity, "file");
+        assert_eq!(entry.relation_kinds, ["direct_import"]);
+        assert!(entry.interpretation.contains("not_a_package_cycle"));
+        assert!(entry.interpretation.contains("not_a_policy_violation"));
     }
 }
