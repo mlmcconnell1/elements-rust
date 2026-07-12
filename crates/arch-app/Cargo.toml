@@ -1,0 +1,15 @@
+[package]
+name = "arch-app"
+description = "Transport-independent architecture application services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+arch-core = { path = "../arch-core" }
+arch-schema = { path = "../arch-schema" }
+
+[lints]
+workspace = true

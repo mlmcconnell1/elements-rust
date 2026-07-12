@@ -1,0 +1,14 @@
+[package]
+name = "arch-core"
+description = "Normalized architecture model, loading, indexes, and analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+arch-schema = { path = "../arch-schema" }
+
+[lints]
+workspace = true

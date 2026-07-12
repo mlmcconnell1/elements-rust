@@ -1,0 +1,18 @@
+[package]
+name = "arch-rust-cli"
+description = "Headless and agent-facing command-line interface for arch-rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "arch-rust"
+path = "src/main.rs"
+
+[dependencies]
+arch-app = { path = "../arch-app" }
+
+[lints]
+workspace = true
