@@ -2,8 +2,11 @@
 
 use std::{error::Error, fmt};
 
+mod graph;
+pub mod jsonl;
 mod model;
 
+pub use graph::{ArchitectureGraph, GraphEdge, RelationKind};
 pub use model::{ArchitectureModel, LookupError, ModelBuildError, SemanticLocatorKey};
 
 /// Stable categories for failures produced by architecture domain services.
