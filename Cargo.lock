@@ -67,6 +67,7 @@ version = "0.1.0"
 dependencies = [
  "arch-core",
  "arch-schema",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -88,7 +89,9 @@ name = "arch-rust-cli"
 version = "0.1.0"
 dependencies = [
  "arch-app",
+ "arch-schema",
  "clap",
+ "serde_json",
  "tempfile",
 ]
 

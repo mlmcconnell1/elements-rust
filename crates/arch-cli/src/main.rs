@@ -1,6 +1,12 @@
-use std::{ffi::OsString, io, path::PathBuf, process::ExitCode};
+use std::{collections::BTreeSet, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
+use arch_app::robot_graph::{GraphFilter, cycles_response, graph_response, hotspots_response};
+use arch_app::robot_layers::{
+    LayersOptions, RollupOptions, layers as layers_response, rollup as rollup_response,
+};
+use arch_app::robot_read::{RobotFilter, node, search, summary};
 use arch_app::{DatasetContext, ExitStatus, MachineError};
+use arch_schema::ElementKind;
 use clap::{ArgGroup, Parser, ValueEnum};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -223,9 +229,117 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
 
 /// Dispatch shell. Robot output implementations plug into this typed invocation.
 #[allow(clippy::unnecessary_wraps)] // implementations will return typed failures
-fn dispatch(invocation: Invocation, _stdout: &mut impl io::Write) -> Result<(), MachineError> {
-    let _ = (invocation.command, invocation.options, invocation.dataset);
+fn dispatch(invocation: &Invocation, stdout: &mut impl io::Write) -> Result<(), MachineError> {
+    let filter = graph_filter(&invocation.options);
+    let context = invocation.dataset.as_ref();
+    let value = match invocation.command {
+        RobotCommand::Summary => Some(serde_json::to_value(summary(
+            context.expect("dataset initialized"),
+            &read_filter(&invocation.options),
+        ))),
+        RobotCommand::Node(ref query) => Some(serde_json::to_value(node(
+            context.expect("dataset initialized"),
+            query,
+            &read_filter(&invocation.options),
+        )?)),
+        RobotCommand::Search(ref query) => Some(serde_json::to_value(search(
+            context.expect("dataset initialized"),
+            query,
+            &read_filter(&invocation.options),
+        ))),
+        RobotCommand::Graph => Some(serde_json::to_value(graph_response(
+            &context.expect("dataset initialized").model,
+            &filter,
+        ))),
+        RobotCommand::Cycles => Some(serde_json::to_value(cycles_response(
+            &context.expect("dataset initialized").model,
+            &filter,
+        ))),
+        RobotCommand::Hotspots => Some(serde_json::to_value(hotspots_response(
+            &context.expect("dataset initialized").model,
+            &filter,
+        ))),
+        RobotCommand::Layers => Some(serde_json::to_value(layers_response(
+            context.expect("dataset initialized"),
+            &LayersOptions {
+                kinds: filter.kinds.clone(),
+                limit: invocation.options.limit,
+                compact: invocation.options.compact,
+            },
+        ))),
+        RobotCommand::Rollup => Some(serde_json::to_value(rollup_response(
+            context.expect("dataset initialized"),
+            &RollupOptions {
+                kinds: filter.kinds.clone(),
+                limit: invocation.options.limit,
+                compact: invocation.options.compact,
+            },
+        ))),
+        _ => None,
+    };
+    if let Some(value) = value {
+        let value = value.map_err(|e| {
+            MachineError::new(
+                arch_app::ErrorKind::Internal,
+                format!("serialize robot response: {e}"),
+                false,
+            )
+        })?;
+        serde_json::to_writer_pretty(&mut *stdout, &value).map_err(|e| {
+            MachineError::new(
+                arch_app::ErrorKind::Internal,
+                format!("write robot response: {e}"),
+                true,
+            )
+        })?;
+        writeln!(stdout).map_err(|e| {
+            MachineError::new(
+                arch_app::ErrorKind::Internal,
+                format!("write robot response: {e}"),
+                true,
+            )
+        })?;
+    }
     Ok(())
+}
+
+fn read_filter(options: &CommonOptions) -> RobotFilter {
+    RobotFilter {
+        scope: match options.scope {
+            Scope::All => "all",
+            Scope::Production => "production",
+            Scope::Tests => "tests",
+        }
+        .into(),
+        kinds: options.kinds.0.clone(),
+        limit: options.limit,
+        compact: options.compact,
+    }
+}
+
+fn graph_filter(options: &CommonOptions) -> GraphFilter {
+    let mut kinds: BTreeSet<ElementKind> = options
+        .kinds
+        .0
+        .iter()
+        .filter_map(|value| match value.as_str() {
+            "file" => Some(ElementKind::File),
+            "package" => Some(ElementKind::Package),
+            "symbol" => Some(ElementKind::Function),
+            "module" => Some(ElementKind::Module),
+            "crate_target" => Some(ElementKind::CrateTarget),
+            _ => None,
+        })
+        .collect();
+    if kinds.is_empty() {
+        kinds.extend([ElementKind::File, ElementKind::Package]);
+    }
+    GraphFilter {
+        production_only: options.scope == Scope::Production,
+        tests_only: options.scope == Scope::Tests,
+        kinds,
+        limit: options.limit,
+    }
 }
 
 fn run_from<I, T>(
@@ -254,7 +368,7 @@ where
             };
         }
     };
-    match initialize(cli, working_directory).and_then(|value| dispatch(value, stdout)) {
+    match initialize(cli, working_directory).and_then(|value| dispatch(&value, stdout)) {
         Ok(()) => ExitStatus::Success,
         Err(error) => {
             let _ = writeln!(stderr, "arch-rust: {}", error.message);

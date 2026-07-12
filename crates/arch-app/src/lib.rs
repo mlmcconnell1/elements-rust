@@ -13,6 +13,10 @@ use arch_core::{
 };
 use arch_schema::Annotation;
 
+pub mod robot_graph;
+pub mod robot_layers;
+pub mod robot_read;
+
 pub const DEFAULT_SCAFFOLD: &str = ".arch/arch.scaffold.jsonl";
 
 /// Fully initialized, reusable state for one-shot commands and future sessions.

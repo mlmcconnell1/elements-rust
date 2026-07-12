@@ -13,7 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 arch-app = { path = "../arch-app" }
+arch-schema = { path = "../arch-schema" }
 clap = { version = "4.6.0", features = ["derive"] }
+serde_json = "1.0.149"
 
 [dev-dependencies]
 tempfile = "3.27.0"

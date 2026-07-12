@@ -314,6 +314,12 @@ fn path(node: &Element) -> &str {
         .as_ref()
         .map(|v| v.repo_relative_path.as_str())
         .filter(|v| !v.is_empty())
+        .or_else(|| {
+            node.semantic_locator
+                .as_ref()
+                .map(|v| v.package_path.as_str())
+                .filter(|v| !v.is_empty())
+        })
         .unwrap_or(&node.name)
 }
 #[allow(clippy::cast_possible_truncation)] // clamped and rounded to the closed range 0..=1000
