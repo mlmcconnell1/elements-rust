@@ -1,8 +1,158 @@
 //! Transport-independent application services shared by CLI and session clients.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, BufRead, BufReader},
+    path::{Path, PathBuf},
+};
 
-use arch_core::{DomainError, DomainErrorKind};
+use arch_core::{
+    ArchitectureModel, DomainError, DomainErrorKind, OrphanMode, Overlay, adjacent_annotation_path,
+    jsonl,
+};
+use arch_schema::Annotation;
+
+pub const DEFAULT_SCAFFOLD: &str = ".arch/arch.scaffold.jsonl";
+
+/// Fully initialized, reusable state for one-shot commands and future sessions.
+#[derive(Debug)]
+pub struct DatasetContext {
+    pub repository_root: PathBuf,
+    pub dataset_path: PathBuf,
+    pub annotation_path: PathBuf,
+    pub model: ArchitectureModel,
+    pub overlay: Overlay,
+}
+
+impl DatasetContext {
+    /// Resolve and load a dataset once, including its adjacent annotation sidecar.
+    ///
+    /// # Errors
+    /// Returns a typed failure for discovery, I/O, decoding, or model errors.
+    pub fn load(dataset: Option<&Path>, working_directory: &Path) -> Result<Self, MachineError> {
+        let (repository_root, dataset_path) = discover_dataset(dataset, working_directory)?;
+        let report = jsonl::read_file(&dataset_path)
+            .map_err(|error| io_machine_error("read dataset", &dataset_path, &error))?;
+        if !report.diagnostics.is_empty() {
+            return Err(MachineError::new(
+                ErrorKind::InvalidInput,
+                report.diagnostics[0].to_string(),
+                false,
+            )
+            .with_detail("path", dataset_path.display().to_string())
+            .with_detail("diagnostic_count", report.diagnostics.len().to_string()));
+        }
+        let model = ArchitectureModel::from_records(report.records).map_err(|error| {
+            MachineError::new(ErrorKind::InvalidInput, error.to_string(), false)
+                .with_detail("path", dataset_path.display().to_string())
+        })?;
+        let annotation_path = adjacent_annotation_path(&dataset_path);
+        let annotations = read_annotations_if_present(&annotation_path)?;
+        let overlay = Overlay::build(&model, annotations, OrphanMode::Warn).map_err(|error| {
+            MachineError::new(ErrorKind::InvalidInput, error.to_string(), false)
+                .with_detail("path", annotation_path.display().to_string())
+        })?;
+        Ok(Self {
+            repository_root,
+            dataset_path,
+            annotation_path,
+            model,
+            overlay,
+        })
+    }
+}
+
+/// Resolve an explicit dataset literally, or search ancestors for the default artifact.
+///
+/// # Errors
+/// Returns `not_found` when the explicit artifact or an ancestor default is absent.
+pub fn discover_dataset(
+    explicit: Option<&Path>,
+    working_directory: &Path,
+) -> Result<(PathBuf, PathBuf), MachineError> {
+    if let Some(path) = explicit {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            working_directory.join(path)
+        };
+        if !absolute.is_file() {
+            return Err(MachineError::new(
+                ErrorKind::NotFound,
+                format!("dataset does not exist: {}", absolute.display()),
+                true,
+            )
+            .with_detail("path", absolute.display().to_string()));
+        }
+        let root = dataset_root(&absolute);
+        return Ok((root, absolute));
+    }
+    for directory in working_directory.ancestors() {
+        let candidate = directory.join(DEFAULT_SCAFFOLD);
+        if candidate.is_file() {
+            return Ok((directory.to_path_buf(), candidate));
+        }
+    }
+    Err(MachineError::new(
+        ErrorKind::NotFound,
+        format!("could not find {DEFAULT_SCAFFOLD}"),
+        true,
+    )
+    .with_detail("start", working_directory.display().to_string()))
+}
+
+fn dataset_root(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if parent.file_name().is_some_and(|name| name == ".arch") {
+        parent.parent().unwrap_or(parent).to_path_buf()
+    } else {
+        parent.to_path_buf()
+    }
+}
+
+fn read_annotations_if_present(path: &Path) -> Result<Vec<Annotation>, MachineError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_machine_error("read annotations", path, &error)),
+    };
+    let mut annotations = Vec::new();
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|error| io_machine_error("read annotations", path, &error))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        annotations.push(serde_json::from_str(trimmed).map_err(|error| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}:{}: invalid annotation: {error}",
+                    path.display(),
+                    index + 1
+                ),
+                false,
+            )
+            .with_detail("path", path.display().to_string())
+            .with_detail("line", (index + 1).to_string())
+        })?);
+    }
+    Ok(annotations)
+}
+
+fn io_machine_error(operation: &str, path: &Path, error: &io::Error) -> MachineError {
+    MachineError::new(
+        if error.kind() == io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::Internal
+        },
+        format!("{operation} {}: {error}", path.display()),
+        error.kind() != io::ErrorKind::InvalidData,
+    )
+    .with_detail("path", path.display().to_string())
+}
 
 /// Stable, transport-facing error categories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

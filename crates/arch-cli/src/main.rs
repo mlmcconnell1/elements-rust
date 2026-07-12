@@ -1,35 +1,412 @@
-use std::{io, process::ExitCode};
+use std::{ffi::OsString, io, path::PathBuf, process::ExitCode};
 
-use arch_app::ExitStatus;
+use arch_app::{DatasetContext, ExitStatus, MachineError};
+use clap::{ArgGroup, Parser, ValueEnum};
 
-/// Runs the command while keeping machine output and diagnostics on separate
-/// streams. Subcommands write successful payloads only through `stdout` and
-/// failures/logging only through `stderr`.
-fn run(_stdout: &mut impl io::Write, _stderr: &mut impl io::Write) -> ExitStatus {
-    let _ = arch_app::schema_crate_name();
-    ExitStatus::Success
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum Scope {
+    All,
+    Production,
+    Tests,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum OutputFormat {
+    Json,
+    Toon,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct KindSet(Vec<String>);
+
+impl std::str::FromStr for KindSet {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        const ALLOWED: &[&str] = &["file", "package", "symbol", "module", "crate_target"];
+        if value == "all" {
+            return Ok(Self(Vec::new()));
+        }
+        let values: Vec<_> = value.split(',').map(str::to_owned).collect();
+        if values.is_empty() || values.iter().any(String::is_empty) {
+            return Err("kinds must be a comma-separated list".into());
+        }
+        if let Some(invalid) = values
+            .iter()
+            .find(|value| !ALLOWED.contains(&value.as_str()))
+        {
+            return Err(format!("unknown kind {invalid:?}"));
+        }
+        Ok(Self(values))
+    }
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "arch-rust",
+    version,
+    about = "Architecture engine for agents and automation"
+)]
+#[command(group(ArgGroup::new("robot_command").required(true).multiple(false).args([
+    "robot_help", "robot_summary", "robot_node", "robot_graph", "robot_cycles",
+    "robot_hotspots", "robot_layers", "robot_violations", "robot_search",
+    "robot_topo_sort", "robot_shortest_path", "robot_diff", "robot_progress",
+    "robot_rollup", "robot_impact"
+])))]
+#[allow(clippy::struct_excessive_bools)] // mirrors the established Go flag surface
+struct Cli {
+    /// Architecture JSONL dataset. Options may appear before or after this value.
+    dataset: Option<PathBuf>,
+
+    #[arg(long)]
+    robot_help: bool,
+    #[arg(long)]
+    robot_summary: bool,
+    #[arg(long, value_name = "ID_OR_PATH")]
+    robot_node: Option<String>,
+    #[arg(long)]
+    robot_graph: bool,
+    #[arg(long)]
+    robot_cycles: bool,
+    #[arg(long)]
+    robot_hotspots: bool,
+    #[arg(long)]
+    robot_layers: bool,
+    #[arg(long)]
+    robot_violations: bool,
+    #[arg(long, value_name = "QUERY")]
+    robot_search: Option<String>,
+    #[arg(long)]
+    robot_topo_sort: bool,
+    #[arg(long, num_args = 2, value_names = ["FROM", "TO"])]
+    robot_shortest_path: Option<Vec<String>>,
+    #[arg(long)]
+    robot_diff: bool,
+    #[arg(long)]
+    robot_progress: bool,
+    #[arg(long)]
+    robot_rollup: bool,
+    #[arg(long)]
+    robot_impact: bool,
+
+    #[arg(long, value_enum, default_value_t = Scope::All)]
+    scope: Scope,
+    #[arg(long, default_value = "all")]
+    kinds: KindSet,
+    #[arg(long, value_parser = clap::value_parser!(usize))]
+    limit: Option<usize>,
+    #[arg(long)]
+    compact: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
+    #[arg(long)]
+    old: Option<PathBuf>,
+    #[arg(long)]
+    new: Option<PathBuf>,
+    #[arg(long)]
+    staged: bool,
+    #[arg(long)]
+    base_ref: Option<String>,
+    #[arg(long)]
+    head_ref: Option<String>,
+    #[arg(long)]
+    max_depth: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RobotCommand {
+    Help,
+    Summary,
+    Node(String),
+    Graph,
+    Cycles,
+    Hotspots,
+    Layers,
+    Violations,
+    Search(String),
+    TopoSort,
+    ShortestPath { from: String, to: String },
+    Diff { old: PathBuf, new: PathBuf },
+    Progress,
+    Rollup,
+    Impact,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CommonOptions {
+    scope: Scope,
+    kinds: KindSet,
+    limit: Option<usize>,
+    compact: bool,
+    format: OutputFormat,
+}
+
+struct Invocation {
+    command: RobotCommand,
+    options: CommonOptions,
+    dataset: Option<DatasetContext>,
+}
+
+impl Cli {
+    fn command(&self) -> Result<RobotCommand, MachineError> {
+        let command = if self.robot_help {
+            RobotCommand::Help
+        } else if self.robot_summary {
+            RobotCommand::Summary
+        } else if let Some(value) = &self.robot_node {
+            RobotCommand::Node(value.clone())
+        } else if self.robot_graph {
+            RobotCommand::Graph
+        } else if self.robot_cycles {
+            RobotCommand::Cycles
+        } else if self.robot_hotspots {
+            RobotCommand::Hotspots
+        } else if self.robot_layers {
+            RobotCommand::Layers
+        } else if self.robot_violations {
+            RobotCommand::Violations
+        } else if let Some(value) = &self.robot_search {
+            RobotCommand::Search(value.clone())
+        } else if self.robot_topo_sort {
+            RobotCommand::TopoSort
+        } else if let Some(values) = &self.robot_shortest_path {
+            RobotCommand::ShortestPath {
+                from: values[0].clone(),
+                to: values[1].clone(),
+            }
+        } else if self.robot_diff {
+            let old = self
+                .old
+                .clone()
+                .ok_or_else(|| invalid("--robot-diff requires --old"))?;
+            let new = self
+                .new
+                .clone()
+                .ok_or_else(|| invalid("--robot-diff requires --new"))?;
+            RobotCommand::Diff { old, new }
+        } else if self.robot_progress {
+            RobotCommand::Progress
+        } else if self.robot_rollup {
+            RobotCommand::Rollup
+        } else {
+            RobotCommand::Impact
+        };
+        Ok(command)
+    }
+}
+
+fn invalid(message: &str) -> MachineError {
+    MachineError::new(arch_app::ErrorKind::InvalidInput, message, true)
+}
+
+fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocation, MachineError> {
+    let command = cli.command()?;
+    let dataset = match command {
+        RobotCommand::Help | RobotCommand::Diff { .. } => None,
+        _ => Some(DatasetContext::load(
+            cli.dataset.as_deref(),
+            working_directory,
+        )?),
+    };
+    Ok(Invocation {
+        command,
+        options: CommonOptions {
+            scope: cli.scope,
+            kinds: cli.kinds,
+            limit: cli.limit,
+            compact: cli.compact,
+            format: cli.format,
+        },
+        dataset,
+    })
+}
+
+/// Dispatch shell. Robot output implementations plug into this typed invocation.
+#[allow(clippy::unnecessary_wraps)] // implementations will return typed failures
+fn dispatch(invocation: Invocation, _stdout: &mut impl io::Write) -> Result<(), MachineError> {
+    let _ = (invocation.command, invocation.options, invocation.dataset);
+    Ok(())
+}
+
+fn run_from<I, T>(
+    arguments: I,
+    working_directory: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let failed = error.use_stderr();
+            if failed {
+                let _ = write!(stderr, "{error}");
+            } else {
+                let _ = write!(stdout, "{error}");
+            }
+            return if failed {
+                ExitStatus::Failure
+            } else {
+                ExitStatus::Success
+            };
+        }
+    };
+    match initialize(cli, working_directory).and_then(|value| dispatch(value, stdout)) {
+        Ok(()) => ExitStatus::Success,
+        Err(error) => {
+            let _ = writeln!(stderr, "arch-rust: {}", error.message);
+            ExitStatus::Failure
+        }
+    }
 }
 
 fn main() -> ExitCode {
-    let status = run(&mut io::stdout().lock(), &mut io::stderr().lock());
+    let working_directory = match std::env::current_dir() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("arch-rust: determine current directory: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let status = run_from(
+        std::env::args_os(),
+        &working_directory,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+    );
     ExitCode::from(u8::try_from(status.code()).expect("exit status is in the u8 range"))
 }
 
 #[cfg(test)]
 mod tests {
-    use arch_app::ExitStatus;
+    use std::fs;
 
-    use super::run;
+    use super::*;
+
+    fn fixture() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(
+            root.path().join(".arch/arch.scaffold.jsonl"),
+            format!(
+                "{{\"record_type\":\"model\",\"id\":\"model\",\"name\":\"test\",\"version\":\"{}\"}}\n",
+                arch_app::schema_crate_name().replace("arch-schema", "0.1.0")
+            ),
+        )
+        .unwrap();
+        root
+    }
 
     #[test]
-    fn empty_invocation_does_not_pollute_machine_output() {
+    fn accepts_dataset_before_or_after_robot_flag_and_common_options() {
+        for args in [
+            vec![
+                "arch-rust",
+                "data.jsonl",
+                "--robot-summary",
+                "--scope=production",
+            ],
+            vec![
+                "arch-rust",
+                "--robot-summary",
+                "--scope",
+                "production",
+                "data.jsonl",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.dataset, Some(PathBuf::from("data.jsonl")));
+            assert_eq!(cli.scope, Scope::Production);
+        }
+    }
+
+    #[test]
+    fn parses_all_typed_command_shapes() {
+        assert!(matches!(
+            Cli::try_parse_from(["x", "--robot-node", "file:x"])
+                .unwrap()
+                .command()
+                .unwrap(),
+            RobotCommand::Node(_)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["x", "--robot-search=q"])
+                .unwrap()
+                .command()
+                .unwrap(),
+            RobotCommand::Search(_)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["x", "--robot-shortest-path", "a", "b"])
+                .unwrap()
+                .command()
+                .unwrap(),
+            RobotCommand::ShortestPath { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["x", "--robot-diff", "--old=a", "--new", "b"])
+                .unwrap()
+                .command()
+                .unwrap(),
+            RobotCommand::Diff { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_conflicting_commands_and_invalid_shared_values() {
+        assert!(Cli::try_parse_from(["x", "--robot-summary", "--robot-graph"]).is_err());
+        assert!(Cli::try_parse_from(["x", "--robot-summary", "--scope", "other"]).is_err());
+        assert!(Cli::try_parse_from(["x", "--robot-summary", "--kinds", "file,bogus"]).is_err());
+        assert!(Cli::try_parse_from(["x", "--robot-summary", "--limit", "-1"]).is_err());
+    }
+
+    #[test]
+    fn discovers_default_from_subdirectory_and_loads_adjacent_annotations() {
+        let root = fixture();
+        let nested = root.path().join("a/b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(root.path().join(".arch/arch.annotations.jsonl"), "").unwrap();
+        let cli = Cli::try_parse_from(["x", "--robot-summary"]).unwrap();
+        let invocation = initialize(cli, &nested).unwrap();
+        let context = invocation.dataset.unwrap();
+        assert_eq!(context.repository_root, root.path());
+        assert_eq!(
+            context.annotation_path,
+            root.path().join(".arch/arch.annotations.jsonl")
+        );
+    }
+
+    #[test]
+    fn parse_and_load_failures_never_pollute_stdout() {
+        let root = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["x", "--robot-summary", "--scope", "wrong"],
+            vec!["x", "--robot-summary", "missing.jsonl"],
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                run_from(args, root.path(), &mut stdout, &mut stderr),
+                ExitStatus::Failure
+            );
+            assert!(stdout.is_empty());
+            assert!(!stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn help_uses_stdout_and_success_without_loading_a_dataset() {
+        let root = tempfile::tempdir().unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-
-        let status = run(&mut stdout, &mut stderr);
-
-        assert_eq!(status, ExitStatus::Success);
-        assert!(stdout.is_empty());
+        assert_eq!(
+            run_from(["x", "--help"], root.path(), &mut stdout, &mut stderr),
+            ExitStatus::Success
+        );
+        assert!(!stdout.is_empty());
         assert!(stderr.is_empty());
     }
 }
