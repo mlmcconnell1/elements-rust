@@ -5,6 +5,7 @@ members = [
     "crates/arch-core",
     "crates/arch-schema",
     "crates/arch-session-protocol",
+    "crates/arch-session-server",
 ]
 default-members = [
     "crates/arch-app",
@@ -12,6 +13,7 @@ default-members = [
     "crates/arch-core",
     "crates/arch-schema",
     "crates/arch-session-protocol",
+    "crates/arch-session-server",
 ]
 resolver = "3"
 

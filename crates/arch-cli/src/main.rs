@@ -742,6 +742,28 @@ fn run_scaffold(
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "session")
+    {
+        let working_directory = match std::env::current_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("arch-rust: determine current directory: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut server = arch_session_server::Server::new(stdout.lock(), working_directory);
+        return match server.run(&mut io::BufReader::new(stdin.lock())) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("arch-rust session: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let working_directory = match std::env::current_dir() {
         Ok(path) => path,
         Err(error) => {

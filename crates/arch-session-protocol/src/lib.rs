@@ -85,7 +85,7 @@ pub struct Message {
     pub error: Option<ResponseError>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RequestId {
     Number(i64),
@@ -253,6 +253,20 @@ pub struct ViewItem {
     pub data: Option<Value>,
 }
 
+/// Bounded structural row returned by `view/hierarchy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HierarchyItem {
+    pub id: String,
+    pub kind: String,
+    pub path: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub children: Vec<HierarchyItem>,
+    pub total_children: usize,
+    #[serde(default)]
+    pub children_truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewResult {
     pub revision: u64,
@@ -315,7 +329,7 @@ pub struct Page<T> {
 }
 
 pub type HierarchyParams = ViewParams;
-pub type HierarchyResult = Page<ViewItem>;
+pub type HierarchyResult = Page<HierarchyItem>;
 pub type NodeResult = ViewResult;
 pub type GraphResult = Page<ViewItem>;
 pub type PathResult = Page<ViewItem>;
@@ -426,6 +440,10 @@ mod tests {
                 "missing {method}"
             );
         }
+        assert_eq!(
+            contract["methods"][method::HIERARCHY]["result"],
+            "Page<HierarchyItem>"
+        );
     }
 
     #[test]

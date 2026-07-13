@@ -93,6 +93,8 @@ version = "0.1.0"
 dependencies = [
  "arch-app",
  "arch-schema",
+ "arch-session-protocol",
+ "arch-session-server",
  "clap",
  "serde_json",
  "tempfile",
@@ -112,6 +114,17 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arch-session-server"
+version = "0.1.0"
+dependencies = [
+ "arch-app",
+ "arch-session-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

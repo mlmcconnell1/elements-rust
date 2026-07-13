@@ -12,9 +12,15 @@ After initialization, `session/open` loads an input and returns an opaque sessio
 
 Long lists use `page_size` and an opaque `page_token`, returning `items`, `revision`, and optional `next_page_token`. Tokens are scoped to the request, session, and revision and become invalid after revision changes.
 
+`view/hierarchy` returns package roots with bounded first-level Rust
+`crate_target` and `module` expansion. Every row reports `total_children` and
+`children_truncated`, so clients can distinguish leaves from deliberately
+bounded rows without reconstructing containment. Root pagination uses the
+ordinary page fields; child collections are independently capped by the server.
+
 The client may send `$/cancelRequest` with the original string or integer request ID. Cancellation is best effort: a response that won the race remains valid; otherwise the server returns `request_cancelled`. Progress notifications use `$/progress` and are enabled only when negotiated.
 
-Shutdown is two phase: the client requests `shutdown`, waits for its response, then sends the `exit` notification and closes stdin. Requests other than `exit` after shutdown receive `invalid_request`.
+Shutdown is two phase: the client requests `shutdown`, waits for its response, then sends the `exit` notification and closes stdin. An `exit` received before shutdown emits a `session/diagnostics` event with code `exit_before_shutdown` and the server continues serving; requests other than `exit` after shutdown receive `invalid_request`. The production entry point is `arch-rust session`; its stdout contains frames only.
 
 ## Typed surface
 

@@ -1,0 +1,24 @@
+[package]
+name = "arch-session-server"
+description = "Long-lived framed stdio server for the architecture viewer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "arch-session"
+path = "src/main.rs"
+
+[dependencies]
+arch-app = { path = "../arch-app" }
+arch-session-protocol = { path = "../arch-session-protocol" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
