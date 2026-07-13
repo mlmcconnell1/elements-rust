@@ -8,3 +8,8 @@ and hermetic.
 
 Changes to these inputs should be intentional compatibility updates, not
 regeneration during a test run.
+
+`intent-policy.jsonl` is the language-neutral architecture-intent contract
+fixture. It is a separate stream from observed CCSM facts and covers boundaries,
+allowed and forbidden relationships, layers, ownership, applicability, source
+provenance, and cross-record references.

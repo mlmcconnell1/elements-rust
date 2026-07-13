@@ -18,6 +18,28 @@ fn load(name: &str) -> Vec<Record> {
     report.records
 }
 
+#[test]
+fn intent_policy_fixture_is_versioned_valid_and_byte_stable() {
+    let path = fixture("intent-policy.jsonl");
+    let first = std::fs::read(&path).unwrap();
+    let report = arch_core::intent::read(first.as_slice()).unwrap();
+    assert!(report.is_valid(), "{:?}", report.diagnostics);
+    assert_eq!(report.records.len(), 7);
+    assert_eq!(
+        report.records[4].record_type(),
+        arch_schema::IntentRecordType::RelationshipRule
+    );
+
+    let mut encoded = Vec::new();
+    for record in &report.records {
+        serde_json::to_writer(&mut encoded, record).unwrap();
+        encoded.push(b'\n');
+    }
+    let reread = arch_core::intent::read(encoded.as_slice()).unwrap();
+    assert!(reread.is_valid(), "{:?}", reread.diagnostics);
+    assert_eq!(reread.records, report.records);
+}
+
 fn annotation(id: &str, summary: &str, layer: &str) -> Annotation {
     Annotation {
         id: id.into(),

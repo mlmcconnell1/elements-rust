@@ -7,6 +7,7 @@ pub mod datasource;
 pub mod extraction;
 pub mod goextract;
 mod graph;
+pub mod intent;
 pub mod jsonl;
 mod model;
 mod overlay;

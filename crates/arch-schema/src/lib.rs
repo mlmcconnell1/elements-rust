@@ -2,9 +2,11 @@
 
 mod annotation;
 mod ccsm;
+mod intent;
 
 pub use annotation::*;
 pub use ccsm::*;
+pub use intent::*;
 
 /// Stable crate identity used by initial workspace dependency checks.
 pub const CRATE_NAME: &str = "arch-schema";
