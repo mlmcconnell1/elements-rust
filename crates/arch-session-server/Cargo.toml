@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 arch-app = { path = "../arch-app" }
 arch-session-protocol = { path = "../arch-session-protocol" }
+arch-schema = { path = "../arch-schema" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

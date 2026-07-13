@@ -121,6 +121,7 @@ name = "arch-session-server"
 version = "0.1.0"
 dependencies = [
  "arch-app",
+ "arch-schema",
  "arch-session-protocol",
  "serde",
  "serde_json",

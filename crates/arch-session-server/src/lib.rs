@@ -16,6 +16,7 @@ use arch_app::{
     robot_read::{RobotFilter, filter_facets, hierarchy, node, search},
     robot_reconcile::{IntentEvaluationOptions, policy, reconciliation},
 };
+use arch_schema::ElementKind;
 use arch_session_protocol::{
     self as protocol, AnalysisParams, CancelParams, InitializeParams, InitializeResult, Message,
     NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent, RefreshCompleteEvent, RequestId,
@@ -735,11 +736,26 @@ fn filter(p: &ViewParams) -> RobotFilter {
     }
 }
 fn graph_filter(p: &ViewParams) -> GraphFilter {
+    let mut kinds = p
+        .kinds
+        .iter()
+        .filter_map(|kind| match kind.as_str() {
+            "file" => Some(ElementKind::File),
+            "package" => Some(ElementKind::Package),
+            "symbol" => Some(ElementKind::Function),
+            "module" => Some(ElementKind::Module),
+            "crate_target" => Some(ElementKind::CrateTarget),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    if kinds.is_empty() {
+        kinds.extend([ElementKind::File, ElementKind::Package]);
+    }
     GraphFilter {
         production_only: p.scope == "production",
         tests_only: p.scope == "tests",
+        kinds,
         limit: p.page.page_size.map(|v| v as usize),
-        ..GraphFilter::default()
     }
 }
 
