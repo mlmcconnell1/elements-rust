@@ -372,6 +372,44 @@ pub struct RefreshResult {
     pub revision: u64,
     pub fresh: bool,
     pub freshness: String,
+    #[serde(default)]
+    pub report: FreshnessReport,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshnessReport {
+    pub current: bool,
+    pub applicable: bool,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactAssessment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactAssessment {
+    pub id: String,
+    pub kind: String,
+    pub path: Option<String>,
+    pub freshness: String,
+    pub applicability: String,
+    #[serde(default)]
+    pub reasons: Vec<FreshnessReason>,
+    #[serde(default)]
+    pub refresh_actions: Vec<RefreshAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshnessReason {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub related_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshAction {
+    pub code: String,
+    pub command: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -562,6 +600,8 @@ pub struct FreshnessChangedEvent {
     pub revision: u64,
     pub fresh: bool,
     pub freshness: String,
+    #[serde(default)]
+    pub report: FreshnessReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -721,7 +761,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(messages.len(), 6);
+        assert_eq!(messages.len(), 7);
         let init: InitializeParams =
             serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
         assert_eq!(
@@ -741,6 +781,14 @@ mod tests {
         let graph: GraphResult =
             serde_json::from_value(messages[5].result.clone().unwrap()).unwrap();
         assert_eq!(graph.data.nodes.len(), 1);
+        let freshness: FreshnessChangedEvent =
+            serde_json::from_value(messages[6].params.clone().unwrap()).unwrap();
+        assert!(!freshness.report.current);
+        assert!(freshness.report.applicable);
+        assert_eq!(
+            freshness.report.artifacts[0].reasons[0].code,
+            "source_newer"
+        );
     }
 
     #[test]

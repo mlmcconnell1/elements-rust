@@ -8,6 +8,7 @@ use std::{
 
 use arch_app::{
     DatasetContext, MachineError,
+    freshness::{FreshnessOptions, assess},
     robot_analysis::shortest_path_response,
     robot_graph::{GraphFilter, cycles_response, graph_response, hotspots_response},
     robot_impact::{ChangeMode, ImpactService},
@@ -554,15 +555,12 @@ impl<W: Write> Server<W> {
         );
         self.revision += 1;
         let id = self.session_id.clone().unwrap_or_default();
-        let freshness = arch_app::scaffold::artifact_freshness_status(
-            self.context()?.repository_root.as_deref(),
-            &dataset,
-        )
-        .to_owned();
-        let fresh = freshness == "fresh";
+        let report = assess(self.context()?, &FreshnessOptions::default());
+        let fresh = report.current;
+        let freshness = if fresh { "fresh" } else { "stale" }.to_owned();
         self.result(
             message.id,
-            json!({"revision":self.revision,"fresh":fresh,"freshness":freshness}),
+            json!({"revision":self.revision,"fresh":fresh,"freshness":freshness,"report":report}),
         )?;
         if self.invalidation_enabled {
             self.notify(
@@ -572,7 +570,7 @@ impl<W: Write> Server<W> {
                     revision: self.revision,
                 },
             )?;
-            self.notify(event::FRESHNESS_CHANGED,&json!({"session_id":id,"revision":self.revision,"fresh":fresh,"freshness":freshness}))?;
+            self.notify(event::FRESHNESS_CHANGED,&json!({"session_id":id,"revision":self.revision,"fresh":fresh,"freshness":freshness,"report":report}))?;
             if arch_app::robot_reconcile::intent_path(self.context()?).is_file() {
                 let changed = protocol::RevisionEvent {
                     session_id: id.clone(),
@@ -910,6 +908,23 @@ mod tests {
             .find(|m| m.id == Some(RequestId::Number(4)))
             .unwrap();
         assert_eq!(refresh.result.as_ref().unwrap()["revision"], 2);
+        let refresh_value = refresh.result.as_ref().unwrap();
+        assert!(refresh_value["report"]["current"].is_boolean());
+        assert!(refresh_value["report"]["applicable"].is_boolean());
+        assert!(
+            !refresh_value["report"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let freshness_event = replies
+            .iter()
+            .find(|m| m.method.as_deref() == Some(event::FRESHNESS_CHANGED))
+            .unwrap();
+        assert_eq!(
+            freshness_event.params.as_ref().unwrap()["report"],
+            refresh_value["report"]
+        );
     }
 
     #[test]

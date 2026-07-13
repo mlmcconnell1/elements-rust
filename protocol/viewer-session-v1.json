@@ -57,12 +57,15 @@
     "RevisionEvent": ["session_id", "revision"], "ChangeEvent": ["session_id", "revision", "changed_ids?"],
     "DiagnosticsEvent": ["session_id", "revision", "diagnostics"],
     "RefreshCompleteEvent": ["session_id", "revision", "fresh"],
-    "FreshnessChangedEvent": ["session_id", "revision", "fresh", "freshness"],
+    "FreshnessChangedEvent": ["session_id", "revision", "fresh", "freshness", "report"],
+    "FreshnessReport": ["current", "applicable", "artifacts"],
+    "ArtifactAssessment": ["id", "kind", "path?", "freshness", "applicability", "reasons", "refresh_actions"],
+    "FreshnessReason": ["code", "message", "related_ids?"], "RefreshAction": ["code", "command", "reason"],
     "SearchProjectionResult": ["revision", "data", "next_page_token?", "truncated"], "FiltersProjectionResult": ["revision", "data"],
     "ReconciliationFinding": ["id", "state", "category", "intent_id?", "message", "enforcement?", "evidence"],
     "ReconciliationProjectionResult": ["revision", "status", "intent_path", "findings", "items", "truncated"],
     "ImpactQueryParams": ["session_id", "revision?", "mode?", "base_ref?", "head_ref?", "max_depth?"],
-    "ImpactProjectionResult": ["revision", "data"], "RefreshResult": ["revision", "fresh", "freshness"]
+    "ImpactProjectionResult": ["revision", "data"], "RefreshResult": ["revision", "fresh", "freshness", "report"]
   },
   "error_codes": {
     "parse_error": -32700, "invalid_request": -32600, "method_not_found": -32601,
