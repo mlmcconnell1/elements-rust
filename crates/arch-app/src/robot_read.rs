@@ -597,6 +597,7 @@ pub fn hierarchy(
     page_size: Option<usize>,
 ) -> Result<ViewerHierarchyPage, MachineError> {
     let offset = decode_hierarchy_token(page_token, parent_id, revision)?;
+    let visible_ids = hierarchy_visible_ids(ctx, f);
     let page_size = page_size
         .unwrap_or(DEFAULT_HIERARCHY_PAGE_SIZE)
         .clamp(1, MAX_HIERARCHY_PAGE_SIZE);
@@ -611,14 +612,13 @@ pub fn hierarchy(
         }
         presentation_children(ctx, parent_id)
             .into_iter()
-            .filter(|child| included(ctx, child, f))
+            .filter(|child| visible_ids.contains(&child.common.id))
             .collect::<Vec<_>>()
     } else {
-        let mut root_filter = f.clone();
-        root_filter.kinds.clear();
-        filtered(ctx, &root_filter)
-            .into_iter()
+        ctx.model
+            .elements()
             .filter(|element| element.kind == ElementKind::Package)
+            .filter(|element| visible_ids.contains(&element.common.id))
             .collect::<Vec<_>>()
     };
     candidates.sort_by(|left, right| {
@@ -637,7 +637,7 @@ pub fn hierarchy(
     let end = offset.saturating_add(page_size).min(candidates.len());
     let items = candidates[offset..end]
         .iter()
-        .map(|element| viewer_hierarchy_item(ctx, element, f))
+        .map(|element| viewer_hierarchy_item(ctx, element, &visible_ids))
         .collect();
     let truncated = end < candidates.len();
     Ok(ViewerHierarchyPage {
@@ -696,11 +696,11 @@ fn decode_hierarchy_token(
 fn viewer_hierarchy_item(
     ctx: &DatasetContext,
     element: &Element,
-    filter: &RobotFilter,
+    visible_ids: &BTreeSet<String>,
 ) -> ViewerHierarchyItem {
     let total_children = presentation_children(ctx, &element.common.id)
         .into_iter()
-        .filter(|child| included(ctx, child, filter))
+        .filter(|child| visible_ids.contains(&child.common.id))
         .count();
     ViewerHierarchyItem {
         id: element.common.id.clone(),
@@ -711,6 +711,28 @@ fn viewer_hierarchy_item(
         total_children,
         children_truncated: total_children > 0,
     }
+}
+
+fn hierarchy_visible_ids(ctx: &DatasetContext, filter: &RobotFilter) -> BTreeSet<String> {
+    let cycle_ids = cycles(&ArchitectureGraph::from_model(&ctx.model))
+        .into_iter()
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    let mut visible = ctx
+        .model
+        .elements()
+        .filter(|element| included_with_cycles(ctx, element, filter, &cycle_ids))
+        .map(|element| element.common.id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut pending = visible.iter().cloned().collect::<Vec<_>>();
+    while let Some(child_id) = pending.pop() {
+        for containment in ctx.model.containments_of_child(&child_id) {
+            if visible.insert(containment.parent.clone()) {
+                pending.push(containment.parent.clone());
+            }
+        }
+    }
+    visible
 }
 
 fn presentation_children<'a>(ctx: &'a DatasetContext, parent_id: &str) -> Vec<&'a Element> {
@@ -1117,6 +1139,14 @@ mod hierarchy_tests {
             "{\"record_type\":\"element\",\"id\":\"field-state\",\"kind\":\"field\",\"name\":\"state\",\"language\":\"rust\",\"structural_level\":\"member\",\"semantic_locator\":{\"kind\":\"field\",\"language\":\"rust\",\"repo_relative_path\":\"crates/pkg-0/src/lib.rs\",\"qualified_name\":\"run.state\",\"receiver_type\":\"run\"}}\n",
             "{\"record_type\":\"containment\",\"id\":\"function-field\",\"parent\":\"function-run\",\"child\":\"field-state\",\"containment_type\":\"member\",\"is_primary\":true}\n"
         ));
+        records.push_str(concat!(
+            "{\"record_type\":\"element\",\"id\":\"file-test\",\"kind\":\"file\",\"name\":\"feature_test.rs\",\"language\":\"rust\",\"tags\":[\"test\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"crates/pkg-1/tests/feature_test.rs\"}}\n",
+            "{\"record_type\":\"containment\",\"id\":\"pkg1-test\",\"parent\":\"pkg-1\",\"child\":\"file-test\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+            "{\"record_type\":\"element\",\"id\":\"file-generated\",\"kind\":\"file\",\"name\":\"generated.rs\",\"language\":\"rust\",\"origin\":\"generated\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"crates/pkg-1/src/generated.rs\"}}\n",
+            "{\"record_type\":\"containment\",\"id\":\"pkg1-generated\",\"parent\":\"pkg-1\",\"child\":\"file-generated\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+            "{\"record_type\":\"element\",\"id\":\"file-go\",\"kind\":\"file\",\"name\":\"helper.go\",\"language\":\"go\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"go\",\"repo_relative_path\":\"crates/pkg-1/helper.go\"}}\n",
+            "{\"record_type\":\"containment\",\"id\":\"pkg1-go\",\"parent\":\"pkg-1\",\"child\":\"file-go\",\"containment_type\":\"file\",\"is_primary\":true}\n"
+        ));
         fs::write(root.path().join("data.jsonl"), records).unwrap();
         let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
         (root, context)
@@ -1247,6 +1277,57 @@ mod hierarchy_tests {
         )
         .unwrap_err();
         assert_eq!(wrong_parent.kind, ErrorKind::InvalidInput);
+    }
+
+    fn assert_filtered_pkg1_child(context: &DatasetContext, filter: &RobotFilter, expected: &str) {
+        let roots = hierarchy(context, filter, None, 11, None, Some(20)).unwrap();
+        assert!(roots.items.iter().any(|item| item.id == "pkg-1"));
+        let children = hierarchy(context, filter, Some("pkg-1"), 11, None, Some(20)).unwrap();
+        assert_eq!(
+            children
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected]
+        );
+    }
+
+    #[test]
+    fn hierarchy_filters_keep_ancestors_without_leaking_leaf_siblings() {
+        let (_root, context) = hierarchy_fixture(1);
+        assert_filtered_pkg1_child(
+            &context,
+            &RobotFilter {
+                is_test: Some(true),
+                ..RobotFilter::default()
+            },
+            "file-test",
+        );
+        assert_filtered_pkg1_child(
+            &context,
+            &RobotFilter {
+                is_generated: Some(true),
+                ..RobotFilter::default()
+            },
+            "file-generated",
+        );
+        assert_filtered_pkg1_child(
+            &context,
+            &RobotFilter {
+                path_prefix: "crates/pkg-1/src/generated.rs".into(),
+                ..RobotFilter::default()
+            },
+            "file-generated",
+        );
+        assert_filtered_pkg1_child(
+            &context,
+            &RobotFilter {
+                language: "go".into(),
+                ..RobotFilter::default()
+            },
+            "file-go",
+        );
     }
 
     #[test]
