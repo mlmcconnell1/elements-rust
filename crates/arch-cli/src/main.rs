@@ -6,6 +6,7 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 
+use arch_app::enrich_views::robot_progress;
 use arch_app::robot_analysis::{
     shortest_path_response, topological_sort_response, violations_response,
 };
@@ -185,6 +186,31 @@ struct EnrichUpsertCli {
     strict: bool,
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust enrich view")]
+struct EnrichViewCli {
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+    #[arg(long = "file")]
+    annotations: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t)]
+    scope: EnrichScopeCli,
+    #[arg(long, value_enum)]
+    status: Option<CoverageCli>,
+    #[arg(long)]
+    limit: Option<usize>,
+    #[arg(long, default_value = "")]
+    repository: String,
+    #[arg(long, default_value = "")]
+    branch: String,
+    #[arg(long, default_value = "")]
+    profile: String,
+    #[arg(long, default_value = "")]
+    environment: String,
+    #[arg(long = "changed-id")]
+    changed_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -518,7 +544,10 @@ fn dispatch(
             context.expect("dataset initialized"),
         ))),
         RobotCommand::Violations => Some(serde_json::to_value(violations_response())),
-        _ => None,
+        RobotCommand::Progress => Some(serde_json::to_value(robot_progress(
+            context.expect("dataset initialized"),
+        ))),
+        RobotCommand::Diff { .. } => None,
     };
     if let Some(value) = value {
         let value = value.map_err(|e| {
@@ -743,6 +772,16 @@ where
         && arguments.get(2).is_some_and(|value| value == "upsert")
     {
         return run_enrich_upsert(arguments, working_directory, stdout, stderr);
+    }
+    if arguments.get(1).is_some_and(|value| value == "enrich")
+        && arguments.get(2).is_some_and(|value| {
+            matches!(
+                value.to_str(),
+                Some("progress" | "reconciliation" | "policy")
+            )
+        })
+    {
+        return run_enrich_view(arguments, working_directory, stdout, stderr);
     }
     let cli = match Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
@@ -1072,6 +1111,99 @@ fn run_enrich_upsert(
 fn mutation_error(stderr: &mut impl io::Write, message: &str) -> ExitStatus {
     let _ = writeln!(stderr, "arch-rust: {message}");
     ExitStatus::Failure
+}
+
+fn run_enrich_view(
+    mut arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let command = arguments
+        .get(2)
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    arguments.drain(1..=2);
+    let cli = match EnrichViewCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let failed = error.use_stderr();
+            let _ = if failed {
+                write!(stderr, "{error}")
+            } else {
+                write!(stdout, "{error}")
+            };
+            return if failed {
+                ExitStatus::Failure
+            } else {
+                ExitStatus::Success
+            };
+        }
+    };
+    let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
+        Ok(value) => value,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    let value = if command == "progress" {
+        let options = arch_app::enrich_selection::PendingOptions {
+            scope: match cli.scope {
+                EnrichScopeCli::Production => {
+                    arch_app::enrich_selection::EnrichmentScope::Production
+                }
+                EnrichScopeCli::Files => arch_app::enrich_selection::EnrichmentScope::Files,
+                EnrichScopeCli::Packages => arch_app::enrich_selection::EnrichmentScope::Packages,
+                EnrichScopeCli::ProductionPackages => {
+                    arch_app::enrich_selection::EnrichmentScope::ProductionPackages
+                }
+                EnrichScopeCli::All => arch_app::enrich_selection::EnrichmentScope::All,
+            },
+            status: match cli.status {
+                Some(CoverageCli::Missing) => arch_app::enrich_selection::CoverageFilter::Missing,
+                Some(CoverageCli::Partial) => arch_app::enrich_selection::CoverageFilter::Partial,
+                None => arch_app::enrich_selection::CoverageFilter::Pending,
+            },
+            limit: cli.limit,
+            ..arch_app::enrich_selection::PendingOptions::default()
+        };
+        serde_json::to_value(arch_app::enrich_views::progress(&context, &options)).map_err(
+            |error| MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false),
+        )
+    } else {
+        let intent = arch_app::enrich_views::intent_options(
+            cli.repository,
+            cli.branch,
+            cli.profile,
+            cli.environment,
+            cli.changed_ids.into_iter().collect(),
+        );
+        if command == "policy" {
+            arch_app::enrich_views::policy(&context, &intent).and_then(|value| {
+                serde_json::to_value(value).map_err(|error| {
+                    MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false)
+                })
+            })
+        } else {
+            arch_app::enrich_views::reconciliation(&context, &intent).and_then(|value| {
+                serde_json::to_value(value).map_err(|error| {
+                    MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false)
+                })
+            })
+        }
+    };
+    match value {
+        Ok(value) => {
+            if serde_json::to_writer_pretty(&mut *stdout, &value)
+                .and_then(|()| writeln!(stdout).map_err(serde_json::Error::io))
+                .is_ok()
+            {
+                ExitStatus::Success
+            } else {
+                mutation_error(stderr, "serialize enrichment view")
+            }
+        }
+        Err(error) => mutation_error(stderr, &error.message),
+    }
 }
 
 fn prepare_scaffold(
@@ -1778,5 +1910,56 @@ mod tests {
         );
         let summary: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
         assert_eq!(summary["dry_run"], true);
+    }
+
+    #[test]
+    fn enrichment_views_match_robot_progress_and_shared_policy() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(root.path().join(".arch/arch.scaffold.jsonl"), concat!("{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n", "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n", "{\"record_type\":\"dependency\",\"id\":\"d\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\"}\n")).unwrap();
+        fs::write(root.path().join(".arch/arch.annotations.jsonl"), "{\"id\":\"b\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n").unwrap();
+        fs::write(root.path().join(".arch/arch.intent.jsonl"), "{\"schema_version\":\"1.0\",\"record_type\":\"relationship_rule\",\"id\":\"deny\",\"provenance\":\"declared\",\"disposition\":\"forbidden\",\"sources\":{\"element_ids\":[\"a\"]},\"targets\":{\"element_ids\":[\"b\"]},\"relationship_kinds\":[\"import\"],\"enforcement\":\"error\"}\n").unwrap();
+        let mut compact_progress = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "--robot-progress"],
+                root.path(),
+                &mut compact_progress,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let compact_progress: serde_json::Value =
+            serde_json::from_slice(&compact_progress).unwrap();
+        let mut rich = Vec::new();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "enrich", "progress"],
+                root.path(),
+                &mut rich,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let rich: serde_json::Value = serde_json::from_slice(&rich).unwrap();
+        assert_eq!(compact_progress["total"], rich["coverage"]["total"]);
+        assert_eq!(compact_progress["complete"], rich["coverage"]["complete"]);
+        assert_eq!(rich["actionable"].as_array().unwrap().len(), 1);
+        let mut policy = Vec::new();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "enrich", "policy"],
+                root.path(),
+                &mut policy,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let policy: serde_json::Value = serde_json::from_slice(&policy).unwrap();
+        assert_eq!(policy["summary"]["errors"], 1);
+        assert_eq!(policy["violations"][0]["intent_id"], "deny");
     }
 }
