@@ -83,6 +83,23 @@ fn mixed_language_corpus_is_valid_stable_and_conservative() {
         dependencies >= 2,
         "resolved Go and Python imports must become dependency edges"
     );
+    for line in bytes.split(|byte| *byte == b'\n').filter(|line| {
+        !line.is_empty()
+            && serde_json::from_slice::<serde_json::Value>(line)
+                .is_ok_and(|value| value["record_type"] == "dependency")
+    }) {
+        let line = std::str::from_utf8(line).unwrap();
+        assert_eq!(
+            line.matches("\"source\":").count(),
+            1,
+            "dependency JSON must contain exactly one source key: {line}"
+        );
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(
+            value["source"].is_string(),
+            "dependency source must be an element ID string: {line}"
+        );
+    }
     ArchitectureModel::from_records(records)
         .expect("scaffold has valid CCSM and no dangling references");
 }

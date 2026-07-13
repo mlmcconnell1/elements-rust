@@ -520,7 +520,7 @@ fn records_from_facts(
     for result in extracted {
         let source = &file_ids[&result.facts.path];
         for import in &result.facts.imports {
-            if let Some((target_path, target)) =
+            if let Some((_target_path, target)) =
                 resolve_internal_import(&result.facts, import, &file_ids, &rust_modules)
             {
                 let dependency_id = format!("dependency:{source}:{target}:{}", import.raw);
@@ -528,10 +528,9 @@ fn records_from_facts(
                     continue;
                 }
                 records.push(Record::Dependency(Dependency {
-                    common: common(
+                    common: dependency_common(
                         RecordType::Dependency,
                         dependency_id,
-                        &result.facts.path,
                         import.confidence.get(),
                     ),
                     source: source.clone(),
@@ -539,10 +538,7 @@ fn records_from_facts(
                     kind: DependencyKind::Import,
                     direction: "outbound".into(),
                     optional: false,
-                    extensions: BTreeMap::from([(
-                        "import_path".into(),
-                        serde_json::Value::String(target_path),
-                    )]),
+                    extensions: BTreeMap::new(),
                 }));
             }
         }
@@ -591,10 +587,9 @@ fn emit_relations(
             .id
             .clone();
         records.push(Record::Dependency(Dependency {
-            common: common(
+            common: dependency_common(
                 RecordType::Dependency,
                 format!("dependency:{source}:{target}:implements"),
-                &facts.path,
                 1.0,
             ),
             source,
@@ -1182,6 +1177,18 @@ fn common(record_type: RecordType, id: String, path: &str, confidence: f64) -> C
             extractor: "arch-rust".into(),
             ..SourceTrace::default()
         }),
+    }
+}
+
+fn dependency_common(record_type: RecordType, id: String, confidence: f64) -> CommonFields {
+    CommonFields {
+        record_type,
+        id,
+        provenance: Some(Provenance::Extracted),
+        confidence: Some(confidence),
+        // Dependency::source is the relationship endpoint on the CCSM wire
+        // format, so CommonFields::source cannot also carry a SourceTrace.
+        source: None,
     }
 }
 
