@@ -24,6 +24,7 @@ jobs:
           repository: mlmcconnell1/arch-viewer
           ref: ${{ inputs.viewer_ref || 'main' }}
           path: arch-viewer
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: arch-viewer/go.mod
