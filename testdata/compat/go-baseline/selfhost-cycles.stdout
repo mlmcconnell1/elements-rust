@@ -59,5 +59,6 @@
       ]
     }
   ],
-  "cycle_count": 2
+  "cycle_count": 2,
+  "truncated": false
 }

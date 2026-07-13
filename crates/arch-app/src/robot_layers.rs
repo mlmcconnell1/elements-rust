@@ -49,6 +49,8 @@ pub struct LayersResponse {
     pub unlabeled: Vec<String>,
     pub total_nodes: usize,
     pub total_layers: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -182,7 +184,8 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
         });
     }
     let total_layers = grouped.len();
-    let layers = grouped
+    let truncated = grouped.values().any(|(_, nodes)| nodes.len() > cap) || unlabeled.len() > cap;
+    let layers: Vec<LayerGroup> = grouped
         .into_iter()
         .map(|(layer, (source, all))| {
             let count = all.len();
@@ -192,6 +195,7 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
                 .filter(|v| !v.is_empty())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
+                .take(cap)
                 .collect();
             let nodes = all.into_iter().take(cap).collect::<Vec<_>>();
             let node_ids = nodes.iter().map(|n| n.id.clone()).collect();
@@ -224,6 +228,7 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
         unlabeled,
         total_nodes,
         total_layers,
+        truncated,
     }
 }
 

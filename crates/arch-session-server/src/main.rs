@@ -14,7 +14,7 @@ fn main() -> ExitCode {
         }
     };
     let mut server = arch_session_server::Server::new(stdout.lock(), working_directory);
-    match server.run(&mut BufReader::new(stdin.lock())) {
+    match server.run(&mut BufReader::new(stdin)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("session: {error}");

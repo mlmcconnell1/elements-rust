@@ -47,6 +47,10 @@ pub struct ImpactedNode {
     pub distance: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub source_ids: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub total_source_ids: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub source_ids_truncated: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ImpactSummary {
@@ -67,7 +71,57 @@ pub struct ImpactResponse {
     pub affected_tests: Vec<ImpactedNode>,
     pub hotspots_touched: Vec<ImpactedNode>,
     pub cycles_touched: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cycle_member_totals: Vec<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cycles_truncated: bool,
     pub summary: ImpactSummary,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl ImpactResponse {
+    pub fn bound(&mut self, limit: usize) {
+        self.truncated = [
+            self.changed_files.len(),
+            self.impacted_nodes.len(),
+            self.impacted_packages.len(),
+            self.affected_tests.len(),
+            self.hotspots_touched.len(),
+            self.cycles_touched.len(),
+        ]
+        .into_iter()
+        .any(|length| length > limit);
+        self.changed_files.truncate(limit);
+        for node in self
+            .impacted_nodes
+            .iter_mut()
+            .chain(self.impacted_packages.iter_mut())
+            .chain(self.affected_tests.iter_mut())
+            .chain(self.hotspots_touched.iter_mut())
+        {
+            node.total_source_ids = node.source_ids.len();
+            node.source_ids_truncated = node.source_ids.len() > limit;
+            node.source_ids.truncate(limit);
+            self.truncated |= node.source_ids_truncated;
+        }
+        self.cycle_member_totals = self
+            .cycles_touched
+            .iter()
+            .take(limit)
+            .map(Vec::len)
+            .collect();
+        self.cycles_truncated = self.cycles_touched.iter().any(|cycle| cycle.len() > limit);
+        for cycle in &mut self.cycles_touched {
+            cycle.truncate(limit);
+        }
+        self.truncated |= self.cycles_truncated;
+        self.impacted_nodes.truncate(limit);
+        self.impacted_packages.truncate(limit);
+        self.affected_tests.truncate(limit);
+        self.hotspots_touched.truncate(limit);
+        self.cycles_touched.truncate(limit);
+    }
 }
 
 pub trait ChangeSource {
@@ -381,8 +435,16 @@ fn analyze(
         affected_tests,
         hotspots_touched,
         cycles_touched,
+        cycle_member_totals: Vec::new(),
+        cycles_truncated: false,
         summary,
+        truncated: false,
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip predicate signature
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 struct ImpactNodeBuilder;
 impl ImpactNodeBuilder {
@@ -397,6 +459,8 @@ impl ImpactNodeBuilder {
                 .into(),
             distance,
             source_ids,
+            total_source_ids: 0,
+            source_ids_truncated: false,
         }
     }
 }

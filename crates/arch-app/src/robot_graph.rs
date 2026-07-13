@@ -78,6 +78,16 @@ pub struct GraphResponse {
 }
 
 #[derive(Debug, Serialize, PartialEq)]
+pub struct GraphPage {
+    #[serde(flatten)]
+    pub graph: GraphResponse,
+    pub total_nodes: usize,
+    pub next_page_offset: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
 pub struct CycleEntry {
     pub node_ids: Vec<String>,
     pub nodes: Vec<NodeRef>,
@@ -95,6 +105,7 @@ pub struct CyclesResponse {
     pub cycles: Vec<Vec<String>>,
     pub cycle_entries: Vec<CycleEntry>,
     pub cycle_count: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -122,6 +133,80 @@ pub fn graph_response(model: &ArchitectureModel, filter: &GraphFilter) -> GraphR
         .filter(|n| filter.includes(n))
         .map(|n| n.common.id.clone())
         .collect::<BTreeSet<_>>();
+    graph_for_allowed(model, &graph, &allowed)
+}
+
+/// Return a deterministic bounded graph neighborhood for long-lived viewers.
+#[must_use]
+pub fn graph_page(
+    model: &ArchitectureModel,
+    filter: &GraphFilter,
+    root_id: Option<&str>,
+    depth: usize,
+    offset: usize,
+    page_size: usize,
+) -> GraphPage {
+    let graph = ArchitectureGraph::from_model(model);
+    let filtered = graph
+        .nodes()
+        .filter(|node| filter.includes(node))
+        .map(|node| node.common.id.clone())
+        .collect::<BTreeSet<_>>();
+    let allowed = root_id.map_or_else(
+        || filtered.clone(),
+        |root| {
+            if !filtered.contains(root) {
+                return BTreeSet::new();
+            }
+            let mut seen = BTreeSet::from([root.to_owned()]);
+            let mut frontier = BTreeSet::from([root.to_owned()]);
+            for _ in 0..depth {
+                let mut next = BTreeSet::new();
+                for id in &frontier {
+                    for edge in graph
+                        .dependencies_from(id)
+                        .into_iter()
+                        .chain(graph.dependencies_to(id))
+                        .chain(graph.containments_from(id))
+                        .chain(graph.containments_to(id))
+                    {
+                        let neighbor = if edge.source() == id {
+                            edge.target()
+                        } else {
+                            edge.source()
+                        };
+                        if filtered.contains(neighbor) && seen.insert(neighbor.to_owned()) {
+                            next.insert(neighbor.to_owned());
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            seen
+        },
+    );
+    let total_nodes = allowed.len();
+    let page_ids = allowed
+        .iter()
+        .skip(offset.min(total_nodes))
+        .take(page_size)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let end = offset.saturating_add(page_ids.len()).min(total_nodes);
+    let truncated = end < total_nodes;
+    GraphPage {
+        graph: graph_for_allowed(model, &graph, &page_ids),
+        total_nodes,
+        next_page_offset: truncated.then_some(end),
+        truncated,
+    }
+}
+
+fn graph_for_allowed(
+    model: &ArchitectureModel,
+    graph: &ArchitectureGraph,
+    allowed: &BTreeSet<String>,
+) -> GraphResponse {
     let nodes = allowed
         .iter()
         .filter_map(|id| graph.node(id))
@@ -185,6 +270,7 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
         .collect::<Vec<_>>();
     let induced = graph.subgraph(keep);
     let mut values = cycles(&induced);
+    let total_cycles = values.len();
     if let Some(limit) = filter.limit {
         values.truncate(limit);
     }
@@ -203,6 +289,7 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
                 .map(str::to_owned)
                 .collect::<BTreeSet<_>>()
                 .into_iter()
+                .take(200)
                 .collect();
             let members = ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
             let granularities = nodes
@@ -255,7 +342,8 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
         })
         .collect();
     CyclesResponse {
-        cycle_count: values.len(),
+        cycle_count: total_cycles,
+        truncated: values.len() < total_cycles,
         cycles: values,
         cycle_entries: entries,
     }
@@ -481,6 +569,16 @@ mod tests {
             "file_dependency_scc;not_a_package_cycle;not_a_policy_violation"
         );
         assert_eq!(hotspots_response(&m, &filter).hotspots[0].score, 2);
+        let first = graph_page(&m, &filter, Some("a"), 1, 0, 1);
+        assert_eq!(first.total_nodes, 2);
+        assert_eq!(first.graph.nodes.len(), 1);
+        assert!(first.truncated);
+        assert_eq!(first.next_page_offset, Some(1));
+        let second = graph_page(&m, &filter, Some("a"), 1, 1, 1);
+        assert_ne!(first.graph.nodes, second.graph.nodes);
+        let root_only = graph_page(&m, &filter, Some("a"), 0, 0, 10);
+        assert_eq!(root_only.graph.nodes[0].id, "a");
+        assert_eq!(root_only.total_nodes, 1);
     }
 
     #[test]

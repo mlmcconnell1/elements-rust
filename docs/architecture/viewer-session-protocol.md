@@ -18,9 +18,18 @@ Long lists use `page_size` and an opaque `page_token`, returning `items`, `revis
 bounded rows without reconstructing containment. Root pagination uses the
 ordinary page fields; child collections are independently capped by the server.
 
+Graph pages are revision-scoped induced subgraphs. `root_id` and `depth` first
+select a deterministic neighborhood, then the opaque `graph-v1` token pages its
+sorted node IDs. Edges are emitted only when both endpoints occur on the same
+page; consumers must not infer that omitted cross-page edges do not exist.
+Tokens become invalid after revision changes, and offsets beyond the selected
+neighborhood return a structured `invalid_input` error.
+
 The client may send `$/cancelRequest` with the original string or integer request ID. Cancellation is best effort: a response that won the race remains valid; otherwise the server returns `request_cancelled`. Progress notifications use `$/progress` and are enabled only when negotiated.
 
-The 1.0 server processes requests serially. Cancellation reliably suppresses a queued request when its cancellation notification is observed first, while an already executing synchronous application-service call runs to completion. Because this is not true active interruption, the server advertises `cancellation: false` until the deferred session-responsiveness work lands; clients must still cancel superseded search contexts and ignore stale query responses.
+The server reads transport frames concurrently with ordered request execution. A bounded 64-request queue applies backpressure while preserving mutation and event order. Cancellation notifications bypass that queue into a bounded registry, suppress queued work, and are checked during search plus before every read response; the server therefore advertises `cancellation: true`. A response that was already written still wins the race, so clients must also ignore stale query or revision responses.
+
+Execution remains ordered rather than running semantic reads concurrently against a changing model. Refresh, shutdown, and their events cannot overtake earlier requests. Shutdown waits for preceding work (or its cancellation response), replies, then accepts `exit` and terminates the reader cleanly.
 
 Shutdown is two phase: the client requests `shutdown`, waits for its response, then sends the `exit` notification and closes stdin. An `exit` received before shutdown emits a `session/diagnostics` event with code `exit_before_shutdown` and the server continues serving; requests other than `exit` after shutdown receive `invalid_request`. The production entry point is `arch-rust session`; its stdout contains frames only.
 

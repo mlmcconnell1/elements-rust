@@ -408,7 +408,7 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
     let parents = ctx.model.presentation_parents(&e.common.id);
     let children = ctx.model.children_of_parent(&e.common.id);
     let cap = f.limit.unwrap_or(usize::MAX);
-    let truncated = [deps.len(), rev.len(), parents.len(), children.len()]
+    let mut truncated = [deps.len(), rev.len(), parents.len(), children.len()]
         .into_iter()
         .any(|length| length > cap);
     let a = ctx
@@ -416,6 +416,7 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         .projection_for(&e.common.id)
         .cloned()
         .unwrap_or_default();
+    truncated |= a.responsibilities.len() > cap || e.tags.len() > cap;
     let primary = ctx
         .model
         .primary_parent(&e.common.id)
@@ -456,11 +457,11 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         } else {
             a.summary.clone()
         },
-        responsibilities: a.responsibilities,
+        responsibilities: a.responsibilities.into_iter().take(cap).collect(),
         tags: if e.tags.is_empty() {
             vec!["scaffold".into()]
         } else {
-            e.tags.clone()
+            e.tags.iter().take(cap).cloned().collect()
         },
         ai: serde_json::to_value(a.ai).unwrap_or_default(),
         annotation_provenance: provenance,
@@ -501,12 +502,29 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         truncated,
     })
 }
-#[allow(clippy::many_single_char_names)]
+#[allow(clippy::many_single_char_names, clippy::missing_panics_doc)] // Legacy compact names; callback is statically non-cancelling.
 pub fn search(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> SearchResponse {
+    search_cancellable(ctx, q, f, || false).expect("non-cancelling search cannot be cancelled")
+}
+
+/// Search with a cooperative cancellation checkpoint for session transports.
+/// Returns `None` once the callback requests cancellation.
+#[allow(clippy::many_single_char_names)] // Preserve the established search projection names.
+pub fn search_cancellable(
+    ctx: &DatasetContext,
+    q: &str,
+    f: &RobotFilter,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<SearchResponse> {
     let lower = q.to_lowercase();
+    let mut was_cancelled = false;
     let mut results = filtered(ctx, f)
         .into_iter()
         .filter_map(|e| {
+            if cancelled() {
+                was_cancelled = true;
+                return None;
+            }
             let p = path(e);
             let n = name(e);
             let a = ctx.overlay.projection_for(&e.common.id);
@@ -552,11 +570,14 @@ pub fn search(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> SearchResponse 
     });
     let total_matches = results.len();
     results.truncate(f.limit.unwrap_or(usize::MAX));
-    SearchResponse {
+    if was_cancelled {
+        return None;
+    }
+    Some(SearchResponse {
         query: q.into(),
         results,
         total_matches,
-    }
+    })
 }
 
 /// Return package roots with bounded crate-target and module expansion for the
@@ -1064,5 +1085,17 @@ mod hierarchy_tests {
         let error =
             hierarchy(&context, &RobotFilter::default(), Some("not-a-token"), None).unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn search_stops_at_cooperative_cancellation_checkpoint() {
+        let (_root, context) = hierarchy_fixture(1);
+        let mut checkpoints = 0;
+        let result = search_cancellable(&context, "", &RobotFilter::default(), || {
+            checkpoints += 1;
+            checkpoints >= 2
+        });
+        assert!(result.is_none());
+        assert!(checkpoints >= 2);
     }
 }

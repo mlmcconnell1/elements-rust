@@ -237,6 +237,8 @@ pub struct NodeParams {
     #[serde(default)]
     pub revision: u64,
     pub id: String,
+    #[serde(flatten)]
+    pub page: PageParams,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +268,8 @@ pub struct AnalysisParams {
     pub profile: String,
     #[serde(default)]
     pub environment: String,
+    #[serde(flatten)]
+    pub page: PageParams,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,6 +543,12 @@ pub struct NodeResult {
 pub struct GraphResult {
     pub revision: u64,
     pub data: GraphProjection,
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub next_page_token: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -626,6 +636,10 @@ pub struct ReconciliationProjectionResult {
     #[serde(default)]
     pub items: Vec<ViewItem>,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_findings: usize,
+    #[serde(default)]
+    pub next_page_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

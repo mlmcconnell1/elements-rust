@@ -580,6 +580,10 @@ fn assessment(
     mut reasons: Vec<FreshnessReason>,
     mut actions: Vec<RefreshAction>,
 ) -> ArtifactAssessment {
+    const MAX_RELATED_IDS: usize = 200;
+    for reason in &mut reasons {
+        reason.related_ids.truncate(MAX_RELATED_IDS);
+    }
     reasons.sort_by(|a, b| a.code.cmp(&b.code).then(a.related_ids.cmp(&b.related_ids)));
     actions.sort_by_key(|a| a.code);
     ArtifactAssessment {

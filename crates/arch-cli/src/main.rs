@@ -1657,7 +1657,7 @@ fn main() -> ExitCode {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let mut server = arch_session_server::Server::new(stdout.lock(), working_directory);
-        return match server.run(&mut io::BufReader::new(stdin.lock())) {
+        return match server.run(&mut io::BufReader::new(stdin)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("arch-rust session: {error}");

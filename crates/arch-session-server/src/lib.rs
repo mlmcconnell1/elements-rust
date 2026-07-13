@@ -4,16 +4,17 @@ use std::{
     collections::BTreeSet,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
 };
 
 use arch_app::{
     DatasetContext, MachineError,
     freshness::{FreshnessOptions, assess},
     robot_analysis::shortest_path_response,
-    robot_graph::{GraphFilter, cycles_response, graph_response, hotspots_response},
+    robot_graph::{GraphFilter, cycles_response, graph_page, hotspots_response},
     robot_impact::{ChangeMode, ImpactService},
     robot_layers::{LayersOptions, layers},
-    robot_read::{RobotFilter, filter_facets, hierarchy, node, search},
+    robot_read::{RobotFilter, filter_facets, hierarchy, node, search_cancellable},
     robot_reconcile::{IntentEvaluationOptions, policy, reconciliation},
 };
 use arch_schema::ElementKind;
@@ -27,6 +28,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 const JSON_RPC: &str = "2.0";
+const REQUEST_QUEUE_CAPACITY: usize = 64;
 
 /// Reads one bounded Content-Length frame, returning `None` at clean EOF.
 ///
@@ -103,7 +105,8 @@ pub struct Server<W> {
     session_id: Option<String>,
     revision: u64,
     context: Option<DatasetContext>,
-    cancelled: BTreeSet<RequestId>,
+    cancelled: Arc<Mutex<BTreeSet<RequestId>>>,
+    pending: Arc<Mutex<BTreeSet<RequestId>>>,
     progress_enabled: bool,
     invalidation_enabled: bool,
 }
@@ -118,7 +121,8 @@ impl<W: Write> Server<W> {
             session_id: None,
             revision: 0,
             context: None,
-            cancelled: BTreeSet::new(),
+            cancelled: Arc::new(Mutex::new(BTreeSet::new())),
+            pending: Arc::new(Mutex::new(BTreeSet::new())),
             progress_enabled: false,
             invalidation_enabled: false,
         }
@@ -128,11 +132,63 @@ impl<W: Write> Server<W> {
     ///
     /// # Errors
     /// Returns an error only for transport failures; request failures are framed responses.
-    pub fn run<R: BufRead>(&mut self, reader: &mut R) -> io::Result<()> {
-        while let Some(message) = read_frame(reader)? {
-            if self.handle(message)? {
-                break;
+    ///
+    /// # Panics
+    /// Panics only if a session worker previously panicked while holding the cancellation registry.
+    pub fn run<R: BufRead + Send>(&mut self, reader: &mut R) -> io::Result<()> {
+        let (sender, receiver) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
+        let cancelled = Arc::clone(&self.cancelled);
+        let pending = Arc::clone(&self.pending);
+        let read_error = Arc::new(Mutex::new(None));
+        let reader_error = Arc::clone(&read_error);
+        std::thread::scope(|scope| -> io::Result<()> {
+            scope.spawn(move || {
+                loop {
+                    match read_frame(reader) {
+                        Ok(Some(message)) => {
+                            if message.method.as_deref() == Some(method::CANCEL)
+                                && let Ok(params) = parse::<CancelParams>(message.params.clone())
+                            {
+                                let is_pending = pending.lock().unwrap().contains(&params.id);
+                                let mut cancellations = cancelled.lock().unwrap();
+                                if is_pending || cancellations.len() < REQUEST_QUEUE_CAPACITY {
+                                    cancellations.insert(params.id);
+                                }
+                                continue;
+                            }
+                            let request_id = message.id.clone();
+                            if let Some(id) = request_id.as_ref() {
+                                pending.lock().unwrap().insert(id.clone());
+                            }
+                            if sender.send(message).is_err() {
+                                if let Some(id) = request_id.as_ref() {
+                                    pending.lock().unwrap().remove(id);
+                                }
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            *reader_error.lock().unwrap() = Some(error);
+                            break;
+                        }
+                    }
+                }
+            });
+            while let Ok(message) = receiver.recv() {
+                let request_id = message.id.clone();
+                let exit = self.handle(message)?;
+                if let Some(id) = request_id.as_ref() {
+                    self.pending.lock().unwrap().remove(id);
+                }
+                if exit {
+                    break;
+                }
             }
+            Ok(())
+        })?;
+        if let Some(error) = read_error.lock().unwrap().take() {
+            return Err(error);
         }
         Ok(())
     }
@@ -165,7 +221,9 @@ impl<W: Write> Server<W> {
                     )?;
                     return Ok(false);
                 }
-                let (code, kind, retryable) = if text.starts_with("revision_conflict:") {
+                let (code, kind, retryable) = if text == "request_cancelled" {
+                    (error_code::REQUEST_CANCELLED, "request_cancelled", true)
+                } else if text.starts_with("revision_conflict:") {
                     (error_code::REVISION_CONFLICT, "revision_conflict", true)
                 } else if text.starts_with("invalid_session:") {
                     (error_code::INVALID_PARAMS, "invalid_session", false)
@@ -180,6 +238,11 @@ impl<W: Write> Server<W> {
                         _ => (error_code::INTERNAL_ERROR, "internal_error", true),
                     }
                 };
+                if kind == "request_cancelled"
+                    && let Some(request_id) = id.as_ref()
+                {
+                    self.cancelled.lock().unwrap().remove(request_id);
+                }
                 self.error(id, code, &error.to_string(), kind, retryable, None)?;
                 Ok(false)
             }
@@ -223,7 +286,7 @@ impl<W: Write> Server<W> {
         }
         if name == method::CANCEL {
             let params: CancelParams = parse(message.params)?;
-            self.cancelled.insert(params.id);
+            self.cancelled.lock().unwrap().insert(params.id);
             return Ok(false);
         }
         if name == method::INITIALIZE {
@@ -254,7 +317,7 @@ impl<W: Write> Server<W> {
         if message
             .id
             .as_ref()
-            .is_some_and(|id| self.cancelled.remove(id))
+            .is_some_and(|id| self.cancelled.lock().unwrap().remove(id))
         {
             self.error(
                 message.id,
@@ -266,6 +329,7 @@ impl<W: Write> Server<W> {
             )?;
             return Ok(false);
         }
+        let request_id = message.id.clone();
         match name {
             method::OPEN => self.open(message)?,
             method::HIERARCHY => {
@@ -279,14 +343,23 @@ impl<W: Write> Server<W> {
                     p.page.page_size.map(|v| v as usize),
                 )
                 .map_err(machine_io)?;
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(message.id, json!({"revision": self.revision, "items": value.items, "next_page_token": value.next_page_token, "truncated": value.truncated}))?;
             }
             method::NODE => {
                 let p: NodeParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
-                let value =
-                    node(self.context()?, &p.id, &RobotFilter::default()).map_err(machine_io)?;
+                let value = node(
+                    self.context()?,
+                    &p.id,
+                    &RobotFilter {
+                        limit: Some(p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize),
+                        ..RobotFilter::default()
+                    },
+                )
+                .map_err(machine_io)?;
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
                     json!({"revision": self.revision, "data": value}),
@@ -299,7 +372,17 @@ impl<W: Write> Server<W> {
                 self.progress("search", "searching", 0, 1)?;
                 let mut search_filter = filter(&p.view);
                 search_filter.limit = None;
-                let mut value = search(self.context()?, &p.query, &search_filter);
+                let cancellation = Arc::clone(&self.cancelled);
+                let search_id = request_id.clone();
+                let mut value =
+                    search_cancellable(self.context()?, &p.query, &search_filter, || {
+                        search_id
+                            .as_ref()
+                            .is_some_and(|id| cancellation.lock().unwrap().contains(id))
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::Interrupted, "request_cancelled")
+                    })?;
                 let offset =
                     decode_search_token(p.view.page.page_token.as_deref()).map_err(machine_io)?;
                 if offset > value.results.len() {
@@ -316,6 +399,7 @@ impl<W: Write> Server<W> {
                 let end = offset.saturating_add(page_size).min(value.results.len());
                 value.results = value.results.drain(offset..end).collect();
                 let truncated = end < value.total_matches;
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
                     json!({"revision": self.revision, "data": value, "next_page_token":truncated.then(||format!("search-v1:{end}")), "truncated":truncated}),
@@ -327,16 +411,46 @@ impl<W: Write> Server<W> {
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
                 let value = filter_facets(self.context()?);
+                let mut value = serde_json::to_value(value).map_err(io::Error::other)?;
+                let mut truncated = false;
+                for field in ["languages", "layers"] {
+                    if let Some(values) = value.get_mut(field).and_then(Value::as_array_mut) {
+                        truncated |= values.len() > 200;
+                        values.truncate(200);
+                    }
+                }
+                value["truncated"] = json!(truncated);
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(message.id, json!({"revision":self.revision,"data":value}))?;
             }
             method::GRAPH => {
                 let p: protocol::GraphParams = parse(message.params)?;
                 self.require_session(&p.view.session_id)?;
                 self.require_revision(p.view.revision)?;
-                let value = graph_response(&self.context()?.model, &graph_filter(&p.view));
+                let offset = decode_offset_token("graph-v1:", p.view.page.page_token.as_deref())
+                    .map_err(machine_io)?;
+                let value = graph_page(
+                    &self.context()?.model,
+                    &graph_filter(&p.view),
+                    p.root_id.as_deref(),
+                    p.depth.unwrap_or(1).min(20) as usize,
+                    offset,
+                    p.view.page.page_size.unwrap_or(200).clamp(1, 1000) as usize,
+                );
+                if offset > value.total_nodes {
+                    return Err(machine_io(
+                        MachineError::new(
+                            arch_app::ErrorKind::InvalidInput,
+                            "graph page token is beyond the available nodes",
+                            true,
+                        )
+                        .with_detail("page_token", p.view.page.page_token.unwrap_or_default()),
+                    ));
+                }
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
-                    json!({"revision": self.revision, "data": value}),
+                    json!({"revision": self.revision, "data": value.graph, "total_nodes":value.total_nodes,"next_page_token":value.next_page_offset.map(|offset|format!("graph-v1:{offset}")),"truncated":value.truncated}),
                 )?;
             }
             method::GRAPH_PATH => {
@@ -344,6 +458,14 @@ impl<W: Write> Server<W> {
                 self.require_session(&p.view.session_id)?;
                 self.require_revision(p.view.revision)?;
                 let value = shortest_path_response(self.context()?, &p.from_id, &p.to_id);
+                let mut value = serde_json::to_value(value).map_err(io::Error::other)?;
+                if let Some(path) = value.get_mut("path").and_then(Value::as_array_mut) {
+                    let total = path.len();
+                    path.truncate(200);
+                    value["total_path_nodes"] = json!(total);
+                    value["truncated"] = json!(total > 200);
+                }
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
                     json!({"revision": self.revision, "data": value}),
@@ -354,6 +476,34 @@ impl<W: Write> Server<W> {
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
                 let value = cycles_response(&self.context()?.model, &graph_filter(&p));
+                let mut value = serde_json::to_value(value).map_err(io::Error::other)?;
+                if let Some(cycles) = value.get_mut("cycles").and_then(Value::as_array_mut) {
+                    for cycle in cycles {
+                        if let Some(ids) = cycle.as_array_mut() {
+                            ids.truncate(200);
+                        }
+                    }
+                }
+                let mut inner_truncated = false;
+                if let Some(entries) = value.get_mut("cycle_entries").and_then(Value::as_array_mut)
+                {
+                    for entry in entries {
+                        let total = entry["length"].as_u64().unwrap_or(0);
+                        if let Some(ids) = entry.get_mut("node_ids").and_then(Value::as_array_mut) {
+                            ids.truncate(200);
+                        }
+                        if let Some(nodes) = entry.get_mut("nodes").and_then(Value::as_array_mut) {
+                            nodes.truncate(200);
+                        }
+                        entry["total_nodes"] = json!(total);
+                        entry["truncated"] = json!(total > 200);
+                        inner_truncated |= total > 200;
+                    }
+                }
+                if inner_truncated {
+                    value["truncated"] = Value::Bool(true);
+                }
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
                     json!({"revision": self.revision, "data": value}),
@@ -364,6 +514,7 @@ impl<W: Write> Server<W> {
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
                 let value = hotspots_response(&self.context()?.model, &graph_filter(&p));
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
                     json!({"revision": self.revision, "data": value}),
@@ -373,15 +524,28 @@ impl<W: Write> Server<W> {
                 let p: ViewParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
+                let page_size = p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize;
+                let kinds_truncated = p.kinds.len() > 200;
                 let value = layers(
                     self.context()?,
                     &LayersOptions {
                         scope: p.scope,
-                        kind_names: p.kinds,
-                        limit: p.page.page_size.map(|v| v as usize),
+                        kind_names: p.kinds.into_iter().take(200).collect(),
+                        limit: Some(page_size),
                         ..LayersOptions::default()
                     },
                 );
+                let mut value = serde_json::to_value(value).map_err(io::Error::other)?;
+                if kinds_truncated {
+                    value["truncated"] = Value::Bool(true);
+                }
+                if let Some(groups) = value.get_mut("layers").and_then(Value::as_array_mut)
+                    && groups.len() > page_size
+                {
+                    groups.truncate(page_size);
+                    value["truncated"] = Value::Bool(true);
+                }
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
                     json!({"revision": self.revision, "data": value}),
@@ -405,9 +569,11 @@ impl<W: Write> Server<W> {
                     _ => ChangeMode::Worktree,
                 };
                 self.progress("impact", "analyzing impact", 0, 1)?;
-                let value = ImpactService::default()
+                let mut value = ImpactService::default()
                     .analyze(self.context()?, &mode, p.max_depth)
                     .map_err(machine_io)?;
+                value.bound(200);
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(message.id, json!({"revision":self.revision,"data":value}))?;
                 self.progress("impact", "complete", 1, 1)?;
             }
@@ -422,12 +588,10 @@ impl<W: Write> Server<W> {
                     environment: p.environment,
                     changed_ids: p.changed_ids.into_iter().collect(),
                 };
-                let (items, findings, status, intent_path) = if name == method::POLICY {
+                let (mut findings, status, intent_path) = if name == method::POLICY {
                     let value = policy(self.context()?, &options).map_err(machine_io)?;
                     let findings = value.violations;
-                    let items=findings.iter().map(|finding|json!({"id":finding.id,"kind":"policy_violation","display_name":finding.message,"data":finding})).collect::<Vec<_>>();
                     (
-                        items,
                         serde_json::to_value(findings).map_err(io::Error::other)?,
                         value.status,
                         value.intent_path,
@@ -435,18 +599,75 @@ impl<W: Write> Server<W> {
                 } else {
                     let value = reconciliation(self.context()?, &options).map_err(machine_io)?;
                     let findings = value.result.findings;
-                    let items=findings.iter().map(|finding|json!({"id":finding.id,"kind":"reconciliation_finding","display_name":finding.message,"data":finding})).collect::<Vec<_>>();
                     (
-                        items,
                         serde_json::to_value(findings).map_err(io::Error::other)?,
                         value.status,
                         value.intent_path,
                     )
                 };
+                let total_findings = findings.as_array().map_or(0, Vec::len);
+                let offset = decode_offset_token("analysis-v1:", p.page.page_token.as_deref())
+                    .map_err(machine_io)?;
+                if offset > total_findings {
+                    return Err(machine_io(MachineError::new(
+                        arch_app::ErrorKind::InvalidInput,
+                        "analysis page token is beyond the available findings",
+                        true,
+                    )));
+                }
+                let page_size = p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize;
+                let end = offset.saturating_add(page_size).min(total_findings);
+                if let Some(all) = findings.as_array_mut() {
+                    *all = all.drain(offset..end).collect();
+                    for finding in all.iter_mut() {
+                        if let Some(evidence) =
+                            finding.get_mut("evidence").and_then(Value::as_array_mut)
+                        {
+                            let evidence_truncated = evidence.len() > 200;
+                            evidence.truncate(200);
+                            if evidence_truncated {
+                                finding["evidence_truncated"] = Value::Bool(true);
+                            }
+                        }
+                    }
+                }
+                let item_kind = if name == method::POLICY {
+                    "policy_violation"
+                } else {
+                    "reconciliation_finding"
+                };
+                let items = findings.as_array().into_iter().flatten().map(|finding| json!({"id":finding["id"],"kind":item_kind,"display_name":finding["message"],"data":finding})).collect::<Vec<_>>();
+                let truncated = end < total_findings;
+                self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
-                    json!({"revision":self.revision,"status":status,"intent_path":intent_path,"findings":findings,"items":items,"truncated":false}),
+                    json!({"revision":self.revision,"status":status,"intent_path":intent_path,"findings":findings,"items":items,"total_findings":total_findings,"next_page_token":truncated.then(||format!("analysis-v1:{end}")),"truncated":truncated}),
                 )?;
+            }
+            method::PROVENANCE => {
+                let p: protocol::ProvenanceParams = parse(message.params)?;
+                self.require_session(&p.node.session_id)?;
+                self.require_revision(p.node.revision)?;
+                let value = node(
+                    self.context()?,
+                    &p.node.id,
+                    &RobotFilter {
+                        limit: Some(1),
+                        ..RobotFilter::default()
+                    },
+                )
+                .map_err(machine_io)?;
+                self.cancel_checkpoint(request_id.as_ref())?;
+                let data = p
+                    .field
+                    .map_or(value.annotation_provenance.clone(), |field| {
+                        value
+                            .annotation_provenance
+                            .get(&field)
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    });
+                self.result(message.id, json!({"revision":self.revision,"items":[{"id":p.node.id,"kind":"provenance","display_name":"annotation provenance","data":data}],"next_page_token":null,"truncated":false}))?;
             }
             _ => self.error(
                 message.id,
@@ -494,7 +715,7 @@ impl<W: Write> Server<W> {
                     version: env!("CARGO_PKG_VERSION").into(),
                 },
                 capabilities: ServerCapabilities {
-                    cancellation: false,
+                    cancellation: true,
                     pagination: true,
                     refresh: true,
                     impact: true,
@@ -615,6 +836,15 @@ impl<W: Write> Server<W> {
             )
         })
     }
+    fn cancel_checkpoint(&self, id: Option<&RequestId>) -> io::Result<()> {
+        if id.is_some_and(|id| self.cancelled.lock().unwrap().remove(id)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "request_cancelled",
+            ));
+        }
+        Ok(())
+    }
     fn require_revision(&self, revision: u64) -> io::Result<()> {
         if revision != 0 && revision != self.revision {
             Err(io::Error::new(
@@ -720,6 +950,22 @@ fn decode_search_token(token: Option<&str>) -> Result<usize, MachineError> {
             .with_detail("page_token", token)
         })
 }
+fn decode_offset_token(prefix: &str, token: Option<&str>) -> Result<usize, MachineError> {
+    let Some(token) = token else {
+        return Ok(0);
+    };
+    token
+        .strip_prefix(prefix)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            MachineError::new(
+                arch_app::ErrorKind::InvalidInput,
+                "invalid page token",
+                true,
+            )
+            .with_detail("page_token", token)
+        })
+}
 fn filter(p: &ViewParams) -> RobotFilter {
     RobotFilter {
         scope: p.scope.clone(),
@@ -755,7 +1001,7 @@ fn graph_filter(p: &ViewParams) -> GraphFilter {
         production_only: p.scope == "production",
         tests_only: p.scope == "tests",
         kinds,
-        limit: p.page.page_size.map(|v| v as usize),
+        limit: Some(p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize),
     }
 }
 
@@ -944,6 +1190,89 @@ mod tests {
     }
 
     #[test]
+    fn later_cancel_interrupts_queued_search_before_orderly_shutdown() {
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/selfhost-slice.jsonl");
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({"protocol_name": protocol::PROTOCOL_NAME, "supported_versions": protocol::SUPPORTED_VERSIONS, "client":{"name":"test","version":"1"}, "capabilities":{}}),
+            ),
+            request(2, method::OPEN, json!({"input":dataset})),
+            request(
+                3,
+                method::SEARCH,
+                json!({"session_id":"session-1","revision":1,"query":""}),
+            ),
+            Message {
+                jsonrpc: JSON_RPC.into(),
+                id: None,
+                method: Some(method::CANCEL.into()),
+                params: Some(json!({"id":3})),
+                result: None,
+                error: None,
+            },
+            request(4, method::SHUTDOWN, json!({})),
+            Message {
+                jsonrpc: JSON_RPC.into(),
+                id: None,
+                method: Some(method::EXIT.into()),
+                params: None,
+                result: None,
+                error: None,
+            },
+        ];
+        let mut output = Vec::new();
+        Server::new(&mut output, PathBuf::from("."))
+            .run(&mut BufReader::new(Cursor::new(input(&messages))))
+            .unwrap();
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        let cancelled = replies
+            .iter()
+            .position(|m| m.id == Some(RequestId::Number(3)))
+            .unwrap();
+        let shutdown = replies
+            .iter()
+            .position(|m| m.id == Some(RequestId::Number(4)))
+            .unwrap();
+        assert_eq!(
+            replies[cancelled].error.as_ref().unwrap().code,
+            error_code::REQUEST_CANCELLED
+        );
+        assert!(cancelled < shutdown);
+        assert!(replies[shutdown].error.is_none());
+    }
+
+    #[test]
+    fn cancellation_registry_is_bounded_under_unknown_flood() {
+        let mut messages = Vec::new();
+        for id in 0..(REQUEST_QUEUE_CAPACITY * 4) {
+            messages.push(Message {
+                jsonrpc: JSON_RPC.into(),
+                id: None,
+                method: Some(method::CANCEL.into()),
+                params: Some(json!({"id":id})),
+                result: None,
+                error: None,
+            });
+        }
+        let mut output = Vec::new();
+        let mut server = Server::new(&mut output, PathBuf::from("."));
+        server
+            .run(&mut BufReader::new(Cursor::new(input(&messages))))
+            .unwrap();
+        assert_eq!(
+            server.cancelled.lock().unwrap().len(),
+            REQUEST_QUEUE_CAPACITY
+        );
+    }
+
+    #[test]
     fn hierarchy_pages_preserve_revision_truncation_and_child_shape() {
         let dataset =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/selfhost-slice.jsonl");
@@ -963,6 +1292,21 @@ mod tests {
                 4,
                 method::HIERARCHY,
                 json!({"session_id":"session-1","revision":1,"page_size":1,"page_token":"hierarchy-v1:1"}),
+            ),
+            request(
+                5,
+                method::GRAPH,
+                json!({"session_id":"session-1","revision":1,"page_size":1,"depth":1}),
+            ),
+            request(
+                6,
+                method::GRAPH,
+                json!({"session_id":"session-1","revision":1,"page_size":1,"page_token":"graph-v1:1","depth":1}),
+            ),
+            request(
+                7,
+                method::GRAPH,
+                json!({"session_id":"session-1","revision":1,"page_size":1,"page_token":"graph-v1:999","depth":1}),
             ),
         ];
         let mut output = Vec::new();
@@ -996,6 +1340,32 @@ mod tests {
             .unwrap();
         assert_eq!(second["revision"], 1);
         assert_ne!(second["items"], first["items"]);
+        let graph_first = replies
+            .iter()
+            .find(|m| m.id == Some(RequestId::Number(5)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        let graph_second = replies
+            .iter()
+            .find(|m| m.id == Some(RequestId::Number(6)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        assert_eq!(graph_first["data"]["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(graph_first["truncated"], true);
+        assert_eq!(graph_first["next_page_token"], "graph-v1:1");
+        assert_ne!(graph_first["data"]["nodes"], graph_second["data"]["nodes"]);
+        let invalid_graph = replies
+            .iter()
+            .find(|m| m.id == Some(RequestId::Number(7)))
+            .unwrap()
+            .error
+            .as_ref()
+            .unwrap();
+        assert_eq!(invalid_graph.data.as_ref().unwrap().kind, "invalid_input");
     }
 
     #[test]
@@ -1040,7 +1410,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             initialize.result.as_ref().unwrap()["capabilities"]["cancellation"],
-            false
+            true
         );
         let first = replies
             .iter()
@@ -1143,7 +1513,10 @@ mod tests {
     fn interaction_services_are_typed_revisioned_and_honestly_capable() {
         let dataset =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/selfhost-slice.jsonl");
-        let messages = [
+        let oversized_kinds = (0..201)
+            .map(|index| format!("kind-{index}"))
+            .collect::<Vec<_>>();
+        let messages = vec![
             request(
                 1,
                 method::INITIALIZE,
@@ -1176,6 +1549,11 @@ mod tests {
                 json!({"session_id":"session-1","revision":1}),
             ),
             request(8, method::REFRESH, json!({"session_id":"session-1"})),
+            request(
+                9,
+                method::LAYERS,
+                json!({"session_id":"session-1","revision":2,"kinds":oversized_kinds}),
+            ),
         ];
         let mut output = Vec::new();
         Server::new(&mut output, PathBuf::from("."))
@@ -1213,6 +1591,8 @@ mod tests {
         assert_eq!(result(6)["status"], "no_intent_loaded");
         assert!(result(7)["findings"].as_array().is_some());
         assert_eq!(result(8)["revision"], 2);
+        assert_eq!(result(9)["data"]["kinds"].as_array().unwrap().len(), 200);
+        assert_eq!(result(9)["data"]["truncated"], true);
         let event_names = replies
             .iter()
             .filter_map(|m| m.method.as_deref())
