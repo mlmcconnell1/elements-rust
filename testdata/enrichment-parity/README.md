@@ -13,6 +13,10 @@ checks alias conflicts, dependency/reverse-dependency request context, stale
 source detection, orphan diagnostics, deterministic presentation output, and
 the byte-level Go merge golden at `../merge/expected.jsonl`.
 
+`intent.jsonl` declares application/domain layers and forbids the fixture's
+observed `a -> b` import, providing a deterministic violated reconciliation and
+policy result for the authoritative-semantics review workflow.
+
 Go capture commands:
 
 ```text
