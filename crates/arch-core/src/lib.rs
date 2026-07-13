@@ -9,6 +9,7 @@ pub mod goextract;
 mod graph;
 pub mod intent;
 pub mod jsonl;
+pub mod lineage;
 mod model;
 mod overlay;
 pub mod pyextract;
@@ -17,6 +18,7 @@ pub mod rustextract;
 
 pub use analysis::*;
 pub use graph::{ArchitectureGraph, GraphEdge, RelationKind};
+pub use lineage::*;
 pub use model::{ArchitectureModel, LookupError, ModelBuildError, SemanticLocatorKey};
 pub use overlay::{
     AnnotationProvenance, ElementView, OrphanMode, Overlay, OverlayBuildError, ProjectedAnnotation,
