@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_name":"arch-viewer-session","supported_versions":{"min":{"major":1,"minor":0},"max":{"major":1,"minor":2}},"client":{"name":"archv","version":"1.0"},"capabilities":{"progress_events":true},"future_optional":"ignored"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol_name":"arch-viewer-session","negotiated_version":{"major":1,"minor":0},"server":{"name":"arch-core","version":"1.0"},"capabilities":{"pagination":true}}}
+{"jsonrpc":"2.0","id":2,"error":{"code":-32003,"message":"no mutually supported protocol version","data":{"kind":"incompatible_protocol","retryable":false,"details":{"supported":{"min":{"major":1,"minor":0},"max":{"major":1,"minor":0}}}}}}
+{"jsonrpc":"2.0","method":"session/refreshComplete","params":{"session_id":"s1","revision":8,"fresh":true,"future_optional":"ignored"}}

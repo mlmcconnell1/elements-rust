@@ -1,0 +1,454 @@
+//! Language bindings for viewer session protocol version 1.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const PROTOCOL_NAME: &str = "arch-viewer-session";
+pub const PROTOCOL_MAJOR: u32 = 1;
+pub const PROTOCOL_MINOR: u32 = 0;
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+pub mod error_code {
+    pub const PARSE_ERROR: i32 = -32700;
+    pub const INVALID_REQUEST: i32 = -32600;
+    pub const METHOD_NOT_FOUND: i32 = -32601;
+    pub const INVALID_PARAMS: i32 = -32602;
+    pub const INTERNAL_ERROR: i32 = -32603;
+    pub const NOT_INITIALIZED: i32 = -32002;
+    pub const INCOMPATIBLE_PROTOCOL: i32 = -32003;
+    pub const REVISION_CONFLICT: i32 = -32001;
+    pub const REQUEST_CANCELLED: i32 = -32800;
+}
+
+pub mod method {
+    pub const INITIALIZE: &str = "initialize";
+    pub const OPEN: &str = "session/open";
+    pub const HIERARCHY: &str = "view/hierarchy";
+    pub const NODE: &str = "view/node";
+    pub const GRAPH: &str = "view/graph";
+    pub const GRAPH_PATH: &str = "view/graphPath";
+    pub const SEARCH: &str = "view/search";
+    pub const FILTERS: &str = "view/filters";
+    pub const CYCLES: &str = "analysis/cycles";
+    pub const HOTSPOTS: &str = "analysis/hotspots";
+    pub const LAYERS: &str = "analysis/layers";
+    pub const REFRESH: &str = "session/refresh";
+    pub const IMPACT: &str = "analysis/impact";
+    pub const POLICY: &str = "analysis/policyViolations";
+    pub const RECONCILE: &str = "analysis/reconcile";
+    pub const PROVENANCE: &str = "view/provenance";
+    pub const CANCEL: &str = "$/cancelRequest";
+    pub const SHUTDOWN: &str = "shutdown";
+    pub const EXIT: &str = "exit";
+}
+
+pub mod event {
+    pub const INITIALIZATION_PROGRESS: &str = "session/initializationProgress";
+    pub const PROGRESS: &str = "$/progress";
+    pub const MODEL_CHANGED: &str = "session/modelChanged";
+    pub const FRESHNESS_CHANGED: &str = "session/freshnessChanged";
+    pub const DIAGNOSTICS: &str = "session/diagnostics";
+    pub const RECONCILIATION_CHANGED: &str = "session/reconciliationChanged";
+    pub const POLICY_CHANGED: &str = "session/policyChanged";
+    pub const REFRESH_COMPLETE: &str = "session/refreshComplete";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionRange {
+    pub min: Version,
+    pub max: Version,
+}
+
+pub const SUPPORTED_VERSIONS: VersionRange = VersionRange {
+    min: Version { major: 1, minor: 0 },
+    max: Version { major: 1, minor: 0 },
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub jsonrpc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<RequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ResponseError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RequestId {
+    Number(i64),
+    String(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseError {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<ErrorData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorData {
+    pub kind: String,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitializeParams {
+    pub protocol_name: String,
+    pub supported_versions: VersionRange,
+    pub client: PeerInfo,
+    #[serde(default)]
+    pub capabilities: ClientCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitializeResult {
+    pub protocol_name: String,
+    pub negotiated_version: Version,
+    pub server: PeerInfo,
+    pub capabilities: ServerCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    #[serde(default)]
+    pub progress_events: bool,
+    #[serde(default)]
+    pub invalidation_events: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Each independent wire capability is negotiated separately.
+pub struct ServerCapabilities {
+    #[serde(default)]
+    pub cancellation: bool,
+    #[serde(default)]
+    pub pagination: bool,
+    #[serde(default)]
+    pub refresh: bool,
+    #[serde(default)]
+    pub impact: bool,
+    #[serde(default)]
+    pub reconciliation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenParams {
+    pub input: String,
+    #[serde(default)]
+    pub annotations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenResult {
+    pub session_id: String,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageParams {
+    pub page_token: Option<String>,
+    pub page_size: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphParams {
+    #[serde(flatten)]
+    pub view: ViewParams,
+    pub root_id: Option<String>,
+    pub depth: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathParams {
+    #[serde(flatten)]
+    pub view: ViewParams,
+    pub from_id: String,
+    pub to_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceParams {
+    #[serde(flatten)]
+    pub node: NodeParams,
+    pub field: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchParams {
+    #[serde(flatten)]
+    pub view: ViewParams,
+    pub query: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub changed_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewItem {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub data: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewResult {
+    pub revision: u64,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressEvent {
+    pub token: String,
+    pub message: Option<String>,
+    pub current: Option<u64>,
+    pub total: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvalidationEvent {
+    pub session_id: String,
+    pub revision: u64,
+    pub reason: String,
+}
+
+pub type RevisionEvent = RevisionParams;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeEvent {
+    pub session_id: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub changed_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+    pub node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsEvent {
+    pub session_id: String,
+    pub revision: u64,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshCompleteEvent {
+    pub session_id: String,
+    pub revision: u64,
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page<T> {
+    pub revision: u64,
+    pub items: Vec<T>,
+    pub next_page_token: Option<String>,
+    pub truncated: bool,
+}
+
+pub type HierarchyParams = ViewParams;
+pub type HierarchyResult = Page<ViewItem>;
+pub type NodeResult = ViewResult;
+pub type GraphResult = Page<ViewItem>;
+pub type PathResult = Page<ViewItem>;
+pub type SearchResult = Page<ViewItem>;
+pub type FiltersResult = ViewResult;
+pub type CyclesParams = ViewParams;
+pub type CyclesResult = Page<ViewItem>;
+pub type HotspotsParams = ViewParams;
+pub type HotspotsResult = Page<ViewItem>;
+pub type LayersParams = ViewParams;
+pub type LayersResult = Page<ViewItem>;
+pub type ImpactParams = AnalysisParams;
+pub type ImpactResult = Page<ViewItem>;
+pub type PolicyViolationsParams = AnalysisParams;
+pub type PolicyViolationsResult = Page<ViewItem>;
+pub type ReconciliationParams = AnalysisParams;
+pub type ReconciliationResult = Page<ViewItem>;
+pub type ProvenanceResult = Page<ViewItem>;
+
+pub fn negotiate(client: VersionRange, server: VersionRange) -> Option<Version> {
+    if client.min.major != client.max.major
+        || server.min.major != server.max.major
+        || client.min.major != server.min.major
+    {
+        return None;
+    }
+    let minor = client.max.minor.min(server.max.minor);
+    (minor >= client.min.minor && minor >= server.min.minor).then_some(Version {
+        major: client.min.major,
+        minor,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelParams {
+    pub id: RequestId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionParams {
+    pub session_id: String,
+    pub revision: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Map;
+
+    #[test]
+    fn message_uses_json_rpc_shape() {
+        let value = serde_json::to_value(Message {
+            jsonrpc: "2.0".into(),
+            id: Some(RequestId::Number(7)),
+            method: Some(method::SHUTDOWN.into()),
+            params: Some(Value::Object(Map::default())),
+            result: None,
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(value["jsonrpc"], "2.0");
+        assert_eq!(value["id"], 7);
+        assert!(value.get("result").is_none());
+    }
+
+    #[test]
+    fn capabilities_default_for_additive_compatibility() {
+        let value = serde_json::json!({"protocol_name": PROTOCOL_NAME, "supported_versions": SUPPORTED_VERSIONS,
+            "client": {"name": "archv", "version": "test"}, "capabilities": {}});
+        let init: InitializeParams = serde_json::from_value(value).unwrap();
+        assert_eq!(init.capabilities, ClientCapabilities::default());
+    }
+
+    #[test]
+    fn rust_bindings_match_language_neutral_contract() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../protocol/viewer-session-v1.json")).unwrap();
+        assert_eq!(contract["protocol_name"], PROTOCOL_NAME);
+        assert_eq!(
+            contract["supported_versions"],
+            serde_json::json!(SUPPORTED_VERSIONS)
+        );
+        assert_eq!(contract["transport"]["max_frame_bytes"], MAX_FRAME_BYTES);
+        let methods = [
+            method::INITIALIZE,
+            method::OPEN,
+            method::HIERARCHY,
+            method::NODE,
+            method::GRAPH,
+            method::GRAPH_PATH,
+            method::SEARCH,
+            method::FILTERS,
+            method::CYCLES,
+            method::HOTSPOTS,
+            method::LAYERS,
+            method::REFRESH,
+            method::IMPACT,
+            method::POLICY,
+            method::RECONCILE,
+            method::PROVENANCE,
+            method::CANCEL,
+            method::SHUTDOWN,
+            method::EXIT,
+        ];
+        for method in methods {
+            assert!(
+                contract["methods"].get(method).is_some(),
+                "missing {method}"
+            );
+        }
+    }
+
+    #[test]
+    fn golden_messages_accept_unknown_optional_fields() {
+        let fixture = include_str!("../../../protocol/fixtures/viewer-session-v1.jsonl");
+        let messages: Vec<Message> = fixture
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(messages.len(), 4);
+        let init: InitializeParams =
+            serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
+        assert_eq!(
+            negotiate(init.supported_versions, SUPPORTED_VERSIONS),
+            Some(Version { major: 1, minor: 0 })
+        );
+        assert_eq!(
+            messages[2].error.as_ref().unwrap().code,
+            error_code::INCOMPATIBLE_PROTOCOL
+        );
+        let event: RefreshCompleteEvent =
+            serde_json::from_value(messages[3].params.clone().unwrap()).unwrap();
+        assert!(event.fresh);
+        assert_eq!(event.revision, 8);
+    }
+}

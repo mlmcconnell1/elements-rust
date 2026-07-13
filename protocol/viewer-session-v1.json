@@ -1,0 +1,60 @@
+{
+  "protocol_name": "arch-viewer-session",
+  "supported_versions": {"min": {"major": 1, "minor": 0}, "max": {"major": 1, "minor": 0}},
+  "transport": {"framing": "Content-Length", "encoding": "utf-8", "max_frame_bytes": 16777216},
+  "jsonrpc": "2.0",
+  "methods": {
+    "initialize": {"params": "InitializeParams", "result": "InitializeResult"},
+    "session/open": {"params": "OpenParams", "result": "OpenResult"},
+    "view/hierarchy": {"params": "ViewParams", "result": "Page<ViewItem>"},
+    "view/node": {"params": "NodeParams", "result": "ViewResult"},
+    "view/graph": {"params": "GraphParams", "result": "Page<ViewItem>"},
+    "view/graphPath": {"params": "PathParams", "result": "Page<ViewItem>"},
+    "view/search": {"params": "SearchParams", "result": "Page<ViewItem>"},
+    "view/filters": {"params": "FilterParams", "result": "ViewResult"},
+    "analysis/cycles": {"params": "ViewParams", "result": "Page<ViewItem>"},
+    "analysis/hotspots": {"params": "ViewParams", "result": "Page<ViewItem>"},
+    "analysis/layers": {"params": "ViewParams", "result": "Page<ViewItem>"},
+    "analysis/impact": {"params": "AnalysisParams", "result": "Page<ViewItem>"},
+    "analysis/policyViolations": {"params": "AnalysisParams", "result": "Page<ViewItem>"},
+    "analysis/reconcile": {"params": "AnalysisParams", "result": "Page<ViewItem>"},
+    "view/provenance": {"params": "ProvenanceParams", "result": "Page<ViewItem>"},
+    "session/refresh": {"params": "RefreshParams", "result": "ViewResult"},
+    "$/cancelRequest": {"params": "CancelParams", "notification": true},
+    "shutdown": {"params": "empty", "result": "empty"},
+    "exit": {"params": "empty", "notification": true}
+  },
+  "events": {
+    "session/initializationProgress": "ProgressEvent",
+    "$/progress": "ProgressEvent",
+    "session/modelChanged": "RevisionEvent",
+    "session/freshnessChanged": "ChangeEvent",
+    "session/diagnostics": "DiagnosticsEvent",
+    "session/reconciliationChanged": "ChangeEvent",
+    "session/policyChanged": "ChangeEvent",
+    "session/refreshComplete": "RefreshCompleteEvent"
+  },
+  "schemas": {
+    "InitializeParams": ["protocol_name", "supported_versions", "client", "capabilities"],
+    "InitializeResult": ["protocol_name", "negotiated_version", "server", "capabilities"],
+    "Page": ["revision", "items", "next_page_token?", "truncated"],
+    "ResponseError": ["code", "message", "data?"],
+    "ErrorData": ["kind", "retryable", "details?"],
+    "OpenParams": ["input", "annotations?"], "OpenResult": ["session_id", "revision"],
+    "ViewParams": ["session_id", "revision?", "scope?", "kinds?", "page_token?", "page_size?"],
+    "NodeParams": ["session_id", "revision?", "id"], "GraphParams": ["ViewParams", "root_id?", "depth?"],
+    "PathParams": ["ViewParams", "from_id", "to_id"], "SearchParams": ["ViewParams", "query"],
+    "FilterParams": ["session_id", "revision?"], "AnalysisParams": ["session_id", "revision?", "changed_ids?"],
+    "ProvenanceParams": ["NodeParams", "field?"], "RefreshParams": ["session_id"], "CancelParams": ["id"],
+    "ViewItem": ["id", "kind", "display_name", "data?"], "ViewResult": ["revision", "data"],
+    "ProgressEvent": ["token", "message?", "current?", "total?"],
+    "RevisionEvent": ["session_id", "revision"], "ChangeEvent": ["session_id", "revision", "changed_ids?"],
+    "DiagnosticsEvent": ["session_id", "revision", "diagnostics"],
+    "RefreshCompleteEvent": ["session_id", "revision", "fresh"]
+  },
+  "error_codes": {
+    "parse_error": -32700, "invalid_request": -32600, "method_not_found": -32601,
+    "invalid_params": -32602, "internal_error": -32603, "not_initialized": -32002,
+    "revision_conflict": -32001, "request_cancelled": -32800, "incompatible_protocol": -32003
+  }
+}
