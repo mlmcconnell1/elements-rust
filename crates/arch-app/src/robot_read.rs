@@ -1066,6 +1066,35 @@ fn is_zero_f64(value: &f64) -> bool {
 }
 
 fn resolve_path<'a>(ctx: &'a DatasetContext, query: &str) -> Result<&'a Element, LookupError> {
+    let query = query.strip_prefix("symbol:").unwrap_or(query);
+    if let Some((path, declaration)) = query.rsplit_once('#') {
+        let candidates = ctx
+            .model
+            .elements()
+            .filter(|element| {
+                element.semantic_locator.as_ref().is_some_and(|locator| {
+                    locator.repo_relative_path == path
+                        && (locator.qualified_name == declaration
+                            || locator.qualified_name.rsplit('.').next() == Some(declaration))
+                })
+            })
+            .collect::<Vec<_>>();
+        return match candidates.as_slice() {
+            [element] => Ok(element),
+            [] => Err(LookupError::NotFound {
+                lookup: "declaration locator",
+                value: query.into(),
+            }),
+            candidates => Err(LookupError::Ambiguous {
+                lookup: "declaration locator",
+                value: query.into(),
+                candidates: candidates
+                    .iter()
+                    .map(|element| element.common.id.clone())
+                    .collect(),
+            }),
+        };
+    }
     let exact_files = ctx
         .model
         .elements()
@@ -1328,6 +1357,53 @@ mod hierarchy_tests {
         )
         .unwrap();
         assert_eq!(members.items[0].kind, "field");
+    }
+
+    #[test]
+    fn declaration_locators_resolve_presentation_and_qualified_forms() {
+        let (_root, context) = hierarchy_fixture(1);
+        assert_eq!(
+            resolve_path(&context, "crates/pkg-0/src/lib.rs#state")
+                .unwrap()
+                .common
+                .id,
+            "field-state"
+        );
+        assert_eq!(
+            resolve_path(&context, "symbol:crates/pkg-0/src/lib.rs#run.state")
+                .unwrap()
+                .common
+                .id,
+            "field-state"
+        );
+    }
+
+    #[test]
+    fn presentation_declaration_locator_reports_ambiguity() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+			root.path().join("data.jsonl"),
+			concat!(
+				"{\"record_type\":\"element\",\"id\":\"one\",\"kind\":\"method\",\"name\":\"run\",\"language\":\"rust\",\"structural_level\":\"member\",\"semantic_locator\":{\"kind\":\"method\",\"language\":\"rust\",\"repo_relative_path\":\"src/lib.rs\",\"qualified_name\":\"First.run\",\"receiver_type\":\"First\"}}\n",
+				"{\"record_type\":\"element\",\"id\":\"two\",\"kind\":\"method\",\"name\":\"run\",\"language\":\"rust\",\"structural_level\":\"member\",\"semantic_locator\":{\"kind\":\"method\",\"language\":\"rust\",\"repo_relative_path\":\"src/lib.rs\",\"qualified_name\":\"Second.run\",\"receiver_type\":\"Second\"}}\n"
+			),
+		)
+		.unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let error = resolve_path(&context, "src/lib.rs#run").unwrap_err();
+        match error {
+            LookupError::Ambiguous { candidates, .. } => assert_eq!(candidates, ["one", "two"]),
+            missing @ LookupError::NotFound { .. } => {
+                panic!("unexpected lookup result: {missing:?}")
+            }
+        }
+        assert_eq!(
+            resolve_path(&context, "symbol:src/lib.rs#First.run")
+                .unwrap()
+                .common
+                .id,
+            "one"
+        );
     }
 
     #[test]

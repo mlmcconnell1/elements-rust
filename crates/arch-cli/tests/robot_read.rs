@@ -48,6 +48,34 @@ fn minimal_node_resolves_path_and_preserves_empty_arrays() {
 }
 
 #[test]
+fn node_resolves_presentation_and_qualified_declaration_locators() {
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = temporary.path().join("declarations.jsonl");
+    std::fs::write(
+		&fixture,
+		concat!(
+			"{\"record_type\":\"element\",\"id\":\"method:first\",\"kind\":\"method\",\"name\":\"run\",\"language\":\"rust\",\"structural_level\":\"member\",\"semantic_locator\":{\"kind\":\"method\",\"language\":\"rust\",\"repo_relative_path\":\"src/lib.rs\",\"qualified_name\":\"First.run\",\"receiver_type\":\"First\"}}\n",
+			"{\"record_type\":\"element\",\"id\":\"method:second\",\"kind\":\"method\",\"name\":\"run\",\"language\":\"rust\",\"structural_level\":\"member\",\"semantic_locator\":{\"kind\":\"method\",\"language\":\"rust\",\"repo_relative_path\":\"src/lib.rs\",\"qualified_name\":\"Second.run\",\"receiver_type\":\"Second\"}}\n"
+		),
+	)
+	.unwrap();
+    let fixture = fixture.to_str().unwrap();
+    let qualified = run(&[fixture, "--robot-node", "symbol:src/lib.rs#First.run"]);
+    assert_eq!(qualified["id"], "method:first");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+        .args([fixture, "--robot-node", "src/lib.rs#run"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("declaration locator") && stderr.contains("ambiguous"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn search_orders_files_before_packages_and_limit_keeps_total() {
     let fixture = root().join("testdata/ccsm/minimal.jsonl");
     let value = run(&[
