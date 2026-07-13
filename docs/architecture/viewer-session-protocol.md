@@ -20,6 +20,8 @@ ordinary page fields; child collections are independently capped by the server.
 
 The client may send `$/cancelRequest` with the original string or integer request ID. Cancellation is best effort: a response that won the race remains valid; otherwise the server returns `request_cancelled`. Progress notifications use `$/progress` and are enabled only when negotiated.
 
+The 1.0 server processes requests serially. Cancellation reliably suppresses a queued request when its cancellation notification is observed first, while an already executing synchronous application-service call runs to completion. Because this is not true active interruption, the server advertises `cancellation: false` until the deferred session-responsiveness work lands; clients must still cancel superseded search contexts and ignore stale query responses.
+
 Shutdown is two phase: the client requests `shutdown`, waits for its response, then sends the `exit` notification and closes stdin. An `exit` received before shutdown emits a `session/diagnostics` event with code `exit_before_shutdown` and the server continues serving; requests other than `exit` after shutdown receive `invalid_request`. The production entry point is `arch-rust session`; its stdout contains frames only.
 
 ## Typed surface

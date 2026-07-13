@@ -151,6 +151,10 @@ pub struct ServerCapabilities {
     #[serde(default)]
     pub impact: bool,
     #[serde(default)]
+    pub freshness: bool,
+    #[serde(default)]
+    pub policy: bool,
+    #[serde(default)]
     pub reconciliation: bool,
 }
 
@@ -182,6 +186,17 @@ pub struct ViewParams {
     pub scope: String,
     #[serde(default)]
     pub kinds: Vec<String>,
+    #[serde(default)]
+    pub path_prefix: String,
+    #[serde(default)]
+    pub language: String,
+    pub is_test: Option<bool>,
+    pub is_generated: Option<bool>,
+    #[serde(default)]
+    pub layer: String,
+    pub in_cycle: Option<bool>,
+    #[serde(default)]
+    pub package: String,
     #[serde(flatten)]
     pub page: PageParams,
 }
@@ -243,6 +258,120 @@ pub struct AnalysisParams {
     pub revision: u64,
     #[serde(default)]
     pub changed_ids: Vec<String>,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub environment: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactQueryParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub mode: String,
+    pub base_ref: Option<String>,
+    pub head_ref: Option<String>,
+    pub max_depth: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchItem {
+    pub id: String,
+    pub kind: String,
+    pub path: String,
+    pub display_name: String,
+    pub summary: String,
+    pub match_field: String,
+    pub primary_parent_id: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchProjection {
+    pub query: String,
+    pub results: Vec<SearchItem>,
+    pub total_matches: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchProjectionResult {
+    pub revision: u64,
+    pub data: SearchProjection,
+    pub next_page_token: Option<String>,
+    pub truncated: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FiltersProjectionResult {
+    pub revision: u64,
+    pub data: FiltersProjection,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiltersProjection {
+    pub scopes: Vec<String>,
+    pub kinds: Vec<String>,
+    pub languages: Vec<String>,
+    pub layers: Vec<String>,
+    pub has_tests: bool,
+    pub has_generated: bool,
+    pub has_cycles: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImpactProjectionResult {
+    pub revision: u64,
+    pub data: ImpactProjection,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactRange {
+    pub mode: String,
+    pub base_ref: Option<String>,
+    pub head_ref: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: String,
+    pub node_id: Option<String>,
+    pub resolved: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactedNode {
+    pub id: String,
+    pub path: String,
+    pub kind: String,
+    pub distance: usize,
+    #[serde(default)]
+    pub source_ids: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactSummary {
+    pub files_changed: usize,
+    pub files_unresolved: usize,
+    pub nodes_changed: usize,
+    pub blast_radius: usize,
+    pub packages_affected: usize,
+    pub tests_affected: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactProjection {
+    pub range: ImpactRange,
+    pub max_depth: usize,
+    pub changed_files: Vec<ChangedFile>,
+    pub impacted_nodes: Vec<ImpactedNode>,
+    pub impacted_packages: Vec<ImpactedNode>,
+    pub affected_tests: Vec<ImpactedNode>,
+    pub hotspots_touched: Vec<ImpactedNode>,
+    pub cycles_touched: Vec<Vec<String>>,
+    pub summary: ImpactSummary,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshResult {
+    pub revision: u64,
+    pub fresh: bool,
+    pub freshness: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -428,6 +557,38 @@ pub struct RefreshCompleteEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshnessChangedEvent {
+    pub session_id: String,
+    pub revision: u64,
+    pub fresh: bool,
+    pub freshness: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconciliationFinding {
+    pub id: String,
+    pub state: String,
+    pub category: String,
+    #[serde(default)]
+    pub intent_id: String,
+    pub message: String,
+    pub enforcement: Option<String>,
+    #[serde(default)]
+    pub evidence: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconciliationProjectionResult {
+    pub revision: u64,
+    pub status: String,
+    pub intent_path: String,
+    pub findings: Vec<ReconciliationFinding>,
+    #[serde(default)]
+    pub items: Vec<ViewItem>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page<T> {
     pub revision: u64,
     pub items: Vec<T>,
@@ -449,9 +610,9 @@ pub type LayersResult = Page<ViewItem>;
 pub type ImpactParams = AnalysisParams;
 pub type ImpactResult = Page<ViewItem>;
 pub type PolicyViolationsParams = AnalysisParams;
-pub type PolicyViolationsResult = Page<ViewItem>;
+pub type PolicyViolationsResult = ReconciliationProjectionResult;
 pub type ReconciliationParams = AnalysisParams;
-pub type ReconciliationResult = Page<ViewItem>;
+pub type ReconciliationResult = ReconciliationProjectionResult;
 pub type ProvenanceResult = Page<ViewItem>;
 
 pub fn negotiate(client: VersionRange, server: VersionRange) -> Option<Version> {

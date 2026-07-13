@@ -13,6 +13,13 @@ pub struct RobotFilter {
     pub kinds: Vec<String>,
     pub limit: Option<usize>,
     pub compact: bool,
+    pub path_prefix: String,
+    pub language: String,
+    pub is_test: Option<bool>,
+    pub is_generated: Option<bool>,
+    pub layer: String,
+    pub in_cycle: Option<bool>,
+    pub package: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -186,6 +193,48 @@ pub struct SearchResult {
     pub match_field: &'static str,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub primary_parent_id: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct FilterFacets {
+    pub scopes: Vec<String>,
+    pub kinds: Vec<String>,
+    pub languages: Vec<String>,
+    pub layers: Vec<String>,
+    pub has_tests: bool,
+    pub has_generated: bool,
+    pub has_cycles: bool,
+}
+
+#[must_use]
+pub fn filter_facets(ctx: &DatasetContext) -> FilterFacets {
+    let mut kinds = BTreeSet::new();
+    let mut languages = BTreeSet::new();
+    let mut layers = BTreeSet::new();
+    let mut has_tests = false;
+    let mut has_generated = false;
+    for element in ctx.model.elements() {
+        kinds.insert(kind(element.kind));
+        if !element.language.is_empty() {
+            languages.insert(element.language.clone());
+        }
+        has_tests |= is_test(element);
+        has_generated |= is_generated(element);
+        if let Some(projection) = ctx.overlay.projection_for(&element.common.id)
+            && !projection.ai.architectural_layer.is_empty()
+        {
+            layers.insert(projection.ai.architectural_layer.clone());
+        }
+    }
+    FilterFacets {
+        scopes: vec!["all".into(), "production".into(), "tests".into()],
+        kinds: kinds.into_iter().collect(),
+        languages: languages.into_iter().collect(),
+        layers: layers.into_iter().collect(),
+        has_tests,
+        has_generated,
+        has_cycles: !cycles(&ArchitectureGraph::from_model(&ctx.model)).is_empty(),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -614,12 +663,28 @@ fn viewer_hierarchy_item(
 }
 
 fn filtered<'a>(ctx: &'a DatasetContext, f: &RobotFilter) -> Vec<&'a Element> {
+    let cycle_ids = cycles(&ArchitectureGraph::from_model(&ctx.model))
+        .into_iter()
+        .flatten()
+        .collect::<BTreeSet<_>>();
     ctx.model
         .elements()
-        .filter(|e| included(ctx, e, f))
+        .filter(|e| included_with_cycles(ctx, e, f, &cycle_ids))
         .collect()
 }
 fn included(ctx: &DatasetContext, e: &Element, f: &RobotFilter) -> bool {
+    let cycle_ids = cycles(&ArchitectureGraph::from_model(&ctx.model))
+        .into_iter()
+        .flatten()
+        .collect();
+    included_with_cycles(ctx, e, f, &cycle_ids)
+}
+fn included_with_cycles(
+    ctx: &DatasetContext,
+    e: &Element,
+    f: &RobotFilter,
+    cycle_ids: &BTreeSet<String>,
+) -> bool {
     let k = kind(e.kind);
     (f.kinds.is_empty() || f.kinds.iter().any(|v| v == &k))
         && match f.scope.as_str() {
@@ -628,6 +693,21 @@ fn included(ctx: &DatasetContext, e: &Element, f: &RobotFilter) -> bool {
             _ => true,
         }
         && e.kind != ElementKind::Codebase
+        && (f.path_prefix.is_empty() || path(e).starts_with(&f.path_prefix))
+        && (f.language.is_empty() || e.language == f.language)
+        && f.is_test.is_none_or(|value| is_test(e) == value)
+        && f.is_generated.is_none_or(|value| is_generated(e) == value)
+        && (f.package.is_empty()
+            || e.semantic_locator
+                .as_ref()
+                .is_some_and(|locator| locator.package_path == f.package))
+        && f.in_cycle
+            .is_none_or(|value| cycle_ids.contains(&e.common.id) == value)
+        && (f.layer.is_empty()
+            || ctx
+                .overlay
+                .projection_for(&e.common.id)
+                .is_some_and(|projection| projection.ai.architectural_layer == f.layer))
 }
 fn kind(k: ElementKind) -> String {
     serde_json::to_value(k).unwrap().as_str().unwrap().into()
