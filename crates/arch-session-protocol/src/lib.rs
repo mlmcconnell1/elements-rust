@@ -201,6 +201,16 @@ pub struct ViewParams {
     pub page: PageParams,
 }
 
+/// Parameters for one progressively disclosed level of the structural tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HierarchyParams {
+    #[serde(flatten)]
+    pub view: ViewParams,
+    /// When absent, return hierarchy roots. When present, return only this
+    /// element's direct structural children.
+    pub parent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphParams {
     #[serde(flatten)]
@@ -650,7 +660,6 @@ pub struct Page<T> {
     pub truncated: bool,
 }
 
-pub type HierarchyParams = ViewParams;
 pub type HierarchyResult = Page<HierarchyItem>;
 pub type PathResult = Page<ViewItem>;
 pub type SearchResult = Page<ViewItem>;
@@ -766,6 +775,25 @@ mod tests {
         );
         assert_eq!(contract["methods"][method::NODE]["result"], "NodeResult");
         assert_eq!(contract["methods"][method::GRAPH]["result"], "GraphResult");
+    }
+
+    #[test]
+    fn hierarchy_params_preserve_view_filters_and_optional_parent() {
+        let params: HierarchyParams = serde_json::from_value(serde_json::json!({
+            "session_id": "session-1",
+            "revision": 9,
+            "scope": "production",
+            "parent_id": "module:crate",
+            "page_token": "opaque",
+            "page_size": 25
+        }))
+        .unwrap();
+        assert_eq!(params.view.session_id, "session-1");
+        assert_eq!(params.view.revision, 9);
+        assert_eq!(params.view.scope, "production");
+        assert_eq!(params.parent_id.as_deref(), Some("module:crate"));
+        assert_eq!(params.view.page.page_token.as_deref(), Some("opaque"));
+        assert_eq!(params.view.page.page_size, Some(25));
     }
 
     #[test]

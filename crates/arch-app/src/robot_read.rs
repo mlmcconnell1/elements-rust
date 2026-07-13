@@ -5,7 +5,10 @@ use arch_core::{ArchitectureGraph, LookupError, cycles};
 use arch_schema::{Containment, Dependency, Element, ElementKind, Origin, Provenance};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct RobotFilter {
@@ -116,7 +119,6 @@ pub struct ViewerHierarchyPage {
 
 const DEFAULT_HIERARCHY_PAGE_SIZE: usize = 50;
 const MAX_HIERARCHY_PAGE_SIZE: usize = 200;
-const MAX_HIERARCHY_CHILDREN: usize = 50;
 #[derive(Debug, Serialize)]
 pub struct NodeResponse {
     pub id: String,
@@ -589,25 +591,42 @@ pub fn search_cancellable(
 pub fn hierarchy(
     ctx: &DatasetContext,
     f: &RobotFilter,
+    parent_id: Option<&str>,
+    revision: u64,
     page_token: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<ViewerHierarchyPage, MachineError> {
-    let offset = decode_hierarchy_token(page_token)?;
+    let offset = decode_hierarchy_token(page_token, parent_id, revision)?;
     let page_size = page_size
         .unwrap_or(DEFAULT_HIERARCHY_PAGE_SIZE)
         .clamp(1, MAX_HIERARCHY_PAGE_SIZE);
-    let mut root_filter = f.clone();
-    root_filter.kinds.clear();
-    let mut roots = filtered(ctx, &root_filter)
-        .into_iter()
-        .filter(|element| element.kind == ElementKind::Package)
-        .collect::<Vec<_>>();
-    roots.sort_by(|left, right| {
+    let mut candidates = if let Some(parent_id) = parent_id {
+        if ctx.model.element(parent_id).is_none() {
+            return Err(MachineError::new(
+                ErrorKind::InvalidInput,
+                "hierarchy parent does not exist",
+                true,
+            )
+            .with_detail("parent_id", parent_id));
+        }
+        presentation_children(ctx, parent_id)
+            .into_iter()
+            .filter(|child| included(ctx, child, f))
+            .collect::<Vec<_>>()
+    } else {
+        let mut root_filter = f.clone();
+        root_filter.kinds.clear();
+        filtered(ctx, &root_filter)
+            .into_iter()
+            .filter(|element| element.kind == ElementKind::Package)
+            .collect::<Vec<_>>()
+    };
+    candidates.sort_by(|left, right| {
         path(left)
             .cmp(&path(right))
             .then(left.common.id.cmp(&right.common.id))
     });
-    if offset > roots.len() {
+    if offset > candidates.len() {
         return Err(MachineError::new(
             ErrorKind::InvalidInput,
             "hierarchy page token is beyond the available roots",
@@ -615,72 +634,122 @@ pub fn hierarchy(
         )
         .with_detail("page_token", page_token.unwrap_or_default()));
     }
-    let end = offset.saturating_add(page_size).min(roots.len());
-    let items = roots[offset..end]
+    let end = offset.saturating_add(page_size).min(candidates.len());
+    let items = candidates[offset..end]
         .iter()
-        .map(|root| viewer_hierarchy_item(ctx, root, f, 0))
+        .map(|element| viewer_hierarchy_item(ctx, element, f))
         .collect();
-    let truncated = end < roots.len();
+    let truncated = end < candidates.len();
     Ok(ViewerHierarchyPage {
         items,
-        next_page_token: truncated.then(|| format!("hierarchy-v1:{end}")),
+        next_page_token: truncated.then(|| hierarchy_token(parent_id, revision, end)),
         truncated,
     })
 }
 
-fn decode_hierarchy_token(token: Option<&str>) -> Result<usize, MachineError> {
+fn hierarchy_token(parent_id: Option<&str>, revision: u64, offset: usize) -> String {
+    let parent = parent_id.map_or_else(|| "-".to_owned(), hex_encode);
+    format!("hierarchy-v2:{revision}:{parent}:{offset}")
+}
+
+fn hex_encode(value: &str) -> String {
+    value.as_bytes().iter().fold(
+        String::with_capacity(value.len().saturating_mul(2)),
+        |mut encoded, byte| {
+            write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
+            encoded
+        },
+    )
+}
+
+fn decode_hierarchy_token(
+    token: Option<&str>,
+    parent_id: Option<&str>,
+    revision: u64,
+) -> Result<usize, MachineError> {
     let Some(token) = token else {
         return Ok(0);
     };
-    token
-        .strip_prefix("hierarchy-v1:")
-        .and_then(|offset| offset.parse().ok())
-        .ok_or_else(|| {
-            MachineError::new(
-                ErrorKind::InvalidInput,
-                "invalid hierarchy page token",
-                true,
-            )
-            .with_detail("page_token", token)
-        })
+    let expected_parent = parent_id.map_or_else(|| "-".to_owned(), hex_encode);
+    let mut parts = token
+        .strip_prefix("hierarchy-v2:")
+        .unwrap_or_default()
+        .split(':');
+    let token_revision = parts.next().and_then(|value| value.parse::<u64>().ok());
+    let token_parent = parts.next();
+    let offset = parts.next().and_then(|value| value.parse::<usize>().ok());
+    if token_revision != Some(revision)
+        || token_parent != Some(expected_parent.as_str())
+        || parts.next().is_some()
+        || offset.is_none()
+    {
+        return Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            "invalid, stale, or parent-mismatched hierarchy page token",
+            true,
+        )
+        .with_detail("page_token", token));
+    }
+    Ok(offset.unwrap_or_default())
 }
 
 fn viewer_hierarchy_item(
     ctx: &DatasetContext,
     element: &Element,
     filter: &RobotFilter,
-    depth: usize,
 ) -> ViewerHierarchyItem {
-    let mut candidates = if depth < 2 {
-        ctx.model
-            .children_of_parent(&element.common.id)
-            .into_iter()
-            .filter_map(|edge| ctx.model.element(&edge.child))
-            .filter(|child| matches!(child.kind, ElementKind::CrateTarget | ElementKind::Module))
-            .filter(|child| included(ctx, child, filter))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    candidates.sort_by(|left, right| {
-        path(left)
-            .cmp(&path(right))
-            .then(left.common.id.cmp(&right.common.id))
-    });
-    let total_children = candidates.len();
-    candidates.truncate(MAX_HIERARCHY_CHILDREN);
+    let total_children = presentation_children(ctx, &element.common.id)
+        .into_iter()
+        .filter(|child| included(ctx, child, filter))
+        .count();
     ViewerHierarchyItem {
         id: element.common.id.clone(),
         kind: kind(element.kind),
         path: path(element),
         display_name: name(element),
-        children: candidates
-            .into_iter()
-            .map(|child| viewer_hierarchy_item(ctx, child, filter, depth + 1))
-            .collect(),
+        children: Vec::new(),
         total_children,
-        children_truncated: total_children > MAX_HIERARCHY_CHILDREN,
+        children_truncated: total_children > 0,
     }
+}
+
+fn presentation_children<'a>(ctx: &'a DatasetContext, parent_id: &str) -> Vec<&'a Element> {
+    let Some(parent) = ctx.model.element(parent_id) else {
+        return Vec::new();
+    };
+    let raw = ctx
+        .model
+        .children_of_parent(parent_id)
+        .into_iter()
+        .filter_map(|edge| ctx.model.element(&edge.child))
+        .collect::<Vec<_>>();
+    let has_targets = raw
+        .iter()
+        .any(|child| child.kind == ElementKind::CrateTarget);
+    let allowed = |child: &&Element| match parent.kind {
+        ElementKind::Package if has_targets => child.kind == ElementKind::CrateTarget,
+        ElementKind::Package => child.kind == ElementKind::File,
+        ElementKind::CrateTarget => child.kind == ElementKind::Module,
+        ElementKind::Module => matches!(child.kind, ElementKind::Module | ElementKind::File),
+        ElementKind::File => matches!(
+            child.kind,
+            ElementKind::Type
+                | ElementKind::Interface
+                | ElementKind::Class
+                | ElementKind::Function
+                | ElementKind::Const
+                | ElementKind::Var
+        ),
+        ElementKind::Type | ElementKind::Interface | ElementKind::Class | ElementKind::Function => {
+            matches!(child.kind, ElementKind::Method | ElementKind::Field)
+        }
+        _ => false,
+    };
+    let mut seen = BTreeSet::new();
+    raw.into_iter()
+        .filter(allowed)
+        .filter(|child| seen.insert(child.common.id.clone()))
+        .collect()
 }
 
 fn filtered<'a>(ctx: &'a DatasetContext, f: &RobotFilter) -> Vec<&'a Element> {
@@ -1013,7 +1082,7 @@ where
 #[cfg(test)]
 mod hierarchy_tests {
     use super::*;
-    use std::{fmt::Write as _, fs, path::Path};
+    use std::{fs, path::Path};
 
     fn hierarchy_fixture(crate_count: usize) -> (tempfile::TempDir, DatasetContext) {
         let root = tempfile::tempdir().unwrap();
@@ -1039,7 +1108,14 @@ mod hierarchy_tests {
         }
         records.push_str(concat!(
             "{\"record_type\":\"element\",\"id\":\"module-root\",\"kind\":\"module\",\"name\":\"crate\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"module\",\"language\":\"rust\",\"package_path\":\"crates/pkg-0\",\"target_kind\":\"lib\",\"target_name\":\"target-0\",\"module_path\":\"crate\"}}\n",
-            "{\"record_type\":\"containment\",\"id\":\"target-module\",\"parent\":\"target-0\",\"child\":\"module-root\",\"containment_type\":\"module\",\"is_primary\":true}\n"
+            "{\"record_type\":\"containment\",\"id\":\"target-module\",\"parent\":\"target-0\",\"child\":\"module-root\",\"containment_type\":\"module\",\"is_primary\":true}\n",
+            "{\"record_type\":\"element\",\"id\":\"file-lib\",\"kind\":\"file\",\"name\":\"lib.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"crates/pkg-0/src/lib.rs\"}}\n",
+            "{\"record_type\":\"containment\",\"id\":\"package-file\",\"parent\":\"pkg-0\",\"child\":\"file-lib\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+            "{\"record_type\":\"containment\",\"id\":\"module-file\",\"parent\":\"module-root\",\"child\":\"file-lib\",\"containment_type\":\"module_file\",\"is_primary\":false}\n",
+            "{\"record_type\":\"element\",\"id\":\"function-run\",\"kind\":\"function\",\"name\":\"run\",\"language\":\"rust\",\"structural_level\":\"declaration\",\"semantic_locator\":{\"kind\":\"function\",\"language\":\"rust\",\"repo_relative_path\":\"crates/pkg-0/src/lib.rs\",\"qualified_name\":\"run\"}}\n",
+            "{\"record_type\":\"containment\",\"id\":\"file-function\",\"parent\":\"file-lib\",\"child\":\"function-run\",\"containment_type\":\"declaration\",\"is_primary\":true}\n",
+            "{\"record_type\":\"element\",\"id\":\"field-state\",\"kind\":\"field\",\"name\":\"state\",\"language\":\"rust\",\"structural_level\":\"member\",\"semantic_locator\":{\"kind\":\"field\",\"language\":\"rust\",\"repo_relative_path\":\"crates/pkg-0/src/lib.rs\",\"qualified_name\":\"run.state\",\"receiver_type\":\"run\"}}\n",
+            "{\"record_type\":\"containment\",\"id\":\"function-field\",\"parent\":\"function-run\",\"child\":\"field-state\",\"containment_type\":\"member\",\"is_primary\":true}\n"
         ));
         fs::write(root.path().join("data.jsonl"), records).unwrap();
         let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
@@ -1047,34 +1123,93 @@ mod hierarchy_tests {
     }
 
     #[test]
-    fn viewer_hierarchy_expands_crate_targets_and_modules_with_child_bound() {
-        let (_root, context) = hierarchy_fixture(MAX_HIERARCHY_CHILDREN + 1);
-        let page = hierarchy(&context, &RobotFilter::default(), None, Some(10)).unwrap();
+    fn viewer_hierarchy_returns_only_direct_children_with_counts() {
+        let (_root, context) = hierarchy_fixture(3);
+        let page = hierarchy(&context, &RobotFilter::default(), None, 7, None, Some(10)).unwrap();
         let package = &page.items[0];
         assert_eq!(package.kind, "package");
-        assert_eq!(package.total_children, MAX_HIERARCHY_CHILDREN + 1);
-        assert_eq!(package.children.len(), MAX_HIERARCHY_CHILDREN);
+        assert_eq!(package.total_children, 3);
+        assert!(package.children.is_empty());
         assert!(package.children_truncated);
-        let target = package
-            .children
+        let children = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("pkg-0"),
+            7,
+            None,
+            Some(10),
+        )
+        .unwrap();
+        assert_eq!(children.items.len(), 3);
+        assert!(
+            children
+                .items
+                .iter()
+                .all(|item| item.kind == "crate_target")
+        );
+        let target = children
+            .items
             .iter()
             .find(|item| item.id == "target-0")
             .unwrap();
-        assert_eq!(target.children[0].id, "module-root");
         assert_eq!(target.total_children, 1);
-        assert!(!target.children_truncated);
+        assert!(target.children.is_empty());
+        assert!(target.children_truncated);
+        let modules = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("target-0"),
+            7,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(modules.items[0].id, "module-root");
+        assert_eq!(modules.items[0].total_children, 1);
+        let files = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("module-root"),
+            7,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(files.items[0].kind, "file");
+        let declarations = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("file-lib"),
+            7,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(declarations.items[0].kind, "function");
+        let members = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("function-run"),
+            7,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(members.items[0].kind, "field");
     }
 
     #[test]
     fn viewer_hierarchy_paginates_roots_and_rejects_bad_tokens() {
         let (_root, context) = hierarchy_fixture(1);
-        let first = hierarchy(&context, &RobotFilter::default(), None, Some(2)).unwrap();
+        let first = hierarchy(&context, &RobotFilter::default(), None, 3, None, Some(2)).unwrap();
         assert_eq!(first.items.len(), 2);
         assert!(first.truncated);
-        assert_eq!(first.next_page_token.as_deref(), Some("hierarchy-v1:2"));
+        assert_eq!(first.next_page_token.as_deref(), Some("hierarchy-v2:3:-:2"));
         let second = hierarchy(
             &context,
             &RobotFilter::default(),
+            None,
+            3,
             first.next_page_token.as_deref(),
             Some(2),
         )
@@ -1082,9 +1217,36 @@ mod hierarchy_tests {
         assert_eq!(second.items.len(), 1);
         assert!(!second.truncated);
         assert!(second.next_page_token.is_none());
-        let error =
-            hierarchy(&context, &RobotFilter::default(), Some("not-a-token"), None).unwrap_err();
+        let error = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            None,
+            3,
+            Some("not-a-token"),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidInput);
+        let stale = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            None,
+            4,
+            first.next_page_token.as_deref(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(stale.kind, ErrorKind::InvalidInput);
+        let wrong_parent = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("pkg-0"),
+            3,
+            first.next_page_token.as_deref(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(wrong_parent.kind, ErrorKind::InvalidInput);
     }
 
     #[test]

@@ -6,7 +6,7 @@
   "methods": {
     "initialize": {"params": "InitializeParams", "result": "InitializeResult"},
     "session/open": {"params": "OpenParams", "result": "OpenResult"},
-    "view/hierarchy": {"params": "ViewParams", "result": "Page<HierarchyItem>"},
+    "view/hierarchy": {"params": "HierarchyParams", "result": "Page<HierarchyItem>"},
     "view/node": {"params": "NodeParams", "result": "NodeResult"},
     "view/graph": {"params": "GraphParams", "result": "GraphResult"},
     "view/graphPath": {"params": "PathParams", "result": "Page<ViewItem>"},
@@ -42,6 +42,7 @@
     "ErrorData": ["kind", "retryable", "details?"],
     "OpenParams": ["input", "annotations?"], "OpenResult": ["session_id", "revision"],
     "ViewParams": ["session_id", "revision?", "scope?", "kinds?", "path_prefix?", "language?", "is_test?", "is_generated?", "layer?", "in_cycle?", "package?", "page_token?", "page_size?"],
+    "HierarchyParams": ["ViewParams", "parent_id?"],
     "NodeParams": ["session_id", "revision?", "id", "page_token?", "page_size?"], "GraphParams": ["ViewParams", "root_id?", "depth?"],
     "PathParams": ["ViewParams", "from_id", "to_id"], "SearchParams": ["ViewParams", "query"],
     "FilterParams": ["session_id", "revision?"], "AnalysisParams": ["session_id", "revision?", "changed_ids?", "page_token?", "page_size?"],

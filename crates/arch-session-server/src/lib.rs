@@ -19,10 +19,10 @@ use arch_app::{
 };
 use arch_schema::ElementKind;
 use arch_session_protocol::{
-    self as protocol, AnalysisParams, CancelParams, InitializeParams, InitializeResult, Message,
-    NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent, RefreshCompleteEvent, RequestId,
-    ResponseError, SearchParams, ServerCapabilities, VersionRange, ViewParams, error_code, event,
-    method,
+    self as protocol, AnalysisParams, CancelParams, HierarchyParams, InitializeParams,
+    InitializeResult, Message, NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent,
+    RefreshCompleteEvent, RequestId, ResponseError, SearchParams, ServerCapabilities, VersionRange,
+    ViewParams, error_code, event, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -333,14 +333,16 @@ impl<W: Write> Server<W> {
         match name {
             method::OPEN => self.open(message)?,
             method::HIERARCHY => {
-                let p: ViewParams = parse(message.params)?;
-                self.require_session(&p.session_id)?;
-                self.require_revision(p.revision)?;
+                let p: HierarchyParams = parse(message.params)?;
+                self.require_session(&p.view.session_id)?;
+                self.require_revision(p.view.revision)?;
                 let value = hierarchy(
                     self.context()?,
-                    &filter(&p),
-                    p.page.page_token.as_deref(),
-                    p.page.page_size.map(|v| v as usize),
+                    &filter(&p.view),
+                    p.parent_id.as_deref(),
+                    self.revision,
+                    p.view.page.page_token.as_deref(),
+                    p.view.page.page_size.map(|v| v as usize),
                 )
                 .map_err(machine_io)?;
                 self.cancel_checkpoint(request_id.as_ref())?;
@@ -1273,9 +1275,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn hierarchy_pages_preserve_revision_truncation_and_child_shape() {
         let dataset =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/selfhost-slice.jsonl");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
         let messages = [
             request(
                 1,
@@ -1291,7 +1294,7 @@ mod tests {
             request(
                 4,
                 method::HIERARCHY,
-                json!({"session_id":"session-1","revision":1,"page_size":1,"page_token":"hierarchy-v1:1"}),
+                json!({"session_id":"session-1","revision":1,"page_size":1,"page_token":"hierarchy-v2:1:-:1"}),
             ),
             request(
                 5,
@@ -1307,6 +1310,11 @@ mod tests {
                 7,
                 method::GRAPH,
                 json!({"session_id":"session-1","revision":1,"page_size":1,"page_token":"graph-v1:999","depth":1}),
+            ),
+            request(
+                8,
+                method::HIERARCHY,
+                json!({"session_id":"session-1","revision":1,"parent_id":"pkg:pkg/loader"}),
             ),
         ];
         let mut output = Vec::new();
@@ -1327,7 +1335,7 @@ mod tests {
             .unwrap();
         assert_eq!(first["revision"], 1);
         assert_eq!(first["truncated"], true);
-        assert_eq!(first["next_page_token"], "hierarchy-v1:1");
+        assert_eq!(first["next_page_token"], "hierarchy-v2:1:-:1");
         assert_eq!(first["items"].as_array().unwrap().len(), 1);
         assert!(first["items"][0].get("total_children").is_some());
         assert!(first["items"][0].get("children").is_some());
@@ -1340,6 +1348,16 @@ mod tests {
             .unwrap();
         assert_eq!(second["revision"], 1);
         assert_ne!(second["items"], first["items"]);
+        let children = replies
+            .iter()
+            .find(|m| m.id == Some(RequestId::Number(8)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        assert_eq!(children["items"].as_array().unwrap().len(), 1);
+        assert_eq!(children["items"][0]["kind"], "file");
+        assert_eq!(children["items"][0]["children"], json!([]));
         let graph_first = replies
             .iter()
             .find(|m| m.id == Some(RequestId::Number(5)))
