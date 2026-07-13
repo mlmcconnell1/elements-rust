@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    io,
+    io::{self, Read},
     path::PathBuf,
     process::{Command, ExitCode, Stdio},
 };
@@ -120,6 +120,71 @@ struct EnrichRequestCli {
     token_budget: Option<usize>,
     #[arg(long, value_enum, default_value_t)]
     format: RequestFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust enrich import")]
+struct EnrichImportCli {
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+    #[arg(long = "file")]
+    annotations: Option<PathBuf>,
+    #[arg(long)]
+    input: Option<PathBuf>,
+    #[arg(long)]
+    stdin: bool,
+    #[arg(long)]
+    strict: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust enrich upsert")]
+#[allow(clippy::struct_excessive_bools)]
+struct EnrichUpsertCli {
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+    #[arg(long = "file")]
+    annotations: Option<PathBuf>,
+    #[arg(long)]
+    input: Option<PathBuf>,
+    #[arg(long)]
+    stdin: bool,
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long)]
+    summary: Option<String>,
+    #[arg(long)]
+    layer: Option<String>,
+    #[arg(long)]
+    confidence: Option<f64>,
+    #[arg(long)]
+    notes: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    tags: Option<Vec<String>>,
+    #[arg(long, value_delimiter = ',')]
+    owners: Option<Vec<String>>,
+    #[arg(long, value_delimiter = ',')]
+    responsibilities: Option<Vec<String>>,
+    #[arg(long)]
+    clear_summary: bool,
+    #[arg(long)]
+    clear_layer: bool,
+    #[arg(long)]
+    clear_confidence: bool,
+    #[arg(long)]
+    clear_notes: bool,
+    #[arg(long)]
+    clear_tags: bool,
+    #[arg(long)]
+    clear_owners: bool,
+    #[arg(long)]
+    clear_responsibilities: bool,
+    #[arg(long)]
+    strict: bool,
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -669,6 +734,16 @@ where
     {
         return run_enrich_request(arguments, working_directory, stdout, stderr);
     }
+    if arguments.get(1).is_some_and(|value| value == "enrich")
+        && arguments.get(2).is_some_and(|value| value == "import")
+    {
+        return run_enrich_import(arguments, working_directory, stderr);
+    }
+    if arguments.get(1).is_some_and(|value| value == "enrich")
+        && arguments.get(2).is_some_and(|value| value == "upsert")
+    {
+        return run_enrich_upsert(arguments, working_directory, stdout, stderr);
+    }
     let cli = match Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error) => {
@@ -805,6 +880,198 @@ fn run_enrich_request(
 fn parse_element_kind(value: &str) -> Result<ElementKind, String> {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(|_| format!("unknown enrichment kind {value:?}"))
+}
+
+fn mutation_args(mut arguments: Vec<OsString>) -> Vec<OsString> {
+    arguments.drain(1..=2);
+    arguments
+}
+
+fn mutation_context(
+    cli_scaffold: &std::path::Path,
+    annotations: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> Result<DatasetContext, MachineError> {
+    let scaffold = if cli_scaffold.is_absolute() {
+        cli_scaffold.to_path_buf()
+    } else {
+        cwd.join(cli_scaffold)
+    };
+    DatasetContext::load_with_annotation_path(Some(&scaffold), cwd, None, annotations)
+}
+
+fn read_mutation_input(
+    path: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    if let Some(path) = path.filter(|path| *path != std::path::Path::new("-")) {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        std::fs::read(&path)
+            .map_err(|error| format!("read annotation input {}: {error}", path.display()))
+    } else {
+        let mut value = Vec::new();
+        io::stdin()
+            .read_to_end(&mut value)
+            .map_err(|error| format!("read annotation stdin: {error}"))?;
+        Ok(value)
+    }
+}
+
+fn run_enrich_import(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match EnrichImportCli::try_parse_from(mutation_args(arguments)) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let failed = error.use_stderr();
+            let _ = write!(stderr, "{error}");
+            return if failed {
+                ExitStatus::Failure
+            } else {
+                ExitStatus::Success
+            };
+        }
+    };
+    let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
+        Ok(value) => value,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    let stdin_path = std::path::Path::new("-");
+    let records = match read_mutation_input(
+        if cli.stdin {
+            Some(stdin_path)
+        } else {
+            cli.input.as_deref()
+        },
+        cwd,
+    )
+    .and_then(|value| {
+        arch_app::enrich_mutation::parse_annotation_input(&value).map_err(|error| error.message)
+    }) {
+        Ok(value) => value,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    match arch_app::enrich_mutation::import_annotations(
+        &context,
+        records,
+        &arch_app::enrich_mutation::MutationOptions {
+            strict: cli.strict,
+            dry_run: cli.dry_run,
+        },
+    ) {
+        Ok(summary) => {
+            let _ = serde_json::to_writer(&mut *stderr, &summary);
+            let _ = writeln!(stderr);
+            ExitStatus::Success
+        }
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_enrich_upsert(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match EnrichUpsertCli::try_parse_from(mutation_args(arguments)) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let failed = error.use_stderr();
+            let _ = write!(stderr, "{error}");
+            return if failed {
+                ExitStatus::Failure
+            } else {
+                ExitStatus::Success
+            };
+        }
+    };
+    let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
+        Ok(value) => value,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    let options = arch_app::enrich_mutation::MutationOptions {
+        strict: cli.strict,
+        dry_run: cli.dry_run,
+    };
+    let stdin_path = std::path::Path::new("-");
+    let full_input = if cli.stdin {
+        Some(stdin_path)
+    } else {
+        cli.input.as_deref()
+    };
+    let result = if let Some(input) = full_input {
+        read_mutation_input(Some(input), cwd)
+            .and_then(|value| {
+                arch_app::enrich_mutation::parse_annotation_input(&value)
+                    .map_err(|error| error.message)
+            })
+            .and_then(|mut values| {
+                if values.len() == 1 {
+                    Ok(values.remove(0))
+                } else {
+                    Err(format!(
+                        "enrich upsert input expects exactly 1 record, got {}",
+                        values.len()
+                    ))
+                }
+            })
+            .and_then(|annotation| {
+                arch_app::enrich_mutation::import_annotations(
+                    &context,
+                    vec![annotation.clone()],
+                    &options,
+                )
+                .map(|summary| (annotation, summary))
+                .map_err(|error| error.message)
+            })
+    } else if let Some(id) = cli.id {
+        let patch = arch_app::enrich_mutation::AnnotationPatch {
+            id,
+            summary: cli.summary,
+            responsibilities: cli.responsibilities,
+            layer: cli.layer,
+            confidence: cli.confidence,
+            notes: cli.notes,
+            tags: cli.tags,
+            owners: cli.owners,
+            clear_summary: cli.clear_summary,
+            clear_responsibilities: cli.clear_responsibilities,
+            clear_layer: cli.clear_layer,
+            clear_confidence: cli.clear_confidence,
+            clear_notes: cli.clear_notes,
+            clear_tags: cli.clear_tags,
+            clear_owners: cli.clear_owners,
+            ..arch_app::enrich_mutation::AnnotationPatch::default()
+        };
+        arch_app::enrich_mutation::upsert_patch(&context, &patch, &options)
+            .map_err(|error| error.message)
+    } else {
+        Err("annotation record requires an id (use --id)".into())
+    };
+    match result {
+        Ok((annotation, summary)) => {
+            if cli.dry_run {
+                let _ = serde_json::to_writer_pretty(&mut *stdout, &annotation);
+                let _ = writeln!(stdout);
+            }
+            let _ = serde_json::to_writer(&mut *stderr, &summary);
+            let _ = writeln!(stderr);
+            ExitStatus::Success
+        }
+        Err(error) => mutation_error(stderr, &error),
+    }
+}
+
+fn mutation_error(stderr: &mut impl io::Write, message: &str) -> ExitStatus {
+    let _ = writeln!(stderr, "arch-rust: {message}");
+    ExitStatus::Failure
 }
 
 fn prepare_scaffold(
@@ -1444,5 +1711,72 @@ mod tests {
         assert_eq!(value["source_mode"], "none");
         assert_eq!(value["provenance"]["coverage_mode"], "direct_annotation");
         assert_eq!(value["instructions"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn enrich_import_and_patch_upsert_keep_stdout_disciplined() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(root.path().join(".arch/arch.scaffold.jsonl"), "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n").unwrap();
+        fs::write(
+            root.path().join("input.jsonl"),
+            "{\"id\":\"a\",\"summary\":\"original\",\"tags\":[\"keep\"]}\n",
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "enrich",
+                    "import",
+                    "--input",
+                    "input.jsonl",
+                    "--strict"
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert!(stdout.is_empty());
+        let summary: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(summary["created"], 1);
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "enrich",
+                    "upsert",
+                    "--id",
+                    "a",
+                    "--layer",
+                    "domain",
+                    "--tags",
+                    "new,keep",
+                    "--dry-run"
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let preview: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(preview["summary"], "original");
+        assert_eq!(preview["tags"], serde_json::json!(["keep", "new"]));
+        assert_eq!(preview["ai"]["architectural_layer"], "domain");
+        assert!(
+            !fs::read_to_string(root.path().join(".arch/arch.annotations.jsonl"))
+                .unwrap()
+                .contains("domain")
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(summary["dry_run"], true);
     }
 }
