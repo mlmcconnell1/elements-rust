@@ -6,7 +6,7 @@ use arch_core::{
 };
 use serde::Serialize;
 
-use crate::DatasetContext;
+use crate::{DatasetContext, MachineError, robot_reconcile};
 
 #[derive(Debug, Serialize)]
 pub struct ShortestPathResponse {
@@ -89,31 +89,16 @@ pub fn topological_sort_response(context: &DatasetContext) -> TopologicalSortRes
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct ViolationsResponse {
-    pub violations: Vec<serde_json::Value>,
-    pub total_checked: usize,
-    pub total_violated: usize,
-    pub unlabeled: Vec<String>,
-    pub policy_loaded: bool,
-    pub status: &'static str,
-    pub message: &'static str,
-    pub next_steps: Vec<&'static str>,
-}
-
-#[must_use]
-pub fn violations_response() -> ViolationsResponse {
-    ViolationsResponse {
-        violations: vec![],
-        total_checked: 0,
-        total_violated: 0,
-        unlabeled: vec![],
-        policy_loaded: false,
-        status: "no_policy_loaded",
-        message: "No layer policy is loaded; no edges were checked. An empty violation set here does not mean the architecture is layer-clean.",
-        next_steps: vec![
-            "Create a layer policy at .arch/layers.yaml with named layers and an order.",
-            "Re-run `arch-rust --robot-violations` once the policy file is in place.",
-        ],
-    }
+/// Evaluate the same architecture-intent policy service used by enrichment and
+/// session clients, preventing a divergent robot-only policy interpretation.
+///
+/// # Errors
+/// Returns typed intent loading or validation failures.
+pub fn violations_response(
+    context: &DatasetContext,
+) -> Result<robot_reconcile::PolicyResponse, MachineError> {
+    robot_reconcile::policy(
+        context,
+        &robot_reconcile::IntentEvaluationOptions::default(),
+    )
 }

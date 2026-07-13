@@ -31,6 +31,7 @@ fn every_implemented_robot_command_is_byte_stable_and_keeps_stderr_clean() {
         vec!["--robot-rollup", path, "--compact"],
         vec!["--robot-topo-sort", path],
         vec!["--robot-violations", path],
+        vec!["--robot-progress", path],
         vec![
             "--robot-shortest-path",
             "file:pkg/loader/ccsm.go",
@@ -110,7 +111,7 @@ fn robot_help_describes_only_callable_r0_commands() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["manifest_version"], "1");
     let commands = value["commands"].as_array().unwrap();
-    assert_eq!(commands.len(), 13);
+    assert_eq!(commands.len(), 14);
     assert!(
         commands
             .iter()
@@ -139,6 +140,6 @@ fn path_topology_and_policy_commands_return_typed_results() {
 
     let violations = run(&["--robot-violations", data]);
     let value: serde_json::Value = serde_json::from_slice(&violations.stdout).unwrap();
-    assert_eq!(value["status"], "no_policy_loaded");
-    assert_eq!(value["policy_loaded"], false);
+    assert_eq!(value["status"], "no_intent_loaded");
+    assert_eq!(value["summary"]["errors"], 0);
 }

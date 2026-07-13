@@ -217,6 +217,42 @@ struct EnrichViewCli {
     derived_outputs: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust enrich pending")]
+struct EnrichPendingCli {
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+    #[arg(long = "file")]
+    annotations: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t)]
+    scope: EnrichScopeCli,
+    #[arg(long, value_enum)]
+    status: Option<CoverageCli>,
+    #[arg(long = "id")]
+    ids: Vec<String>,
+    #[arg(long, default_value = "")]
+    path_prefix: String,
+    #[arg(long, default_value = "")]
+    language: String,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    limit: Option<usize>,
+    #[arg(long)]
+    summary: bool,
+    #[arg(long)]
+    jsonl: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust enrich audit")]
+struct EnrichAuditCli {
+    #[arg(long)]
+    scaffold: Option<PathBuf>,
+    #[arg(long = "file")]
+    annotations: Option<PathBuf>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Scope {
     All,
@@ -547,7 +583,9 @@ fn dispatch(
         RobotCommand::TopoSort => Some(serde_json::to_value(topological_sort_response(
             context.expect("dataset initialized"),
         ))),
-        RobotCommand::Violations => Some(serde_json::to_value(violations_response())),
+        RobotCommand::Violations => Some(serde_json::to_value(violations_response(
+            context.expect("dataset initialized"),
+        )?)),
         RobotCommand::Progress => Some(serde_json::to_value(robot_progress(
             context.expect("dataset initialized"),
         ))),
@@ -656,6 +694,7 @@ fn capability_manifest() -> serde_json::Value {
         ("--robot-shortest-path", "robot.shortest_path"),
         ("--robot-topo-sort", "robot.topo_sort"),
         ("--robot-violations", "robot.violations"),
+        ("--robot-progress", "robot.progress"),
     ];
     serde_json::json!({
         "manifest_version":"1", "engine":{"name":"arch-rust","version":env!("CARGO_PKG_VERSION")},
@@ -768,6 +807,16 @@ where
         return run_enrich_request(arguments, working_directory, stdout, stderr);
     }
     if arguments.get(1).is_some_and(|value| value == "enrich")
+        && arguments.get(2).is_some_and(|value| value == "pending")
+    {
+        return run_enrich_pending(arguments, working_directory, stdout, stderr);
+    }
+    if arguments.get(1).is_some_and(|value| value == "enrich")
+        && arguments.get(2).is_some_and(|value| value == "audit")
+    {
+        return run_enrich_audit(arguments, working_directory, stdout, stderr);
+    }
+    if arguments.get(1).is_some_and(|value| value == "enrich")
         && arguments.get(2).is_some_and(|value| value == "import")
     {
         return run_enrich_import(arguments, working_directory, stderr);
@@ -813,6 +862,153 @@ where
             let _ = writeln!(stderr, "arch-rust: {}", error.message);
             ExitStatus::Failure
         }
+    }
+}
+
+const fn enrichment_scope(scope: EnrichScopeCli) -> arch_app::enrich_selection::EnrichmentScope {
+    match scope {
+        EnrichScopeCli::Production => arch_app::enrich_selection::EnrichmentScope::Production,
+        EnrichScopeCli::Files => arch_app::enrich_selection::EnrichmentScope::Files,
+        EnrichScopeCli::Packages => arch_app::enrich_selection::EnrichmentScope::Packages,
+        EnrichScopeCli::ProductionPackages => {
+            arch_app::enrich_selection::EnrichmentScope::ProductionPackages
+        }
+        EnrichScopeCli::All => arch_app::enrich_selection::EnrichmentScope::All,
+    }
+}
+
+fn run_enrich_pending(
+    mut arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    arguments.drain(1..=2);
+    let cli = match EnrichPendingCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let kind = match cli.kind.as_deref().map(parse_element_kind).transpose() {
+        Ok(kind) => kind,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
+        Ok(context) => context,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    let response = arch_app::enrich_selection::pending(
+        &context,
+        &arch_app::enrich_selection::PendingOptions {
+            scope: enrichment_scope(cli.scope),
+            status: match cli.status {
+                Some(CoverageCli::Missing) => arch_app::enrich_selection::CoverageFilter::Missing,
+                Some(CoverageCli::Partial) => arch_app::enrich_selection::CoverageFilter::Partial,
+                None => arch_app::enrich_selection::CoverageFilter::Pending,
+            },
+            ids: cli.ids.into_iter().collect(),
+            path_prefix: cli.path_prefix,
+            language: cli.language,
+            kind,
+            limit: cli.limit,
+            summary_only: cli.summary,
+        },
+    );
+    let result = if cli.jsonl && !cli.summary {
+        arch_app::enrich_selection::pending_jsonl(&response).and_then(|lines| {
+            lines.into_iter().try_for_each(|line| {
+                writeln!(stdout, "{line}").map_err(|error| {
+                    MachineError::new(
+                        arch_app::ErrorKind::Internal,
+                        format!("write pending output: {error}"),
+                        true,
+                    )
+                })
+            })
+        })
+    } else {
+        let value = if cli.summary {
+            serde_json::to_value(response.summary)
+        } else {
+            serde_json::to_value(response)
+        };
+        value
+            .map_err(|error| {
+                MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false)
+            })
+            .and_then(|value| {
+                serde_json::to_writer_pretty(&mut *stdout, &value)
+                    .and_then(|()| writeln!(stdout).map_err(serde_json::Error::io))
+                    .map_err(|error| {
+                        MachineError::new(
+                            arch_app::ErrorKind::Internal,
+                            format!("write pending output: {error}"),
+                            true,
+                        )
+                    })
+            })
+    };
+    match result {
+        Ok(()) => ExitStatus::Success,
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_enrich_audit(
+    mut arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    arguments.drain(1..=2);
+    let cli = match EnrichAuditCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let paths = if let Some(path) = cli.scaffold {
+        vec![if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }]
+    } else {
+        match arch_app::enrich_audit::discover_scaffolds(cwd) {
+            Ok(paths) => paths,
+            Err(error) => return mutation_error(stderr, &error.message),
+        }
+    };
+    let mut rows = Vec::new();
+    for path in paths {
+        let annotations = cli.annotations.as_deref().filter(|_| rows.is_empty());
+        let context =
+            match DatasetContext::load_with_annotation_path(Some(&path), cwd, None, annotations) {
+                Ok(context) => context,
+                Err(error) => return mutation_error(stderr, &error.message),
+            };
+        rows.push(arch_app::enrich_audit::audit_context(&context));
+    }
+    match serde_json::to_writer_pretty(&mut *stdout, &rows)
+        .and_then(|()| writeln!(stdout).map_err(serde_json::Error::io))
+    {
+        Ok(()) => ExitStatus::Success,
+        Err(error) => mutation_error(stderr, &format!("write audit output: {error}")),
+    }
+}
+
+fn clap_status(
+    error: &clap::Error,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let failed = error.use_stderr();
+    let _ = if failed {
+        write!(stderr, "{error}")
+    } else {
+        write!(stdout, "{error}")
+    };
+    if failed {
+        ExitStatus::Failure
+    } else {
+        ExitStatus::Success
     }
 }
 
@@ -2004,5 +2200,64 @@ mod tests {
                 .iter()
                 .all(|item| item["reasons"].is_array() && item["refresh_actions"].is_array())
         );
+    }
+
+    #[test]
+    fn enrichment_pending_and_audit_use_shared_coverage() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(
+            root.path().join(".arch/arch.scaffold.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(".arch/arch.annotations.jsonl"),
+            "{\"id\":\"b\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n",
+        )
+        .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "enrich", "pending", "--summary"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let pending: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            (pending["total"].as_u64(), pending["complete"].as_u64()),
+            (Some(2), Some(1))
+        );
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "enrich",
+                    "audit",
+                    "--scaffold",
+                    ".arch/arch.scaffold.jsonl"
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let audit: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(audit[0]["total"], pending["total"]);
+        assert_eq!(audit[0]["complete"], pending["complete"]);
+        assert_eq!(audit[0]["status"], "incomplete");
+        assert!(stderr.is_empty());
     }
 }

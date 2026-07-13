@@ -1,0 +1,4 @@
+{"record_type":"element","id":"a","kind":"file","language":"rust","semantic_locator":{"kind":"file","repo_relative_path":"src/a.rs"},"provenance":"extracted","confidence":1.0}
+{"record_type":"element","id":"b","kind":"file","language":"rust","semantic_locator":{"kind":"file","repo_relative_path":"src/b.rs"},"provenance":"extracted","confidence":1.0}
+{"record_type":"element","id":"c","kind":"file","language":"rust","semantic_locator":{"kind":"file","repo_relative_path":"src/c.rs"},"provenance":"extracted","confidence":1.0}
+{"record_type":"dependency","id":"dep:a-b","source":"a","target":"b","kind":"import","provenance":"extracted","confidence":1.0}

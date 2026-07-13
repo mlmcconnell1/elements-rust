@@ -13,6 +13,7 @@ use arch_core::{
 };
 use arch_schema::Annotation;
 
+pub mod enrich_audit;
 pub mod enrich_mutation;
 pub mod enrich_request;
 pub mod enrich_selection;
