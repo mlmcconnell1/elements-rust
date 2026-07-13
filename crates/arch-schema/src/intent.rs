@@ -395,6 +395,13 @@ pub fn validate_intent_record(record: &IntentRecord) -> IntentValidationResult {
                 result.error(&value.common, "name", "is required");
             }
             validate_selector(&mut result, &value.common, "members", &value.members);
+            if !value.members.layers.is_empty() {
+                result.error(
+                    &value.common,
+                    "members.layers",
+                    "layer membership must not depend recursively on a layer",
+                );
+            }
         }
         IntentRecord::Ownership(value) => {
             validate_common(&mut result, &value.common, IntentRecordType::Ownership);
@@ -551,5 +558,15 @@ mod tests {
                 .iter()
                 .any(|issue| issue.message.contains("itself"))
         );
+    }
+
+    #[test]
+    fn layer_membership_cannot_be_recursive() {
+        let layer = parse(
+            r#"{"schema_version":"1.0","record_type":"layer","id":"layer:a","provenance":"declared","name":"a","rank":1,"members":{"layers":["b"]}}"#,
+        );
+        let validation = layer.validate();
+        assert!(validation.has_errors());
+        assert_eq!(validation.issues[0].field, "members.layers");
     }
 }

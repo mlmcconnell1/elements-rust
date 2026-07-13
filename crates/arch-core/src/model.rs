@@ -340,6 +340,11 @@ impl ArchitectureModel {
     pub fn dependencies_to(&self, target: &str) -> Vec<&Dependency> {
         self.dependency_refs(self.dependencies_by_target.get(target))
     }
+
+    /// Iterate all canonical dependency records in stable ID order.
+    pub fn dependencies(&self) -> impl Iterator<Item = &Dependency> {
+        self.dependencies.values()
+    }
     fn element_refs(&self, ids: Option<&Vec<String>>) -> Vec<&Element> {
         ids.into_iter()
             .flatten()

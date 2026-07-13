@@ -1,0 +1,212 @@
+//! Shared architecture-intent reconciliation and policy projections.
+
+use std::{collections::BTreeSet, path::PathBuf};
+
+use arch_core::{
+    IntentContext, ReconciliationFinding, ReconciliationResult, ReconciliationState, intent,
+    reconcile,
+};
+use serde::Serialize;
+
+use crate::{DatasetContext, ErrorKind, MachineError};
+
+pub const DEFAULT_INTENT_FILE: &str = "arch.intent.jsonl";
+
+#[derive(Clone, Debug, Default)]
+pub struct IntentEvaluationOptions {
+    pub repository: String,
+    pub branch: String,
+    pub profile: String,
+    pub environment: String,
+    pub changed_ids: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ReconciliationResponse {
+    pub status: &'static str,
+    pub intent_path: PathBuf,
+    pub result: ReconciliationResult,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PolicySummary {
+    pub violated: usize,
+    pub missing: usize,
+    pub unexpected: usize,
+    pub errors: usize,
+    pub warnings: usize,
+    pub advisories: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PolicyResponse {
+    pub status: &'static str,
+    pub intent_path: PathBuf,
+    pub violations: Vec<ReconciliationFinding>,
+    pub summary: PolicySummary,
+}
+
+/// Resolve the canonical intent sidecar adjacent to the loaded scaffold.
+#[must_use]
+pub fn intent_path(context: &DatasetContext) -> PathBuf {
+    context
+        .dataset_path
+        .parent()
+        .unwrap_or(&context.artifact_root)
+        .join(DEFAULT_INTENT_FILE)
+}
+
+/// Evaluate all applicable architecture intent through the shared core service.
+///
+/// A missing intent artifact is a valid, explicit `no_intent_loaded` result.
+/// Malformed intent fails as typed invalid input; it is never treated as an
+/// empty policy.
+///
+/// # Errors
+/// Returns a typed error when the intent stream cannot be read or is invalid.
+pub fn reconciliation(
+    context: &DatasetContext,
+    options: &IntentEvaluationOptions,
+) -> Result<ReconciliationResponse, MachineError> {
+    let path = intent_path(context);
+    let report = match intent::read_file(&path) {
+        Ok(report) => report,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReconciliationResponse {
+                status: "no_intent_loaded",
+                intent_path: path,
+                result: ReconciliationResult::default(),
+            });
+        }
+        Err(error) => {
+            return Err(MachineError::new(
+                ErrorKind::Internal,
+                format!("read architecture intent {}: {error}", path.display()),
+                true,
+            )
+            .with_detail("path", path.display().to_string()));
+        }
+    };
+    if !report.diagnostics.is_empty() {
+        let diagnostic = &report.diagnostics[0];
+        return Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "invalid architecture intent {}:{}:{}: {}",
+                path.display(),
+                diagnostic.line,
+                diagnostic.column,
+                diagnostic.message
+            ),
+            false,
+        )
+        .with_detail("path", path.display().to_string())
+        .with_detail("diagnostic_count", report.diagnostics.len().to_string()));
+    }
+    let changed = (!options.changed_ids.is_empty()).then_some(&options.changed_ids);
+    let result = reconcile(
+        &context.model,
+        &report.records,
+        &IntentContext {
+            repository: options.repository.clone(),
+            branch: options.branch.clone(),
+            profile: options.profile.clone(),
+            environment: options.environment.clone(),
+        },
+        changed,
+    );
+    Ok(ReconciliationResponse {
+        status: "evaluated",
+        intent_path: path,
+        result,
+    })
+}
+
+/// Return enforceable reconciliation failures for policy-oriented consumers.
+///
+/// # Errors
+/// Returns the same typed loading and validation errors as [`reconciliation`].
+pub fn policy(
+    context: &DatasetContext,
+    options: &IntentEvaluationOptions,
+) -> Result<PolicyResponse, MachineError> {
+    let response = reconciliation(context, options)?;
+    let violations = response
+        .result
+        .findings
+        .into_iter()
+        .filter(|finding| {
+            matches!(
+                finding.state,
+                ReconciliationState::Violated
+                    | ReconciliationState::Missing
+                    | ReconciliationState::Unexpected
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut summary = PolicySummary::default();
+    for finding in &violations {
+        match finding.state {
+            ReconciliationState::Violated => summary.violated += 1,
+            ReconciliationState::Missing => summary.missing += 1,
+            ReconciliationState::Unexpected => summary.unexpected += 1,
+            ReconciliationState::Satisfied | ReconciliationState::Indeterminate => {}
+        }
+        match finding.enforcement {
+            Some(arch_schema::PolicyEnforcement::Error) => summary.errors += 1,
+            Some(arch_schema::PolicyEnforcement::Warning) | None => summary.warnings += 1,
+            Some(arch_schema::PolicyEnforcement::Advisory) => summary.advisories += 1,
+        }
+    }
+    Ok(PolicyResponse {
+        status: response.status,
+        intent_path: response.intent_path,
+        violations,
+        summary,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn context(root: &std::path::Path) -> DatasetContext {
+        let dataset = root.join("arch.scaffold.jsonl");
+        fs::write(
+            &dataset,
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"d\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\",\"provenance\":\"extracted\"}\n"
+            ),
+        )
+        .unwrap();
+        DatasetContext::load(Some(&dataset), root).unwrap()
+    }
+
+    #[test]
+    fn missing_invalid_and_valid_intent_are_distinct() {
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path());
+        let empty = reconciliation(&context, &IntentEvaluationOptions::default()).unwrap();
+        assert_eq!(empty.status, "no_intent_loaded");
+
+        fs::write(intent_path(&context), "{broken\n").unwrap();
+        let error = reconciliation(&context, &IntentEvaluationOptions::default()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+
+        fs::write(
+            intent_path(&context),
+            "{\"schema_version\":\"1.0\",\"record_type\":\"relationship_rule\",\"id\":\"forbid\",\"provenance\":\"declared\",\"disposition\":\"forbidden\",\"sources\":{\"element_ids\":[\"a\"]},\"targets\":{\"element_ids\":[\"b\"]},\"relationship_kinds\":[\"import\"],\"enforcement\":\"error\"}\n",
+        )
+        .unwrap();
+        let result = policy(&context, &IntentEvaluationOptions::default()).unwrap();
+        assert_eq!(result.status, "evaluated");
+        assert_eq!(result.violations.len(), 1);
+        assert_eq!(result.summary.errors, 1);
+        assert_eq!(result.violations[0].evidence[0].kind, "dependency");
+        assert_eq!(result.violations[0].evidence[1].kind, "intent");
+    }
+}

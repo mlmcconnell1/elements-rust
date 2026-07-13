@@ -18,6 +18,7 @@ pub mod robot_graph;
 pub mod robot_impact;
 pub mod robot_layers;
 pub mod robot_read;
+pub mod robot_reconcile;
 pub mod scaffold;
 
 pub const DEFAULT_SCAFFOLD: &str = ".arch/arch.scaffold.jsonl";
