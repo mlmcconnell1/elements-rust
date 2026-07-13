@@ -15,6 +15,7 @@ mod overlay;
 pub mod pyextract;
 pub mod registry;
 pub mod rustextract;
+pub mod strands;
 
 pub use analysis::*;
 pub use graph::{ArchitectureGraph, GraphEdge, RelationKind};
@@ -24,6 +25,7 @@ pub use overlay::{
     AnnotationProvenance, ElementView, OrphanMode, Overlay, OverlayBuildError, ProjectedAnnotation,
     adjacent_annotation_path,
 };
+pub use strands::*;
 
 /// Stable categories for failures produced by architecture domain services.
 ///

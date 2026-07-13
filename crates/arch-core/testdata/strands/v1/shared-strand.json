@@ -1,0 +1,35 @@
+{
+  "contract_version": "1.0",
+  "id": "strand:inspection-1",
+  "purpose": "agent handoff",
+  "members": [
+    {
+      "reference": { "kind": "client", "id": "client:viewer" },
+      "position": 40,
+      "role": "consumer",
+      "provenance": { "kind": "declared", "source": "viewer" }
+    },
+    {
+      "reference": { "kind": "execution", "id": "exec:1" },
+      "position": 20,
+      "role": "inspection",
+      "provenance": { "kind": "derived", "source": "engine" }
+    },
+    {
+      "reference": { "kind": "architecture_element", "id": "file:src/lib.rs" },
+      "position": 10,
+      "role": "subject",
+      "provenance": { "kind": "declared", "source": "request" }
+    },
+    {
+      "reference": { "kind": "context_fragment", "id": "fragment:summary" },
+      "position": 30,
+      "role": "context",
+      "provenance": {
+        "kind": "imported",
+        "source": "summary-provider",
+        "detail": "bounded output"
+      }
+    }
+  ]
+}
