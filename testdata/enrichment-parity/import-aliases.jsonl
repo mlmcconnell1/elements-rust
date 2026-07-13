@@ -1,0 +1,2 @@
+{"id":"src/a.rs","summary":"A summary","layer":"application","confidence":0.9,"notes":"normalized aliases"}
+{"id":"a","summary":"duplicate","ai":{"architectural_layer":"other","confidence":0.4}}

@@ -1,0 +1,6 @@
+{"record_type":"model","id":"model:parity","name":"enrichment-parity","version":"0.1.0"}
+{"record_type":"element","id":"repo","kind":"codebase","name":"enrichment-parity","semantic_locator":{"kind":"codebase"},"provenance":"declared","confidence":1.0}
+{"record_type":"element","id":"a","kind":"file","name":"a.rs","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"src/a.rs"},"provenance":"extracted","confidence":1.0}
+{"record_type":"element","id":"b","kind":"file","name":"b.rs","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"src/b.rs"},"provenance":"extracted","confidence":1.0}
+{"record_type":"element","id":"c","kind":"file","name":"c.rs","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"src/c.rs"},"provenance":"extracted","confidence":1.0}
+{"record_type":"dependency","id":"dep:a-b","source":"a","target":"b","kind":"import","provenance":"extracted","confidence":1.0}
