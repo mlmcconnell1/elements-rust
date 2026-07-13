@@ -665,17 +665,17 @@ pub struct Page<T> {
 }
 
 pub type HierarchyResult = Page<HierarchyItem>;
-pub type PathResult = Page<ViewItem>;
+pub type PathResult = ViewResult;
 pub type SearchResult = Page<ViewItem>;
 pub type FiltersResult = ViewResult;
 pub type CyclesParams = ViewParams;
-pub type CyclesResult = Page<ViewItem>;
+pub type CyclesResult = ViewResult;
 pub type HotspotsParams = ViewParams;
-pub type HotspotsResult = Page<ViewItem>;
+pub type HotspotsResult = ViewResult;
 pub type LayersParams = ViewParams;
-pub type LayersResult = Page<ViewItem>;
+pub type LayersResult = ViewResult;
 pub type ImpactParams = AnalysisParams;
-pub type ImpactResult = Page<ViewItem>;
+pub type ImpactResult = ImpactProjectionResult;
 pub type PolicyViolationsParams = AnalysisParams;
 pub type PolicyViolationsResult = ReconciliationProjectionResult;
 pub type ReconciliationParams = AnalysisParams;

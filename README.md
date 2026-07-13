@@ -48,6 +48,12 @@ Contributor guidance:
   compatibility captures, fixture updates, and cross-repository Beads handling
 - [`docs/releases.md`](docs/releases.md) — versioning, milestone evidence, and
   paired Rust-engine/Go-viewer releases
+- [`docs/compatibility/compatibility-ledger.md`](docs/compatibility/compatibility-ledger.md)
+  — per-surface tiers, evidence, deferred decisions, and migration impact
+
+Operator installation, automation migration, data safety, and rollback are
+documented in `docs/split-product-migration.md` in the sibling `arch-viewer`
+repository.
 
 ## Repository policy
 

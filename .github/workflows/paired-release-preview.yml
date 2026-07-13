@@ -16,16 +16,16 @@ jobs:
   linux-pair-smoke:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           path: arch-rust
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: mlmcconnell1/arch-viewer
           ref: ${{ inputs.viewer_ref || 'main' }}
           path: arch-viewer
           token: ${{ secrets.CROSS_REPO_TOKEN }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: arch-viewer/go.mod
           cache: false

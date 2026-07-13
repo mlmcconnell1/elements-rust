@@ -999,18 +999,34 @@ fn filter(p: &ViewParams) -> RobotFilter {
     }
 }
 fn graph_filter(p: &ViewParams) -> GraphFilter {
-    let mut kinds = p
-        .kinds
-        .iter()
-        .filter_map(|kind| match kind.as_str() {
-            "file" => Some(ElementKind::File),
-            "package" => Some(ElementKind::Package),
-            "symbol" => Some(ElementKind::Function),
-            "module" => Some(ElementKind::Module),
-            "crate_target" => Some(ElementKind::CrateTarget),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
+    let mut kinds = BTreeSet::new();
+    for kind in &p.kinds {
+        match kind.as_str() {
+            "file" => {
+                kinds.insert(ElementKind::File);
+            }
+            "package" => {
+                kinds.insert(ElementKind::Package);
+            }
+            "symbol" => kinds.extend([
+                ElementKind::Type,
+                ElementKind::Interface,
+                ElementKind::Class,
+                ElementKind::Function,
+                ElementKind::Const,
+                ElementKind::Var,
+                ElementKind::Method,
+                ElementKind::Field,
+            ]),
+            "module" => {
+                kinds.insert(ElementKind::Module);
+            }
+            "crate_target" => {
+                kinds.insert(ElementKind::CrateTarget);
+            }
+            _ => {}
+        }
+    }
     if kinds.is_empty() {
         kinds.extend([ElementKind::File, ElementKind::Package]);
     }
@@ -1036,6 +1052,27 @@ mod tests {
             result: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn graph_symbol_filter_is_an_umbrella_for_all_symbol_kinds() {
+        let filter = graph_filter(&ViewParams {
+            kinds: vec!["symbol".into()],
+            ..ViewParams::default()
+        });
+        assert_eq!(
+            filter.kinds,
+            BTreeSet::from([
+                ElementKind::Type,
+                ElementKind::Interface,
+                ElementKind::Class,
+                ElementKind::Function,
+                ElementKind::Const,
+                ElementKind::Var,
+                ElementKind::Method,
+                ElementKind::Field,
+            ])
+        );
     }
     fn input(messages: &[Message]) -> Vec<u8> {
         let mut bytes = Vec::new();

@@ -730,19 +730,7 @@ fn read_filter(options: &CommonOptions) -> RobotFilter {
 }
 
 fn graph_filter(options: &CommonOptions) -> GraphFilter {
-    let mut kinds: BTreeSet<ElementKind> = options
-        .kinds
-        .0
-        .iter()
-        .filter_map(|value| match value.as_str() {
-            "file" => Some(ElementKind::File),
-            "package" => Some(ElementKind::Package),
-            "symbol" => Some(ElementKind::Function),
-            "module" => Some(ElementKind::Module),
-            "crate_target" => Some(ElementKind::CrateTarget),
-            _ => None,
-        })
-        .collect();
+    let mut kinds = explicit_kinds(&options.kinds);
     if kinds.is_empty() {
         kinds.extend([ElementKind::File, ElementKind::Package]);
     }
@@ -763,18 +751,35 @@ const fn scope_name(scope: Scope) -> &'static str {
 }
 
 fn explicit_kinds(kinds: &KindSet) -> BTreeSet<ElementKind> {
-    kinds
-        .0
-        .iter()
-        .filter_map(|value| match value.as_str() {
-            "file" => Some(ElementKind::File),
-            "package" => Some(ElementKind::Package),
-            "symbol" => Some(ElementKind::Function),
-            "module" => Some(ElementKind::Module),
-            "crate_target" => Some(ElementKind::CrateTarget),
-            _ => None,
-        })
-        .collect()
+    let mut expanded = BTreeSet::new();
+    for value in &kinds.0 {
+        match value.as_str() {
+            "file" => {
+                expanded.insert(ElementKind::File);
+            }
+            "package" => {
+                expanded.insert(ElementKind::Package);
+            }
+            "symbol" => expanded.extend([
+                ElementKind::Type,
+                ElementKind::Interface,
+                ElementKind::Class,
+                ElementKind::Function,
+                ElementKind::Const,
+                ElementKind::Var,
+                ElementKind::Method,
+                ElementKind::Field,
+            ]),
+            "module" => {
+                expanded.insert(ElementKind::Module);
+            }
+            "crate_target" => {
+                expanded.insert(ElementKind::CrateTarget);
+            }
+            _ => {}
+        }
+    }
+    expanded
 }
 
 fn run_from<I, T>(
@@ -1686,6 +1691,24 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn symbol_kind_expands_to_every_declaration_and_member_kind() {
+        let kinds = explicit_kinds(&KindSet(vec!["symbol".into()]));
+        assert_eq!(
+            kinds,
+            BTreeSet::from([
+                ElementKind::Type,
+                ElementKind::Interface,
+                ElementKind::Class,
+                ElementKind::Function,
+                ElementKind::Const,
+                ElementKind::Var,
+                ElementKind::Method,
+                ElementKind::Field,
+            ])
+        );
+    }
 
     fn fixture() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();

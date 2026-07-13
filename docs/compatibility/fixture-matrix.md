@@ -5,6 +5,10 @@ with the Rust architecture engine. The Go repository is the source of the initia
 fixtures and observable behavior; captured results become versioned compatibility
 artifacts rather than an obligation to reproduce Go internals.
 
+The [split-product compatibility ledger](compatibility-ledger.md) maps this
+evidence back to every command, session method, and artifact family. A ledger
+row marked partial, gap, or deferred is not made complete by this matrix.
+
 ## Capture rules
 
 Each case records the exact command, working directory, environment relevant to

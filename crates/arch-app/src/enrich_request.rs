@@ -161,7 +161,18 @@ fn read_source(root: &Path, element: &Element, mode: SourceMode, lines: usize) -
     if locator.repo_relative_path.is_empty() {
         return String::new();
     }
-    let Ok(content) = fs::read_to_string(root.join(&locator.repo_relative_path)) else {
+    // Semantic locators are artifact-controlled input. Resolve both ends before
+    // reading so `..`, absolute paths, and symlinks cannot escape the repository.
+    let Ok(canonical_root) = root.canonicalize() else {
+        return String::new();
+    };
+    let Ok(source_path) = root.join(&locator.repo_relative_path).canonicalize() else {
+        return String::new();
+    };
+    if !source_path.starts_with(&canonical_root) {
+        return String::new();
+    }
+    let Ok(content) = fs::read_to_string(source_path) else {
         return String::new();
     };
     match mode {
@@ -311,5 +322,37 @@ mod tests {
         assert!(bundles[0].scaffold_record.tags.is_empty());
         assert!(bundles[0].dependencies.is_empty());
         assert!(bundles[0].reverse_dependencies.is_empty());
+    }
+
+    #[test]
+    fn source_capture_rejects_paths_outside_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("repo");
+        fs::create_dir(&repository).unwrap();
+        fs::write(root.path().join("secret.txt"), "outside secret").unwrap();
+
+        let element: Element = serde_json::from_str(
+            r#"{"record_type":"element","id":"escape","kind":"file","language":"rust","semantic_locator":{"kind":"file","repo_relative_path":"../secret.txt"}}"#,
+        )
+        .unwrap();
+        assert!(read_source(&repository, &element, SourceMode::Full, 10).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_capture_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("repo");
+        fs::create_dir(&repository).unwrap();
+        fs::write(root.path().join("secret.txt"), "outside secret").unwrap();
+        symlink(root.path().join("secret.txt"), repository.join("linked.rs")).unwrap();
+
+        let element: Element = serde_json::from_str(
+            r#"{"record_type":"element","id":"escape","kind":"file","language":"rust","semantic_locator":{"kind":"file","repo_relative_path":"linked.rs"}}"#,
+        )
+        .unwrap();
+        assert!(read_source(&repository, &element, SourceMode::Full, 10).is_empty());
     }
 }

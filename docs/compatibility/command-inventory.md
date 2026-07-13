@@ -5,6 +5,10 @@ surface is `archv --robot-help` (`manifest_version: "1"`); this inventory also
 records human/TUI and legacy enrichment commands visible in source/help but not
 currently included in that manifest.
 
+Compatibility targets, authoritative replacements, evidence, and unresolved
+decisions for every inventoried surface are tracked in the
+[split-product compatibility ledger](compatibility-ledger.md).
+
 ## Top-level surfaces
 
 | Surface | Arguments and flags | Behavior |
