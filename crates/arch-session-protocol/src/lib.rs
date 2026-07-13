@@ -268,6 +268,113 @@ pub struct HierarchyItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeProjection {
+    pub id: String,
+    pub kind: String,
+    pub path: String,
+    pub display_name: String,
+    pub language: String,
+    pub module: String,
+    pub package: String,
+    pub summary: String,
+    pub responsibilities: Vec<String>,
+    pub tags: Vec<String>,
+    pub ai: Value,
+    pub annotation_provenance: Value,
+    pub facts: NodeFacts,
+    pub dependencies: Vec<DependencyProjection>,
+    pub reverse_dependencies: Vec<DependencyProjection>,
+    pub parents: Vec<RelatedProjection>,
+    pub children: Vec<RelatedProjection>,
+    pub primary_parent_id: String,
+    pub fan_in: usize,
+    pub fan_out: usize,
+    pub rolled_up_fan_in: usize,
+    pub rolled_up_fan_out: usize,
+    pub total_dependencies: usize,
+    pub total_reverse_dependencies: usize,
+    pub total_parents: usize,
+    pub total_children: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_file: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeFacts {
+    pub loc: usize,
+    pub is_test: bool,
+    pub is_generated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DependencyProjection {
+    pub target_id: String,
+    pub target_kind: String,
+    pub target_path: String,
+    pub target_display_name: String,
+    pub kind: String,
+    pub source: String,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelatedProjection {
+    pub related_id: String,
+    pub kind: String,
+    pub path: String,
+    pub source: String,
+    pub confidence: f64,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphProjection {
+    pub nodes: Vec<GraphNodeProjection>,
+    pub edges: Vec<GraphEdgeProjection>,
+    pub containments: Vec<GraphContainmentProjection>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphNodeProjection {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub language: String,
+    pub primary_parent_id: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphEdgeProjection {
+    pub source_id: String,
+    pub target_id: String,
+    pub kind: String,
+    pub confidence: f64,
+    pub source: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphContainmentProjection {
+    pub parent_id: String,
+    pub child_id: String,
+    pub is_primary: bool,
+    pub confidence: f64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeResult {
+    pub revision: u64,
+    pub data: NodeProjection,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphResult {
+    pub revision: u64,
+    pub data: GraphProjection,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewResult {
     pub revision: u64,
     pub data: Value,
@@ -330,8 +437,6 @@ pub struct Page<T> {
 
 pub type HierarchyParams = ViewParams;
 pub type HierarchyResult = Page<HierarchyItem>;
-pub type NodeResult = ViewResult;
-pub type GraphResult = Page<ViewItem>;
 pub type PathResult = Page<ViewItem>;
 pub type SearchResult = Page<ViewItem>;
 pub type FiltersResult = ViewResult;
@@ -444,6 +549,8 @@ mod tests {
             contract["methods"][method::HIERARCHY]["result"],
             "Page<HierarchyItem>"
         );
+        assert_eq!(contract["methods"][method::NODE]["result"], "NodeResult");
+        assert_eq!(contract["methods"][method::GRAPH]["result"], "GraphResult");
     }
 
     #[test]
@@ -453,7 +560,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(messages.len(), 4);
+        assert_eq!(messages.len(), 6);
         let init: InitializeParams =
             serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
         assert_eq!(
@@ -468,5 +575,18 @@ mod tests {
             serde_json::from_value(messages[3].params.clone().unwrap()).unwrap();
         assert!(event.fresh);
         assert_eq!(event.revision, 8);
+        let node: NodeResult = serde_json::from_value(messages[4].result.clone().unwrap()).unwrap();
+        assert_eq!(node.data.id, "node");
+        let graph: GraphResult =
+            serde_json::from_value(messages[5].result.clone().unwrap()).unwrap();
+        assert_eq!(graph.data.nodes.len(), 1);
+    }
+
+    #[test]
+    fn typed_node_and_graph_projections_match_server_shapes() {
+        let node: NodeResult = serde_json::from_value(serde_json::json!({"revision":3,"data":{"id":"n","kind":"file","path":"a.rs","display_name":"a.rs","language":"rust","module":"","package":"p","summary":"","responsibilities":[],"tags":[],"ai":{},"annotation_provenance":{},"facts":{"loc":2,"is_test":false,"is_generated":false},"dependencies":[],"reverse_dependencies":[],"parents":[],"children":[],"primary_parent_id":"p","fan_in":1,"fan_out":2,"rolled_up_fan_in":1,"rolled_up_fan_out":2,"total_dependencies":0,"total_reverse_dependencies":0,"total_parents":1,"total_children":0}})).unwrap();
+        assert_eq!(node.data.facts.loc, 2);
+        let graph: GraphResult = serde_json::from_value(serde_json::json!({"revision":3,"data":{"nodes":[{"id":"n","kind":"file","path":"a.rs","language":"rust","primary_parent_id":null}],"edges":[{"source_id":"n","target_id":"d","kind":"direct_import","confidence":1,"source":"deterministic"}],"containments":[]}})).unwrap();
+        assert_eq!(graph.data.edges[0].target_id, "d");
     }
 }
