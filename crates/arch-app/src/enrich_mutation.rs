@@ -9,6 +9,7 @@ use std::{
 
 use arch_schema::Annotation;
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::{DatasetContext, ErrorKind, MachineError};
 
@@ -84,30 +85,100 @@ pub fn parse_annotation_input(input: &[u8]) -> Result<Vec<Annotation>, MachineEr
         ));
     }
     if trimmed.starts_with('[') {
-        return serde_json::from_str(trimmed).map_err(|error| {
+        let values: Vec<Value> = serde_json::from_str(trimmed).map_err(|error| {
             MachineError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid annotation array: {error}"),
                 false,
             )
-        });
+        })?;
+        return values.into_iter().map(decode_annotation).collect();
     }
-    if let Ok(annotation) = serde_json::from_str::<Annotation>(trimmed) {
-        return Ok(vec![annotation]);
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        && value.is_object()
+    {
+        return decode_annotation(value).map(|annotation| vec![annotation]);
     }
     text.lines()
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(index, line)| {
-            serde_json::from_str(line).map_err(|error| {
+            let value = serde_json::from_str(line).map_err(|error| {
                 MachineError::new(
                     ErrorKind::InvalidInput,
                     format!("invalid annotation at line {}: {error}", index + 1),
                     false,
                 )
+            })?;
+            decode_annotation(value).map_err(|error| {
+                MachineError::new(
+                    error.kind,
+                    format!(
+                        "invalid annotation at line {}: {}",
+                        index + 1,
+                        error.message
+                    ),
+                    false,
+                )
             })
         })
         .collect()
+}
+
+#[allow(clippy::needless_pass_by_value)] // consumes iterator values at parsing boundary
+fn decode_annotation(value: Value) -> Result<Annotation, MachineError> {
+    let mut object = value.as_object().cloned().ok_or_else(|| {
+        MachineError::new(
+            ErrorKind::InvalidInput,
+            "annotation must be a JSON object",
+            false,
+        )
+    })?;
+    let mut ai = match object.remove("ai") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(ai)) => ai,
+        Some(_) => {
+            return Err(MachineError::new(
+                ErrorKind::InvalidInput,
+                "annotation field \"ai\" must be a JSON object",
+                false,
+            ));
+        }
+    };
+    for (alias, target) in [
+        ("architectural_layer", "architectural_layer"),
+        ("layer", "architectural_layer"),
+        ("entry_point_score", "entry_point_score"),
+        ("entrypoint_score", "entry_point_score"),
+        ("risk_score", "risk_score"),
+        ("risk", "risk_score"),
+        ("confidence", "confidence"),
+        ("notes", "notes"),
+    ] {
+        let Some(alias_value) = object.remove(alias) else {
+            continue;
+        };
+        if let Some(existing) = ai.get(target)
+            && existing != &alias_value
+        {
+            return Err(MachineError::new(
+                ErrorKind::InvalidInput,
+                format!("annotation: conflicting {alias:?} and ai.{target} fields"),
+                false,
+            ));
+        }
+        ai.insert(target.into(), alias_value);
+    }
+    if !ai.is_empty() {
+        object.insert("ai".into(), Value::Object(ai));
+    }
+    serde_json::from_value(Value::Object(object)).map_err(|error| {
+        MachineError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid annotation: {error}"),
+            false,
+        )
+    })
 }
 
 /// Apply a full-record import with deterministic duplicate/conflict diagnostics.

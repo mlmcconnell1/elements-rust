@@ -211,6 +211,10 @@ struct EnrichViewCli {
     environment: String,
     #[arg(long = "changed-id")]
     changed_ids: Vec<String>,
+    #[arg(long)]
+    lineage: Option<PathBuf>,
+    #[arg(long = "derived-output")]
+    derived_outputs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -777,7 +781,7 @@ where
         && arguments.get(2).is_some_and(|value| {
             matches!(
                 value.to_str(),
-                Some("progress" | "reconciliation" | "policy")
+                Some("progress" | "reconciliation" | "policy" | "freshness")
             )
         })
     {
@@ -1113,6 +1117,7 @@ fn mutation_error(stderr: &mut impl io::Write, message: &str) -> ExitStatus {
     ExitStatus::Failure
 }
 
+#[allow(clippy::too_many_lines)] // one parser-to-service mapping for related view commands
 fn run_enrich_view(
     mut arguments: Vec<OsString>,
     cwd: &std::path::Path,
@@ -1169,6 +1174,23 @@ fn run_enrich_view(
         serde_json::to_value(arch_app::enrich_views::progress(&context, &options)).map_err(
             |error| MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false),
         )
+    } else if command == "freshness" {
+        let intent = arch_app::enrich_views::intent_options(
+            cli.repository,
+            cli.branch,
+            cli.profile,
+            cli.environment,
+            cli.changed_ids.into_iter().collect(),
+        );
+        serde_json::to_value(arch_app::freshness::assess(
+            &context,
+            &arch_app::freshness::FreshnessOptions {
+                intent,
+                lineage_path: cli.lineage,
+                derived_outputs: cli.derived_outputs,
+            },
+        ))
+        .map_err(|error| MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false))
     } else {
         let intent = arch_app::enrich_views::intent_options(
             cli.repository,
@@ -1961,5 +1983,26 @@ mod tests {
         let policy: serde_json::Value = serde_json::from_slice(&policy).unwrap();
         assert_eq!(policy["summary"]["errors"], 1);
         assert_eq!(policy["violations"][0]["intent_id"], "deny");
+        let mut freshness = Vec::new();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "enrich", "freshness"],
+                root.path(),
+                &mut freshness,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let freshness: serde_json::Value = serde_json::from_slice(&freshness).unwrap();
+        assert_eq!(freshness["artifacts"][0]["kind"], "scaffold");
+        assert_eq!(freshness["artifacts"][1]["kind"], "intent");
+        assert!(
+            freshness["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["reasons"].is_array() && item["refresh_actions"].is_array())
+        );
     }
 }

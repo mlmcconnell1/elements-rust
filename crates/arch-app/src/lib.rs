@@ -17,6 +17,7 @@ pub mod enrich_mutation;
 pub mod enrich_request;
 pub mod enrich_selection;
 pub mod enrich_views;
+pub mod freshness;
 pub mod merge;
 pub mod robot_analysis;
 pub mod robot_graph;
