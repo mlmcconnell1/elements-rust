@@ -34,6 +34,94 @@ struct ScaffoldCli {
     check: bool,
 }
 
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "arch-rust merge",
+    about = "Export presentation-only JSONL from a CCSM scaffold and annotations"
+)]
+struct MergeCli {
+    #[arg(long)]
+    scaffold: PathBuf,
+    #[arg(long)]
+    annotations: Option<PathBuf>,
+    /// Output path, or `-` for stdout.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum EnrichScopeCli {
+    #[default]
+    Production,
+    Files,
+    Packages,
+    ProductionPackages,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum CoverageCli {
+    Missing,
+    Partial,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum SourceModeCli {
+    None,
+    Docstring,
+    Excerpt,
+    #[default]
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum RequestFormat {
+    #[default]
+    Json,
+    Jsonl,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust enrich request")]
+struct EnrichRequestCli {
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+    #[arg(long = "file")]
+    annotations: Option<PathBuf>,
+    #[arg(long)]
+    repo: Option<PathBuf>,
+    #[arg(long)]
+    pending: bool,
+    #[arg(long, value_enum)]
+    status: Option<CoverageCli>,
+    #[arg(long, value_enum, default_value_t)]
+    scope: EnrichScopeCli,
+    #[arg(long = "id")]
+    ids: Vec<String>,
+    #[arg(long, default_value = "")]
+    path_prefix: String,
+    #[arg(long, default_value = "")]
+    language: String,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    limit: Option<usize>,
+    #[arg(long)]
+    compact: bool,
+    #[arg(long, value_enum)]
+    source: Option<SourceModeCli>,
+    #[arg(long, default_value_t = 80)]
+    excerpt_lines: usize,
+    #[arg(long)]
+    max_deps: Option<usize>,
+    #[arg(long)]
+    max_reverse_deps: Option<usize>,
+    #[arg(long)]
+    token_budget: Option<usize>,
+    #[arg(long, value_enum, default_value_t)]
+    format: RequestFormat,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Scope {
     All,
@@ -500,6 +588,7 @@ fn read_filter(options: &CommonOptions) -> RobotFilter {
         kinds: options.kinds.0.clone(),
         limit: options.limit,
         compact: options.compact,
+        ..RobotFilter::default()
     }
 }
 
@@ -568,6 +657,18 @@ where
     {
         return run_scaffold(arguments, working_directory, stdout, stderr);
     }
+    if arguments.get(1).is_some_and(|argument| argument == "merge") {
+        return run_merge(arguments, working_directory, stdout, stderr);
+    }
+    if arguments
+        .get(1)
+        .is_some_and(|argument| argument == "enrich")
+        && arguments
+            .get(2)
+            .is_some_and(|argument| argument == "request")
+    {
+        return run_enrich_request(arguments, working_directory, stdout, stderr);
+    }
     let cli = match Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error) => {
@@ -595,6 +696,115 @@ where
             ExitStatus::Failure
         }
     }
+}
+
+fn run_enrich_request(
+    mut arguments: Vec<OsString>,
+    working_directory: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    arguments.drain(1..=2);
+    let cli = match EnrichRequestCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let failed = error.use_stderr();
+            let _ = if failed {
+                write!(stderr, "{error}")
+            } else {
+                write!(stdout, "{error}")
+            };
+            return if failed {
+                ExitStatus::Failure
+            } else {
+                ExitStatus::Success
+            };
+        }
+    };
+    let kind = match cli.kind.as_deref().map(parse_element_kind).transpose() {
+        Ok(kind) => kind,
+        Err(message) => {
+            let _ = writeln!(stderr, "arch-rust: {message}");
+            return ExitStatus::Failure;
+        }
+    };
+    let dataset = if cli.scaffold.is_absolute() {
+        cli.scaffold.clone()
+    } else {
+        working_directory.join(&cli.scaffold)
+    };
+    let context = match DatasetContext::load_with_annotation_path(
+        Some(&dataset),
+        working_directory,
+        cli.repo.as_deref(),
+        cli.annotations.as_deref(),
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            let _ = writeln!(stderr, "arch-rust: {}", error.message);
+            return ExitStatus::Failure;
+        }
+    };
+    let status = match cli.status {
+        Some(CoverageCli::Missing) => arch_app::enrich_selection::CoverageFilter::Missing,
+        Some(CoverageCli::Partial) => arch_app::enrich_selection::CoverageFilter::Partial,
+        None if cli.pending => arch_app::enrich_selection::CoverageFilter::Pending,
+        None => arch_app::enrich_selection::CoverageFilter::All,
+    };
+    let options = arch_app::enrich_request::RequestOptions {
+        selection: arch_app::enrich_selection::PendingOptions {
+            scope: match cli.scope {
+                EnrichScopeCli::Production => {
+                    arch_app::enrich_selection::EnrichmentScope::Production
+                }
+                EnrichScopeCli::Files => arch_app::enrich_selection::EnrichmentScope::Files,
+                EnrichScopeCli::Packages => arch_app::enrich_selection::EnrichmentScope::Packages,
+                EnrichScopeCli::ProductionPackages => {
+                    arch_app::enrich_selection::EnrichmentScope::ProductionPackages
+                }
+                EnrichScopeCli::All => arch_app::enrich_selection::EnrichmentScope::All,
+            },
+            status,
+            ids: cli.ids.into_iter().collect(),
+            path_prefix: cli.path_prefix,
+            language: cli.language,
+            kind,
+            limit: cli.limit,
+            summary_only: false,
+        },
+        source: match cli.source.unwrap_or_default() {
+            SourceModeCli::None => arch_app::enrich_request::SourceMode::None,
+            SourceModeCli::Docstring => arch_app::enrich_request::SourceMode::Docstring,
+            SourceModeCli::Excerpt => arch_app::enrich_request::SourceMode::Excerpt,
+            SourceModeCli::Full => arch_app::enrich_request::SourceMode::Full,
+        },
+        source_explicit: cli.source.is_some(),
+        excerpt_lines: cli.excerpt_lines,
+        max_dependencies: cli.max_deps,
+        max_reverse_dependencies: cli.max_reverse_deps,
+        token_budget: cli.token_budget,
+        compact: cli.compact,
+    };
+    let bundles = arch_app::enrich_request::request(&context, &options);
+    let result = match cli.format {
+        RequestFormat::Json => serde_json::to_writer_pretty(&mut *stdout, &bundles)
+            .and_then(|()| writeln!(stdout).map_err(serde_json::Error::io)),
+        RequestFormat::Jsonl => bundles.iter().try_for_each(|bundle| {
+            serde_json::to_writer(&mut *stdout, bundle)
+                .and_then(|()| writeln!(stdout).map_err(serde_json::Error::io))
+        }),
+    };
+    if let Err(error) = result {
+        let _ = writeln!(stderr, "arch-rust: serialize enrichment request: {error}");
+        ExitStatus::Failure
+    } else {
+        ExitStatus::Success
+    }
+}
+
+fn parse_element_kind(value: &str) -> Result<ElementKind, String> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned()))
+        .map_err(|_| format!("unknown enrichment kind {value:?}"))
 }
 
 fn prepare_scaffold(
@@ -741,6 +951,80 @@ fn run_scaffold(
     }
 }
 
+fn run_merge(
+    mut arguments: Vec<OsString>,
+    working_directory: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    arguments.remove(1);
+    let cli = match MergeCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let failed = error.use_stderr();
+            let _ = if failed {
+                write!(stderr, "{error}")
+            } else {
+                write!(stdout, "{error}")
+            };
+            return if failed {
+                ExitStatus::Failure
+            } else {
+                ExitStatus::Success
+            };
+        }
+    };
+    let resolve = |path: PathBuf| {
+        if path.is_absolute() {
+            path
+        } else {
+            working_directory.join(path)
+        }
+    };
+    let scaffold = resolve(cli.scaffold);
+    let annotations = cli.annotations.map(resolve);
+    let output_is_stdout = cli.out.as_os_str() == "-";
+    let output = (!output_is_stdout).then(|| resolve(cli.out));
+    let _ = writeln!(
+        stderr,
+        "arch-rust: warning: `arch-rust merge` exports a presentation artifact only; it is not a canonical dataset"
+    );
+    let (bytes, result) = match arch_app::merge::export(&scaffold, annotations.as_deref()) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = writeln!(stderr, "arch-rust merge: {}", error.message);
+            return ExitStatus::Failure;
+        }
+    };
+    let write_result = if let Some(path) = &output {
+        arch_app::merge::write_file(path, &bytes)
+    } else {
+        stdout.write_all(&bytes).map_err(|error| {
+            MachineError::new(
+                arch_app::ErrorKind::Internal,
+                format!("write presentation export: {error}"),
+                false,
+            )
+        })
+    };
+    if let Err(error) = write_result {
+        let _ = writeln!(stderr, "arch-rust merge: {}", error.message);
+        return ExitStatus::Failure;
+    }
+    for warning in result.warnings {
+        let _ = writeln!(stderr, "arch-rust merge: warning: {warning}");
+    }
+    if let Some(path) = output {
+        let _ = writeln!(
+            stderr,
+            "exported {} presentation record(s) to {}",
+            result.record_count,
+            path.display()
+        );
+    }
+    ExitStatus::Success
+}
+
 fn main() -> ExitCode {
     if std::env::args_os()
         .nth(1)
@@ -798,6 +1082,73 @@ mod tests {
         )
         .unwrap();
         root
+    }
+
+    #[test]
+    fn merge_stdout_is_only_jsonl_and_file_output_is_atomic() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("data")).unwrap();
+        fs::copy(
+            "../../testdata/ccsm/minimal.jsonl",
+            root.path().join("data/scaffold.jsonl"),
+        )
+        .unwrap();
+        fs::copy(
+            "../../testdata/merge/annotations.jsonl",
+            root.path().join("data/annotations.jsonl"),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "arch-rust",
+                    "merge",
+                    "--scaffold",
+                    "data/scaffold.jsonl",
+                    "--annotations",
+                    "data/annotations.jsonl",
+                    "--out",
+                    "-",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            stdout,
+            include_bytes!("../../../testdata/merge/expected.jsonl")
+        );
+        assert!(String::from_utf8_lossy(&stderr).contains("presentation artifact only"));
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "arch-rust",
+                    "merge",
+                    "--scaffold",
+                    "data/scaffold.jsonl",
+                    "--out",
+                    "out/merged.jsonl",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            fs::read(root.path().join("out/merged.jsonl")).unwrap(),
+            arch_app::merge::export(&root.path().join("data/scaffold.jsonl"), None)
+                .unwrap()
+                .0
+        );
     }
 
     #[test]
@@ -1051,5 +1402,47 @@ mod tests {
             ),
             "fresh"
         );
+    }
+
+    #[test]
+    fn enrich_request_cli_supports_pending_compact_and_jsonl() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::write(
+            root.path().join("src/lib.rs"),
+            "// library\npub fn run() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(".arch/arch.scaffold.jsonl"),
+            "{\"record_type\":\"element\",\"id\":\"file:lib\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/lib.rs\"}}\n",
+        ).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "enrich",
+                    "request",
+                    "--pending",
+                    "--compact",
+                    "--format",
+                    "jsonl"
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+        let value: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(value["scaffold_record"]["id"], "file:lib");
+        assert_eq!(value["coverage_status"], "missing");
+        assert_eq!(value["source_mode"], "none");
+        assert_eq!(value["provenance"]["coverage_mode"], "direct_annotation");
+        assert_eq!(value["instructions"].as_array().unwrap().len(), 3);
     }
 }

@@ -13,6 +13,9 @@ use arch_core::{
 };
 use arch_schema::Annotation;
 
+pub mod enrich_request;
+pub mod enrich_selection;
+pub mod merge;
 pub mod robot_analysis;
 pub mod robot_graph;
 pub mod robot_impact;
@@ -54,6 +57,19 @@ impl DatasetContext {
         working_directory: &Path,
         repository: Option<&Path>,
     ) -> Result<Self, MachineError> {
+        Self::load_with_annotation_path(dataset, working_directory, repository, None)
+    }
+
+    /// Load a dataset with an optional explicit annotation sidecar.
+    ///
+    /// # Errors
+    /// Returns a typed failure when repository resolution, discovery, decoding, or model loading fails.
+    pub fn load_with_annotation_path(
+        dataset: Option<&Path>,
+        working_directory: &Path,
+        repository: Option<&Path>,
+        annotations: Option<&Path>,
+    ) -> Result<Self, MachineError> {
         let (artifact_root, dataset_path) = discover_dataset(dataset, working_directory)?;
         let repository_root = crate::robot_impact::resolve_repository_root(
             repository,
@@ -75,7 +91,16 @@ impl DatasetContext {
             MachineError::new(ErrorKind::InvalidInput, error.to_string(), false)
                 .with_detail("path", dataset_path.display().to_string())
         })?;
-        let annotation_path = adjacent_annotation_path(&dataset_path);
+        let annotation_path = annotations.map_or_else(
+            || adjacent_annotation_path(&dataset_path),
+            |path| {
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    working_directory.join(path)
+                }
+            },
+        );
         let annotations = read_annotations_if_present(&annotation_path)?;
         let overlay = Overlay::build(&model, annotations, OrphanMode::Warn).map_err(|error| {
             MachineError::new(ErrorKind::InvalidInput, error.to_string(), false)
