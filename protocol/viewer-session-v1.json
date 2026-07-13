@@ -37,6 +37,8 @@
   "schemas": {
     "InitializeParams": ["protocol_name", "supported_versions", "client", "capabilities"],
     "InitializeResult": ["protocol_name", "negotiated_version", "server", "capabilities"],
+    "ClientCapabilities": ["progress_events?", "invalidation_events?", "progressive_hierarchy?"],
+    "ServerCapabilities": ["cancellation?", "pagination?", "refresh?", "impact?", "freshness?", "policy?", "reconciliation?", "progressive_hierarchy?"],
     "Page": ["revision", "items", "next_page_token?", "truncated"],
     "ResponseError": ["code", "message", "data?"],
     "ErrorData": ["kind", "retryable", "details?"],

@@ -119,6 +119,7 @@ pub struct ViewerHierarchyPage {
 
 const DEFAULT_HIERARCHY_PAGE_SIZE: usize = 50;
 const MAX_HIERARCHY_PAGE_SIZE: usize = 200;
+const MAX_LEGACY_HIERARCHY_CHILDREN: usize = 50;
 #[derive(Debug, Serialize)]
 pub struct NodeResponse {
     pub id: String,
@@ -645,6 +646,107 @@ pub fn hierarchy(
         next_page_token: truncated.then(|| hierarchy_token(parent_id, revision, end)),
         truncated,
     })
+}
+
+/// Return the bounded nested-root shape used before progressive hierarchy was
+/// negotiated. This keeps older viewer binaries wire-compatible.
+///
+/// # Errors
+/// Returns `invalid_input` for malformed or out-of-range legacy page tokens.
+pub fn legacy_hierarchy(
+    ctx: &DatasetContext,
+    filter: &RobotFilter,
+    page_token: Option<&str>,
+    page_size: Option<usize>,
+) -> Result<ViewerHierarchyPage, MachineError> {
+    let offset = decode_legacy_hierarchy_token(page_token)?;
+    let page_size = page_size
+        .unwrap_or(DEFAULT_HIERARCHY_PAGE_SIZE)
+        .clamp(1, MAX_HIERARCHY_PAGE_SIZE);
+    let visible_ids = hierarchy_visible_ids(ctx, filter);
+    let mut roots = ctx
+        .model
+        .elements()
+        .filter(|element| element.kind == ElementKind::Package)
+        .filter(|element| visible_ids.contains(&element.common.id))
+        .collect::<Vec<_>>();
+    roots.sort_by(|left, right| {
+        path(left)
+            .cmp(&path(right))
+            .then(left.common.id.cmp(&right.common.id))
+    });
+    if offset > roots.len() {
+        return Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            "hierarchy page token is beyond the available roots",
+            true,
+        )
+        .with_detail("page_token", page_token.unwrap_or_default()));
+    }
+    let end = offset.saturating_add(page_size).min(roots.len());
+    let items = roots[offset..end]
+        .iter()
+        .map(|root| legacy_hierarchy_item(ctx, root, &visible_ids, 0))
+        .collect();
+    let truncated = end < roots.len();
+    Ok(ViewerHierarchyPage {
+        items,
+        next_page_token: truncated.then(|| format!("hierarchy-v1:{end}")),
+        truncated,
+    })
+}
+
+fn decode_legacy_hierarchy_token(token: Option<&str>) -> Result<usize, MachineError> {
+    let Some(token) = token else {
+        return Ok(0);
+    };
+    token
+        .strip_prefix("hierarchy-v1:")
+        .and_then(|offset| offset.parse().ok())
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                "invalid hierarchy page token",
+                true,
+            )
+            .with_detail("page_token", token)
+        })
+}
+
+fn legacy_hierarchy_item(
+    ctx: &DatasetContext,
+    element: &Element,
+    visible_ids: &BTreeSet<String>,
+    depth: usize,
+) -> ViewerHierarchyItem {
+    let mut candidates = presentation_children(ctx, &element.common.id)
+        .into_iter()
+        .filter(|child| visible_ids.contains(&child.common.id))
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        path(left)
+            .cmp(&path(right))
+            .then(left.common.id.cmp(&right.common.id))
+    });
+    let total_children = candidates.len();
+    candidates.truncate(MAX_LEGACY_HIERARCHY_CHILDREN);
+    let children = if depth < 2 {
+        candidates
+            .into_iter()
+            .map(|child| legacy_hierarchy_item(ctx, child, visible_ids, depth + 1))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ViewerHierarchyItem {
+        id: element.common.id.clone(),
+        kind: kind(element.kind),
+        path: path(element),
+        display_name: name(element),
+        children,
+        total_children,
+        children_truncated: total_children > MAX_LEGACY_HIERARCHY_CHILDREN,
+    }
 }
 
 fn hierarchy_token(parent_id: Option<&str>, revision: u64, offset: usize) -> String {

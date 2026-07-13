@@ -14,7 +14,9 @@ use arch_app::{
     robot_graph::{GraphFilter, cycles_response, graph_page, hotspots_response},
     robot_impact::{ChangeMode, ImpactService},
     robot_layers::{LayersOptions, layers},
-    robot_read::{RobotFilter, filter_facets, hierarchy, node, search_cancellable},
+    robot_read::{
+        RobotFilter, filter_facets, hierarchy, legacy_hierarchy, node, search_cancellable,
+    },
     robot_reconcile::{IntentEvaluationOptions, policy, reconciliation},
 };
 use arch_schema::ElementKind;
@@ -109,6 +111,7 @@ pub struct Server<W> {
     pending: Arc<Mutex<BTreeSet<RequestId>>>,
     progress_enabled: bool,
     invalidation_enabled: bool,
+    progressive_hierarchy_enabled: bool,
 }
 
 impl<W: Write> Server<W> {
@@ -125,6 +128,7 @@ impl<W: Write> Server<W> {
             pending: Arc::new(Mutex::new(BTreeSet::new())),
             progress_enabled: false,
             invalidation_enabled: false,
+            progressive_hierarchy_enabled: false,
         }
     }
 
@@ -336,14 +340,23 @@ impl<W: Write> Server<W> {
                 let p: HierarchyParams = parse(message.params)?;
                 self.require_session(&p.view.session_id)?;
                 self.require_revision(p.view.revision)?;
-                let value = hierarchy(
-                    self.context()?,
-                    &filter(&p.view),
-                    p.parent_id.as_deref(),
-                    self.revision,
-                    p.view.page.page_token.as_deref(),
-                    p.view.page.page_size.map(|v| v as usize),
-                )
+                let value = if self.progressive_hierarchy_enabled {
+                    hierarchy(
+                        self.context()?,
+                        &filter(&p.view),
+                        p.parent_id.as_deref(),
+                        self.revision,
+                        p.view.page.page_token.as_deref(),
+                        p.view.page.page_size.map(|v| v as usize),
+                    )
+                } else {
+                    legacy_hierarchy(
+                        self.context()?,
+                        &filter(&p.view),
+                        p.view.page.page_token.as_deref(),
+                        p.view.page.page_size.map(|v| v as usize),
+                    )
+                }
                 .map_err(machine_io)?;
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(message.id, json!({"revision": self.revision, "items": value.items, "next_page_token": value.next_page_token, "truncated": value.truncated}))?;
@@ -696,6 +709,7 @@ impl<W: Write> Server<W> {
         self.initialized = true;
         self.progress_enabled = params.capabilities.progress_events;
         self.invalidation_enabled = params.capabilities.invalidation_events;
+        self.progressive_hierarchy_enabled = params.capabilities.progressive_hierarchy;
         if self.progress_enabled {
             self.notify(
                 event::INITIALIZATION_PROGRESS,
@@ -724,6 +738,7 @@ impl<W: Write> Server<W> {
                     freshness: true,
                     policy: true,
                     reconciliation: true,
+                    progressive_hierarchy: true,
                 },
             })
             .map_err(io::Error::other)?,
@@ -1251,6 +1266,51 @@ mod tests {
     }
 
     #[test]
+    fn legacy_client_receives_nested_root_hierarchy() {
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({"protocol_name": protocol::PROTOCOL_NAME, "supported_versions": protocol::SUPPORTED_VERSIONS, "client":{"name":"legacy","version":"1"}, "capabilities":{}}),
+            ),
+            request(2, method::OPEN, json!({"input":dataset})),
+            request(
+                3,
+                method::HIERARCHY,
+                json!({"session_id":"session-1","revision":1,"page_size":1}),
+            ),
+        ];
+        let mut output = Vec::new();
+        Server::new(&mut output, PathBuf::from("."))
+            .run(&mut BufReader::new(Cursor::new(input(&messages))))
+            .unwrap();
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        let initialized = replies
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(1)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        assert_eq!(initialized["capabilities"]["progressive_hierarchy"], true);
+        let hierarchy = replies
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        assert_eq!(hierarchy["next_page_token"], "hierarchy-v1:1");
+        assert_eq!(hierarchy["items"][0]["children"][0]["kind"], "file");
+    }
+
+    #[test]
     fn cancellation_registry_is_bounded_under_unknown_flood() {
         let mut messages = Vec::new();
         for id in 0..(REQUEST_QUEUE_CAPACITY * 4) {
@@ -1283,7 +1343,7 @@ mod tests {
             request(
                 1,
                 method::INITIALIZE,
-                json!({"protocol_name": protocol::PROTOCOL_NAME, "supported_versions": protocol::SUPPORTED_VERSIONS, "client":{"name":"test","version":"1"}, "capabilities":{}}),
+                json!({"protocol_name": protocol::PROTOCOL_NAME, "supported_versions": protocol::SUPPORTED_VERSIONS, "client":{"name":"test","version":"1"}, "capabilities":{"progressive_hierarchy":true}}),
             ),
             request(2, method::OPEN, json!({"input":dataset})),
             request(

@@ -137,6 +137,8 @@ pub struct ClientCapabilities {
     pub progress_events: bool,
     #[serde(default)]
     pub invalidation_events: bool,
+    #[serde(default)]
+    pub progressive_hierarchy: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +158,8 @@ pub struct ServerCapabilities {
     pub policy: bool,
     #[serde(default)]
     pub reconciliation: bool,
+    #[serde(default)]
+    pub progressive_hierarchy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
