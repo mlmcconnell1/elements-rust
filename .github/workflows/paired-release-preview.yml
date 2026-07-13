@@ -1,0 +1,39 @@
+name: Paired release preview
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      viewer_ref:
+        description: arch-viewer ref to pair with this engine revision
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  linux-pair-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: arch-rust
+      - uses: actions/checkout@v6
+        with:
+          repository: mlmcconnell1/arch-viewer
+          ref: ${{ inputs.viewer_ref || 'main' }}
+          path: arch-viewer
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: arch-viewer/go.mod
+          cache: false
+      - name: Use pinned Rust toolchain
+        run: rustup show active-toolchain
+        working-directory: arch-rust
+      - name: Package this engine with the selected viewer
+        env:
+          ARCH_RUST_REPO: ${{ github.workspace }}/arch-rust
+        run: arch-viewer/tools/release/package-pair.sh "$RUNNER_TEMP/dist"
+      - name: Verify extracted pair
+        run: arch-viewer/tools/release/smoke-clean-install.sh "$RUNNER_TEMP/dist/arch-viewer-r2-linux-x86_64.tar.gz"

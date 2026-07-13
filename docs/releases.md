@@ -74,6 +74,14 @@ R2 and later ship `arch-rust` with a compatible Go viewer. A paired release must
 The two applications may have different application versions. Packaging must pin
 or constrain a known-compatible pair; “latest” is not a compatibility policy.
 
+The R2 preview packages the pair as `bin/archv` and `bin/arch-rust` (with
+`.exe` suffixes on Windows). The viewer discovers the engine through
+`ARCH_RUST_BIN`, then as a sibling of its own executable, then through `PATH`.
+The compatibility manifest is maintained in the adjacent Go repository at
+`release/compatibility.json`; package manifests record both application version
+outputs and both source commits. Supported preview artifacts are Linux x86-64
+and ARM64, macOS x86-64 and ARM64, and Windows x86-64.
+
 ## Publish and verify
 
 Create release commits and tags only after required gates pass. Push product
@@ -91,4 +99,3 @@ Finally update and sync Beads in `arch-viewer`, commit and push that tracking
 state, and verify both `main` branches are clean and synchronized. A release is
 not complete until all required commits, tags, artifacts, and Beads updates are
 published successfully.
-
