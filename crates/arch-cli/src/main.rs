@@ -321,6 +321,46 @@ struct IntentMappingCli {
     mapping_id: String,
 }
 
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust intent promotion")]
+struct IntentPromotionCli {
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    file: PathBuf,
+    #[arg(long = "id")]
+    ids: Vec<String>,
+    #[arg(long = "parent-id")]
+    parent_id: Option<String>,
+    #[arg(long)]
+    all_proposed: bool,
+    #[arg(
+        long,
+        default_value_t = arch_app::intent_mutation::DEFAULT_PROMOTION_LIMIT
+    )]
+    limit: usize,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust intent promote")]
+struct IntentPromoteCli {
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    file: PathBuf,
+    #[arg(long = "id")]
+    ids: Vec<String>,
+    #[arg(long = "parent-id")]
+    parent_id: Option<String>,
+    #[arg(long)]
+    all_proposed: bool,
+    #[arg(
+        long,
+        default_value_t = arch_app::intent_mutation::DEFAULT_PROMOTION_LIMIT
+    )]
+    limit: usize,
+    #[arg(long = "confirm-proposal")]
+    confirm_proposal: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Scope {
     All,
@@ -1097,6 +1137,8 @@ fn run_intent(
         "import" => run_intent_import(arguments, cwd, stdout, stderr),
         "upsert" => run_intent_upsert(arguments, cwd, stdout, stderr),
         "mapping" => run_intent_mapping(arguments, cwd, stdout, stderr),
+        "promotion" => run_intent_promotion(arguments, cwd, stdout, stderr),
+        "promote" => run_intent_promote(arguments, cwd, stdout, stderr),
         _ => mutation_error(stderr, &format!("unknown intent command {command:?}")),
     }
 }
@@ -1106,7 +1148,7 @@ const fn top_level_help() -> &'static str {
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: arch-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate  Validate an intent file or input stream\n  view      Inspect filtered intent records\n  import    Atomically merge an intent batch\n  upsert    Atomically insert or replace one intent record\n  mapping   Suggest a deterministic mapping from an observed element\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage canonical planned architecture intent\n\nUsage: arch-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate   Validate an intent file or input stream\n  view       Inspect filtered intent records\n  import     Atomically merge an intent batch\n  upsert     Atomically insert or replace one intent record\n  mapping    Suggest a deterministic mapping from an observed element\n  promotion  Generate a read-only proposed-to-accepted review proposal\n  promote    Apply an explicitly approved, digest-bound proposal\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn intent_path(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
@@ -1263,6 +1305,61 @@ fn run_intent_mapping(
         Err(error) => return mutation_error(stderr, &error.message),
     };
     match arch_app::intent_mutation::suggest_mapping(&context, &cli.id, &cli.mapping_id) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn promotion_options(
+    ids: Vec<String>,
+    parent_id: Option<String>,
+    all_proposed: bool,
+    limit: usize,
+) -> arch_app::intent_mutation::PromotionOptions {
+    arch_app::intent_mutation::PromotionOptions {
+        ids: ids.into_iter().collect(),
+        parent_id,
+        all_proposed,
+        limit,
+    }
+}
+
+fn run_intent_promotion(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentPromotionCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let options = promotion_options(cli.ids, cli.parent_id, cli.all_proposed, cli.limit);
+    match arch_app::intent_mutation::propose_promotion(&intent_path(&cli.file, cwd), &options) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_intent_promote(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentPromoteCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let options = promotion_options(cli.ids, cli.parent_id, cli.all_proposed, cli.limit);
+    match arch_app::intent_mutation::apply_promotion(
+        &intent_path(&cli.file, cwd),
+        &options,
+        cli.confirm_proposal.as_deref().unwrap_or_default(),
+        &arch_app::intent_mutation::MutationOptions {
+            dry_run: cli.dry_run,
+        },
+    ) {
         Ok(response) => write_json_stdout(stdout, stderr, &response),
         Err(error) => mutation_error(stderr, &error.message),
     }
@@ -2194,6 +2291,145 @@ mod tests {
         let view: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(view["records"][0]["id"], "two");
         assert_eq!(view["total_matches"], 1);
+    }
+
+    #[test]
+    fn intent_promotion_requires_reviewed_digest_and_is_atomic() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(
+            root.path().join(".arch/arch.intent.jsonl"),
+            concat!(
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"file\",\"lifecycle\":\"proposed\"}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:b\",\"provenance\":\"declared\",\"name\":\"B\",\"specificity\":\"file\",\"lifecycle\":\"proposed\"}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_relationship\",\"id\":\"plan-rel:a-b\",\"provenance\":\"declared\",\"source_id\":\"plan:a\",\"target_id\":\"plan:b\",\"kind\":\"depends_on\",\"lifecycle\":\"proposed\"}\n"
+            ),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "promotion", "--all-proposed"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+        let proposal: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(proposal["status"], "awaiting_human_approval");
+        assert_eq!(proposal["items"].as_array().unwrap().len(), 3);
+        assert_eq!(proposal["review_required"], true);
+        let digest = proposal["proposal_digest"].as_str().unwrap();
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "promote", "--all-proposed"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("human approval"));
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "promote",
+                    "--all-proposed",
+                    "--confirm-proposal",
+                    digest,
+                    "--dry-run",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
+            "dry_run"
+        );
+        assert!(
+            fs::read_to_string(root.path().join(".arch/arch.intent.jsonl"))
+                .unwrap()
+                .contains("\"lifecycle\":\"proposed\"")
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "promote",
+                    "--all-proposed",
+                    "--confirm-proposal",
+                    digest,
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.path().join(".arch/arch.intent.jsonl"))
+                .unwrap()
+                .matches("\"lifecycle\":\"accepted\"")
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn proposed_plan_review_state_is_independent_of_enrichment_progress() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(
+            root.path().join(".arch/arch.scaffold.jsonl"),
+            "{\"record_type\":\"element\",\"id\":\"file:a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/a.rs\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(".arch/arch.intent.jsonl"),
+            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"file\",\"lifecycle\":\"proposed\"}\n",
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(["x", "--robot-plan"], root.path(), &mut stdout, &mut stderr),
+            ExitStatus::Success
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(plan["status"], "not_evaluated");
+        assert_eq!(plan["awaiting_review_count"], 1);
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "--robot-progress"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let progress: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(progress["total"], 1);
+        assert_eq!(progress["missing"], 1);
     }
 
     #[test]

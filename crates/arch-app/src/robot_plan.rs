@@ -120,6 +120,12 @@ pub struct PlannedRelationshipView {
 pub struct PlanResponse {
     pub status: &'static str,
     pub intent_path: PathBuf,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub awaiting_review_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<robot_reconcile::EvaluationReason>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<robot_reconcile::EvaluationAction>,
     pub total: usize,
     pub offset: usize,
     pub limit: usize,
@@ -152,6 +158,9 @@ pub fn plan(
         return Ok(PlanResponse {
             status: "no_intent_loaded",
             intent_path: path,
+            awaiting_review_count: 0,
+            reasons: Vec::new(),
+            actions: Vec::new(),
             total: 0,
             offset: options.offset,
             limit: bounded_limit(options.limit),
@@ -163,6 +172,8 @@ pub fn plan(
     }
     let projection = project(context, evaluation, &records)?;
     let status = projection_status(&projection.nodes, &projection.relationships);
+    let (awaiting_review_count, reasons, actions) =
+        robot_reconcile::evaluation_guidance(&records, status == "evaluated");
     let mut nodes = projection.nodes;
     let mut relationships = projection.relationships;
     nodes.retain(|node| {
@@ -188,6 +199,9 @@ pub fn plan(
     Ok(PlanResponse {
         status,
         intent_path: path,
+        awaiting_review_count,
+        reasons,
+        actions,
         total,
         offset: start,
         limit,
@@ -196,6 +210,11 @@ pub fn plan(
         nodes: nodes[start..end].to_vec(),
         relationships,
     })
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires &T
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// Return one planned node and all planned relationships touching it.
@@ -742,7 +761,7 @@ mod tests {
         let context = context(root.path());
         fs::write(
             robot_reconcile::intent_path(&context),
-            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:later\",\"provenance\":\"declared\",\"name\":\"Later\",\"specificity\":\"capability\",\"lifecycle\":\"deferred\"}\n",
+            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:later\",\"provenance\":\"declared\",\"name\":\"Later\",\"specificity\":\"capability\",\"lifecycle\":\"proposed\"}\n",
         )
         .unwrap();
         let response = plan(
@@ -752,6 +771,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response.status, "not_evaluated");
+        assert_eq!(response.awaiting_review_count, 1);
+        assert_eq!(response.reasons[0].code, "proposed_intent_awaiting_review");
+        assert_eq!(response.actions[0].code, "review_lifecycle_promotion");
+        assert!(response.actions[0].requires_human_approval);
         assert_eq!(response.nodes[0].conformance, PlanConformance::NotEvaluated);
         assert_eq!(
             plan_node(&context, &IntentEvaluationOptions::default(), "plan:later")

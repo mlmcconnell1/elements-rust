@@ -6,6 +6,7 @@ use arch_core::{
     IntentContext, ReconciliationFinding, ReconciliationResult, ReconciliationState, intent,
     reconcile,
 };
+use arch_schema::{IntentLifecycle, IntentRecord};
 use serde::Serialize;
 
 use crate::{DatasetContext, ErrorKind, MachineError};
@@ -25,7 +26,32 @@ pub struct IntentEvaluationOptions {
 pub struct ReconciliationResponse {
     pub status: &'static str,
     pub intent_path: PathBuf,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub awaiting_review_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<EvaluationReason>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<EvaluationAction>,
     pub result: ReconciliationResult,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EvaluationReason {
+    pub code: &'static str,
+    pub message: &'static str,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EvaluationAction {
+    pub code: &'static str,
+    pub command: &'static str,
+    pub requires_human_approval: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires &T
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -75,6 +101,9 @@ pub fn reconciliation(
             return Ok(ReconciliationResponse {
                 status: "no_intent_loaded",
                 intent_path: path,
+                awaiting_review_count: 0,
+                reasons: Vec::new(),
+                actions: Vec::new(),
                 result: ReconciliationResult::default(),
             });
         }
@@ -120,11 +149,51 @@ pub fn reconciliation(
     } else {
         "evaluated"
     };
+    let (awaiting_review_count, reasons, actions) =
+        evaluation_guidance(&report.records, status == "evaluated");
     Ok(ReconciliationResponse {
         status,
         intent_path: path,
+        awaiting_review_count,
+        reasons,
+        actions,
         result,
     })
+}
+
+pub(crate) fn evaluation_guidance(
+    records: &[IntentRecord],
+    evaluated: bool,
+) -> (usize, Vec<EvaluationReason>, Vec<EvaluationAction>) {
+    if evaluated {
+        return (0, Vec::new(), Vec::new());
+    }
+    let awaiting_review_count = records
+        .iter()
+        .filter(|record| match record {
+            IntentRecord::PlannedElement(value) => value.lifecycle == IntentLifecycle::Proposed,
+            IntentRecord::PlannedRelationship(value) => {
+                value.lifecycle == IntentLifecycle::Proposed
+            }
+            _ => false,
+        })
+        .count();
+    if awaiting_review_count == 0 {
+        return (0, Vec::new(), Vec::new());
+    }
+    (
+        awaiting_review_count,
+        vec![EvaluationReason {
+            code: "proposed_intent_awaiting_review",
+            message: "proposed planned intent is review-only and does not participate in conformance",
+            count: awaiting_review_count,
+        }],
+        vec![EvaluationAction {
+            code: "review_lifecycle_promotion",
+            command: "arch-rust intent promotion --all-proposed",
+            requires_human_approval: true,
+        }],
+    )
 }
 
 /// Return enforceable reconciliation failures for policy-oriented consumers.
@@ -223,7 +292,8 @@ mod tests {
             intent_path(&context),
             concat!(
                 "{\"schema_version\":\"1.0\",\"record_type\":\"ownership\",\"id\":\"owner\",\"provenance\":\"declared\",\"subject\":{\"element_ids\":[\"a\"]},\"owners\":[\"team\"]}\n",
-                "{\"schema_version\":\"1.0\",\"record_type\":\"applicability\",\"id\":\"release\",\"provenance\":\"declared\",\"intent_ids\":[\"owner\"],\"branches\":[\"release/*\"]}\n"
+                "{\"schema_version\":\"1.0\",\"record_type\":\"applicability\",\"id\":\"release\",\"provenance\":\"declared\",\"intent_ids\":[\"owner\"],\"branches\":[\"release/*\"]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:later\",\"provenance\":\"declared\",\"name\":\"Later\",\"specificity\":\"capability\",\"lifecycle\":\"proposed\"}\n"
             ),
         )
         .unwrap();
@@ -236,6 +306,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.status, "not_evaluated");
+        assert_eq!(result.awaiting_review_count, 1);
+        assert_eq!(result.reasons[0].code, "proposed_intent_awaiting_review");
+        assert!(result.actions[0].requires_human_approval);
         assert!(result.result.evaluated_intent_ids.is_empty());
         assert_eq!(result.result.not_applicable_intent_ids, ["owner"]);
     }

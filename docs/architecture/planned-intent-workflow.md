@@ -74,6 +74,50 @@ arch-rust intent import --input .arch/api-refinement.jsonl
 `proposed` records are reviewable but not evaluated. Change the complete record
 to `accepted` only after review, using `intent upsert`.
 
+### Human-reviewed lifecycle promotion
+
+When a plan contains many related proposed elements and relationships, generate
+a bounded promotion proposal instead of editing each record by hand:
+
+```bash
+arch-rust intent promotion --all-proposed > .arch/promotion-review.json
+```
+
+The command is read-only. Its JSON includes every selected record, parent and
+relationship context, mappings, warnings, the exact accepted-record mutation
+preview, and a SHA-256 `proposal_digest`. Narrow a review with repeated `--id`
+arguments or `--parent-id`; exactly one selection mode is required. A truncated
+proposal has `status:"review_incomplete"` and cannot be applied.
+
+An agent must show the human reviewer the proposal's `items`, `warnings`, and
+`mutation_preview`, then ask the included `approval_prompt`. Generating a
+proposal is not approval. The agent must not run the mutating command until the
+human explicitly approves that exact proposal. After approval, use the same
+selection and bind confirmation to its digest:
+
+```bash
+arch-rust intent promote --all-proposed \
+  --confirm-proposal 'sha256:<reviewed-digest>' \
+  --dry-run
+
+arch-rust intent promote --all-proposed \
+  --confirm-proposal 'sha256:<reviewed-digest>'
+```
+
+`--dry-run` validates and reports the atomic promotion without writing. The
+non-dry run changes only selected planned lifecycles from `proposed` to
+`accepted`, preserving all other fields, record order, provenance, and
+unrelated records. If the intent stream or selection changed after review, the
+digest no longer matches and the command refuses to write; generate a new
+proposal and obtain fresh approval. Reapplying an already-consumed proposal is
+also rejected rather than silently succeeding.
+
+An all-proposed plan reports `status:"not_evaluated"`, a typed
+`proposed_intent_awaiting_review` reason, `awaiting_review_count`, and a
+human-approval action in robot plan and reconciliation output. This is separate
+from `--robot-progress`, which measures enrichment coverage of observed
+scaffold nodes rather than planned-intent conformance.
+
 ## Brownfield: plan only new work
 
 An existing repository does not need a retrospective plan for every file.

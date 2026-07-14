@@ -122,6 +122,14 @@ They use `status:"not_evaluated"` when every plan item is excluded by lifecycle
 or reconciliation evaluated no intent IDs. Item-level conformance and the
 `evaluated_intent_ids` arrays remain the detailed authority.
 
+When proposed planned records are the reason evaluation is inactive, responses
+also report `awaiting_review_count`, a stable
+`proposed_intent_awaiting_review` reason, and a
+`review_lifecycle_promotion` action. Promotion remains explicitly
+human-controlled: `intent promotion` creates a read-only digest-bound review,
+while `intent promote` refuses to write without confirmation of that exact
+proposal.
+
 ## Brownfield example
 
 An existing repository can plan only a new audit feature:

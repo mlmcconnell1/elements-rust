@@ -42,6 +42,11 @@ the scaffold. See
 for greenfield and brownfield examples, lifecycle and supersession guidance,
 and copy-paste authoring and robot commands.
 
+For human-reviewed lifecycle changes, `arch-rust intent promotion` generates a
+read-only proposed-to-accepted review and `arch-rust intent promote` applies it
+only with the exact reviewed digest. Agents must obtain explicit human approval
+before invoking the mutating command.
+
 The persistent identity registry is updated at `.arch/arch.registry.jsonl` by
 default. Robot commands consume the same typed Rust model and analysis services
 as future session clients. The Go viewer may render Rust artifacts or session

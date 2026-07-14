@@ -13,6 +13,7 @@ arch-schema = { path = "../arch-schema" }
 glob = "0.3.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
+sha2 = "0.10"
 toml = "0.9.11"
 
 [dev-dependencies]

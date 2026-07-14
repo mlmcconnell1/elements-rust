@@ -9,11 +9,12 @@ use std::{
 };
 
 use arch_schema::{
-    IntentRecord, IntentSelector, MappingCardinality, MappingRequirement, ObservedMapping,
-    validate_intent_records,
+    IntentLifecycle, IntentRecord, IntentSelector, MappingCardinality, MappingRequirement,
+    ObservedMapping, validate_intent_records,
 };
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{DatasetContext, ErrorKind, MachineError};
 
@@ -83,6 +84,83 @@ pub struct MappingSuggestionResponse {
     pub recommended: MappingSuggestion,
     pub alternatives: Vec<MappingSuggestion>,
     pub guidance: Vec<String>,
+}
+
+pub const DEFAULT_PROMOTION_LIMIT: usize = 200;
+pub const MAX_PROMOTION_LIMIT: usize = 1_000;
+
+#[derive(Clone, Debug)]
+pub struct PromotionOptions {
+    pub ids: BTreeSet<String>,
+    pub parent_id: Option<String>,
+    pub all_proposed: bool,
+    pub limit: usize,
+}
+
+impl Default for PromotionOptions {
+    fn default() -> Self {
+        Self {
+            ids: BTreeSet::new(),
+            parent_id: None,
+            all_proposed: false,
+            limit: DEFAULT_PROMOTION_LIMIT,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PromotionWarning {
+    pub code: &'static str,
+    pub message: String,
+    pub related_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PromotionItem {
+    pub id: String,
+    pub record_type: String,
+    pub current_lifecycle: IntentLifecycle,
+    pub target_lifecycle: IntentLifecycle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description_or_rationale: String,
+    pub mappings: Vec<ObservedMapping>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PromotionApplyInstruction {
+    pub command: &'static str,
+    pub proposal_digest: String,
+    pub selected_ids: Vec<String>,
+    pub requires_explicit_human_approval: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PromotionProposal {
+    pub status: &'static str,
+    pub proposal_digest: String,
+    pub review_required: bool,
+    pub approval_prompt: &'static str,
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub items: Vec<PromotionItem>,
+    pub warnings: Vec<PromotionWarning>,
+    /// Complete canonical records with only lifecycle changed to `accepted`.
+    pub mutation_preview: Vec<IntentRecord>,
+    pub apply: PromotionApplyInstruction,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PromotionApplyResponse {
+    pub status: &'static str,
+    pub proposal_digest: String,
+    pub summary: MutationSummary,
+    pub promoted_ids: Vec<String>,
 }
 
 /// Build deterministic mapping clauses from one observed element.
@@ -276,6 +354,372 @@ pub fn upsert_intent(
 ) -> Result<MutationResponse, MachineError> {
     let existing = read_existing(path, true)?;
     apply_records(path, existing, vec![record], options)
+}
+
+/// Build a stable, read-only proposal for promoting reviewed planned intent.
+///
+/// # Errors
+/// Rejects ambiguous selections, unknown IDs, non-proposed records, and invalid
+/// source streams. This operation never writes the intent artifact.
+pub fn propose_promotion(
+    path: &Path,
+    options: &PromotionOptions,
+) -> Result<PromotionProposal, MachineError> {
+    let records = read_existing(path, false)?;
+    build_promotion_proposal(&records, options)
+}
+
+/// Apply a promotion only when the caller supplies the digest from the exact
+/// proposal recomputed against the current intent stream.
+///
+/// # Errors
+/// Refuses missing confirmation, stale proposals, truncated review sets,
+/// already-changed records, invalid selections, and invalid prospective state.
+pub fn apply_promotion(
+    path: &Path,
+    options: &PromotionOptions,
+    confirmed_digest: &str,
+    mutation: &MutationOptions,
+) -> Result<PromotionApplyResponse, MachineError> {
+    if confirmed_digest.trim().is_empty() {
+        return Err(invalid(
+            "explicit human approval is required via --confirm-proposal <digest>",
+        ));
+    }
+    let existing = read_existing(path, false)?;
+    let proposal = build_promotion_proposal(&existing, options)?;
+    if proposal.truncated {
+        return Err(invalid(
+            "promotion proposal is truncated; narrow the selection before approval",
+        ));
+    }
+    if proposal.items.is_empty() {
+        return Err(invalid(
+            "no proposed planned records match; records may already have changed lifecycle",
+        ));
+    }
+    if proposal.proposal_digest != confirmed_digest {
+        return Err(invalid(format!(
+            "stale or mismatched promotion proposal: expected confirmation digest {:?}, current digest {:?}",
+            confirmed_digest, proposal.proposal_digest
+        )));
+    }
+    let promoted_ids = proposal.apply.selected_ids.clone();
+    let response = apply_records(path, existing, proposal.mutation_preview, mutation)?;
+    Ok(PromotionApplyResponse {
+        status: if mutation.dry_run {
+            "dry_run"
+        } else {
+            "promoted"
+        },
+        proposal_digest: proposal.proposal_digest,
+        summary: response.summary,
+        promoted_ids,
+    })
+}
+
+fn build_promotion_proposal(
+    records: &[IntentRecord],
+    options: &PromotionOptions,
+) -> Result<PromotionProposal, MachineError> {
+    validate_promotion_options(options)?;
+    let mut selected = selected_promotion_indexes(records, options)?;
+    let total_matches = selected.len();
+    let limit = options.limit.min(MAX_PROMOTION_LIMIT);
+    selected.truncate(limit);
+    let truncated = selected.len() < total_matches;
+    let selected_ids = selected
+        .iter()
+        .map(|index| records[*index].common().id.clone())
+        .collect::<Vec<_>>();
+    let selected_id_set = selected_ids.iter().cloned().collect::<BTreeSet<_>>();
+    let items = selected
+        .iter()
+        .map(|index| promotion_item(&records[*index]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mutation_preview = selected
+        .iter()
+        .map(|index| promoted_record(&records[*index]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let warnings = promotion_warnings(records, &selected_id_set, truncated);
+    let proposal_digest = promotion_digest(records, &mutation_preview)?;
+    Ok(PromotionProposal {
+        status: if selected.is_empty() {
+            "no_matches"
+        } else if truncated {
+            "review_incomplete"
+        } else {
+            "awaiting_human_approval"
+        },
+        proposal_digest: proposal_digest.clone(),
+        review_required: true,
+        approval_prompt: "Do you approve promoting exactly these planned intent records from proposed to accepted?",
+        total_matches,
+        truncated,
+        items,
+        warnings,
+        mutation_preview,
+        apply: PromotionApplyInstruction {
+            command: "arch-rust intent promote <same selection> --confirm-proposal <proposal_digest>",
+            proposal_digest,
+            selected_ids,
+            requires_explicit_human_approval: true,
+        },
+    })
+}
+
+fn validate_promotion_options(options: &PromotionOptions) -> Result<(), MachineError> {
+    let methods = usize::from(options.all_proposed)
+        + usize::from(!options.ids.is_empty())
+        + usize::from(options.parent_id.is_some());
+    if methods != 1 {
+        return Err(invalid(
+            "select exactly one of --all-proposed, --id, or --parent-id",
+        ));
+    }
+    if options.limit == 0 || options.limit > MAX_PROMOTION_LIMIT {
+        return Err(invalid(format!(
+            "promotion limit must be between 1 and {MAX_PROMOTION_LIMIT}"
+        )));
+    }
+    Ok(())
+}
+
+fn selected_promotion_indexes(
+    records: &[IntentRecord],
+    options: &PromotionOptions,
+) -> Result<Vec<usize>, MachineError> {
+    let by_id = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| (record.common().id.as_str(), (index, record)))
+        .collect::<BTreeMap<_, _>>();
+    let mut selected_ids = BTreeSet::new();
+    if options.all_proposed {
+        selected_ids.extend(
+            records
+                .iter()
+                .filter(|record| is_proposed_planned(record))
+                .map(|record| record.common().id.clone()),
+        );
+    } else if !options.ids.is_empty() {
+        for id in &options.ids {
+            let Some((_, record)) = by_id.get(id.as_str()) else {
+                return Err(invalid(format!("unknown intent id {id:?}")));
+            };
+            if !is_proposed_planned(record) {
+                return Err(invalid(format!(
+                    "intent {id:?} is not a proposed planned record"
+                )));
+            }
+            selected_ids.insert(id.clone());
+        }
+    } else if let Some(parent_id) = &options.parent_id {
+        if !matches!(
+            by_id.get(parent_id.as_str()).map(|(_, record)| *record),
+            Some(IntentRecord::PlannedElement(_))
+        ) {
+            return Err(invalid(format!(
+                "parent {parent_id:?} is not a planned element"
+            )));
+        }
+        for record in records {
+            let IntentRecord::PlannedElement(element) = record else {
+                continue;
+            };
+            let mut current = Some(element.common.id.as_str());
+            while let Some(id) = current {
+                if id == parent_id {
+                    if element.lifecycle == IntentLifecycle::Proposed {
+                        selected_ids.insert(element.common.id.clone());
+                    }
+                    break;
+                }
+                current = by_id.get(id).and_then(|(_, record)| match record {
+                    IntentRecord::PlannedElement(value) => value.parent_id.as_deref(),
+                    _ => None,
+                });
+            }
+        }
+    }
+    let selected_elements = selected_ids
+        .iter()
+        .filter(|id| {
+            matches!(
+                by_id.get(id.as_str()).map(|(_, record)| *record),
+                Some(IntentRecord::PlannedElement(_))
+            )
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for record in records {
+        if let IntentRecord::PlannedRelationship(relationship) = record
+            && relationship.lifecycle == IntentLifecycle::Proposed
+            && selected_elements.contains(&relationship.source_id)
+            && selected_elements.contains(&relationship.target_id)
+        {
+            selected_ids.insert(relationship.common.id.clone());
+        }
+    }
+    Ok(records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| selected_ids.contains(&record.common().id).then_some(index))
+        .collect())
+}
+
+fn is_proposed_planned(record: &IntentRecord) -> bool {
+    match record {
+        IntentRecord::PlannedElement(value) => value.lifecycle == IntentLifecycle::Proposed,
+        IntentRecord::PlannedRelationship(value) => value.lifecycle == IntentLifecycle::Proposed,
+        _ => false,
+    }
+}
+
+fn promotion_item(record: &IntentRecord) -> Result<PromotionItem, MachineError> {
+    match record {
+        IntentRecord::PlannedElement(value) => Ok(PromotionItem {
+            id: value.common.id.clone(),
+            record_type: "planned_element".into(),
+            current_lifecycle: value.lifecycle,
+            target_lifecycle: IntentLifecycle::Accepted,
+            parent_id: value.parent_id.clone(),
+            source_id: None,
+            target_id: None,
+            description_or_rationale: value.description.clone(),
+            mappings: value.mappings.clone(),
+        }),
+        IntentRecord::PlannedRelationship(value) => Ok(PromotionItem {
+            id: value.common.id.clone(),
+            record_type: "planned_relationship".into(),
+            current_lifecycle: value.lifecycle,
+            target_lifecycle: IntentLifecycle::Accepted,
+            parent_id: None,
+            source_id: Some(value.source_id.clone()),
+            target_id: Some(value.target_id.clone()),
+            description_or_rationale: value.rationale.clone(),
+            mappings: Vec::new(),
+        }),
+        _ => Err(invalid("promotion selection contains a non-planned record")),
+    }
+}
+
+fn promoted_record(record: &IntentRecord) -> Result<IntentRecord, MachineError> {
+    let mut promoted = record.clone();
+    match &mut promoted {
+        IntentRecord::PlannedElement(value) => value.lifecycle = IntentLifecycle::Accepted,
+        IntentRecord::PlannedRelationship(value) => value.lifecycle = IntentLifecycle::Accepted,
+        _ => return Err(invalid("promotion selection contains a non-planned record")),
+    }
+    Ok(promoted)
+}
+
+fn promotion_warnings(
+    records: &[IntentRecord],
+    selected: &BTreeSet<String>,
+    truncated: bool,
+) -> Vec<PromotionWarning> {
+    let selected_elements = records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::PlannedElement(value) if selected.contains(&value.common.id) => {
+                Some(value.common.id.clone())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut related = BTreeMap::<String, Vec<String>>::new();
+    for record in records {
+        let IntentRecord::PlannedRelationship(value) = record else {
+            continue;
+        };
+        if value.lifecycle != IntentLifecycle::Proposed {
+            continue;
+        }
+        for id in [&value.source_id, &value.target_id] {
+            if selected_elements.contains(id) {
+                related
+                    .entry(id.clone())
+                    .or_default()
+                    .push(value.common.id.clone());
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    for id in selected_elements {
+        let relationship_ids = related.remove(&id).unwrap_or_default();
+        let omitted = relationship_ids
+            .iter()
+            .filter(|relationship_id| !selected.contains(*relationship_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if relationship_ids.is_empty() {
+            warnings.push(PromotionWarning {
+                code: "no_related_relationships",
+                message: format!("planned element {id:?} has no proposed relationships"),
+                related_ids: vec![id],
+            });
+        } else if !omitted.is_empty() {
+            warnings.push(PromotionWarning {
+                code: "related_relationships_omitted",
+                message: format!(
+                    "planned element {id:?} has proposed relationships outside this promotion"
+                ),
+                related_ids: omitted,
+            });
+        }
+    }
+    if truncated {
+        warnings.push(PromotionWarning {
+            code: "review_truncated",
+            message: "promotion review is truncated; narrow the selection before approval".into(),
+            related_ids: Vec::new(),
+        });
+    }
+    warnings
+}
+
+fn promotion_digest(
+    records: &[IntentRecord],
+    preview: &[IntentRecord],
+) -> Result<String, MachineError> {
+    let mut digest = Sha256::new();
+    digest.update(b"arch-rust-intent-promotion-v1\ncurrent\n");
+    for record in records {
+        serde_json::to_writer(DigestWriter(&mut digest), record).map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("serialize promotion proposal: {error}"),
+                true,
+            )
+        })?;
+        digest.update(b"\n");
+    }
+    digest.update(b"preview\n");
+    for record in preview {
+        serde_json::to_writer(DigestWriter(&mut digest), record).map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("serialize promotion preview: {error}"),
+                true,
+            )
+        })?;
+        digest.update(b"\n");
+    }
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
+struct DigestWriter<'a, D>(&'a mut D);
+
+impl<D: Digest> Write for DigestWriter<'_, D> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Return a bounded, stable-order view of an intent artifact.
@@ -479,6 +923,23 @@ mod tests {
         .unwrap()
     }
 
+    fn planned_records() -> Vec<IntentRecord> {
+        [
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:root","provenance":"declared","name":"Root","specificity":"conceptual","lifecycle":"proposed"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:a","provenance":"declared","name":"A","specificity":"file","lifecycle":"proposed","realization":"expected","parent_id":"plan:root","description":"Implement A","mappings":[{"id":"a","element_ids":["file:a"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:b","provenance":"declared","name":"B","specificity":"file","lifecycle":"proposed","realization":"expected","parent_id":"plan:root","mappings":[{"id":"b","element_ids":["file:b"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_relationship","id":"plan-rel:a-b","provenance":"declared","source_id":"plan:a","target_id":"plan:b","kind":"depends_on","lifecycle":"proposed","realization":"expected","observed_kinds":["import"],"rationale":"A uses B"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:existing","provenance":"declared","name":"Existing","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"existing","element_ids":["file:existing"]}]}"#,
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_str(json).unwrap())
+        .collect()
+    }
+
+    fn write_records(path: &Path, records: &[IntentRecord]) {
+        write_atomic(path, records).unwrap();
+    }
+
     #[test]
     fn parses_object_array_and_jsonl() {
         let one = serde_json::to_vec(&record("one")).unwrap();
@@ -598,5 +1059,225 @@ mod tests {
         assert_eq!(response.records[0].common().id, "one");
         assert_eq!(response.total_matches, 2);
         assert!(response.truncated);
+    }
+
+    #[test]
+    fn promotion_proposal_is_stable_complete_and_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("arch.intent.jsonl");
+        let records = planned_records();
+        write_records(&path, &records);
+        let before = fs::read(&path).unwrap();
+        let options = PromotionOptions {
+            all_proposed: true,
+            ..PromotionOptions::default()
+        };
+        let first = propose_promotion(&path, &options).unwrap();
+        let second = propose_promotion(&path, &options).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.status, "awaiting_human_approval");
+        assert!(first.review_required);
+        assert_eq!(first.total_matches, 4);
+        assert_eq!(first.items.len(), 4);
+        assert_eq!(first.items[1].description_or_rationale, "Implement A");
+        assert_eq!(first.items[1].mappings[0].id, "a");
+        assert_eq!(first.items[3].source_id.as_deref(), Some("plan:a"));
+        assert_eq!(first.items[3].target_id.as_deref(), Some("plan:b"));
+        assert!(first.mutation_preview.iter().all(|record| match record {
+            IntentRecord::PlannedElement(value) => value.lifecycle == IntentLifecycle::Accepted,
+            IntentRecord::PlannedRelationship(value) =>
+                value.lifecycle == IntentLifecycle::Accepted,
+            _ => false,
+        }));
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn promotion_filters_include_internal_relationships_and_warn_about_omissions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("arch.intent.jsonl");
+        write_records(&path, &planned_records());
+        let subtree = propose_promotion(
+            &path,
+            &PromotionOptions {
+                parent_id: Some("plan:root".into()),
+                ..PromotionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(subtree.total_matches, 4);
+        assert_eq!(subtree.items[3].id, "plan-rel:a-b");
+
+        let one = propose_promotion(
+            &path,
+            &PromotionOptions {
+                ids: BTreeSet::from(["plan:a".into()]),
+                ..PromotionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(one.items.len(), 1);
+        assert_eq!(one.warnings[0].code, "related_relationships_omitted");
+        assert_eq!(one.warnings[0].related_ids, ["plan-rel:a-b"]);
+
+        assert!(propose_promotion(&path, &PromotionOptions::default()).is_err());
+        assert!(
+            propose_promotion(
+                &path,
+                &PromotionOptions {
+                    ids: BTreeSet::from(["missing".into()]),
+                    ..PromotionOptions::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            propose_promotion(
+                &path,
+                &PromotionOptions {
+                    ids: BTreeSet::from(["plan:existing".into()]),
+                    ..PromotionOptions::default()
+                }
+            )
+            .is_err()
+        );
+
+        let truncated = propose_promotion(
+            &path,
+            &PromotionOptions {
+                all_proposed: true,
+                limit: 1,
+                ..PromotionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(truncated.status, "review_incomplete");
+        assert!(truncated.truncated);
+        assert!(
+            apply_promotion(
+                &path,
+                &PromotionOptions {
+                    all_proposed: true,
+                    limit: 1,
+                    ..PromotionOptions::default()
+                },
+                &truncated.proposal_digest,
+                &MutationOptions::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn promotion_requires_exact_confirmation_and_rejects_stale_or_repeated_apply() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("arch.intent.jsonl");
+        write_records(&path, &planned_records());
+        let options = PromotionOptions {
+            all_proposed: true,
+            ..PromotionOptions::default()
+        };
+        let proposal = propose_promotion(&path, &options).unwrap();
+        assert!(apply_promotion(&path, &options, "", &MutationOptions::default()).is_err());
+        assert!(
+            apply_promotion(
+                &path,
+                &options,
+                "sha256:not-the-proposal",
+                &MutationOptions::default()
+            )
+            .is_err()
+        );
+
+        let dry_run = apply_promotion(
+            &path,
+            &options,
+            &proposal.proposal_digest,
+            &MutationOptions { dry_run: true },
+        )
+        .unwrap();
+        assert_eq!(dry_run.status, "dry_run");
+        assert_eq!(
+            read_existing(&path, false).unwrap()[0],
+            planned_records()[0]
+        );
+
+        let applied = apply_promotion(
+            &path,
+            &options,
+            &proposal.proposal_digest,
+            &MutationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(applied.status, "promoted");
+        assert_eq!(applied.summary.updated, 4);
+        assert_eq!(applied.promoted_ids.len(), 4);
+        let mut expected = planned_records();
+        for record in &mut expected[..4] {
+            *record = promoted_record(record).unwrap();
+        }
+        assert_eq!(read_existing(&path, false).unwrap(), expected);
+        assert!(
+            apply_promotion(
+                &path,
+                &options,
+                &proposal.proposal_digest,
+                &MutationOptions::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stale_and_invalid_promotions_leave_the_artifact_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("arch.intent.jsonl");
+        let mut records = planned_records();
+        write_records(&path, &records);
+        let options = PromotionOptions {
+            all_proposed: true,
+            ..PromotionOptions::default()
+        };
+        let proposal = propose_promotion(&path, &options).unwrap();
+        if let IntentRecord::PlannedElement(value) = &mut records[1] {
+            value.description = "changed after review".into();
+        }
+        write_records(&path, &records);
+        let changed = fs::read(&path).unwrap();
+        assert!(
+            apply_promotion(
+                &path,
+                &options,
+                &proposal.proposal_digest,
+                &MutationOptions::default()
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), changed);
+
+        let invalid_path = root.path().join("invalid.intent.jsonl");
+        let invalid_records = [
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"old","provenance":"declared","name":"Old","specificity":"file","lifecycle":"superseded"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"new-a","provenance":"declared","name":"A","specificity":"file","lifecycle":"accepted","supersedes":["old"]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"new-b","provenance":"declared","name":"B","specificity":"file","lifecycle":"proposed","supersedes":["old"]}"#,
+        ]
+        .map(|json| serde_json::from_str(json).unwrap());
+        write_records(&invalid_path, &invalid_records);
+        let invalid_options = PromotionOptions {
+            all_proposed: true,
+            ..PromotionOptions::default()
+        };
+        let invalid_proposal = propose_promotion(&invalid_path, &invalid_options).unwrap();
+        let before = fs::read(&invalid_path).unwrap();
+        assert!(
+            apply_promotion(
+                &invalid_path,
+                &invalid_options,
+                &invalid_proposal.proposal_digest,
+                &MutationOptions::default()
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(invalid_path).unwrap(), before);
     }
 }
