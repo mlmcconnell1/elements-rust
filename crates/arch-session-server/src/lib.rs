@@ -405,6 +405,7 @@ impl<W: Write> Server<W> {
                         lifecycle: parse_plan_filter(&p.lifecycle, "lifecycle")?,
                         specificity: parse_plan_filter(&p.specificity, "specificity")?,
                         mismatches_only: false,
+                        actionable_only: p.actionable_only,
                     },
                 )
                 .map_err(machine_io)?;
@@ -430,6 +431,8 @@ impl<W: Write> Server<W> {
                             "realization": node.realization,
                             "parent_id": node.parent_id,
                             "applicable": node.resolution_status != "not_applicable",
+                            "conformance": node.conformance,
+                            "actionable": node.actionable,
                             "children": [],
                             "total_children": node.child_ids.len(),
                             "children_truncated": false
@@ -498,7 +501,7 @@ impl<W: Write> Server<W> {
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
-                    json!({"revision":self.revision,"data":{"id":node.id,"name":node.name,"specificity":node.specificity,"lifecycle":node.lifecycle,"realization":node.realization,"parent_id":node.parent_id,"description":node.description,"provenance":node.provenance,"confidence":node.confidence,"source":null,"applicable":node.resolution_status!="not_applicable","applicability":null,"mappings":mappings,"relationships":relationships,"child_ids":node.child_ids,"findings":[],"truncated":truncated},"next_page_token":truncated.then(||format!("plan-node-v1:{end}"))}),
+                    json!({"revision":self.revision,"data":{"id":node.id,"name":node.name,"specificity":node.specificity,"lifecycle":node.lifecycle,"realization":node.realization,"parent_id":node.parent_id,"description":node.description,"provenance":node.provenance,"confidence":node.confidence,"source":null,"applicable":node.resolution_status!="not_applicable","conformance":node.conformance,"actionable":node.actionable,"applicability":null,"mappings":mappings,"relationships":relationships,"child_ids":node.child_ids,"findings":[],"truncated":truncated},"next_page_token":truncated.then(||format!("plan-node-v1:{end}"))}),
                 )?;
             }
             method::SEARCH => {
@@ -1883,6 +1886,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one framed session proves pagination and plan filtering together
     fn planned_views_are_revisioned_bounded_and_capability_advertised() {
         let root = tempfile::tempdir().unwrap();
         let dataset = root.path().join("scaffold.jsonl");
@@ -1896,7 +1900,8 @@ mod tests {
             concat!(
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\"}\n",
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:b\",\"provenance\":\"declared\",\"name\":\"B\",\"specificity\":\"capability\",\"lifecycle\":\"accepted\"}\n",
-                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a/file\",\"provenance\":\"declared\",\"name\":\"A file\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:a\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file:pkg/loader/loader.go\"]}]}\n"
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a/file\",\"provenance\":\"declared\",\"name\":\"A file\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:a\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file:pkg/loader/loader.go\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:future\",\"provenance\":\"declared\",\"name\":\"Future\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"future\",\"element_ids\":[\"missing\"]}]}\n"
             ),
         )
         .unwrap();
@@ -1931,6 +1936,11 @@ mod tests {
                 7,
                 method::RECONCILE,
                 json!({"session_id":"session-1","revision":1}),
+            ),
+            request(
+                8,
+                method::PLAN_HIERARCHY,
+                json!({"session_id":"session-1","revision":1,"page_size":10,"actionable_only":true}),
             ),
         ];
         let mut output = Vec::new();
@@ -1977,6 +1987,11 @@ mod tests {
                         && finding.get("observed_ids").is_some()
                 })
         );
+        let actionable = reply(8).result.as_ref().unwrap();
+        assert_eq!(actionable["items"].as_array().unwrap().len(), 1);
+        assert_eq!(actionable["items"][0]["id"], "plan:future");
+        assert_eq!(actionable["items"][0]["conformance"], "gap");
+        assert_eq!(actionable["items"][0]["actionable"], true);
     }
 
     #[test]

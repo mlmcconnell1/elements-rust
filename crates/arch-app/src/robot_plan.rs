@@ -14,7 +14,7 @@ use arch_schema::{
     IntentLifecycle, IntentRecord, MappingCardinality, MappingRequirement, PlannedSpecificity,
     Provenance, RealizationExpectation,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     DatasetContext, ErrorKind, MachineError,
@@ -32,6 +32,7 @@ pub struct PlanOptions {
     pub lifecycle: BTreeSet<IntentLifecycle>,
     pub specificity: BTreeSet<PlannedSpecificity>,
     pub mismatches_only: bool,
+    pub actionable_only: bool,
 }
 
 impl Default for PlanOptions {
@@ -43,8 +44,18 @@ impl Default for PlanOptions {
             lifecycle: BTreeSet::new(),
             specificity: BTreeSet::new(),
             mismatches_only: false,
+            actionable_only: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanConformance {
+    Conforming,
+    Gap,
+    Underspecified,
+    NotEvaluated,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -84,6 +95,8 @@ pub struct PlannedNodeView {
     pub observed_ids: Vec<String>,
     pub mappings: Vec<MappingView>,
     pub mismatch_reasons: Vec<String>,
+    pub conformance: PlanConformance,
+    pub actionable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -99,6 +112,8 @@ pub struct PlannedRelationshipView {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub mismatch_reason: String,
     pub observed_ids: Vec<String>,
+    pub conformance: PlanConformance,
+    pub actionable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -148,6 +163,7 @@ pub fn plan(
     }
     let projection = project(context, evaluation, &records)?;
     let mut nodes = projection.nodes;
+    let mut relationships = projection.relationships;
     nodes.retain(|node| {
         (options.parent_id.is_none()
             || options.parent_id.as_deref() == Some("") && node.parent_id.is_none()
@@ -155,7 +171,14 @@ pub fn plan(
             && (options.lifecycle.is_empty() || options.lifecycle.contains(&node.lifecycle))
             && (options.specificity.is_empty() || options.specificity.contains(&node.specificity))
             && (!options.mismatches_only || !node.mismatch_reasons.is_empty())
+            && (!options.actionable_only || node.actionable)
     });
+    if options.actionable_only {
+        relationships.retain(|relationship| relationship.actionable);
+    } else if options.mismatches_only {
+        relationships
+            .retain(|relationship| relationship.conformance != PlanConformance::Conforming);
+    }
     let total = nodes.len();
     let limit = bounded_limit(options.limit);
     let start = options.offset.min(total);
@@ -170,7 +193,7 @@ pub fn plan(
         truncated,
         next_offset: truncated.then_some(end),
         nodes: nodes[start..end].to_vec(),
-        relationships: projection.relationships,
+        relationships,
     })
 }
 
@@ -250,27 +273,38 @@ fn project(
     let mut nodes = records
         .iter()
         .filter_map(|record| match record {
-            IntentRecord::PlannedElement(element) => Some(PlannedNodeView {
-                id: element.common.id.clone(),
-                parent_id: element.parent_id.clone(),
-                child_ids: children.remove(&element.common.id).unwrap_or_default(),
-                name: element.name.clone(),
-                description: element.description.clone(),
-                specificity: element.specificity,
-                lifecycle: element.lifecycle,
-                realization: element.realization,
-                provenance: element.common.provenance,
-                confidence: element.common.confidence,
-                resolution_status: node_status(
+            IntentRecord::PlannedElement(element) => {
+                let resolution = resolutions.get(&element.common.id);
+                let conformance = node_conformance(
                     element.lifecycle,
-                    resolutions.get(&element.common.id),
-                ),
-                observed_ids: resolutions
-                    .get(&element.common.id)
-                    .map_or_else(Vec::new, |resolution| resolution.observed_ids.clone()),
-                mappings: mapping_views(element, resolutions.get(&element.common.id)),
-                mismatch_reasons: mismatch_reasons(&reconciliation.findings, &element.common.id),
-            }),
+                    element.realization,
+                    resolution,
+                    &reconciliation.findings,
+                    &element.common.id,
+                );
+                Some(PlannedNodeView {
+                    id: element.common.id.clone(),
+                    parent_id: element.parent_id.clone(),
+                    child_ids: children.remove(&element.common.id).unwrap_or_default(),
+                    name: element.name.clone(),
+                    description: element.description.clone(),
+                    specificity: element.specificity,
+                    lifecycle: element.lifecycle,
+                    realization: element.realization,
+                    provenance: element.common.provenance,
+                    confidence: element.common.confidence,
+                    resolution_status: node_status(element.lifecycle, resolution),
+                    observed_ids: resolution
+                        .map_or_else(Vec::new, |value| value.observed_ids.clone()),
+                    mappings: mapping_views(element, resolution),
+                    mismatch_reasons: mismatch_reasons(
+                        &reconciliation.findings,
+                        &element.common.id,
+                    ),
+                    conformance,
+                    actionable: conformance == PlanConformance::Gap,
+                })
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -280,6 +314,8 @@ fn project(
         .filter_map(|record| match record {
             IntentRecord::PlannedRelationship(value) => {
                 let finding = findings.get(value.common.id.as_str()).copied();
+                let conformance =
+                    relationship_conformance(value.lifecycle, value.realization, finding);
                 Some(PlannedRelationshipView {
                     id: value.common.id.clone(),
                     source_id: value.source_id.clone(),
@@ -293,6 +329,8 @@ fn project(
                         .filter(|item| item.state != ReconciliationState::Satisfied)
                         .map_or_else(String::new, |item| item.reason.clone()),
                     observed_ids: finding.map_or_else(Vec::new, |item| item.observed_ids.clone()),
+                    conformance,
+                    actionable: conformance == PlanConformance::Gap,
                 })
             }
             _ => None,
@@ -424,6 +462,61 @@ fn mismatch_reasons(findings: &[ReconciliationFinding], id: &str) -> Vec<String>
         .collect()
 }
 
+fn node_conformance(
+    lifecycle: IntentLifecycle,
+    realization: RealizationExpectation,
+    resolution: Option<&PlannedResolution>,
+    findings: &[ReconciliationFinding],
+    id: &str,
+) -> PlanConformance {
+    if lifecycle != IntentLifecycle::Accepted
+        || realization == RealizationExpectation::NotApplicable
+    {
+        return PlanConformance::NotEvaluated;
+    }
+    if findings.iter().any(|finding| {
+        matches!(
+            finding.state,
+            ReconciliationState::Missing
+                | ReconciliationState::Violated
+                | ReconciliationState::Unexpected
+        ) && (finding.intent_id == id || finding.planned_ids.iter().any(|planned| planned == id))
+    }) {
+        return PlanConformance::Gap;
+    }
+    match resolution.map(|value| value.state) {
+        Some(
+            PlannedResolutionState::Missing
+            | PlannedResolutionState::Ambiguous
+            | PlannedResolutionState::Partial
+            | PlannedResolutionState::Conflict,
+        ) => PlanConformance::Gap,
+        Some(PlannedResolutionState::Matched) => PlanConformance::Conforming,
+        Some(PlannedResolutionState::Unmapped) | None => PlanConformance::Underspecified,
+    }
+}
+
+fn relationship_conformance(
+    lifecycle: IntentLifecycle,
+    realization: RealizationExpectation,
+    finding: Option<&ReconciliationFinding>,
+) -> PlanConformance {
+    if lifecycle != IntentLifecycle::Accepted
+        || realization == RealizationExpectation::NotApplicable
+    {
+        return PlanConformance::NotEvaluated;
+    }
+    match finding.map(|value| value.state) {
+        Some(ReconciliationState::Satisfied) => PlanConformance::Conforming,
+        Some(
+            ReconciliationState::Missing
+            | ReconciliationState::Violated
+            | ReconciliationState::Unexpected,
+        ) => PlanConformance::Gap,
+        Some(ReconciliationState::Indeterminate) | None => PlanConformance::Underspecified,
+    }
+}
+
 fn bounded_limit(limit: usize) -> usize {
     if limit == 0 {
         DEFAULT_PLAN_LIMIT
@@ -552,6 +645,29 @@ mod tests {
                 .iter()
                 .any(|reason| reason.contains("underspecified"))
         }));
+
+        let actionable = plan(
+            &context,
+            &IntentEvaluationOptions::default(),
+            &PlanOptions {
+                actionable_only: true,
+                ..PlanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(actionable.nodes.len(), 1);
+        assert_eq!(actionable.nodes[0].id, "plan:future");
+        assert_eq!(actionable.nodes[0].conformance, PlanConformance::Gap);
+        assert!(actionable.nodes[0].actionable);
+        assert_eq!(
+            mismatches
+                .nodes
+                .iter()
+                .find(|node| node.id == "plan:concept")
+                .unwrap()
+                .conformance,
+            PlanConformance::Underspecified
+        );
 
         let deferred = plan(
             &context,

@@ -307,6 +307,17 @@ struct IntentUpsertCli {
     dry_run: bool,
 }
 
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust intent mapping")]
+struct IntentMappingCli {
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+    #[arg(long)]
+    id: String,
+    #[arg(long, default_value = "observed")]
+    mapping_id: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Scope {
     All,
@@ -442,6 +453,8 @@ struct Cli {
     specificity: Vec<String>,
     #[arg(long)]
     mismatches_only: bool,
+    #[arg(long)]
+    actionable_only: bool,
     #[arg(long = "intent-repository", default_value = "")]
     intent_repository: String,
     #[arg(long, default_value = "")]
@@ -558,6 +571,7 @@ impl Cli {
                     lifecycle: parse_intent_filter(&self.lifecycle, "lifecycle")?,
                     specificity: parse_intent_filter(&self.specificity, "specificity")?,
                     mismatches_only: self.mismatches_only,
+                    actionable_only: self.actionable_only,
                     ..PlanOptions::default()
                 },
                 evaluation: self.intent_evaluation(),
@@ -869,6 +883,7 @@ fn capability_manifest() -> serde_json::Value {
             {"name":"--lifecycle","type":"string"},
             {"name":"--specificity","type":"string"},
             {"name":"--mismatches-only","type":"boolean"},
+            {"name":"--actionable-only","type":"boolean"},
             {"name":"--intent-repository","type":"string"},
             {"name":"--branch","type":"string"},
             {"name":"--profile","type":"string"},
@@ -1060,7 +1075,7 @@ fn run_intent(
     if arguments.len() < 3 {
         return mutation_error(
             stderr,
-            "intent requires one of: validate, view, import, upsert",
+            "intent requires one of: validate, view, import, upsert, mapping",
         );
     }
     arguments.drain(1..=2);
@@ -1069,6 +1084,7 @@ fn run_intent(
         "view" => run_intent_view(arguments, cwd, stdout, stderr),
         "import" => run_intent_import(arguments, cwd, stdout, stderr),
         "upsert" => run_intent_upsert(arguments, cwd, stdout, stderr),
+        "mapping" => run_intent_mapping(arguments, cwd, stdout, stderr),
         _ => mutation_error(stderr, &format!("unknown intent command {command:?}")),
     }
 }
@@ -1207,6 +1223,26 @@ fn run_intent_upsert(
             dry_run: cli.dry_run,
         },
     ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_intent_mapping(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentMappingCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let context = match DatasetContext::load(Some(&intent_path(&cli.scaffold, cwd)), cwd) {
+        Ok(context) => context,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    match arch_app::intent_mutation::suggest_mapping(&context, &cli.id, &cli.mapping_id) {
         Ok(response) => write_json_stdout(stdout, stderr, &response),
         Err(error) => mutation_error(stderr, &error.message),
     }
@@ -2186,6 +2222,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one end-to-end fixture covers the shared plan command surface
     fn planned_architecture_robot_commands_share_context_and_filters() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join(".arch")).unwrap();
@@ -2198,7 +2235,8 @@ mod tests {
             root.path().join(DEFAULT_INTENT),
             concat!(
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:root\",\"provenance\":\"declared\",\"name\":\"Root\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\",\"realization\":\"unspecified\"}\n",
-                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:core\",\"provenance\":\"declared\",\"name\":\"Core\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:root\",\"mappings\":[{\"id\":\"core\",\"element_ids\":[\"file:core\"],\"cardinality\":\"one\"}]}\n"
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:core\",\"provenance\":\"declared\",\"name\":\"Core\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:root\",\"mappings\":[{\"id\":\"core\",\"element_ids\":[\"file:core\"],\"cardinality\":\"one\"}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:future\",\"provenance\":\"declared\",\"name\":\"Future\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:root\",\"mappings\":[{\"id\":\"future\",\"element_ids\":[\"file:future\"],\"cardinality\":\"one\"}]}\n"
             ),
         )
         .unwrap();
@@ -2227,6 +2265,48 @@ mod tests {
         let plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(plan["nodes"][0]["id"], "plan:core");
         assert_eq!(plan["nodes"][0]["observed_ids"][0], "file:core");
+        assert_eq!(plan["nodes"][0]["conformance"], "conforming");
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "--robot-plan", "--actionable-only"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let gaps: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(gaps["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(gaps["nodes"][0]["id"], "plan:future");
+        assert_eq!(gaps["nodes"][0]["actionable"], true);
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "mapping",
+                    "--id",
+                    "src/core.rs",
+                    "--mapping-id",
+                    "core-file",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let mapping: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(mapping["observed_id"], "file:core");
+        assert_eq!(mapping["recommended"]["mapping"]["id"], "core-file");
+        assert_eq!(
+            mapping["alternatives"][1]["mapping"]["selector"]["kinds"][0],
+            "file"
+        );
 
         stdout.clear();
         stderr.clear();

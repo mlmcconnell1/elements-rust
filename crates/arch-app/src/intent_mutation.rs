@@ -8,11 +8,14 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use arch_schema::{IntentRecord, validate_intent_records};
+use arch_schema::{
+    IntentRecord, IntentSelector, MappingCardinality, MappingRequirement, ObservedMapping,
+    validate_intent_records,
+};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{ErrorKind, MachineError};
+use crate::{DatasetContext, ErrorKind, MachineError};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +67,119 @@ pub struct ViewResponse {
     pub records: Vec<IntentRecord>,
     pub total_matches: usize,
     pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MappingSuggestion {
+    pub mechanism: &'static str,
+    pub mapping: ObservedMapping,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MappingSuggestionResponse {
+    pub observed_id: String,
+    pub observed_kind: String,
+    pub observed_path: String,
+    pub recommended: MappingSuggestion,
+    pub alternatives: Vec<MappingSuggestion>,
+    pub guidance: Vec<String>,
+}
+
+/// Build deterministic mapping clauses from one observed element.
+///
+/// # Errors
+/// Returns `not_found` when the ID or repository-relative path is not unique.
+pub fn suggest_mapping(
+    context: &DatasetContext,
+    query: &str,
+    mapping_id: &str,
+) -> Result<MappingSuggestionResponse, MachineError> {
+    if mapping_id.trim().is_empty() {
+        return Err(invalid("mapping id is required"));
+    }
+    let exact_file = || {
+        let mut matches = context.model.elements().filter(|element| {
+            element.kind == arch_schema::ElementKind::File
+                && element
+                    .semantic_locator
+                    .as_ref()
+                    .is_some_and(|locator| locator.repo_relative_path == query)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    };
+    let element = context
+        .model
+        .element(query)
+        .or_else(exact_file)
+        .or_else(|| context.model.element_by_path(query).ok())
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::NotFound,
+                format!("observed element does not exist or is ambiguous: {query}"),
+                false,
+            )
+            .with_detail("query", query)
+        })?;
+    let observed_id = element.common.id.clone();
+    let observed_kind = enum_name(element.kind);
+    let observed_path = element
+        .semantic_locator
+        .as_ref()
+        .map_or_else(String::new, |locator| locator.repo_relative_path.clone());
+    let mapping = |element_ids, semantic_locators, selector| ObservedMapping {
+        id: mapping_id.to_owned(),
+        element_ids,
+        semantic_locators,
+        selector,
+        requirement: MappingRequirement::Required,
+        cardinality: MappingCardinality::One,
+        rationale: String::new(),
+    };
+    let recommended = MappingSuggestion {
+        mechanism: "element_id",
+        mapping: mapping(vec![observed_id.clone()], Vec::new(), None),
+    };
+    let mut alternatives = Vec::new();
+    if let Some(locator) = &element.semantic_locator {
+        alternatives.push(MappingSuggestion {
+            mechanism: "semantic_locator",
+            mapping: mapping(Vec::new(), vec![locator.clone()], None),
+        });
+    }
+    if !observed_path.is_empty() {
+        alternatives.push(MappingSuggestion {
+            mechanism: "kind_qualified_path_selector",
+            mapping: mapping(
+                Vec::new(),
+                Vec::new(),
+                Some(IntentSelector {
+                    kinds: vec![observed_kind.clone()],
+                    path_globs: vec![observed_path.clone()],
+                    ..IntentSelector::default()
+                }),
+            ),
+        });
+    }
+    Ok(MappingSuggestionResponse {
+        observed_id,
+        observed_kind,
+        observed_path,
+        recommended,
+        alternatives,
+        guidance: vec![
+            "element_id is exact and uses the persistent scaffold identity".into(),
+            "semantic_locator must retain every emitted identity field".into(),
+            "path selectors include kind to avoid matching declarations in the same file".into(),
+        ],
+    })
+}
+
+fn enum_name(value: impl Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 /// Parse one JSON object, a JSON array, or a JSONL intent stream.
@@ -375,6 +491,38 @@ mod tests {
             serde_json::to_string(&record("two")).unwrap()
         );
         assert_eq!(parse_intent_input(jsonl.as_bytes()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mapping_suggestion_is_exact_and_kind_qualifies_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = root.path().join("arch.scaffold.jsonl");
+        fs::write(
+            &dataset,
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"file\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/lib.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"function\",\"kind\":\"function\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"function\",\"language\":\"rust\",\"package_path\":\".\",\"qualified_name\":\"run\",\"repo_relative_path\":\"src/lib.rs\"}}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(&dataset), root.path()).unwrap();
+        let suggestion = suggest_mapping(&context, "src/lib.rs", "implementation").unwrap();
+        assert_eq!(suggestion.observed_id, "file");
+        assert_eq!(suggestion.recommended.mapping.element_ids, ["file"]);
+        let selector = suggestion
+            .alternatives
+            .iter()
+            .find(|item| item.mechanism == "kind_qualified_path_selector")
+            .and_then(|item| item.mapping.selector.as_ref())
+            .unwrap();
+        assert_eq!(selector.kinds, ["file"]);
+        assert_eq!(selector.path_globs, ["src/lib.rs"]);
+        let locator = suggestion
+            .alternatives
+            .iter()
+            .find(|item| item.mechanism == "semantic_locator")
+            .unwrap();
+        assert_eq!(locator.mapping.semantic_locators[0].language, "rust");
     }
 
     #[test]

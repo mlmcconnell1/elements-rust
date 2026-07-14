@@ -42,6 +42,19 @@ arch-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:api-handler
 arch-rust .arch/arch.scaffold.jsonl --robot-reconcile
 ```
 
+Generate canonical mapping clauses from an observed ID or path instead of
+copying identity fields by hand:
+
+```bash
+arch-rust intent mapping --scaffold .arch/arch.scaffold.jsonl \
+  --id src/api/handler.rs --mapping-id handler-file
+```
+
+The response recommends the persistent element ID and also returns the full
+semantic locator plus a kind-qualified path selector. Exact locators retain
+every emitted identity field; path selectors include `kinds` so a file does
+not also match declarations located within it.
+
 The conceptual parents are deliberately underspecified. They remain visible
 and reconcile as `indeterminate`; they are not missing or violated. The mapped
 file is `missing` until its selector resolves, then becomes `satisfied`.
@@ -73,7 +86,7 @@ arch-rust .arch/arch.scaffold.jsonl --robot-summary
 
 ```jsonl
 {"schema_version":"1.1","record_type":"planned_element","id":"plan:audit","provenance":"declared","name":"Audit trail","specificity":"capability","lifecycle":"accepted"}
-{"schema_version":"1.1","record_type":"planned_element","id":"plan:audit-writer","provenance":"declared","name":"Audit writer","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:audit","mappings":[{"id":"writer-file","selector":{"path_globs":["src/audit/writer.rs"]},"requirement":"required","cardinality":"one"}]}
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:audit-writer","provenance":"declared","name":"Audit writer","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:audit","mappings":[{"id":"writer-file","selector":{"kinds":["file"],"path_globs":["src/audit/writer.rs"]},"requirement":"required","cardinality":"one"}]}
 ```
 
 ```bash
@@ -87,6 +100,19 @@ Unrelated brownfield files are not `unexpected`. Planned intent is open-world;
 only explicit mappings and relationships make conformance claims. Existing
 `relationship_rule` allow lists retain their policy semantics and can still
 report undeclared edges when that closed-world behavior is wanted.
+
+For agent implementation loops, request only actionable deviations:
+
+```bash
+arch-rust .arch/arch.scaffold.jsonl --robot-plan --actionable-only
+```
+
+Every plan node and relationship has a `conformance` value (`conforming`,
+`gap`, `underspecified`, or `not_evaluated`) and an `actionable` boolean.
+`--mismatches-only` remains the broad audit view and includes deliberate
+underspecification; `--actionable-only` returns implementation gaps without
+that conceptual-design noise. Session clients can pass `actionable_only` to
+`view/planHierarchy` for the same semantics.
 
 ## Lifecycle, review, and supersession
 

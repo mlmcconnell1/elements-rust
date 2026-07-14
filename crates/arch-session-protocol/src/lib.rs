@@ -231,6 +231,8 @@ pub struct PlanHierarchyParams {
     #[serde(default)]
     pub specificity: Vec<String>,
     #[serde(default)]
+    pub actionable_only: bool,
+    #[serde(default)]
     pub repository: String,
     #[serde(default)]
     pub branch: String,
@@ -509,6 +511,10 @@ pub struct PlanHierarchyItem {
     #[serde(default)]
     pub applicable: bool,
     #[serde(default)]
+    pub conformance: String,
+    #[serde(default)]
+    pub actionable: bool,
+    #[serde(default)]
     pub children: Vec<PlanHierarchyItem>,
     pub total_children: usize,
     #[serde(default)]
@@ -541,6 +547,10 @@ pub struct PlanRelationshipProjection {
     pub realization: String,
     #[serde(default)]
     pub observed_ids: Vec<String>,
+    #[serde(default)]
+    pub conformance: String,
+    #[serde(default)]
+    pub actionable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -558,6 +568,10 @@ pub struct PlanNodeProjection {
     pub source: Option<Value>,
     #[serde(default)]
     pub applicable: bool,
+    #[serde(default)]
+    pub conformance: String,
+    #[serde(default)]
+    pub actionable: bool,
     #[serde(default)]
     pub applicability: Option<Value>,
     #[serde(default)]
@@ -986,6 +1000,8 @@ mod tests {
         let plan: PlanHierarchyResult =
             serde_json::from_value(messages[8].result.clone().unwrap()).unwrap();
         assert_eq!(plan.items[0].id, "plan:auth");
+        assert_eq!(plan.items[0].conformance, "underspecified");
+        assert!(!plan.items[0].actionable);
     }
 
     #[test]
@@ -1016,6 +1032,13 @@ mod tests {
         assert_eq!(params.id, "plan:auth");
         assert_eq!(params.branch, "main");
         assert_eq!(params.page.page_size, Some(20));
+
+        let hierarchy: PlanHierarchyParams = serde_json::from_value(serde_json::json!({
+            "session_id": "s1",
+            "actionable_only": true
+        }))
+        .unwrap();
+        assert!(hierarchy.actionable_only);
 
         let legacy_finding: ReconciliationFinding = serde_json::from_value(serde_json::json!({
             "id": "recon:1",
