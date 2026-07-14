@@ -116,6 +116,12 @@ or relationship key when needed), never from state or candidate matches. Thus a
 finding keeps its identity as implementation catches up with intent. Findings
 preserve intent and observed evidence separately.
 
+Robot plan and reconciliation responses use top-level `status:"evaluated"`
+only when at least one returned plan item or applicable intent was evaluated.
+They use `status:"not_evaluated"` when every plan item is excluded by lifecycle
+or reconciliation evaluated no intent IDs. Item-level conformance and the
+`evaluated_intent_ids` arrays remain the detailed authority.
+
 ## Brownfield example
 
 An existing repository can plan only a new audit feature:

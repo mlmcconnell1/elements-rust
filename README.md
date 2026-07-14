@@ -30,6 +30,11 @@ arch-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
 arch-rust .arch/arch.scaffold.jsonl --robot-cycles
 ```
 
+The companion `archv` viewer may still describe scaffold authoring while the
+cutover is in progress. For this repository, treat that text as compatibility
+guidance: `arch-rust scaffold` owns canonical artifact creation and `archv`
+owns interactive presentation.
+
 Planned architecture intent can capture desired components at conceptual,
 package, file, or function specificity and reconcile those reviewed claims with
 the scaffold. See

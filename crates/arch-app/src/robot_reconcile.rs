@@ -115,8 +115,13 @@ pub fn reconciliation(
         },
         changed,
     );
+    let status = if result.evaluated_intent_ids.is_empty() {
+        "not_evaluated"
+    } else {
+        "evaluated"
+    };
     Ok(ReconciliationResponse {
-        status: "evaluated",
+        status,
         intent_path: path,
         result,
     })
@@ -208,5 +213,30 @@ mod tests {
         assert_eq!(result.summary.errors, 1);
         assert_eq!(result.violations[0].evidence[0].kind, "dependency");
         assert_eq!(result.violations[0].evidence[1].kind, "intent");
+    }
+
+    #[test]
+    fn inapplicable_intent_is_explicitly_not_evaluated() {
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path());
+        fs::write(
+            intent_path(&context),
+            concat!(
+                "{\"schema_version\":\"1.0\",\"record_type\":\"ownership\",\"id\":\"owner\",\"provenance\":\"declared\",\"subject\":{\"element_ids\":[\"a\"]},\"owners\":[\"team\"]}\n",
+                "{\"schema_version\":\"1.0\",\"record_type\":\"applicability\",\"id\":\"release\",\"provenance\":\"declared\",\"intent_ids\":[\"owner\"],\"branches\":[\"release/*\"]}\n"
+            ),
+        )
+        .unwrap();
+        let result = reconciliation(
+            &context,
+            &IntentEvaluationOptions {
+                branch: "main".into(),
+                ..IntentEvaluationOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, "not_evaluated");
+        assert!(result.result.evaluated_intent_ids.is_empty());
+        assert_eq!(result.result.not_applicable_intent_ids, ["owner"]);
     }
 }

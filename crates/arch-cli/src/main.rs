@@ -203,6 +203,9 @@ struct EnrichViewCli {
     status: Option<CoverageCli>,
     #[arg(long)]
     limit: Option<usize>,
+    /// Emit JSON without presentation whitespace.
+    #[arg(long)]
+    compact: bool,
     #[arg(long, default_value = "")]
     repository: String,
     #[arg(long, default_value = "")]
@@ -980,6 +983,13 @@ where
     let arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
     if arguments
         .get(1)
+        .is_some_and(|argument| argument == "--help" || argument == "-h")
+    {
+        let _ = write!(stdout, "{}", top_level_help());
+        return ExitStatus::Success;
+    }
+    if arguments
+        .get(1)
         .is_some_and(|argument| argument == "scaffold")
     {
         return run_scaffold(arguments, working_directory, stdout, stderr);
@@ -1072,11 +1082,13 @@ fn run_intent(
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_owned();
-    if arguments.len() < 3 {
-        return mutation_error(
-            stderr,
-            "intent requires one of: validate, view, import, upsert, mapping",
-        );
+    if arguments.len() < 3
+        || arguments
+            .get(2)
+            .is_some_and(|argument| argument == "--help" || argument == "-h")
+    {
+        let _ = write!(stdout, "{}", intent_help());
+        return ExitStatus::Success;
     }
     arguments.drain(1..=2);
     match command.as_str() {
@@ -1087,6 +1099,14 @@ fn run_intent(
         "mapping" => run_intent_mapping(arguments, cwd, stdout, stderr),
         _ => mutation_error(stderr, &format!("unknown intent command {command:?}")),
     }
+}
+
+const fn top_level_help() -> &'static str {
+    "Architecture engine for agents and automation\n\nUsage: arch-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold  Extract deterministic architecture facts from a repository\n  intent    Validate, inspect, import, and update planned architecture intent\n  merge     Export presentation-only JSONL from scaffold and annotations\n  enrich    Inspect and update enrichment, reconciliation, policy, and freshness\n  session   Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'arch-rust intent --help', 'arch-rust scaffold --help', or\n'arch-rust enrich <command> --help' for command-specific options.\n"
+}
+
+const fn intent_help() -> &'static str {
+    "Manage canonical planned architecture intent\n\nUsage: arch-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate  Validate an intent file or input stream\n  view      Inspect filtered intent records\n  import    Atomically merge an intent batch\n  upsert    Atomically insert or replace one intent record\n  mapping   Suggest a deterministic mapping from an observed element\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn intent_path(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
@@ -1794,7 +1814,12 @@ fn run_enrich_view(
     };
     match value {
         Ok(value) => {
-            if serde_json::to_writer_pretty(&mut *stdout, &value)
+            let serialized = if cli.compact {
+                serde_json::to_writer(&mut *stdout, &value)
+            } else {
+                serde_json::to_writer_pretty(&mut *stdout, &value)
+            };
+            if serialized
                 .and_then(|()| writeln!(stdout).map_err(serde_json::Error::io))
                 .is_ok()
             {
@@ -2552,7 +2577,26 @@ mod tests {
             run_from(["x", "--help"], root.path(), &mut stdout, &mut stderr),
             ExitStatus::Success
         );
-        assert!(!stdout.is_empty());
+        let help = String::from_utf8(stdout).unwrap();
+        for command in ["scaffold", "intent", "merge", "enrich", "session"] {
+            assert!(help.contains(command), "top-level help omitted {command}");
+        }
+        assert!(stderr.is_empty());
+
+        let mut stdout = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "--help"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let help = String::from_utf8(stdout).unwrap();
+        for command in ["validate", "view", "import", "upsert", "mapping"] {
+            assert!(help.contains(command), "intent help omitted {command}");
+        }
         assert!(stderr.is_empty());
     }
 
@@ -2847,16 +2891,32 @@ mod tests {
         stderr.clear();
         assert_eq!(
             run_from(
-                ["x", "enrich", "policy"],
+                ["x", "enrich", "policy", "--compact"],
                 root.path(),
                 &mut policy,
                 &mut stderr
             ),
             ExitStatus::Success
         );
+        assert!(!String::from_utf8_lossy(&policy).contains("\n  "));
         let policy: serde_json::Value = serde_json::from_slice(&policy).unwrap();
         assert_eq!(policy["summary"]["errors"], 1);
         assert_eq!(policy["violations"][0]["intent_id"], "deny");
+        let mut reconciliation = Vec::new();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "enrich", "reconciliation", "--compact"],
+                root.path(),
+                &mut reconciliation,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reconciliation).unwrap()["status"],
+            "evaluated"
+        );
         let mut freshness = Vec::new();
         stderr.clear();
         assert_eq!(

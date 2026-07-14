@@ -107,7 +107,9 @@ pub struct FreshnessOptions {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FreshnessReport {
     pub current: bool,
+    /// Compatibility projection: true when at least part of the report applies.
     pub applicable: bool,
+    pub applicability: ApplicabilityState,
     pub artifacts: Vec<ArtifactAssessment>,
 }
 
@@ -133,14 +135,45 @@ pub fn assess(context: &DatasetContext, options: &FreshnessOptions) -> Freshness
             FreshnessState::Current | FreshnessState::Missing
         )
     });
-    let applicable = artifacts
-        .iter()
-        .filter(|item| item.kind != ArtifactKind::DerivedOutput)
-        .all(|item| item.applicability != ApplicabilityState::Unknown);
+    let applicability = aggregate_applicability(&artifacts);
+    let applicable = matches!(
+        applicability,
+        ApplicabilityState::Applicable | ApplicabilityState::PartiallyApplicable
+    );
     FreshnessReport {
         current,
         applicable,
+        applicability,
         artifacts,
+    }
+}
+
+fn aggregate_applicability(artifacts: &[ArtifactAssessment]) -> ApplicabilityState {
+    let states: Vec<_> = artifacts
+        .iter()
+        .filter(|item| item.kind != ArtifactKind::DerivedOutput)
+        .map(|item| item.applicability)
+        .collect();
+    let has_applicable = states.iter().any(|state| {
+        matches!(
+            state,
+            ApplicabilityState::Applicable | ApplicabilityState::PartiallyApplicable
+        )
+    });
+    let all_applicable = states
+        .iter()
+        .all(|state| *state == ApplicabilityState::Applicable);
+    if all_applicable {
+        ApplicabilityState::Applicable
+    } else if has_applicable {
+        ApplicabilityState::PartiallyApplicable
+    } else if states
+        .iter()
+        .all(|state| *state == ApplicabilityState::NotApplicable)
+    {
+        ApplicabilityState::NotApplicable
+    } else {
+        ApplicabilityState::Unknown
     }
 }
 
@@ -683,6 +716,11 @@ mod tests {
             ]
         );
         let intent = &report.artifacts[1];
+        assert!(report.applicable);
+        assert_eq!(
+            report.applicability,
+            ApplicabilityState::PartiallyApplicable
+        );
         assert_eq!(intent.freshness, FreshnessState::Missing);
         assert_eq!(
             intent.refresh_actions[0].code,

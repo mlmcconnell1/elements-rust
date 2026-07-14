@@ -162,6 +162,7 @@ pub fn plan(
         });
     }
     let projection = project(context, evaluation, &records)?;
+    let status = projection_status(&projection.nodes, &projection.relationships);
     let mut nodes = projection.nodes;
     let mut relationships = projection.relationships;
     nodes.retain(|node| {
@@ -185,7 +186,7 @@ pub fn plan(
     let end = start.saturating_add(limit).min(total);
     let truncated = end < total;
     Ok(PlanResponse {
-        status: "evaluated",
+        status,
         intent_path: path,
         total,
         offset: start,
@@ -208,6 +209,7 @@ pub fn plan_node(
 ) -> Result<PlanNodeResponse, MachineError> {
     let (path, records) = read_intent(context)?;
     let projection = project(context, evaluation, &records)?;
+    let status = projection_status(&projection.nodes, &projection.relationships);
     let node = projection
         .nodes
         .into_iter()
@@ -226,7 +228,7 @@ pub fn plan_node(
         .filter(|relationship| relationship.source_id == id || relationship.target_id == id)
         .collect();
     Ok(PlanNodeResponse {
-        status: "evaluated",
+        status,
         intent_path: path,
         node,
         relationships,
@@ -236,6 +238,23 @@ pub fn plan_node(
 struct Projection {
     nodes: Vec<PlannedNodeView>,
     relationships: Vec<PlannedRelationshipView>,
+}
+
+fn projection_status(
+    nodes: &[PlannedNodeView],
+    relationships: &[PlannedRelationshipView],
+) -> &'static str {
+    if nodes
+        .iter()
+        .all(|node| node.conformance == PlanConformance::NotEvaluated)
+        && relationships
+            .iter()
+            .all(|relationship| relationship.conformance == PlanConformance::NotEvaluated)
+    {
+        "not_evaluated"
+    } else {
+        "evaluated"
+    }
 }
 
 fn project(
@@ -715,6 +734,31 @@ mod tests {
         .unwrap();
         assert_eq!(children.total, 1);
         assert_eq!(children.nodes[0].id, "plan:file");
+    }
+
+    #[test]
+    fn plan_status_reports_when_every_item_is_not_evaluated() {
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path());
+        fs::write(
+            robot_reconcile::intent_path(&context),
+            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:later\",\"provenance\":\"declared\",\"name\":\"Later\",\"specificity\":\"capability\",\"lifecycle\":\"deferred\"}\n",
+        )
+        .unwrap();
+        let response = plan(
+            &context,
+            &IntentEvaluationOptions::default(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(response.status, "not_evaluated");
+        assert_eq!(response.nodes[0].conformance, PlanConformance::NotEvaluated);
+        assert_eq!(
+            plan_node(&context, &IntentEvaluationOptions::default(), "plan:later")
+                .unwrap()
+                .status,
+            "not_evaluated"
+        );
     }
 
     #[test]

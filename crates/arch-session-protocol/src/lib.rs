@@ -446,6 +446,8 @@ pub struct FreshnessReport {
     pub current: bool,
     pub applicable: bool,
     #[serde(default)]
+    pub applicability: String,
+    #[serde(default)]
     pub artifacts: Vec<ArtifactAssessment>,
 }
 
