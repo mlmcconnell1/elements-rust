@@ -25,6 +25,8 @@ pub mod method {
     pub const OPEN: &str = "session/open";
     pub const HIERARCHY: &str = "view/hierarchy";
     pub const NODE: &str = "view/node";
+    pub const PLAN_HIERARCHY: &str = "view/planHierarchy";
+    pub const PLAN_NODE: &str = "view/planNode";
     pub const GRAPH: &str = "view/graph";
     pub const GRAPH_PATH: &str = "view/graphPath";
     pub const SEARCH: &str = "view/search";
@@ -160,6 +162,8 @@ pub struct ServerCapabilities {
     pub reconciliation: bool,
     #[serde(default)]
     pub progressive_hierarchy: bool,
+    #[serde(default)]
+    pub planned_architecture: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +219,29 @@ pub struct HierarchyParams {
     pub parent_id: Option<String>,
 }
 
+/// Parameters for one progressively disclosed level of the planned architecture tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanHierarchyParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub lifecycle: Vec<String>,
+    #[serde(default)]
+    pub specificity: Vec<String>,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphParams {
     #[serde(flatten)]
@@ -251,6 +278,24 @@ pub struct NodeParams {
     #[serde(default)]
     pub revision: u64,
     pub id: String,
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanNodeParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    pub id: String,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub environment: String,
     #[serde(flatten)]
     pub page: PageParams,
 }
@@ -452,6 +497,89 @@ pub struct HierarchyItem {
     pub children_truncated: bool,
 }
 
+/// Bounded planned-architecture row returned by `view/planHierarchy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanHierarchyItem {
+    pub id: String,
+    pub name: String,
+    pub specificity: String,
+    pub lifecycle: String,
+    pub realization: String,
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub applicable: bool,
+    #[serde(default)]
+    pub children: Vec<PlanHierarchyItem>,
+    pub total_children: usize,
+    #[serde(default)]
+    pub children_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanMappingProjection {
+    pub id: String,
+    pub mechanism: String,
+    pub requirement: String,
+    pub cardinality: String,
+    #[serde(default)]
+    pub observed_ids: Vec<String>,
+    #[serde(default)]
+    pub unresolved_ids: Vec<String>,
+    #[serde(default)]
+    pub ambiguous: bool,
+    #[serde(default)]
+    pub evidence: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanRelationshipProjection {
+    pub id: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub kind: String,
+    pub lifecycle: String,
+    pub realization: String,
+    #[serde(default)]
+    pub observed_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanNodeProjection {
+    pub id: String,
+    pub name: String,
+    pub specificity: String,
+    pub lifecycle: String,
+    pub realization: String,
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    pub provenance: String,
+    pub confidence: Option<f64>,
+    pub source: Option<Value>,
+    #[serde(default)]
+    pub applicable: bool,
+    #[serde(default)]
+    pub applicability: Option<Value>,
+    #[serde(default)]
+    pub mappings: Vec<PlanMappingProjection>,
+    #[serde(default)]
+    pub relationships: Vec<PlanRelationshipProjection>,
+    #[serde(default)]
+    pub child_ids: Vec<String>,
+    #[serde(default)]
+    pub findings: Vec<ReconciliationFinding>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanNodeResult {
+    pub revision: u64,
+    pub data: PlanNodeProjection,
+    #[serde(default)]
+    pub next_page_token: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeProjection {
     pub id: String,
@@ -636,6 +764,12 @@ pub struct ReconciliationFinding {
     #[serde(default)]
     pub intent_id: String,
     pub message: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub planned_ids: Vec<String>,
+    #[serde(default)]
+    pub observed_ids: Vec<String>,
     pub enforcement: Option<String>,
     #[serde(default)]
     pub evidence: Vec<Value>,
@@ -665,6 +799,7 @@ pub struct Page<T> {
 }
 
 pub type HierarchyResult = Page<HierarchyItem>;
+pub type PlanHierarchyResult = Page<PlanHierarchyItem>;
 pub type PathResult = ViewResult;
 pub type SearchResult = Page<ViewItem>;
 pub type FiltersResult = ViewResult;
@@ -751,6 +886,8 @@ mod tests {
             method::OPEN,
             method::HIERARCHY,
             method::NODE,
+            method::PLAN_HIERARCHY,
+            method::PLAN_NODE,
             method::GRAPH,
             method::GRAPH_PATH,
             method::SEARCH,
@@ -778,6 +915,14 @@ mod tests {
             "Page<HierarchyItem>"
         );
         assert_eq!(contract["methods"][method::NODE]["result"], "NodeResult");
+        assert_eq!(
+            contract["methods"][method::PLAN_HIERARCHY]["result"],
+            "Page<PlanHierarchyItem>"
+        );
+        assert_eq!(
+            contract["methods"][method::PLAN_NODE]["result"],
+            "PlanNodeResult"
+        );
         assert_eq!(contract["methods"][method::GRAPH]["result"], "GraphResult");
     }
 
@@ -807,7 +952,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(messages.len(), 7);
+        assert_eq!(messages.len(), 9);
         let init: InitializeParams =
             serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
         assert_eq!(
@@ -835,6 +980,12 @@ mod tests {
             freshness.report.artifacts[0].reasons[0].code,
             "source_newer"
         );
+        let plan_params: PlanHierarchyParams =
+            serde_json::from_value(messages[7].params.clone().unwrap()).unwrap();
+        assert_eq!(plan_params.lifecycle, ["accepted"]);
+        let plan: PlanHierarchyResult =
+            serde_json::from_value(messages[8].result.clone().unwrap()).unwrap();
+        assert_eq!(plan.items[0].id, "plan:auth");
     }
 
     #[test]
@@ -843,5 +994,50 @@ mod tests {
         assert_eq!(node.data.facts.loc, 2);
         let graph: GraphResult = serde_json::from_value(serde_json::json!({"revision":3,"data":{"nodes":[{"id":"n","kind":"file","path":"a.rs","language":"rust","primary_parent_id":null}],"edges":[{"source_id":"n","target_id":"d","kind":"direct_import","confidence":1,"source":"deterministic"}],"containments":[]}})).unwrap();
         assert_eq!(graph.data.edges[0].target_id, "d");
+    }
+
+    #[test]
+    fn planned_architecture_contract_is_additive_and_typed() {
+        let capabilities: ServerCapabilities = serde_json::from_value(serde_json::json!({
+            "pagination": true,
+            "planned_architecture": true
+        }))
+        .unwrap();
+        assert!(capabilities.planned_architecture);
+        assert!(!capabilities.reconciliation);
+
+        let params: PlanNodeParams = serde_json::from_value(serde_json::json!({
+            "session_id": "s1",
+            "id": "plan:auth",
+            "branch": "main",
+            "page_size": 20
+        }))
+        .unwrap();
+        assert_eq!(params.id, "plan:auth");
+        assert_eq!(params.branch, "main");
+        assert_eq!(params.page.page_size, Some(20));
+
+        let legacy_finding: ReconciliationFinding = serde_json::from_value(serde_json::json!({
+            "id": "recon:1",
+            "state": "satisfied",
+            "category": "relationship",
+            "message": "observed",
+            "enforcement": null,
+            "evidence": []
+        }))
+        .unwrap();
+        assert!(legacy_finding.reason.is_empty());
+        assert!(legacy_finding.planned_ids.is_empty());
+        assert!(legacy_finding.observed_ids.is_empty());
+
+        let detailed = ReconciliationFinding {
+            reason: "partial_match".into(),
+            planned_ids: vec!["plan:auth".into()],
+            observed_ids: vec!["file:auth".into()],
+            ..legacy_finding
+        };
+        let wire = serde_json::to_value(detailed).unwrap();
+        assert_eq!(wire["reason"], "partial_match");
+        assert_eq!(wire["planned_ids"][0], "plan:auth");
     }
 }

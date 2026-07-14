@@ -55,3 +55,5 @@
 {"id":"el:file-session-command-rs-pjst7gpf1f3r","summary":"Tests CLI session startup and framed protocol exchanges through the session command boundary.","ai":{"architectural_layer":"test","confidence":0.95}}
 {"id":"el:file-stdio-isolation-rs-4z7j5k10kbha","summary":"Verifies malformed session traffic never contaminates machine-readable standard output with diagnostics.","ai":{"architectural_layer":"test","confidence":0.97}}
 {"id":"el:file-strands-rs-nxgfsc731dbt","summary":"Defines versioned contracts linking architecture, execution lineage, agent context, and client-owned references.","ai":{"architectural_layer":"core","confidence":0.97}}
+{"id":"el:file-intent-mutation-rs-jeypqm95nn9p","summary":"Validates, previews, imports, and atomically upserts canonical architecture intent streams.","ai":{"architectural_layer":"application","confidence":0.98}}
+{"id":"el:file-robot-plan-rs-7ge2247vamr7","summary":"Projects bounded planned-architecture hierarchy, mapping evidence, relationships, and reconciliation status for robot and session clients.","ai":{"architectural_layer":"application","confidence":0.98}}

@@ -15,7 +15,9 @@ use arch_app::robot_impact::{ChangeMode, ImpactService};
 use arch_app::robot_layers::{
     LayersOptions, RollupOptions, layers as layers_response, rollup as rollup_response,
 };
+use arch_app::robot_plan::{PlanOptions, plan as plan_response, plan_node as plan_node_response};
 use arch_app::robot_read::{RobotFilter, node, search, summary};
+use arch_app::robot_reconcile::{IntentEvaluationOptions, reconciliation};
 use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
 use clap::{ArgGroup, Parser, ValueEnum};
@@ -253,6 +255,58 @@ struct EnrichAuditCli {
     annotations: Option<PathBuf>,
 }
 
+const DEFAULT_INTENT: &str = ".arch/arch.intent.jsonl";
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust intent validate")]
+struct IntentValidateCli {
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    file: PathBuf,
+    #[arg(long, conflicts_with = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, conflicts_with = "input")]
+    stdin: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust intent view")]
+struct IntentViewCli {
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    file: PathBuf,
+    #[arg(long = "id")]
+    ids: Vec<String>,
+    #[arg(long = "record-type")]
+    record_types: Vec<String>,
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust intent import")]
+struct IntentImportCli {
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    file: PathBuf,
+    #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "arch-rust intent upsert")]
+struct IntentUpsertCli {
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    file: PathBuf,
+    #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Scope {
     All,
@@ -308,7 +362,7 @@ impl std::str::FromStr for KindSet {
     "robot_help", "robot_summary", "robot_node", "robot_graph", "robot_cycles",
     "robot_hotspots", "robot_layers", "robot_violations", "robot_search",
     "robot_topo_sort", "robot_shortest_path", "robot_diff", "robot_progress",
-    "robot_rollup", "robot_impact"
+    "robot_rollup", "robot_impact", "robot_plan", "robot_plan_node", "robot_reconcile"
 ])))]
 #[allow(clippy::struct_excessive_bools)] // mirrors the established Go flag surface
 struct Cli {
@@ -349,6 +403,12 @@ struct Cli {
     robot_rollup: bool,
     #[arg(long)]
     robot_impact: bool,
+    #[arg(long)]
+    robot_plan: bool,
+    #[arg(long, value_name = "PLANNED_ID")]
+    robot_plan_node: Option<String>,
+    #[arg(long)]
+    robot_reconcile: bool,
 
     #[arg(long, value_enum, default_value_t = Scope::All)]
     scope: Scope,
@@ -374,9 +434,28 @@ struct Cli {
     head_ref: Option<String>,
     #[arg(long)]
     max_depth: Option<usize>,
+    #[arg(long = "plan-parent-id")]
+    plan_parent_id: Option<String>,
+    #[arg(long = "lifecycle", value_delimiter = ',')]
+    lifecycle: Vec<String>,
+    #[arg(long = "specificity", value_delimiter = ',')]
+    specificity: Vec<String>,
+    #[arg(long)]
+    mismatches_only: bool,
+    #[arg(long = "intent-repository", default_value = "")]
+    intent_repository: String,
+    #[arg(long, default_value = "")]
+    branch: String,
+    #[arg(long, default_value = "")]
+    profile: String,
+    #[arg(long, default_value = "")]
+    environment: String,
+    #[arg(long = "changed-id")]
+    changed_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Diff paths are consumed by the separate streaming dispatch.
 enum RobotCommand {
     Help,
     Summary,
@@ -398,6 +477,15 @@ enum RobotCommand {
     },
     Progress,
     Rollup,
+    Plan {
+        options: PlanOptions,
+        evaluation: IntentEvaluationOptions,
+    },
+    PlanNode {
+        id: String,
+        evaluation: IntentEvaluationOptions,
+    },
+    Reconcile(IntentEvaluationOptions),
     Impact {
         mode: ChangeMode,
         max_depth: Option<usize>,
@@ -460,6 +548,27 @@ impl Cli {
             RobotCommand::Progress
         } else if self.robot_rollup {
             RobotCommand::Rollup
+        } else if self.robot_plan {
+            RobotCommand::Plan {
+                options: PlanOptions {
+                    limit: self
+                        .limit
+                        .unwrap_or(arch_app::robot_plan::DEFAULT_PLAN_LIMIT),
+                    parent_id: self.plan_parent_id.clone(),
+                    lifecycle: parse_intent_filter(&self.lifecycle, "lifecycle")?,
+                    specificity: parse_intent_filter(&self.specificity, "specificity")?,
+                    mismatches_only: self.mismatches_only,
+                    ..PlanOptions::default()
+                },
+                evaluation: self.intent_evaluation(),
+            }
+        } else if let Some(id) = &self.robot_plan_node {
+            RobotCommand::PlanNode {
+                id: id.clone(),
+                evaluation: self.intent_evaluation(),
+            }
+        } else if self.robot_reconcile {
+            RobotCommand::Reconcile(self.intent_evaluation())
         } else {
             if self.staged && self.base_ref.is_some() {
                 return Err(invalid("--staged conflicts with --base-ref"));
@@ -484,6 +593,29 @@ impl Cli {
         };
         Ok(command)
     }
+
+    fn intent_evaluation(&self) -> IntentEvaluationOptions {
+        IntentEvaluationOptions {
+            repository: self.intent_repository.clone(),
+            branch: self.branch.clone(),
+            profile: self.profile.clone(),
+            environment: self.environment.clone(),
+            changed_ids: self.changed_ids.iter().cloned().collect(),
+        }
+    }
+}
+
+fn parse_intent_filter<T>(values: &[String], name: &str) -> Result<BTreeSet<T>, MachineError>
+where
+    T: serde::de::DeserializeOwned + Ord,
+{
+    values
+        .iter()
+        .map(|value| {
+            serde_json::from_value(serde_json::Value::String(value.clone()))
+                .map_err(|_| invalid(&format!("unknown {name} {value:?}")))
+        })
+        .collect()
 }
 
 fn invalid(message: &str) -> MachineError {
@@ -515,6 +647,7 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
 
 /// Dispatch shell. Robot output implementations plug into this typed invocation.
 #[allow(clippy::unnecessary_wraps)] // implementations will return typed failures
+#[allow(clippy::too_many_lines)] // exhaustive robot command routing stays in one transport boundary
 fn dispatch(
     invocation: &Invocation,
     stdout: &mut impl io::Write,
@@ -569,6 +702,29 @@ fn dispatch(
                 compact: invocation.options.compact,
             },
         ))),
+        RobotCommand::Plan {
+            ref options,
+            ref evaluation,
+        } => Some(serde_json::to_value(plan_response(
+            context.expect("dataset initialized"),
+            evaluation,
+            options,
+        )?)),
+        RobotCommand::PlanNode {
+            ref id,
+            ref evaluation,
+        } => Some(serde_json::to_value(plan_node_response(
+            context.expect("dataset initialized"),
+            evaluation,
+            id,
+        )?)),
+        RobotCommand::Reconcile(ref evaluation) => {
+            let mut response = reconciliation(context.expect("dataset initialized"), evaluation)?;
+            if let Some(limit) = invocation.options.limit {
+                response.result.findings.truncate(limit);
+            }
+            Some(serde_json::to_value(response))
+        }
         RobotCommand::Impact {
             ref mode,
             max_depth,
@@ -695,6 +851,9 @@ fn capability_manifest() -> serde_json::Value {
         ("--robot-topo-sort", "robot.topo_sort"),
         ("--robot-violations", "robot.violations"),
         ("--robot-progress", "robot.progress"),
+        ("--robot-plan", "robot.plan"),
+        ("--robot-plan-node", "robot.plan_node"),
+        ("--robot-reconcile", "robot.reconciliation"),
     ];
     serde_json::json!({
         "manifest_version":"1", "engine":{"name":"arch-rust","version":env!("CARGO_PKG_VERSION")},
@@ -704,6 +863,17 @@ fn capability_manifest() -> serde_json::Value {
             {"name":"--kinds","type":"string","values":["file,package,symbol,module,crate_target"]},
             {"name":"--limit","type":"integer"}, {"name":"--compact","type":"boolean"},
             {"name":"--format","type":"string","values":["json","toon"]}
+        ],
+        "intent_filters":[
+            {"name":"--plan-parent-id","type":"string"},
+            {"name":"--lifecycle","type":"string"},
+            {"name":"--specificity","type":"string"},
+            {"name":"--mismatches-only","type":"boolean"},
+            {"name":"--intent-repository","type":"string"},
+            {"name":"--branch","type":"string"},
+            {"name":"--profile","type":"string"},
+            {"name":"--environment","type":"string"},
+            {"name":"--changed-id","type":"string","repeatable":true}
         ],
         "commands":commands.into_iter().map(|(name,schema)| serde_json::json!({
             "name":format!("arch-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"],
@@ -804,6 +974,12 @@ where
     }
     if arguments
         .get(1)
+        .is_some_and(|argument| argument == "intent")
+    {
+        return run_intent(arguments, working_directory, stdout, stderr);
+    }
+    if arguments
+        .get(1)
         .is_some_and(|argument| argument == "enrich")
         && arguments
             .get(2)
@@ -867,6 +1043,172 @@ where
             let _ = writeln!(stderr, "arch-rust: {}", error.message);
             ExitStatus::Failure
         }
+    }
+}
+
+fn run_intent(
+    mut arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let command = arguments
+        .get(2)
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    if arguments.len() < 3 {
+        return mutation_error(
+            stderr,
+            "intent requires one of: validate, view, import, upsert",
+        );
+    }
+    arguments.drain(1..=2);
+    match command.as_str() {
+        "validate" => run_intent_validate(arguments, cwd, stdout, stderr),
+        "view" => run_intent_view(arguments, cwd, stdout, stderr),
+        "import" => run_intent_import(arguments, cwd, stdout, stderr),
+        "upsert" => run_intent_upsert(arguments, cwd, stdout, stderr),
+        _ => mutation_error(stderr, &format!("unknown intent command {command:?}")),
+    }
+}
+
+fn intent_path(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn write_json_stdout(
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+    value: &impl serde::Serialize,
+) -> ExitStatus {
+    match serde_json::to_writer_pretty(&mut *stdout, value)
+        .and_then(|()| writeln!(stdout).map_err(serde_json::Error::io))
+    {
+        Ok(()) => ExitStatus::Success,
+        Err(error) => mutation_error(stderr, &format!("write intent output: {error}")),
+    }
+}
+
+fn intent_input(
+    input: Option<&std::path::Path>,
+    stdin: bool,
+    cwd: &std::path::Path,
+) -> Result<Vec<arch_schema::IntentRecord>, String> {
+    let stdin_path = std::path::Path::new("-");
+    read_mutation_input(if stdin { Some(stdin_path) } else { input }, cwd).and_then(|bytes| {
+        arch_app::intent_mutation::parse_intent_input(&bytes).map_err(|error| error.message)
+    })
+}
+
+fn run_intent_validate(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentValidateCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let response = if cli.input.is_some() || cli.stdin {
+        intent_input(cli.input.as_deref(), cli.stdin, cwd)
+            .map(|records| arch_app::intent_mutation::validate(&records))
+    } else {
+        arch_app::intent_mutation::validate_file(&intent_path(&cli.file, cwd))
+            .map_err(|error| error.message)
+    };
+    match response {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error),
+    }
+}
+
+fn run_intent_view(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentViewCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    match arch_app::intent_mutation::view_intent(
+        &intent_path(&cli.file, cwd),
+        &arch_app::intent_mutation::ViewOptions {
+            ids: cli.ids.into_iter().collect(),
+            record_types: cli.record_types.into_iter().collect(),
+            limit: cli.limit,
+        },
+    ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_intent_import(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentImportCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let records = match intent_input(cli.input.as_deref(), cli.stdin, cwd) {
+        Ok(records) => records,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    match arch_app::intent_mutation::import_intent(
+        &intent_path(&cli.file, cwd),
+        records,
+        &arch_app::intent_mutation::MutationOptions {
+            dry_run: cli.dry_run,
+        },
+    ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_intent_upsert(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentUpsertCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let mut records = match intent_input(cli.input.as_deref(), cli.stdin, cwd) {
+        Ok(records) => records,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    if records.len() != 1 {
+        return mutation_error(
+            stderr,
+            &format!(
+                "intent upsert expects exactly 1 record, got {}",
+                records.len()
+            ),
+        );
+    }
+    match arch_app::intent_mutation::upsert_intent(
+        &intent_path(&cli.file, cwd),
+        records.remove(0),
+        &arch_app::intent_mutation::MutationOptions {
+            dry_run: cli.dry_run,
+        },
+    ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
     }
 }
 
@@ -1691,6 +2033,239 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn intent_layer(id: &str, rank: i32) -> String {
+        format!(
+            r#"{{"schema_version":"1.0","record_type":"layer","id":"{id}","provenance":"declared","name":"{id}","rank":{rank},"members":{{"path_globs":["src/**"]}}}}"#
+        )
+    }
+
+    #[test]
+    fn intent_dry_run_emits_json_without_writing() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(root.path().join("input.json"), intent_layer("one", 1)).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "import",
+                    "--input",
+                    "input.json",
+                    "--dry-run",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(response["summary"]["created"], 1);
+        assert_eq!(response["summary"]["dry_run"], true);
+        assert!(!root.path().join(DEFAULT_INTENT).exists());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn intent_import_and_upsert_preserve_unrelated_records() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(
+            root.path().join("import.json"),
+            format!("[{},{}]", intent_layer("one", 1), intent_layer("two", 2)),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "import", "--input", "import.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        fs::write(root.path().join("update.json"), intent_layer("one", 9)).unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "upsert", "--input", "update.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(response["summary"]["updated"], 1);
+        assert_eq!(response["records"][0]["id"], "one");
+        assert_eq!(response["records"][0]["rank"], 9);
+        assert_eq!(response["records"][1]["id"], "two");
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "validate"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let validation: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(validation["valid"], true);
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "view", "--id", "two", "--limit", "1"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let view: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(view["records"][0]["id"], "two");
+        assert_eq!(view["total_matches"], 1);
+    }
+
+    #[test]
+    fn invalid_intent_upsert_is_atomic_and_input_conflict_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(
+            root.path().join(DEFAULT_INTENT),
+            format!("{}\n", intent_layer("one", 1)),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("invalid.json"),
+            r#"{"schema_version":"1.0","record_type":"applicability","id":"apply","provenance":"declared","intent_ids":["missing"]}"#,
+        )
+        .unwrap();
+        let before = fs::read(root.path().join(DEFAULT_INTENT)).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "upsert", "--input", "invalid.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("unknown intent"));
+        assert_eq!(fs::read(root.path().join(DEFAULT_INTENT)).unwrap(), before);
+
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "import",
+                    "--input",
+                    "invalid.json",
+                    "--stdin",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(String::from_utf8_lossy(&stderr).contains("cannot be used with"));
+    }
+
+    #[test]
+    fn planned_architecture_robot_commands_share_context_and_filters() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::write(
+            root.path().join(".arch/arch.scaffold.jsonl"),
+            "{\"record_type\":\"element\",\"id\":\"file:core\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/core.rs\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(DEFAULT_INTENT),
+            concat!(
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:root\",\"provenance\":\"declared\",\"name\":\"Root\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\",\"realization\":\"unspecified\"}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:core\",\"provenance\":\"declared\",\"name\":\"Core\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:root\",\"mappings\":[{\"id\":\"core\",\"element_ids\":[\"file:core\"],\"cardinality\":\"one\"}]}\n"
+            ),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "--robot-plan",
+                    "--plan-parent-id",
+                    "plan:root",
+                    "--lifecycle",
+                    "accepted",
+                    "--specificity",
+                    "file",
+                    "--limit",
+                    "1",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(plan["nodes"][0]["id"], "plan:core");
+        assert_eq!(plan["nodes"][0]["observed_ids"][0], "file:core");
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "--robot-plan-node", "plan:core", "--compact"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let node: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(node["node"]["parent_id"], "plan:root");
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "--robot-reconcile",
+                    "--intent-repository",
+                    "example",
+                    "--branch",
+                    "main",
+                    "--limit",
+                    "1",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let reconciliation: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(reconciliation["status"], "evaluated");
+        assert!(reconciliation["result"]["findings"].is_array());
+    }
 
     #[test]
     fn symbol_kind_expands_to_every_declaration_and_member_kind() {

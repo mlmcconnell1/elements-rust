@@ -30,6 +30,13 @@ arch-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
 arch-rust .arch/arch.scaffold.jsonl --robot-cycles
 ```
 
+Planned architecture intent can capture desired components at conceptual,
+package, file, or function specificity and reconcile those reviewed claims with
+the scaffold. See
+[`docs/architecture/planned-intent-workflow.md`](docs/architecture/planned-intent-workflow.md)
+for greenfield and brownfield examples, lifecycle and supersession guidance,
+and copy-paste authoring and robot commands.
+
 The persistent identity registry is updated at `.arch/arch.registry.jsonl` by
 default. Robot commands consume the same typed Rust model and analysis services
 as future session clients. The Go viewer may render Rust artifacts or session

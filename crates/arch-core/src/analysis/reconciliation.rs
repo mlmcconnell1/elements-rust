@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_schema::{
-    Dependency, Element, IntentRecord, IntentSelector, LayerIntent, PolicyEnforcement, Provenance,
-    RelationshipDisposition, RelationshipRule, SourceTrace,
+    Dependency, Element, IntentLifecycle, IntentRecord, IntentSelector, LayerIntent,
+    MappingCardinality, MappingRequirement, ObservedMapping, PlannedElement, PlannedRelationship,
+    PolicyEnforcement, Provenance, RealizationExpectation, RelationshipDisposition,
+    RelationshipRule, SourceTrace,
 };
 use serde::Serialize;
 
@@ -35,6 +37,38 @@ pub enum ReconciliationCategory {
     Relationship,
     Ownership,
     UndeclaredRelationship,
+    PlannedElement,
+    PlannedHierarchy,
+    PlannedRelationship,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedResolutionState {
+    Unmapped,
+    Missing,
+    Matched,
+    Ambiguous,
+    Partial,
+    Conflict,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MappingResolution {
+    pub mapping_id: String,
+    pub requirement: MappingRequirement,
+    pub cardinality: MappingCardinality,
+    pub observed_ids: Vec<String>,
+    pub satisfied: bool,
+    pub ambiguous: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PlannedResolution {
+    pub plan_id: String,
+    pub state: PlannedResolutionState,
+    pub observed_ids: Vec<String>,
+    pub mappings: Vec<MappingResolution>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -58,6 +92,12 @@ pub struct ReconciliationFinding {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub intent_id: String,
     pub message: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub planned_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observed_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enforcement: Option<PolicyEnforcement>,
     pub evidence: Vec<ReconciliationEvidence>,
@@ -86,13 +126,31 @@ pub struct ReconciliationResult {
 /// so aggregate rules cannot change meaning; only findings whose evidence or
 /// intent ID intersects the supplied set are returned.
 #[must_use]
+#[allow(clippy::too_many_lines)] // single orchestration preserves global policy and plan semantics
 pub fn reconcile(
     model: &ArchitectureModel,
     records: &[IntentRecord],
     context: &IntentContext,
     changed_ids: Option<&BTreeSet<String>>,
 ) -> ReconciliationResult {
-    let applicability = applicability(records, context);
+    let mut applicability = applicability(records, context);
+    let inactive_planned = records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::PlannedElement(value) if value.lifecycle != IntentLifecycle::Accepted => {
+                Some(value.common.id.as_str())
+            }
+            IntentRecord::PlannedRelationship(value)
+                if value.lifecycle != IntentLifecycle::Accepted =>
+            {
+                Some(value.common.id.as_str())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    applicability
+        .evaluated
+        .retain(|id| !inactive_planned.contains(id.as_str()));
     let layer_intents = records
         .iter()
         .filter_map(|record| match record {
@@ -103,6 +161,19 @@ pub fn reconcile(
     let layers = element_layers(model, &layer_intents);
     let mut findings = Vec::new();
     let mut relationship_rules = Vec::new();
+    let planned_elements = records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::PlannedElement(value)
+                if applicability.applies(&value.common.id)
+                    && value.lifecycle == IntentLifecycle::Accepted =>
+            {
+                Some((value.common.id.clone(), value))
+            }
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let planned_resolutions = resolve_planned_elements(model, records, context);
 
     for record in records {
         let id = &record.common().id;
@@ -138,7 +209,38 @@ pub fn reconcile(
                         .collect(),
                 ));
             }
-            IntentRecord::Layer(_) | IntentRecord::Applicability(_) => {}
+            IntentRecord::PlannedElement(plan) if plan.lifecycle == IntentLifecycle::Accepted => {
+                let resolution = &planned_resolutions[&plan.common.id];
+                findings.push(evaluate_planned_element(plan, resolution, model));
+                if let Some(parent_id) = &plan.parent_id
+                    && let (Some(parent), Some(parent_resolution)) = (
+                        planned_elements.get(parent_id),
+                        planned_resolutions.get(parent_id),
+                    )
+                    && let Some(hierarchy) = evaluate_planned_hierarchy(
+                        model,
+                        plan,
+                        resolution,
+                        parent,
+                        parent_resolution,
+                    )
+                {
+                    findings.push(hierarchy);
+                }
+            }
+            IntentRecord::PlannedRelationship(relationship)
+                if relationship.lifecycle == IntentLifecycle::Accepted =>
+            {
+                findings.push(evaluate_planned_relationship(
+                    model,
+                    relationship,
+                    &planned_resolutions,
+                ));
+            }
+            IntentRecord::Layer(_)
+            | IntentRecord::Applicability(_)
+            | IntentRecord::PlannedElement(_)
+            | IntentRecord::PlannedRelationship(_) => {}
         }
     }
 
@@ -353,6 +455,175 @@ fn evaluate_relationship(
     )
 }
 
+fn evaluate_planned_element(
+    plan: &PlannedElement,
+    resolution: &PlannedResolution,
+    model: &ArchitectureModel,
+) -> ReconciliationFinding {
+    let (state, message) = match resolution.state {
+        PlannedResolutionState::Unmapped => (
+            ReconciliationState::Indeterminate,
+            "planned element is deliberately underspecified",
+        ),
+        PlannedResolutionState::Missing => (
+            ReconciliationState::Missing,
+            "required planned-element mapping matched no observed implementation",
+        ),
+        PlannedResolutionState::Matched => (
+            ReconciliationState::Satisfied,
+            "planned element has a determinate observed implementation",
+        ),
+        PlannedResolutionState::Ambiguous => (
+            ReconciliationState::Indeterminate,
+            "planned-element mapping violates its cardinality",
+        ),
+        PlannedResolutionState::Partial => (
+            ReconciliationState::Indeterminate,
+            "some required planned-element mappings are not satisfied",
+        ),
+        PlannedResolutionState::Conflict => (
+            ReconciliationState::Indeterminate,
+            "planned-element mapping declarations resolve incompatibly",
+        ),
+    };
+    let mut evidence = vec![intent_evidence(&plan.common)];
+    evidence.extend(
+        resolution
+            .observed_ids
+            .iter()
+            .filter_map(|id| model.element(id).map(element_evidence)),
+    );
+    finding(
+        state,
+        ReconciliationCategory::PlannedElement,
+        &plan.common.id,
+        message,
+        None,
+        evidence,
+    )
+}
+
+fn evaluate_planned_hierarchy(
+    model: &ArchitectureModel,
+    child: &PlannedElement,
+    child_resolution: &PlannedResolution,
+    parent: &PlannedElement,
+    parent_resolution: &PlannedResolution,
+) -> Option<ReconciliationFinding> {
+    if child_resolution.state != PlannedResolutionState::Matched
+        || parent_resolution.state != PlannedResolutionState::Matched
+        || child_resolution.observed_ids.is_empty()
+        || parent_resolution.observed_ids.is_empty()
+    {
+        return None;
+    }
+    let parent_ids = parent_resolution
+        .observed_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let outside = child_resolution
+        .observed_ids
+        .iter()
+        .filter(|id| !has_ancestor(model, id, &parent_ids))
+        .collect::<Vec<_>>();
+    let state = if outside.is_empty() {
+        ReconciliationState::Satisfied
+    } else {
+        ReconciliationState::Violated
+    };
+    let mut evidence = vec![
+        intent_evidence(&child.common),
+        intent_evidence(&parent.common),
+    ];
+    evidence.extend(
+        child_resolution
+            .observed_ids
+            .iter()
+            .filter_map(|id| model.element(id).map(element_evidence)),
+    );
+    finding(
+        state,
+        ReconciliationCategory::PlannedHierarchy,
+        &child.common.id,
+        if outside.is_empty() {
+            "mapped planned child is contained by its mapped planned parent"
+        } else {
+            "mapped planned child exists outside its mapped planned parent"
+        },
+        Some(PolicyEnforcement::Error),
+        evidence,
+    )
+    .into()
+}
+
+fn evaluate_planned_relationship(
+    model: &ArchitectureModel,
+    relationship: &PlannedRelationship,
+    resolutions: &BTreeMap<String, PlannedResolution>,
+) -> ReconciliationFinding {
+    let source = resolutions.get(&relationship.source_id);
+    let target = resolutions.get(&relationship.target_id);
+    let determinate = |resolution: Option<&PlannedResolution>| {
+        resolution.is_some_and(|value| {
+            value.state == PlannedResolutionState::Matched && !value.observed_ids.is_empty()
+        })
+    };
+    let matches = if determinate(source) && determinate(target) {
+        let source_ids = source
+            .expect("checked")
+            .observed_ids
+            .iter()
+            .collect::<BTreeSet<_>>();
+        let target_ids = target
+            .expect("checked")
+            .observed_ids
+            .iter()
+            .collect::<BTreeSet<_>>();
+        model
+            .dependencies()
+            .filter(|dependency| {
+                source_ids.contains(&dependency.source)
+                    && target_ids.contains(&dependency.target)
+                    && relationship.observed_kinds.contains(&dependency.kind)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let (state, message) = if relationship.realization != RealizationExpectation::Expected {
+        (
+            ReconciliationState::Indeterminate,
+            "planned relationship makes no observed realization claim",
+        )
+    } else if !determinate(source) || !determinate(target) {
+        (
+            ReconciliationState::Indeterminate,
+            "planned relationship endpoints do not have determinate observed mappings",
+        )
+    } else if matches.is_empty() {
+        (
+            ReconciliationState::Missing,
+            "planned relationship was not observed",
+        )
+    } else {
+        (
+            ReconciliationState::Satisfied,
+            "planned relationship was observed",
+        )
+    };
+    let mut evidence = vec![intent_evidence(&relationship.common)];
+    evidence.extend(matches.into_iter().map(dependency_evidence));
+    finding(
+        state,
+        ReconciliationCategory::PlannedRelationship,
+        &relationship.common.id,
+        message,
+        relationship.enforcement,
+        evidence,
+    )
+}
+
 fn relationship_matches(
     model: &ArchitectureModel,
     dependency: &Dependency,
@@ -394,6 +665,164 @@ fn matching_elements<'a>(
             )
         })
         .collect()
+}
+
+/// Resolve a planned element only from its explicit observed mapping declarations.
+///
+/// Results and evidence are ordered by canonical IDs, independent of input order.
+#[must_use]
+pub fn resolve_planned_element(
+    model: &ArchitectureModel,
+    plan: &PlannedElement,
+    layers: &BTreeMap<String, BTreeSet<String>>,
+) -> PlannedResolution {
+    if plan.realization != RealizationExpectation::Expected || plan.mappings.is_empty() {
+        return PlannedResolution {
+            plan_id: plan.common.id.clone(),
+            state: PlannedResolutionState::Unmapped,
+            observed_ids: Vec::new(),
+            mappings: Vec::new(),
+        };
+    }
+
+    let mut resolutions = plan
+        .mappings
+        .iter()
+        .map(|mapping| resolve_mapping(model, mapping, layers))
+        .collect::<Vec<_>>();
+    resolutions.sort_by(|left, right| left.mapping_id.cmp(&right.mapping_id));
+    let required = resolutions
+        .iter()
+        .filter(|mapping| mapping.requirement == MappingRequirement::Required)
+        .collect::<Vec<_>>();
+    let any_ambiguous = required.iter().any(|mapping| mapping.ambiguous);
+    let satisfied_count = required.iter().filter(|mapping| mapping.satisfied).count();
+    let nonempty = required
+        .iter()
+        .filter(|mapping| !mapping.observed_ids.is_empty())
+        .map(|mapping| {
+            mapping
+                .observed_ids
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        })
+        .collect::<Vec<_>>();
+    let conflict = nonempty.iter().enumerate().any(|(index, left)| {
+        nonempty[index + 1..]
+            .iter()
+            .any(|right| left.is_disjoint(right))
+    });
+    let state = if conflict {
+        PlannedResolutionState::Conflict
+    } else if any_ambiguous {
+        PlannedResolutionState::Ambiguous
+    } else if required.is_empty() || satisfied_count == required.len() {
+        PlannedResolutionState::Matched
+    } else if satisfied_count == 0 {
+        PlannedResolutionState::Missing
+    } else {
+        PlannedResolutionState::Partial
+    };
+    let observed_ids = resolutions
+        .iter()
+        .flat_map(|mapping| mapping.observed_ids.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    PlannedResolution {
+        plan_id: plan.common.id.clone(),
+        state,
+        observed_ids,
+        mappings: resolutions,
+    }
+}
+
+/// Resolve every accepted, applicable planned element with the same layer and
+/// applicability semantics used by [`reconcile`].
+#[must_use]
+pub fn resolve_planned_elements(
+    model: &ArchitectureModel,
+    records: &[IntentRecord],
+    context: &IntentContext,
+) -> BTreeMap<String, PlannedResolution> {
+    let applicability = applicability(records, context);
+    let layer_intents = records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::Layer(value) if applicability.applies(&value.common.id) => Some(value),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let layers = element_layers(model, &layer_intents);
+    records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::PlannedElement(value)
+                if value.lifecycle == IntentLifecycle::Accepted
+                    && applicability.applies(&value.common.id) =>
+            {
+                Some((
+                    value.common.id.clone(),
+                    resolve_planned_element(model, value, &layers),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn resolve_mapping(
+    model: &ArchitectureModel,
+    mapping: &ObservedMapping,
+    layers: &BTreeMap<String, BTreeSet<String>>,
+) -> MappingResolution {
+    let mut observed = BTreeSet::new();
+    observed.extend(
+        mapping
+            .element_ids
+            .iter()
+            .filter(|id| model.element(id).is_some())
+            .cloned(),
+    );
+    for locator in &mapping.semantic_locators {
+        observed.extend(
+            model
+                .elements_by_locator(locator)
+                .into_iter()
+                .map(|element| element.common.id.clone()),
+        );
+    }
+    if let Some(selector) = &mapping.selector {
+        observed.extend(
+            matching_elements(model, selector, layers)
+                .into_iter()
+                .map(|element| element.common.id.clone()),
+        );
+    }
+    let count = observed.len();
+    let ambiguous = matches!(
+        mapping.cardinality,
+        MappingCardinality::One | MappingCardinality::ZeroOrOne
+    ) && count > 1;
+    let cardinality_satisfied = match mapping.cardinality {
+        MappingCardinality::One => count == 1,
+        MappingCardinality::OneOrMore => count >= 1,
+        MappingCardinality::ZeroOrOne => count <= 1,
+        MappingCardinality::Any => true,
+    };
+    // An expected required mapping with no evidence is missing even for a
+    // permissive cardinality; `any` means unbounded, not deliberately unmapped.
+    let satisfied = cardinality_satisfied
+        && (mapping.requirement == MappingRequirement::Supporting || count > 0);
+    MappingResolution {
+        mapping_id: mapping.id.clone(),
+        requirement: mapping.requirement,
+        cardinality: mapping.cardinality,
+        observed_ids: observed.into_iter().collect(),
+        satisfied,
+        ambiguous,
+    }
 }
 
 fn selector_matches(
@@ -476,12 +905,54 @@ fn finding(
         intent_id
     };
     let identity = format!("{category:?}|{subject}");
+    let is_planned = matches!(
+        category,
+        ReconciliationCategory::PlannedElement
+            | ReconciliationCategory::PlannedHierarchy
+            | ReconciliationCategory::PlannedRelationship
+    );
+    let planned_ids = if is_planned {
+        evidence
+            .iter()
+            .filter(|item| item.kind == "intent")
+            .map(|item| item.id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let observed_ids = if is_planned {
+        evidence
+            .iter()
+            .filter(|item| item.kind == "element" || item.kind == "dependency")
+            .flat_map(|item| {
+                [
+                    item.id.clone(),
+                    item.source_id.clone(),
+                    item.target_id.clone(),
+                ]
+            })
+            .filter(|id| !id.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
     ReconciliationFinding {
         id: format!("recon:{:016x}", fnv1a(identity.as_bytes())),
         state,
         category,
         intent_id: intent_id.into(),
         message: message.into(),
+        reason: if is_planned {
+            message.into()
+        } else {
+            String::new()
+        },
+        planned_ids,
+        observed_ids,
         enforcement,
         evidence,
     }
@@ -710,5 +1181,120 @@ mod tests {
                 .evaluated_intent_ids
                 .contains(&"owner:inactive".into())
         );
+    }
+
+    fn planned(json: &str) -> IntentRecord {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn planned_resolution_distinguishes_unmapped_missing_matched_ambiguous_and_conflict() {
+        let model = observed();
+        let layers = BTreeMap::new();
+        let cases = [
+            (
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:concept","provenance":"declared","name":"Concept","specificity":"conceptual","lifecycle":"accepted"}"#,
+                PlannedResolutionState::Unmapped,
+            ),
+            (
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:missing","provenance":"declared","name":"Future","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"file","element_ids":["file:future"]}]}"#,
+                PlannedResolutionState::Missing,
+            ),
+            (
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:matched","provenance":"declared","name":"Core","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"file","semantic_locators":[{"kind":"file","language":"rust","repo_relative_path":"core/lib.rs"}]}]}"#,
+                PlannedResolutionState::Matched,
+            ),
+            (
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:ambiguous","provenance":"declared","name":"Files","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"files","selector":{"kinds":["file"]},"cardinality":"one"}]}"#,
+                PlannedResolutionState::Ambiguous,
+            ),
+            (
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:conflict","provenance":"declared","name":"Conflict","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"app","element_ids":["file:app"]},{"id":"core","element_ids":["file:core"]}]}"#,
+                PlannedResolutionState::Conflict,
+            ),
+        ];
+        for (json, expected) in cases {
+            let IntentRecord::PlannedElement(plan) = planned(json) else {
+                unreachable!()
+            };
+            let first = resolve_planned_element(&model, &plan, &layers);
+            let second = resolve_planned_element(&model, &plan, &layers);
+            assert_eq!(first, second);
+            assert_eq!(first.state, expected, "{}", plan.common.id);
+        }
+    }
+
+    #[test]
+    fn duplicate_exact_locator_candidates_are_reported_as_ambiguous() {
+        let model = ArchitectureModel::from_records(["z", "a"].map(|id| {
+            serde_json::from_str::<Record>(&format!(
+                r#"{{"record_type":"element","id":"{id}","kind":"file","language":"rust","semantic_locator":{{"kind":"file","language":"rust","repo_relative_path":"src/lib.rs"}}}}"#
+            ))
+            .unwrap()
+        }))
+        .unwrap();
+        let IntentRecord::PlannedElement(plan) = planned(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:lib","provenance":"declared","name":"Library","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"locator","semantic_locators":[{"kind":"file","language":"rust","repo_relative_path":"src/lib.rs"}],"cardinality":"one"}]}"#,
+        ) else {
+            unreachable!()
+        };
+
+        let resolution = resolve_planned_element(&model, &plan, &BTreeMap::new());
+        assert_eq!(resolution.state, PlannedResolutionState::Ambiguous);
+        assert_eq!(resolution.observed_ids, ["a", "z"]);
+    }
+
+    #[test]
+    fn bulk_planned_resolution_shares_reconciliation_layers_and_applicability() {
+        let records = [
+            r#"{"schema_version":"1.0","record_type":"layer","id":"layer:core","provenance":"declared","name":"core","rank":1,"members":{"path_globs":["core/**"]}}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:core","provenance":"declared","name":"Core","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"layer","selector":{"layers":["core"]},"cardinality":"one"}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:release","provenance":"declared","name":"Release only","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"file","element_ids":["file:app"]}]}"#,
+            r#"{"schema_version":"1.0","record_type":"applicability","id":"apply:release","provenance":"declared","intent_ids":["plan:release"],"branches":["release/*"]}"#,
+        ]
+        .into_iter()
+        .map(planned)
+        .collect::<Vec<_>>();
+        let context = IntentContext {
+            branch: "main".into(),
+            ..IntentContext::default()
+        };
+        let resolutions = resolve_planned_elements(&observed(), &records, &context);
+        assert_eq!(resolutions.keys().collect::<Vec<_>>(), ["plan:core"]);
+        assert_eq!(resolutions["plan:core"].observed_ids, ["file:core"]);
+        let reconciled = reconcile(&observed(), &records, &context, None);
+        let finding = reconciled
+            .findings
+            .iter()
+            .find(|finding| finding.intent_id == "plan:core")
+            .unwrap();
+        assert_eq!(finding.observed_ids, resolutions["plan:core"].observed_ids);
+    }
+
+    #[test]
+    fn planned_reconciliation_compares_hierarchy_relationships_and_brownfield_safely() {
+        let records = [
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:parent","provenance":"declared","name":"App","specificity":"package","lifecycle":"accepted","realization":"expected","mappings":[{"id":"package","element_ids":["pkg:app"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:child","provenance":"declared","name":"Core file","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:parent","mappings":[{"id":"file","element_ids":["file:core"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:target","provenance":"declared","name":"Core","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"file","element_ids":["file:core"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_relationship","id":"plan-rel:import","provenance":"declared","source_id":"plan:child","target_id":"plan:target","kind":"depends_on","lifecycle":"accepted","realization":"expected","observed_kinds":["import"]}"#,
+        ]
+        .into_iter()
+        .map(planned)
+        .collect::<Vec<_>>();
+        let first = reconcile(&observed(), &records, &IntentContext::default(), None);
+        let second = reconcile(&observed(), &records, &IntentContext::default(), None);
+        assert_eq!(first, second);
+        assert_eq!(first.summary.violated, 1);
+        assert_eq!(first.summary.missing, 1);
+        assert_eq!(first.summary.unexpected, 0);
+        assert!(first.findings.iter().any(|finding| {
+            finding.category == ReconciliationCategory::PlannedHierarchy
+                && finding.state == ReconciliationState::Violated
+        }));
+        assert!(first.findings.iter().any(|finding| {
+            finding.category == ReconciliationCategory::PlannedRelationship
+                && finding.state == ReconciliationState::Missing
+        }));
     }
 }

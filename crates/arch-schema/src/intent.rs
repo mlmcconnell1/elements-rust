@@ -3,10 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{DependencyKind, PolicyEnforcement, Provenance, Severity, SourceTrace};
+use crate::{
+    DependencyKind, PolicyEnforcement, Provenance, SemanticLocator, Severity, SourceTrace,
+};
 
 /// Current version of the language-neutral architecture intent stream.
-pub const INTENT_SCHEMA_VERSION: &str = "1.0";
+pub const INTENT_SCHEMA_VERSION: &str = "1.1";
+pub const LEGACY_INTENT_SCHEMA_VERSION: &str = "1.0";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +19,71 @@ pub enum IntentRecordType {
     Layer,
     Ownership,
     Applicability,
+    PlannedElement,
+    PlannedRelationship,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedSpecificity {
+    Conceptual,
+    Capability,
+    Package,
+    File,
+    Function,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentLifecycle {
+    Proposed,
+    Accepted,
+    Deferred,
+    Superseded,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RealizationExpectation {
+    #[default]
+    Unspecified,
+    Expected,
+    NotApplicable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedRelationshipKind {
+    DependsOn,
+    Implements,
+    CallsInto,
+    InheritsFrom,
+    GeneratedFrom,
+    Inferred,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingRequirement {
+    #[default]
+    Required,
+    Supporting,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingCardinality {
+    #[default]
+    One,
+    OneOrMore,
+    ZeroOrOne,
+    Any,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -147,6 +215,67 @@ pub struct ApplicabilityIntent {
     pub extensions: BTreeMap<String, Value>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedMapping {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub element_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_locators: Vec<SemanticLocator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<IntentSelector>,
+    #[serde(default)]
+    pub requirement: MappingRequirement,
+    #[serde(default)]
+    pub cardinality: MappingCardinality,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PlannedElement {
+    #[serde(flatten)]
+    pub common: IntentCommon,
+    pub name: String,
+    pub specificity: PlannedSpecificity,
+    pub lifecycle: IntentLifecycle,
+    #[serde(default)]
+    pub realization: RealizationExpectation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mappings: Vec<ObservedMapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PlannedRelationship {
+    #[serde(flatten)]
+    pub common: IntentCommon,
+    pub source_id: String,
+    pub target_id: String,
+    pub kind: PlannedRelationshipKind,
+    pub lifecycle: IntentLifecycle,
+    #[serde(default)]
+    pub realization: RealizationExpectation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_kinds: Vec<DependencyKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement: Option<PolicyEnforcement>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum IntentRecord {
     IntendedBoundary(IntendedBoundary),
@@ -154,6 +283,8 @@ pub enum IntentRecord {
     Layer(LayerIntent),
     Ownership(OwnershipIntent),
     Applicability(ApplicabilityIntent),
+    PlannedElement(PlannedElement),
+    PlannedRelationship(PlannedRelationship),
 }
 
 #[derive(Deserialize)]
@@ -181,6 +312,10 @@ impl<'de> Deserialize<'de> for IntentRecord {
             IntentRecordType::Layer => decode!(Layer, LayerIntent),
             IntentRecordType::Ownership => decode!(Ownership, OwnershipIntent),
             IntentRecordType::Applicability => decode!(Applicability, ApplicabilityIntent),
+            IntentRecordType::PlannedElement => decode!(PlannedElement, PlannedElement),
+            IntentRecordType::PlannedRelationship => {
+                decode!(PlannedRelationship, PlannedRelationship)
+            }
         })
     }
 }
@@ -196,6 +331,8 @@ impl Serialize for IntentRecord {
             Self::Layer(value) => value.serialize(serializer),
             Self::Ownership(value) => value.serialize(serializer),
             Self::Applicability(value) => value.serialize(serializer),
+            Self::PlannedElement(value) => value.serialize(serializer),
+            Self::PlannedRelationship(value) => value.serialize(serializer),
         }
     }
 }
@@ -209,6 +346,8 @@ impl IntentRecord {
             Self::Layer(_) => IntentRecordType::Layer,
             Self::Ownership(_) => IntentRecordType::Ownership,
             Self::Applicability(_) => IntentRecordType::Applicability,
+            Self::PlannedElement(_) => IntentRecordType::PlannedElement,
+            Self::PlannedRelationship(_) => IntentRecordType::PlannedRelationship,
         }
     }
 
@@ -220,6 +359,8 @@ impl IntentRecord {
             Self::Layer(value) => &value.common,
             Self::Ownership(value) => &value.common,
             Self::Applicability(value) => &value.common,
+            Self::PlannedElement(value) => &value.common,
+            Self::PlannedRelationship(value) => &value.common,
         }
     }
 
@@ -280,12 +421,14 @@ fn validate_common(
     if common.record_type != expected {
         result.error(common, "record_type", format!("must be {expected:?}"));
     }
-    if common.schema_version != INTENT_SCHEMA_VERSION {
+    if common.schema_version != INTENT_SCHEMA_VERSION
+        && common.schema_version != LEGACY_INTENT_SCHEMA_VERSION
+    {
         result.error(
             common,
             "schema_version",
             format!(
-                "unsupported version {:?}; supported version is {INTENT_SCHEMA_VERSION:?}",
+                "unsupported version {:?}; supported versions are {LEGACY_INTENT_SCHEMA_VERSION:?} and {INTENT_SCHEMA_VERSION:?}",
                 common.schema_version
             ),
         );
@@ -313,6 +456,81 @@ fn validate_common(
             "source.line_end",
             "must not precede source.line_start",
         );
+    }
+}
+
+fn validate_planned_common(result: &mut IntentValidationResult, common: &IntentCommon) {
+    if common.schema_version != INTENT_SCHEMA_VERSION {
+        result.error(
+            common,
+            "schema_version",
+            format!("planned records require version {INTENT_SCHEMA_VERSION:?}"),
+        );
+    }
+}
+
+fn validate_nonblank_unique(
+    result: &mut IntentValidationResult,
+    common: &IntentCommon,
+    field: &str,
+    values: &[String],
+) {
+    if values.iter().any(|value| value.trim().is_empty()) {
+        result.error(common, field, "must not contain blank values");
+    }
+    if values.iter().collect::<BTreeSet<_>>().len() != values.len() {
+        result.error(common, field, "must not contain duplicates");
+    }
+}
+
+fn validate_mapping(
+    result: &mut IntentValidationResult,
+    common: &IntentCommon,
+    index: usize,
+    mapping: &ObservedMapping,
+) {
+    let field = format!("mappings[{index}]");
+    if mapping.id.trim().is_empty() {
+        result.error(common, &format!("{field}.id"), "is required");
+    }
+    let mechanisms = usize::from(!mapping.element_ids.is_empty())
+        + usize::from(!mapping.semantic_locators.is_empty())
+        + usize::from(mapping.selector.is_some());
+    if mechanisms != 1 {
+        result.error(
+            common,
+            &field,
+            "must specify exactly one of element_ids, semantic_locators, or selector",
+        );
+    }
+    validate_nonblank_unique(
+        result,
+        common,
+        &format!("{field}.element_ids"),
+        &mapping.element_ids,
+    );
+    if let Some(selector) = &mapping.selector {
+        validate_selector(result, common, &format!("{field}.selector"), selector);
+    }
+    for (locator_index, locator) in mapping.semantic_locators.iter().enumerate() {
+        if locator.kind.trim().is_empty() || locator.language.trim().is_empty() {
+            result.error(
+                common,
+                &format!("{field}.semantic_locators[{locator_index}]"),
+                "kind and language are required",
+            );
+        }
+        if locator.package_path.trim().is_empty()
+            && locator.qualified_name.trim().is_empty()
+            && locator.repo_relative_path.trim().is_empty()
+            && locator.module_path.trim().is_empty()
+        {
+            result.error(
+                common,
+                &format!("{field}.semantic_locators[{locator_index}]"),
+                "must include a package, qualified name, repository path, or module path",
+            );
+        }
     }
 }
 
@@ -352,6 +570,7 @@ fn validate_selector(
 }
 
 #[must_use]
+#[allow(clippy::too_many_lines)] // one exhaustive validator keeps every record variant aligned
 pub fn validate_intent_record(record: &IntentRecord) -> IntentValidationResult {
     let mut result = IntentValidationResult::default();
     match record {
@@ -438,6 +657,80 @@ pub fn validate_intent_record(record: &IntentRecord) -> IntentValidationResult {
                 }
             }
         }
+        IntentRecord::PlannedElement(value) => {
+            validate_common(&mut result, &value.common, IntentRecordType::PlannedElement);
+            validate_planned_common(&mut result, &value.common);
+            if value.name.trim().is_empty() {
+                result.error(&value.common, "name", "is required");
+            }
+            if value
+                .parent_id
+                .as_ref()
+                .is_some_and(|parent| parent.trim().is_empty())
+            {
+                result.error(&value.common, "parent_id", "must not be blank");
+            }
+            let mapping_ids = value
+                .mappings
+                .iter()
+                .map(|mapping| mapping.id.as_str())
+                .collect::<BTreeSet<_>>();
+            if mapping_ids.len() != value.mappings.len() {
+                result.error(&value.common, "mappings.id", "must not contain duplicates");
+            }
+            for (index, mapping) in value.mappings.iter().enumerate() {
+                validate_mapping(&mut result, &value.common, index, mapping);
+            }
+            validate_nonblank_unique(&mut result, &value.common, "supersedes", &value.supersedes);
+            if value.realization != RealizationExpectation::Expected
+                && value
+                    .mappings
+                    .iter()
+                    .any(|mapping| mapping.requirement == MappingRequirement::Required)
+            {
+                result.error(
+                    &value.common,
+                    "mappings.requirement",
+                    "required mappings require realization expected",
+                );
+            }
+        }
+        IntentRecord::PlannedRelationship(value) => {
+            validate_common(
+                &mut result,
+                &value.common,
+                IntentRecordType::PlannedRelationship,
+            );
+            validate_planned_common(&mut result, &value.common);
+            if value.source_id.trim().is_empty() {
+                result.error(&value.common, "source_id", "is required");
+            }
+            if value.target_id.trim().is_empty() {
+                result.error(&value.common, "target_id", "is required");
+            }
+            if value.source_id == value.target_id {
+                result.error(&value.common, "target_id", "must differ from source_id");
+            }
+            if value.observed_kinds.iter().collect::<BTreeSet<_>>().len()
+                != value.observed_kinds.len()
+            {
+                result.error(
+                    &value.common,
+                    "observed_kinds",
+                    "must not contain duplicates",
+                );
+            }
+            if value.realization == RealizationExpectation::Expected
+                && value.observed_kinds.is_empty()
+            {
+                result.error(
+                    &value.common,
+                    "observed_kinds",
+                    "is required when realization is expected",
+                );
+            }
+            validate_nonblank_unique(&mut result, &value.common, "supersedes", &value.supersedes);
+        }
     }
     result
 }
@@ -457,7 +750,7 @@ pub fn validate_intent_records<'a>(
             result.error(common, "id", "duplicates another intent record");
         }
     }
-    for record in records {
+    for record in &records {
         if let IntentRecord::Applicability(value) = record {
             for id in &value.intent_ids {
                 if id == &value.common.id {
@@ -472,7 +765,174 @@ pub fn validate_intent_records<'a>(
             }
         }
     }
+    validate_planned_references(&records, &mut result);
     result
+}
+
+#[allow(clippy::too_many_lines)] // cross-record graph checks share indexes and cycle state
+fn validate_planned_references(records: &[&IntentRecord], result: &mut IntentValidationResult) {
+    let by_id = records
+        .iter()
+        .map(|record| (record.common().id.as_str(), *record))
+        .collect::<BTreeMap<_, _>>();
+    let elements = records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::PlannedElement(value) => Some((value.common.id.as_str(), value)),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut accepted_replacements = BTreeMap::<&str, usize>::new();
+
+    for record in records {
+        match record {
+            IntentRecord::PlannedElement(value) => {
+                if let Some(parent_id) = value.parent_id.as_deref() {
+                    if parent_id == value.common.id {
+                        result.error(&value.common, "parent_id", "must not reference itself");
+                    } else if !elements.contains_key(parent_id) {
+                        result.error(
+                            &value.common,
+                            "parent_id",
+                            format!("references unknown planned element {parent_id:?}"),
+                        );
+                    }
+                }
+                validate_supersedes(
+                    record,
+                    &value.common,
+                    value.lifecycle,
+                    &value.supersedes,
+                    &by_id,
+                    &mut accepted_replacements,
+                    result,
+                );
+            }
+            IntentRecord::PlannedRelationship(value) => {
+                for (field, id) in [
+                    ("source_id", value.source_id.as_str()),
+                    ("target_id", value.target_id.as_str()),
+                ] {
+                    if !elements.contains_key(id) {
+                        result.error(
+                            &value.common,
+                            field,
+                            format!("references unknown planned element {id:?}"),
+                        );
+                    }
+                }
+                validate_supersedes(
+                    record,
+                    &value.common,
+                    value.lifecycle,
+                    &value.supersedes,
+                    &by_id,
+                    &mut accepted_replacements,
+                    result,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for value in elements.values() {
+        let mut seen = BTreeSet::new();
+        let mut current = Some(value.common.id.as_str());
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                result.error(
+                    &value.common,
+                    "parent_id",
+                    "planned hierarchy contains a cycle",
+                );
+                break;
+            }
+            current = elements
+                .get(id)
+                .and_then(|element| element.parent_id.as_deref());
+        }
+    }
+
+    for record in records {
+        let start = record.common();
+        let mut pending = vec![(start.id.as_str(), BTreeSet::new())];
+        while let Some((id, mut path)) = pending.pop() {
+            if !path.insert(id) {
+                result.error(start, "supersedes", "supersession graph contains a cycle");
+                break;
+            }
+            let Some(next) = by_id.get(id) else {
+                continue;
+            };
+            let supersedes = match next {
+                IntentRecord::PlannedElement(value) => &value.supersedes,
+                IntentRecord::PlannedRelationship(value) => &value.supersedes,
+                _ => continue,
+            };
+            pending.extend(
+                supersedes
+                    .iter()
+                    .map(|prior| (prior.as_str(), path.clone())),
+            );
+        }
+    }
+
+    for record in records {
+        let (common, lifecycle) = match record {
+            IntentRecord::PlannedElement(value) => (&value.common, value.lifecycle),
+            IntentRecord::PlannedRelationship(value) => (&value.common, value.lifecycle),
+            _ => continue,
+        };
+        let replacements = accepted_replacements
+            .get(common.id.as_str())
+            .copied()
+            .unwrap_or_default();
+        if lifecycle == IntentLifecycle::Superseded && replacements != 1 {
+            result.error(
+                common,
+                "lifecycle",
+                "superseded records must have exactly one accepted replacement",
+            );
+        } else if replacements > 1 {
+            result.error(common, "id", "has more than one accepted replacement");
+        }
+    }
+}
+
+fn validate_supersedes<'a>(
+    record: &IntentRecord,
+    common: &IntentCommon,
+    lifecycle: IntentLifecycle,
+    supersedes: &'a [String],
+    by_id: &BTreeMap<&str, &IntentRecord>,
+    accepted_replacements: &mut BTreeMap<&'a str, usize>,
+    result: &mut IntentValidationResult,
+) {
+    for id in supersedes {
+        if id == &common.id {
+            result.error(common, "supersedes", "must not reference itself");
+            continue;
+        }
+        let Some(prior) = by_id.get(id.as_str()) else {
+            result.error(
+                common,
+                "supersedes",
+                format!("references unknown intent {id:?}"),
+            );
+            continue;
+        };
+        if std::mem::discriminant(record) != std::mem::discriminant(*prior) {
+            result.error(
+                common,
+                "supersedes",
+                format!("must reference the same planned record type, got {id:?}"),
+            );
+            continue;
+        }
+        if lifecycle == IntentLifecycle::Accepted {
+            *accepted_replacements.entry(id.as_str()).or_default() += 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -568,5 +1028,99 @@ mod tests {
         let validation = layer.validate();
         assert!(validation.has_errors());
         assert_eq!(validation.issues[0].field, "members.layers");
+    }
+
+    #[test]
+    fn planned_records_round_trip_at_version_1_1() {
+        let records = [
+            parse(
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:auth","provenance":"declared","name":"Authentication","specificity":"conceptual","lifecycle":"accepted","realization":"unspecified","future":{"review":"later"}}"#,
+            ),
+            parse(
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:token","provenance":"declared","name":"Token issuance","specificity":"function","lifecycle":"accepted","realization":"expected","parent_id":"plan:auth","mappings":[{"id":"token-function","semantic_locators":[{"kind":"function","language":"rust","repo_relative_path":"src/auth.rs","qualified_name":"issue_token"}],"cardinality":"one"}]}"#,
+            ),
+            parse(
+                r#"{"schema_version":"1.1","record_type":"planned_relationship","id":"plan-rel:auth-token","provenance":"declared","source_id":"plan:auth","target_id":"plan:token","kind":"depends_on","lifecycle":"accepted","realization":"expected","observed_kinds":["call"]}"#,
+            ),
+        ];
+        assert!(!validate_intent_records(&records).has_errors());
+        for record in records {
+            let encoded = serde_json::to_string(&record).unwrap();
+            assert_eq!(
+                serde_json::from_str::<IntentRecord>(&encoded).unwrap(),
+                record
+            );
+        }
+    }
+
+    #[test]
+    fn planned_records_require_version_1_1_but_legacy_records_remain_valid() {
+        let legacy = parse(
+            r#"{"schema_version":"1.0","record_type":"ownership","id":"owner:core","provenance":"declared","subject":{"path_globs":["core/**"]},"owners":["team:core"]}"#,
+        );
+        let planned = parse(
+            r#"{"schema_version":"1.0","record_type":"planned_element","id":"plan:old","provenance":"declared","name":"Old","specificity":"conceptual","lifecycle":"accepted"}"#,
+        );
+        assert!(!legacy.validate().has_errors());
+        assert!(planned.validate().has_errors());
+    }
+
+    #[test]
+    fn validates_planned_hierarchy_references_and_supersession() {
+        let old = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:old","provenance":"declared","name":"Old","specificity":"capability","lifecycle":"superseded"}"#,
+        );
+        let replacement = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:new","provenance":"declared","name":"New","specificity":"capability","lifecycle":"accepted","parent_id":"plan:child","supersedes":["plan:old"]}"#,
+        );
+        let child = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:child","provenance":"declared","name":"Child","specificity":"file","lifecycle":"accepted","parent_id":"plan:new"}"#,
+        );
+        let relationship = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_relationship","id":"plan-rel:missing","provenance":"declared","source_id":"plan:new","target_id":"plan:absent","kind":"depends_on","lifecycle":"accepted"}"#,
+        );
+        let validation = validate_intent_records([&old, &replacement, &child, &relationship]);
+        assert!(validation.has_errors());
+        assert!(
+            validation
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("hierarchy contains a cycle"))
+        );
+        assert!(
+            validation
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("unknown planned element"))
+        );
+        assert!(
+            !validation
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("exactly one accepted replacement"))
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_mapping_and_supersession_cycle() {
+        let first = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:a","provenance":"declared","name":"A","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"ambiguous","element_ids":["file:a"],"selector":{"path_globs":["a.rs"]}}],"supersedes":["plan:b"]}"#,
+        );
+        let second = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:b","provenance":"declared","name":"B","specificity":"file","lifecycle":"accepted","supersedes":["plan:a"]}"#,
+        );
+        let validation = validate_intent_records([&first, &second]);
+        assert!(validation.has_errors());
+        assert!(
+            validation
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("exactly one"))
+        );
+        assert!(validation.issues.iter().any(|issue| {
+            issue
+                .message
+                .contains("supersession graph contains a cycle")
+        }));
     }
 }

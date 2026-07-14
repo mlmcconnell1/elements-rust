@@ -1,0 +1,153 @@
+# Planned architecture intent workflow
+
+Planned intent records what a repository is supposed to become. The scaffold
+records what source extraction can prove today, and annotations describe the
+meaning of observed elements. Keeping these artifacts separate lets an agent
+compare implementation reality with reviewed architectural decisions without
+turning an inference into a requirement.
+
+The canonical files are:
+
+- `.arch/arch.scaffold.jsonl` — deterministic observed facts;
+- `.arch/arch.annotations.jsonl` — semantic enrichment of observed IDs;
+- `.arch/arch.intent.jsonl` — desired elements, relationships, and policies.
+
+## Greenfield: start broad and refine one branch
+
+Create `.arch/initial-plan.jsonl` before implementation. A conceptual element
+does not need a mapping. A more specific child can state exactly what evidence
+will satisfy it:
+
+```jsonl
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:service","provenance":"declared","name":"Application service","specificity":"conceptual","lifecycle":"accepted"}
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:api","provenance":"declared","name":"HTTP API","specificity":"capability","lifecycle":"accepted","parent_id":"plan:service"}
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:api-handler","provenance":"declared","name":"Request handler","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:api","mappings":[{"id":"handler-file","selector":{"path_globs":["src/api/handler.rs"]},"requirement":"required","cardinality":"one"}]}
+```
+
+Validate the prospective stream, preview the mutation, then import it:
+
+```bash
+arch-rust intent validate --input .arch/initial-plan.jsonl
+arch-rust intent import --input .arch/initial-plan.jsonl --dry-run
+arch-rust intent import --input .arch/initial-plan.jsonl
+arch-rust intent view --record-type planned_element
+```
+
+After source files exist, scaffold and compare the plan with reality:
+
+```bash
+arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+arch-rust .arch/arch.scaffold.jsonl --robot-plan
+arch-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:api-handler
+arch-rust .arch/arch.scaffold.jsonl --robot-reconcile
+```
+
+The conceptual parents are deliberately underspecified. They remain visible
+and reconcile as `indeterminate`; they are not missing or violated. The mapped
+file is `missing` until its selector resolves, then becomes `satisfied`.
+
+To refine only the API branch, import additional children. Stable parent IDs do
+not change, and siblings can remain conceptual:
+
+```jsonl
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:api-validate","provenance":"declared","name":"Validate request","specificity":"function","lifecycle":"proposed","realization":"expected","parent_id":"plan:api","mappings":[{"id":"function","selector":{"kinds":["function"],"path_globs":["src/api/handler.rs"]},"requirement":"required","cardinality":"one"}]}
+```
+
+```bash
+arch-rust intent import --input .arch/api-refinement.jsonl --dry-run
+arch-rust intent import --input .arch/api-refinement.jsonl
+```
+
+`proposed` records are reviewable but not evaluated. Change the complete record
+to `accepted` only after review, using `intent upsert`.
+
+## Brownfield: plan only new work
+
+An existing repository does not need a retrospective plan for every file.
+Scaffold it first, then add intent only for the new audit capability:
+
+```bash
+arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+arch-rust .arch/arch.scaffold.jsonl --robot-summary
+```
+
+```jsonl
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:audit","provenance":"declared","name":"Audit trail","specificity":"capability","lifecycle":"accepted"}
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:audit-writer","provenance":"declared","name":"Audit writer","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:audit","mappings":[{"id":"writer-file","selector":{"path_globs":["src/audit/writer.rs"]},"requirement":"required","cardinality":"one"}]}
+```
+
+```bash
+arch-rust intent validate --input .arch/audit-plan.jsonl
+arch-rust intent import --input .arch/audit-plan.jsonl
+arch-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:audit-writer
+arch-rust .arch/arch.scaffold.jsonl --robot-reconcile
+```
+
+Unrelated brownfield files are not `unexpected`. Planned intent is open-world;
+only explicit mappings and relationships make conformance claims. Existing
+`relationship_rule` allow lists retain their policy semantics and can still
+report undeclared edges when that closed-world behavior is wanted.
+
+## Lifecycle, review, and supersession
+
+Lifecycle is explicit:
+
+- `proposed` is visible but not evaluated;
+- `accepted` is evaluated when its applicability conditions match;
+- `deferred` is retained but not evaluated;
+- `superseded` is history and is not evaluated.
+
+Do not overwrite a decision merely to hide its history. Add the replacement as
+an accepted record whose `supersedes` list names the old record, and upsert the
+old record with lifecycle `superseded`. Validate both changes as one prospective
+batch before importing them:
+
+```bash
+arch-rust intent validate --input .arch/supersession.jsonl
+arch-rust intent import --input .arch/supersession.jsonl --dry-run
+arch-rust intent import --input .arch/supersession.jsonl
+```
+
+`intent import` merges records by stable ID and preserves unrelated records.
+`intent upsert` accepts exactly one complete record:
+
+```bash
+arch-rust intent upsert --input .arch/one-reviewed-record.json
+arch-rust intent view --id plan:api --limit 1
+```
+
+Canonical intent uses `declared` or `imported` provenance. Agent-authored
+proposals should remain `proposed` until a human or authorized workflow reviews
+them. Neither reconciliation nor enrichment silently accepts, rewrites, or
+supersedes intent.
+
+## Enrichment is evidence about reality, not desired state
+
+Annotations may summarize an observed file, assign a layer, or record inferred
+responsibilities. They do not create planned elements and their prose is not
+used for probabilistic mapping. MVP mappings resolve only explicit CCSM IDs,
+exact semantic locators, or deterministic selectors. Raw CCSM tags and layers
+declared by applicable `layer` intent can participate in selectors; annotation
+summaries and embeddings cannot.
+
+If implementation meaning changes, update enrichment. If the desired design
+changes, submit and review an intent mutation. Often both artifacts change, but
+they remain separate claims with separate provenance.
+
+## Migrating a policy-only intent file
+
+Existing version `1.0` `intended_boundary`, `relationship_rule`, `layer`,
+`ownership`, and `applicability` records remain valid and coexist with version
+`1.1` planned records in the same JSONL stream. No bulk conversion is required:
+
+1. Validate the existing `.arch/arch.intent.jsonl` unchanged.
+2. Add `planned_element` records only where durable desired structure is useful.
+3. Add `planned_relationship` records only when both planned endpoints exist.
+4. Keep policy records for observed-graph constraints; do not duplicate them
+   mechanically as planned relationships.
+5. Inspect `--robot-plan` and `--robot-reconcile`, then refine ambiguous mappings
+   explicitly rather than relying on names or summaries.
+
+The compact fixture at
+[`testdata/planned-intent`](../../testdata/planned-intent) demonstrates a mixed
+conceptual/file plan and an observed relationship.

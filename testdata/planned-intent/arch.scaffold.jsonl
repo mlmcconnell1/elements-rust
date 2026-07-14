@@ -1,0 +1,6 @@
+{"record_type":"element","id":"pkg:app","kind":"package","language":"rust","semantic_locator":{"kind":"package","language":"rust","package_path":"app"},"provenance":"extracted"}
+{"record_type":"element","id":"file:api","kind":"file","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"src/api.rs"},"provenance":"extracted"}
+{"record_type":"element","id":"file:storage","kind":"file","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"src/storage.rs"},"provenance":"extracted"}
+{"record_type":"containment","id":"contains:api","parent":"pkg:app","child":"file:api","is_primary":true,"provenance":"derived"}
+{"record_type":"containment","id":"contains:storage","parent":"pkg:app","child":"file:storage","is_primary":true,"provenance":"derived"}
+{"record_type":"dependency","id":"dep:api-storage","source":"file:api","target":"file:storage","kind":"import","provenance":"extracted"}

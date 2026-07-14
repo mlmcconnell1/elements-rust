@@ -270,6 +270,16 @@ impl ArchitectureModel {
         let key = SemanticLocatorKey::new(locator);
         self.unique_element("semantic locator", &key.0, self.by_locator.get(&key))
     }
+    /// Returns every element matching an exact semantic locator in stable ID order.
+    ///
+    /// Unlike [`Self::element_by_locator`], this query preserves duplicate
+    /// candidates so intent reconciliation can report an ambiguous declaration
+    /// without discarding its observed evidence.
+    #[must_use]
+    pub fn elements_by_locator(&self, locator: &SemanticLocator) -> Vec<&Element> {
+        let key = SemanticLocatorKey::new(locator);
+        self.element_refs(self.by_locator.get(&key))
+    }
     fn unique_element(
         &self,
         lookup: &'static str,

@@ -96,6 +96,7 @@ dependencies = [
  "arch-session-protocol",
  "arch-session-server",
  "clap",
+ "serde",
  "serde_json",
  "tempfile",
 ]

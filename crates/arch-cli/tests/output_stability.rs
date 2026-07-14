@@ -111,7 +111,7 @@ fn robot_help_describes_only_callable_r0_commands() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["manifest_version"], "1");
     let commands = value["commands"].as_array().unwrap();
-    assert_eq!(commands.len(), 14);
+    assert_eq!(commands.len(), 17);
     assert!(
         commands
             .iter()

@@ -14,6 +14,7 @@ use arch_app::{
     robot_graph::{GraphFilter, cycles_response, graph_page, hotspots_response},
     robot_impact::{ChangeMode, ImpactService},
     robot_layers::{LayersOptions, layers},
+    robot_plan::{PlanOptions, plan, plan_node},
     robot_read::{
         RobotFilter, filter_facets, hierarchy, legacy_hierarchy, node, search_cancellable,
     },
@@ -380,6 +381,126 @@ impl<W: Write> Server<W> {
                     json!({"revision": self.revision, "data": value}),
                 )?;
             }
+            method::PLAN_HIERARCHY => {
+                let p: protocol::PlanHierarchyParams = parse(message.params)?;
+                self.require_session(&p.session_id)?;
+                self.require_revision(p.revision)?;
+                let offset =
+                    decode_offset_token("plan-hierarchy-v1:", p.page.page_token.as_deref())
+                        .map_err(machine_io)?;
+                let page_size = p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize;
+                let value = plan(
+                    self.context()?,
+                    &IntentEvaluationOptions {
+                        repository: p.repository,
+                        branch: p.branch,
+                        profile: p.profile,
+                        environment: p.environment,
+                        changed_ids: BTreeSet::new(),
+                    },
+                    &PlanOptions {
+                        offset,
+                        limit: page_size,
+                        parent_id: Some(p.parent_id.unwrap_or_default()),
+                        lifecycle: parse_plan_filter(&p.lifecycle, "lifecycle")?,
+                        specificity: parse_plan_filter(&p.specificity, "specificity")?,
+                        mismatches_only: false,
+                    },
+                )
+                .map_err(machine_io)?;
+                if offset > value.total {
+                    return Err(machine_io(
+                        MachineError::new(
+                            arch_app::ErrorKind::InvalidInput,
+                            "plan hierarchy page token is beyond the available nodes",
+                            true,
+                        )
+                        .with_detail("page_token", p.page.page_token.unwrap_or_default()),
+                    ));
+                }
+                let items = value
+                    .nodes
+                    .into_iter()
+                    .map(|node| {
+                        json!({
+                            "id": node.id,
+                            "name": node.name,
+                            "specificity": node.specificity,
+                            "lifecycle": node.lifecycle,
+                            "realization": node.realization,
+                            "parent_id": node.parent_id,
+                            "applicable": node.resolution_status != "not_applicable",
+                            "children": [],
+                            "total_children": node.child_ids.len(),
+                            "children_truncated": false
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                self.cancel_checkpoint(request_id.as_ref())?;
+                self.result(
+                    message.id,
+                    json!({"revision":self.revision,"items":items,"next_page_token":value.next_offset.map(|next|format!("plan-hierarchy-v1:{next}")),"truncated":value.truncated}),
+                )?;
+            }
+            method::PLAN_NODE => {
+                let p: protocol::PlanNodeParams = parse(message.params)?;
+                self.require_session(&p.session_id)?;
+                self.require_revision(p.revision)?;
+                let offset = decode_offset_token("plan-node-v1:", p.page.page_token.as_deref())
+                    .map_err(machine_io)?;
+                let page_size = p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize;
+                let mut value = plan_node(
+                    self.context()?,
+                    &IntentEvaluationOptions {
+                        repository: p.repository,
+                        branch: p.branch,
+                        profile: p.profile,
+                        environment: p.environment,
+                        changed_ids: BTreeSet::new(),
+                    },
+                    &p.id,
+                )
+                .map_err(machine_io)?;
+                let total = value
+                    .node
+                    .mappings
+                    .len()
+                    .max(value.node.child_ids.len())
+                    .max(value.relationships.len());
+                if offset > total {
+                    return Err(machine_io(
+                        MachineError::new(
+                            arch_app::ErrorKind::InvalidInput,
+                            "plan node page token is beyond the available detail",
+                            true,
+                        )
+                        .with_detail("page_token", p.page.page_token.unwrap_or_default()),
+                    ));
+                }
+                let end = offset.saturating_add(page_size);
+                value.node.mappings = page_slice(value.node.mappings, offset, end);
+                value.node.child_ids = page_slice(value.node.child_ids, offset, end);
+                value.relationships = page_slice(value.relationships, offset, end);
+                let mut node = value.node;
+                let mappings = std::mem::take(&mut node.mappings)
+                    .into_iter()
+                    .map(|mapping| {
+                        let mechanism = mapping
+                            .evidence
+                            .first()
+                            .map_or_else(|| "none".to_owned(), |evidence| evidence.kind.to_owned());
+                        json!({"id":mapping.id,"mechanism":mechanism,"requirement":mapping.requirement,"cardinality":mapping.cardinality,"observed_ids":mapping.observed_ids,"unresolved_ids":[],"ambiguous":mapping.status=="ambiguous","evidence":mapping.evidence})
+                    })
+                    .collect::<Vec<_>>();
+                let relationships =
+                    serde_json::to_value(value.relationships).map_err(io::Error::other)?;
+                let truncated = end < total;
+                self.cancel_checkpoint(request_id.as_ref())?;
+                self.result(
+                    message.id,
+                    json!({"revision":self.revision,"data":{"id":node.id,"name":node.name,"specificity":node.specificity,"lifecycle":node.lifecycle,"realization":node.realization,"parent_id":node.parent_id,"description":node.description,"provenance":node.provenance,"confidence":node.confidence,"source":null,"applicable":node.resolution_status!="not_applicable","applicability":null,"mappings":mappings,"relationships":relationships,"child_ids":node.child_ids,"findings":[],"truncated":truncated},"next_page_token":truncated.then(||format!("plan-node-v1:{end}"))}),
+                )?;
+            }
             method::SEARCH => {
                 let p: SearchParams = parse(message.params)?;
                 self.require_session(&p.view.session_id)?;
@@ -635,6 +756,15 @@ impl<W: Write> Server<W> {
                 if let Some(all) = findings.as_array_mut() {
                     *all = all.drain(offset..end).collect();
                     for finding in all.iter_mut() {
+                        if finding.get("reason").is_none() {
+                            finding["reason"] = Value::String(String::new());
+                        }
+                        if finding.get("planned_ids").is_none() {
+                            finding["planned_ids"] = Value::Array(Vec::new());
+                        }
+                        if finding.get("observed_ids").is_none() {
+                            finding["observed_ids"] = Value::Array(Vec::new());
+                        }
                         if let Some(evidence) =
                             finding.get_mut("evidence").and_then(Value::as_array_mut)
                         {
@@ -739,6 +869,7 @@ impl<W: Write> Server<W> {
                     policy: true,
                     reconciliation: true,
                     progressive_hierarchy: true,
+                    planned_architecture: true,
                 },
             })
             .map_err(io::Error::other)?,
@@ -942,6 +1073,31 @@ impl<W: Write> Server<W> {
 fn parse<T: DeserializeOwned>(value: Option<Value>) -> io::Result<T> {
     serde_json::from_value(value.unwrap_or(Value::Null))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn parse_plan_filter<T>(values: &[String], field: &str) -> io::Result<BTreeSet<T>>
+where
+    T: DeserializeOwned + Ord,
+{
+    values
+        .iter()
+        .map(|value| {
+            serde_json::from_value(Value::String(value.clone())).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid plan {field} {value:?}: {error}"),
+                )
+            })
+        })
+        .collect()
+}
+
+fn page_slice<T>(values: Vec<T>, offset: usize, end: usize) -> Vec<T> {
+    values
+        .into_iter()
+        .skip(offset)
+        .take(end.saturating_sub(offset))
+        .collect()
 }
 #[allow(clippy::needless_pass_by_value)] // Designed for direct use with Result::map_err.
 fn machine_io(error: MachineError) -> io::Error {
@@ -1724,6 +1880,103 @@ mod tests {
         let init = result(1);
         assert_eq!(init["capabilities"]["policy"], true);
         assert_eq!(init["capabilities"]["reconciliation"], true);
+    }
+
+    #[test]
+    fn planned_views_are_revisioned_bounded_and_capability_advertised() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = root.path().join("scaffold.jsonl");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("arch.intent.jsonl"),
+            concat!(
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\"}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:b\",\"provenance\":\"declared\",\"name\":\"B\",\"specificity\":\"capability\",\"lifecycle\":\"accepted\"}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a/file\",\"provenance\":\"declared\",\"name\":\"A file\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:a\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file:pkg/loader/loader.go\"]}]}\n"
+            ),
+        )
+        .unwrap();
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":protocol::SUPPORTED_VERSIONS,"client":{"name":"x","version":"1"},"capabilities":{}}),
+            ),
+            request(2, method::OPEN, json!({"input":dataset})),
+            request(
+                3,
+                method::PLAN_HIERARCHY,
+                json!({"session_id":"session-1","revision":1,"page_size":1}),
+            ),
+            request(
+                4,
+                method::PLAN_HIERARCHY,
+                json!({"session_id":"session-1","revision":1,"page_size":10,"parent_id":"plan:a"}),
+            ),
+            request(
+                5,
+                method::PLAN_NODE,
+                json!({"session_id":"session-1","revision":1,"id":"plan:a/file","page_size":1}),
+            ),
+            request(
+                6,
+                method::PLAN_NODE,
+                json!({"session_id":"session-1","revision":99,"id":"plan:a"}),
+            ),
+            request(
+                7,
+                method::RECONCILE,
+                json!({"session_id":"session-1","revision":1}),
+            ),
+        ];
+        let mut output = Vec::new();
+        Server::new(&mut output, root.path().to_path_buf())
+            .run(&mut BufReader::new(Cursor::new(input(&messages))))
+            .unwrap();
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        let reply = |id| {
+            replies
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+        assert_eq!(
+            reply(1).result.as_ref().unwrap()["capabilities"]["planned_architecture"],
+            true
+        );
+        let roots = reply(3).result.as_ref().unwrap();
+        assert_eq!(roots["items"].as_array().unwrap().len(), 1);
+        assert_eq!(roots["truncated"], true);
+        assert_eq!(roots["next_page_token"], "plan-hierarchy-v1:1");
+        let children = reply(4).result.as_ref().unwrap();
+        assert_eq!(children["items"][0]["id"], "plan:a/file");
+        let node = reply(5).result.as_ref().unwrap();
+        assert_eq!(node["data"]["id"], "plan:a/file");
+        assert!(node["data"]["mappings"].is_array());
+        assert_eq!(
+            reply(6).error.as_ref().unwrap().code,
+            error_code::REVISION_CONFLICT
+        );
+        let reconciliation = reply(7).result.as_ref().unwrap();
+        assert!(
+            reconciliation["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|finding| {
+                    finding.get("reason").is_some()
+                        && finding.get("planned_ids").is_some()
+                        && finding.get("observed_ids").is_some()
+                })
+        );
     }
 
     #[test]
