@@ -1,0 +1,205 @@
+<!-- arch-rust-agent-instructions-v1 -->
+---
+
+## arch-rust Agent Guide
+
+`arch-rust` is the authoritative architecture engine for the arch-viewer product
+family. It owns architecture semantics, deterministic extraction, graph and
+policy analysis, enrichment, robot output, and the long-lived viewer session.
+The sibling Go repository, `../arch-viewer`, owns the interactive terminal UI.
+
+Do not move semantic decisions into the Go viewer or reproduce Rust behavior
+there. The viewer may render Rust artifacts and session responses, but Rust is
+the canonical implementation.
+
+### Toolchain and Workspace
+
+This is a Cargo workspace using Rust 2024 and the toolchain pinned in
+`rust-toolchain.toml`. The current minimum supported Rust version is 1.96.1.
+Do not update the toolchain pin or dependencies incidentally.
+
+The primary dependency direction and session boundary are:
+
+```text
+arch-cli -> arch-app -> arch-core -> arch-schema
+arch-cli -> arch-session-server
+arch-session-server -> arch-app
+arch-session-server -> arch-schema
+arch-session-server -> arch-session-protocol
+```
+
+- `arch-schema`: versioned wire records, annotations, CCSM and intent schemas,
+  identity types, and validation.
+- `arch-core`: normalized model, JSONL, registries, deterministic Rust/Go/Python
+  extraction, overlays, lineage, intent, graph indexes, and algorithms.
+- `arch-app`: transport-independent scaffold, enrichment, freshness, merge,
+  impact, reconciliation, and robot-query services.
+- `arch-cli`: the `arch-rust` binary; argument parsing, process I/O, output
+  formats, diagnostics, and exit behavior.
+- `arch-session-protocol`: language-neutral JSON-RPC request, response, event,
+  and error types for viewer session protocol 1.0.
+- `arch-session-server`: the `arch-session` binary and long-lived framed stdio
+  server used by the Go viewer.
+
+Keep dependencies flowing inward through these boundaries. Application and
+transport layers should call shared core services rather than reimplementing
+algorithms or output semantics.
+
+### Start With Repository Context
+
+Before editing, preserve unrelated work and orient with the Rust engine when a
+scaffold is available:
+
+```bash
+git status --short --branch
+arch-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
+arch-rust .arch/arch.scaffold.jsonl --robot-summary
+```
+
+Use only `--robot-*` commands in agent workflows. If the installed binary may
+not represent the checkout, use `cargo run -q -p arch-rust-cli --` in its place.
+
+The local `.beads` database is intentionally absent. Product and migration work
+is currently tracked in `../arch-viewer/.beads`:
+
+```bash
+cd ../arch-viewer
+bv --robot-triage
+br show <issue>
+br update <issue> --status=in_progress
+```
+
+Use `bv` only with `--robot-*` flags. Return to `arch-rust` before changing Rust
+files. Cross-repository work must leave both repositories independently
+buildable and record both commit IDs in the bead or handoff.
+
+### Canonical Scaffold and Robot Commands
+
+`arch-rust` is the canonical writer of deterministic architecture artifacts.
+The default scaffold and persistent identity registry are
+`.arch/arch.scaffold.jsonl` and `.arch/arch.registry.jsonl`.
+
+```bash
+arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+arch-rust .arch/arch.scaffold.jsonl --robot-help
+arch-rust .arch/arch.scaffold.jsonl --robot-node crates/arch-core/src/graph.rs
+arch-rust .arch/arch.scaffold.jsonl --robot-search graph --kinds file,package
+arch-rust .arch/arch.scaffold.jsonl --robot-graph --scope production --compact
+arch-rust .arch/arch.scaffold.jsonl --robot-cycles
+arch-rust .arch/arch.scaffold.jsonl --robot-hotspots --limit 10
+arch-rust .arch/arch.scaffold.jsonl --robot-layers
+arch-rust .arch/arch.scaffold.jsonl --robot-violations
+arch-rust .arch/arch.scaffold.jsonl --robot-topo-sort
+arch-rust .arch/arch.scaffold.jsonl --robot-shortest-path <from> <to>
+arch-rust --repo . --robot-impact
+```
+
+Shared robot filters include `--scope all|production|tests`, `--kinds`,
+`--limit`, `--compact`, and `--format json|toon`. Repository-aware impact also
+supports `--staged`, `--base-ref`, `--head-ref`, and `--max-depth`.
+
+Scaffold freshness defaults to `--scaffold-check warn`. Use
+`--scaffold-check refresh` when regeneration is part of the requested change,
+and `off` only when stale-source checking is deliberately irrelevant.
+
+### Enrichment Workflow
+
+Deterministic scaffold facts and semantic annotations are separate. Do not put
+AI summaries into extraction or present inferred relationships as grounded
+facts.
+
+```bash
+arch-rust enrich pending --summary
+arch-rust enrich pending --jsonl
+arch-rust enrich request --pending --compact
+arch-rust enrich request --id file:path/to/file.rs
+arch-rust enrich upsert --id file:path/to/file.rs --summary "..." --layer domain --confidence 0.90
+arch-rust enrich import --stdin < annotations.jsonl
+arch-rust enrich audit
+```
+
+If source structure changes and committed `.arch` artifacts are in scope,
+refresh the scaffold, inspect pending enrichment, and commit corresponding
+registry/annotation changes. Preserve stable identities through the registry;
+do not hand-edit generated scaffold or compatibility captures.
+
+### Session Boundary
+
+The production viewer entry point is `arch-rust session`. It uses JSON-RPC 2.0
+messages framed as `Content-Length: N\r\n\r\n` plus exactly `N` UTF-8 JSON bytes.
+Protocol fixtures live under `protocol/`; Rust bindings live in
+`arch-session-protocol`.
+
+- `initialize` must occur before session requests.
+- `session/open` creates an opaque session ID and revisioned model.
+- Mutations preserve request order and publish revision/invalidation events.
+- Pagination tokens are opaque and scoped to request, session, and revision.
+- Cancellation is best effort; clients must still reject stale responses.
+- Shutdown is two phase: request `shutdown`, then notify `exit`.
+- Stdout is reserved exclusively for protocol frames; diagnostics use stderr.
+
+Changes to framing, methods, version negotiation, errors, paging, revisions, or
+events require protocol fixture and compatibility review.
+
+### Semantic and Output Invariants
+
+- Canonical output must be deterministic. Never depend on hash-map iteration or
+  graph-library node order; use ordered collections or explicit final sorting.
+- `unsafe` code is forbidden workspace-wide.
+- Libraries return typed errors and never print directly.
+- Robot stdout contains only declared JSON, JSONL, or TOON. Session stdout
+  contains only framed protocol messages. Human diagnostics go to stderr.
+- Machine clients branch on stable error `kind`, numeric `code`, and structured
+  `details`, never on human-readable `message` text.
+- Preserve provenance, confidence, parse warnings, and grounded-versus-inferred
+  distinctions across extraction, overlays, and presentation exports.
+- Prefer additive compatible fields. Changes to schemas, identity, robot output,
+  or the Go/Rust boundary require explicit compatibility evidence.
+
+### Editing and Testing
+
+Make focused changes in existing files when practical. Add a new file only for
+a real module or fixture boundary. Never delete files, discard user changes, or
+run destructive Git/filesystem commands without explicit written permission.
+Work only on `main`.
+
+Run focused tests during development, then the full Rust gates for substantive
+changes:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build --workspace --all-features
+```
+
+For compatibility-sensitive changes, also run:
+
+```bash
+tools/compat/verify-go-baseline.sh
+tools/compat/check-conformance.sh
+```
+
+Update fixtures only for intentional observable behavior changes. Never
+hand-edit captured baseline output. Explain differences and update the relevant
+compatibility policy or ledger alongside the implementation.
+
+### Landing Work
+
+Commit and push Rust changes first:
+
+```bash
+git status
+git add <changed-files>
+git commit -m "<description>"
+git pull --rebase
+git push
+git status
+```
+
+Then close or update the issue from `../arch-viewer`, run
+`br sync --flush-only`, commit changed `.beads/` data if any, and push that
+repository. Finish with every changed repository clean and synchronized with
+`origin/main`. Record remaining work as beads rather than only in prose.
+
+<!-- end-arch-rust-agent-instructions -->
