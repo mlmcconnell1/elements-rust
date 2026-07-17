@@ -1188,29 +1188,81 @@ fn capability_manifest() -> serde_json::Value {
     })
 }
 
+#[allow(clippy::too_many_lines)] // complete public JSON Schema remains auditable in one value
 fn context_response_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema":"https://json-schema.org/draft/2020-12/schema",
-        "$id":"https://arch-rust.dev/schemas/robot.context/1.1",
+        "$id":"https://arch-rust.dev/schemas/robot.context/1.2",
         "title":"robot.context response",
         "type":"object",
         "additionalProperties":false,
-        "required":["schema","schema_version","focus","matched_nodes","context_nodes","boundaries","budget","continuation_token","truncated"],
+        "required":["schema","schema_version","focus","original_query","normalization","resolution","matched_nodes","context_nodes","boundaries","budget","continuation_token","truncated"],
         "properties":{
             "schema":{"const":"robot.context"},
-            "schema_version":{"const":"1.1"},
+            "schema_version":{"const":"1.2"},
             "focus":{"type":"string"},
+            "original_query":{"type":"string"},
+            "normalization":{"$ref":"#/$defs/normalization"},
+            "resolution":{"$ref":"#/$defs/resolution"},
             "matched_nodes":{"type":"array","items":{"$ref":"#/$defs/context_node"}},
             "context_nodes":{"type":"array","items":{"$ref":"#/$defs/context_node"}},
             "boundaries":{"type":"array","items":{"$ref":"#/$defs/boundary"}},
             "budget":{"$ref":"#/$defs/budget"},
             "continuation_token":{
                 "type":["string","null"],
-                "description":"Opaque v2 cursor bound to input artifacts, normalized focus and conjunctive filters, direction, depth, and ranked witnesses."
+                "description":"Opaque v3 cursor bound to input artifacts, normalization/resolver versions, candidate witnesses, conjunctive filters, direction, depth, and ranked witnesses."
             },
             "truncated":{"type":"boolean"}
         },
         "$defs":{
+            "ignored_term":{
+                "type":"object","additionalProperties":false,"required":["value","reason"],
+                "properties":{"value":{"type":"string"},"reason":{"type":"string"}}
+            },
+            "protected_term":{
+                "type":"object","additionalProperties":false,"required":["value","kind"],
+                "properties":{"value":{"type":"string"},"kind":{"enum":["exact_id","path","locator","namespaced_tag"]}}
+            },
+            "normalization":{
+                "type":"object","additionalProperties":false,
+                "required":["version","original","terms","phrases","protected_terms","ignored_terms"],
+                "properties":{
+                    "version":{"const":"1.0"},"original":{"type":"string"},
+                    "terms":{"type":"array","items":{"type":"string"}},
+                    "phrases":{"type":"array","items":{"type":"string"}},
+                    "protected_terms":{"type":"array","items":{"$ref":"#/$defs/protected_term"}},
+                    "ignored_terms":{"type":"array","items":{"$ref":"#/$defs/ignored_term"}}
+                }
+            },
+            "anchor_evidence":{
+                "type":"object","additionalProperties":false,
+                "required":["total_score","matched_terms","unmatched_terms","matched_fields","exact_matches","protected_matches","tie_break_reason"],
+                "properties":{
+                    "total_score":{"type":"integer"},
+                    "matched_terms":{"type":"array","items":{"type":"string"}},
+                    "unmatched_terms":{"type":"array","items":{"type":"string"}},
+                    "matched_fields":{"type":"array","items":{"type":"string"}},
+                    "exact_matches":{"type":"array","items":{"type":"string"}},
+                    "protected_matches":{"type":"array","items":{"type":"string"}},
+                    "tie_break_reason":{"type":"string"}
+                }
+            },
+            "resolution_candidate":{
+                "type":"object","additionalProperties":false,"required":["id","path","evidence"],
+                "properties":{"id":{"type":"string"},"path":{"type":"string"},"evidence":{"$ref":"#/$defs/anchor_evidence"}}
+            },
+            "resolution":{
+                "type":"object","additionalProperties":false,
+                "required":["resolver_version","confidence","ambiguous","selected_anchor_ids","candidates","follow_up_guidance"],
+                "properties":{
+                    "resolver_version":{"const":"1.0"},
+                    "confidence":{"enum":["strong","ambiguous","weak"]},
+                    "ambiguous":{"type":"boolean"},
+                    "selected_anchor_ids":{"type":"array","maxItems":1,"items":{"type":"string"}},
+                    "candidates":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/resolution_candidate"}},
+                    "follow_up_guidance":{"type":"array","items":{"type":"string"}}
+                }
+            },
             "annotation_provenance":{
                 "type":"object",
                 "description":"Direct and structurally inherited annotation fields and their inheritance paths.",
@@ -1233,13 +1285,14 @@ fn context_response_schema() -> serde_json::Value {
             "context_node":{
                 "type":"object",
                 "additionalProperties":false,
-                "required":["id","kind","path","display_name","tags","annotation_provenance","graph_distance","score","inclusion_reasons","strongest_dependencies","strongest_reverse_dependencies"],
+                "required":["id","kind","path","display_name","tags","annotation_provenance","graph_distance","score","inclusion_reasons","anchor_evidence","strongest_dependencies","strongest_reverse_dependencies"],
                 "properties":{
                     "id":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},"display_name":{"type":"string"},
                     "summary":{"type":"string"},"layer":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},
                     "annotation_provenance":{"$ref":"#/$defs/annotation_provenance"},
                     "graph_distance":{"type":"integer","minimum":0},"score":{"type":"integer"},
                     "inclusion_reasons":{"type":"array","items":{"type":"string"}},
+                    "anchor_evidence":{"oneOf":[{"$ref":"#/$defs/anchor_evidence"},{"type":"null"}]},
                     "strongest_dependencies":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/dependency"}},
                     "strongest_reverse_dependencies":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/dependency"}}
                 }

@@ -118,7 +118,11 @@ fn robot_help_describes_only_callable_r0_commands() {
     assert_eq!(value["filter_semantics"], "conjunctive");
     let schema = &value["schemas"]["robot.context"];
     assert_eq!(schema["properties"]["schema"]["const"], "robot.context");
-    assert_eq!(schema["properties"]["schema_version"]["const"], "1.1");
+    assert_eq!(schema["properties"]["schema_version"]["const"], "1.2");
+    assert_eq!(
+        schema["properties"]["resolution"]["$ref"],
+        "#/$defs/resolution"
+    );
     assert!(
         schema["$defs"]["context_node"]["required"]
             .as_array()

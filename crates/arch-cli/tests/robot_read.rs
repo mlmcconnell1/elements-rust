@@ -43,11 +43,21 @@ fn selfhost_context_tasks_are_deterministic_and_grounded() {
         let second = run(&args);
         assert_eq!(first, second, "context changed for {focus}");
         assert_eq!(first["schema"], "robot.context");
-        assert_eq!(first["schema_version"], "1.1");
-        assert!(
-            !first["matched_nodes"].as_array().unwrap().is_empty(),
-            "{focus}"
-        );
+        assert_eq!(first["schema_version"], "1.2");
+        assert_eq!(first["original_query"], focus);
+        assert_eq!(first["normalization"]["version"], "1.0");
+        assert_eq!(first["resolution"]["resolver_version"], "1.0");
+        let confidence = first["resolution"]["confidence"].as_str().unwrap();
+        assert!(matches!(confidence, "strong" | "ambiguous"));
+        if confidence == "strong" {
+            assert!(
+                !first["matched_nodes"].as_array().unwrap().is_empty(),
+                "{focus}"
+            );
+        } else {
+            assert_eq!(first["matched_nodes"], serde_json::json!([]));
+            assert_eq!(first["context_nodes"], serde_json::json!([]));
+        }
         assert!(
             first["matched_nodes"]
                 .as_array()
@@ -69,6 +79,29 @@ fn selfhost_context_tasks_are_deterministic_and_grounded() {
                 .all(|node| node.get("annotation_provenance").is_some())
         );
     }
+}
+
+#[test]
+fn context_ambiguity_and_weak_evidence_never_fabricate_graph_context() {
+    let fixture = root().join("testdata/ccsm/minimal.jsonl");
+    let fixture = fixture.to_str().unwrap();
+    let ambiguous = run(&[fixture, "--robot-context", "pkg"]);
+    assert_eq!(ambiguous["resolution"]["confidence"], "ambiguous");
+    assert_eq!(ambiguous["resolution"]["ambiguous"], true);
+    assert_eq!(
+        ambiguous["resolution"]["selected_anchor_ids"],
+        serde_json::json!([])
+    );
+    assert_eq!(ambiguous["matched_nodes"], serde_json::json!([]));
+    assert_eq!(ambiguous["context_nodes"], serde_json::json!([]));
+
+    let exact = run(&[fixture, "--robot-context", "file:pkg/loader/ccsm.go"]);
+    assert_eq!(exact["resolution"]["confidence"], "strong");
+    assert_eq!(
+        exact["resolution"]["selected_anchor_ids"][0],
+        "file:pkg/loader/ccsm.go"
+    );
+    assert!(!exact["matched_nodes"].as_array().unwrap().is_empty());
 }
 
 #[test]

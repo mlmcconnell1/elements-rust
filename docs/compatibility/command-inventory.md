@@ -67,13 +67,18 @@ include complete pre-truncation totals, returned counts, omitted-section names,
 and an opaque deterministic continuation token. Graph pages are induced
 subgraphs: an edge or containment is emitted only when both endpoints occur on
 that page. `--token-budget` uses a conservative four-byte-per-token ceiling.
-`robot.context` responses identify schema `robot.context` version `1.1`; their
+`robot.context` responses identify schema `robot.context` version `1.2`; their
 nodes include direct/inherited annotation provenance. Context continuation
 tokens are v2 cursors bound to the scaffold, annotations, normalized query and
 filters, traversal parameters, and ranked witnesses. A changed input or query
 therefore returns `stale_state` instead of silently resuming the wrong page.
 The full JSON Schema is published by `--robot-help` under
 `schemas["robot.context"]`.
+
+Version 1.2 also reports the original and normalized query, bounded weighted
+anchor candidates, confidence and ambiguity state, selected anchor IDs, and
+follow-up guidance. Graph expansion occurs only for one deterministically strong
+candidate; ambiguous or weak evidence returns suggestions without graph context.
 
 ## Enrichment commands
 

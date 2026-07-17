@@ -39,6 +39,9 @@ pub struct ContextResponse {
     pub schema: &'static str,
     pub schema_version: &'static str,
     pub focus: String,
+    pub original_query: String,
+    pub normalization: NormalizedQuery,
+    pub resolution: ContextResolution,
     pub matched_nodes: Vec<ContextNode>,
     pub context_nodes: Vec<ContextNode>,
     pub boundaries: Vec<Boundary>,
@@ -90,6 +93,31 @@ pub struct ContextBudget {
     pub returned_nodes: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfidenceClass {
+    Strong,
+    Ambiguous,
+    Weak,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ContextResolution {
+    pub resolver_version: &'static str,
+    pub confidence: ConfidenceClass,
+    pub ambiguous: bool,
+    pub selected_anchor_ids: Vec<String>,
+    pub candidates: Vec<ResolutionCandidate>,
+    pub follow_up_guidance: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResolutionCandidate {
+    pub id: String,
+    pub path: String,
+    pub evidence: AnchorEvidence,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct NormalizedQuery {
     pub version: &'static str,
@@ -139,8 +167,9 @@ pub struct ResolvedAnchor<'a> {
 }
 
 const CONTEXT_SCHEMA: &str = "robot.context";
-const CONTEXT_SCHEMA_VERSION: &str = "1.1";
+const CONTEXT_SCHEMA_VERSION: &str = "1.2";
 pub const QUERY_NORMALIZATION_VERSION: &str = "1.0";
+pub const ANCHOR_RESOLVER_VERSION: &str = "1.0";
 
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "for", "in", "of", "on", "please", "the", "to", "with",
@@ -348,6 +377,73 @@ fn fields<'a>(ctx: &'a DatasetContext, element: &'a Element) -> Vec<(&'static st
     values
 }
 
+fn confidence_policy(candidates: &[ResolvedAnchor<'_>]) -> ContextResolution {
+    let top = &candidates[0];
+    let exact = !top.evidence.protected_matches.is_empty()
+        || top
+            .evidence
+            .matched_fields
+            .iter()
+            .any(|field| matches!(field.as_str(), "canonical_id" | "path"))
+            && !top.evidence.exact_matches.is_empty();
+    let separated = candidates.get(1).is_none_or(|second| {
+        second.evidence.total_score.saturating_mul(100)
+            < top.evidence.total_score.saturating_mul(70)
+    });
+    let high_signal = top.evidence.matched_fields.iter().any(|field| {
+        matches!(
+            field.as_str(),
+            "canonical_id"
+                | "path"
+                | "name"
+                | "native_tags"
+                | "annotation_tags"
+                | "responsibilities"
+                | "architectural_layer"
+        )
+    });
+    let (confidence, selected_anchor_ids, guidance) = if exact || (high_signal && separated) {
+        (
+            ConfidenceClass::Strong,
+            vec![top.element.common.id.clone()],
+            vec!["inspect selected anchor and bounded graph context".into()],
+        )
+    } else if candidates.get(1).is_some_and(|second| {
+        second.evidence.total_score.saturating_mul(100)
+            >= top.evidence.total_score.saturating_mul(70)
+    }) {
+        (
+            ConfidenceClass::Ambiguous,
+            Vec::new(),
+            vec![
+                "retry with an exact ID, repository path, quoted phrase, or namespaced tag".into(),
+            ],
+        )
+    } else {
+        (
+            ConfidenceClass::Weak,
+            Vec::new(),
+            vec!["add a more specific architecture term; graph context was not expanded".into()],
+        )
+    };
+    ContextResolution {
+        resolver_version: ANCHOR_RESOLVER_VERSION,
+        confidence,
+        ambiguous: confidence == ConfidenceClass::Ambiguous,
+        selected_anchor_ids,
+        candidates: candidates
+            .iter()
+            .take(3)
+            .map(|candidate| ResolutionCandidate {
+                id: candidate.element.common.id.clone(),
+                path: path(candidate.element),
+                evidence: candidate.evidence.clone(),
+            })
+            .collect(),
+        follow_up_guidance: guidance,
+    }
+}
+
 fn extract_phrases(query: &str) -> (String, Vec<String>) {
     let mut unquoted = String::with_capacity(query.len());
     let mut phrases = Vec::new();
@@ -457,33 +553,19 @@ pub fn context(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let all_matches = resolutions
+    let pre_filter_match_count = resolutions.len();
+    let filtered_resolutions = resolutions
         .iter()
-        .map(|candidate| candidate.element)
-        .collect::<Vec<_>>();
-    let pre_filter_match_count = all_matches.len();
-    let mut matched = all_matches
-        .into_iter()
-        .filter(|e| allowed.contains(&e.common.id))
-        .collect::<Vec<_>>();
-    let has_exact = matched.iter().any(|element| exact_match(element, &query));
-    if has_exact {
-        matched.retain(|element| exact_match(element, &query));
-    } else {
-        matched.retain(|element| {
+        .filter(|candidate| allowed.contains(&candidate.element.common.id))
+        .filter(|candidate| {
             matches!(
-                element.kind,
+                candidate.element.kind,
                 ElementKind::File | ElementKind::Package | ElementKind::CrateTarget
             )
-        });
-    }
-    matched.sort_by(|a, b| {
-        focus_rank(a, &query)
-            .cmp(&focus_rank(b, &query))
-            .then(a.common.id.cmp(&b.common.id))
-    });
-    matched.truncate(5);
-    if matched.is_empty() {
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if filtered_resolutions.is_empty() {
         let mut error = MachineError::new(
             ErrorKind::NotFound,
             format!("no architecture element matches focus {:?}", options.focus),
@@ -500,6 +582,12 @@ pub fn context(
         }
         return Err(error);
     }
+    let resolution = confidence_policy(&filtered_resolutions);
+    let matched = resolution
+        .selected_anchor_ids
+        .iter()
+        .filter_map(|id| ctx.model.element(id))
+        .collect::<Vec<_>>();
     let matched_ids = matched
         .iter()
         .map(|e| e.common.id.clone())
@@ -536,7 +624,7 @@ pub fn context(
             .then(a.graph_distance.cmp(&b.graph_distance))
             .then(a.id.cmp(&b.id))
     });
-    let query_digest = query_digest(ctx, options, &ranked)?;
+    let query_digest = query_digest(ctx, options, &ranked, &normalized_query, &resolution)?;
     let offset = decode_cursor(options.continuation_token.as_deref(), &query_digest)?;
     let total = ranked.len();
     if offset > total {
@@ -552,6 +640,9 @@ pub fn context(
             schema: CONTEXT_SCHEMA,
             schema_version: CONTEXT_SCHEMA_VERSION,
             focus: options.focus.clone(),
+            original_query: options.focus.clone(),
+            normalization: normalized_query.clone(),
+            resolution: resolution.clone(),
             matched_nodes: ranked
                 .iter()
                 .skip(offset)
@@ -573,7 +664,7 @@ pub fn context(
                 returned_nodes: count,
             },
             continuation_token: truncated
-                .then(|| format!("context-budget-v2:{query_digest}:{end}")),
+                .then(|| format!("context-budget-v3:{query_digest}:{end}")),
             truncated,
         };
         let size = serde_json::to_vec_pretty(&candidate)
@@ -593,22 +684,6 @@ pub fn context(
             options.byte_budget
         ))
     })
-}
-
-fn exact_match(element: &Element, query: &str) -> bool {
-    element.common.id.to_lowercase() == query || path(element).to_lowercase() == query
-}
-
-fn focus_rank(element: &Element, query: &str) -> (u8, u8, usize) {
-    let path = path(element).to_lowercase();
-    let name = element.name.to_lowercase();
-    let textual = u8::from(!path.contains(query) && !name.contains(query));
-    let kind = match element.kind {
-        ElementKind::File => 0,
-        ElementKind::Package | ElementKind::CrateTarget => 1,
-        _ => 2,
-    };
-    (textual, kind, path.len())
 }
 
 fn semantic_terms(ctx: &DatasetContext, matched: &[&Element]) -> BTreeSet<String> {
@@ -882,6 +957,8 @@ fn query_digest(
     ctx: &DatasetContext,
     options: &ContextOptions,
     ranked: &[ContextNode],
+    normalized_query: &NormalizedQuery,
+    resolution: &ContextResolution,
 ) -> Result<String, MachineError> {
     let dataset = fs::read(&ctx.dataset_path).map_err(|error| {
         MachineError::new(
@@ -909,12 +986,23 @@ fn query_digest(
         ContextDirection::Both => "both",
     };
     let mut digest = Sha256::new();
-    digest.update(b"arch-rust-robot-context-cursor-v2\n");
+    digest.update(b"arch-rust-robot-context-cursor-v3\n");
     digest.update(&dataset);
     digest.update(b"\nannotations\n");
     digest.update(&annotations);
     digest.update(b"\nquery\n");
     digest.update(options.focus.trim().to_lowercase().as_bytes());
+    digest.update(b"\nnormalization_version\n");
+    digest.update(normalized_query.version.as_bytes());
+    digest.update(b"\nresolver_version\n");
+    digest.update(resolution.resolver_version.as_bytes());
+    digest.update(b"\ncandidate_witnesses\n");
+    for candidate in &resolution.candidates {
+        digest.update(candidate.id.as_bytes());
+        digest.update(b"\0");
+        digest.update(candidate.evidence.total_score.to_le_bytes());
+        digest.update(b"\0");
+    }
     digest.update(b"\nfilters\n");
     digest.update(normalized_filters(&options.filter).as_bytes());
     digest.update(format!(
@@ -935,7 +1023,7 @@ fn decode_cursor(token: Option<&str>, expected_digest: &str) -> Result<usize, Ma
         None => Ok(0),
         Some(token) => {
             let mut parts = token.split(':');
-            let valid_prefix = parts.next() == Some("context-budget-v2");
+            let valid_prefix = parts.next() == Some("context-budget-v3");
             let digest = parts.next();
             let offset = parts.next().and_then(|value| value.parse().ok());
             if !valid_prefix || parts.next().is_some() || offset.is_none() || digest.is_none() {
@@ -1117,6 +1205,43 @@ mod tests {
         assert_eq!(exact[0].element.common.id, "item-099");
         assert_eq!(exact[0].evidence.protected_matches, ["src/item-099.rs"]);
     }
+
+    #[test]
+    fn confidence_policy_withholds_graphs_for_weak_and_ambiguous_evidence() {
+        let (_directory, context_fixture) = fixture();
+        let weak = context(
+            &context_fixture,
+            &ContextOptions {
+                focus: "extract facts".into(),
+                direction: ContextDirection::Both,
+                depth: 2,
+                byte_budget: 20_000,
+                continuation_token: None,
+                filter: RobotFilter::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(weak.resolution.confidence, ConfidenceClass::Weak);
+        assert!(weak.resolution.selected_anchor_ids.is_empty());
+        assert!(weak.matched_nodes.is_empty());
+        assert!(weak.context_nodes.is_empty());
+
+        let ambiguous = context(
+            &context_fixture,
+            &ContextOptions {
+                focus: "rs".into(),
+                direction: ContextDirection::Both,
+                depth: 2,
+                byte_budget: 20_000,
+                continuation_token: None,
+                filter: RobotFilter::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(ambiguous.resolution.confidence, ConfidenceClass::Ambiguous);
+        assert!(ambiguous.resolution.ambiguous);
+        assert!(ambiguous.context_nodes.is_empty());
+    }
     #[test]
     fn reconciliation_scaffold_and_session_tasks_are_ranked_deterministically() {
         let (_d, c) = fixture();
@@ -1155,7 +1280,7 @@ mod tests {
                     focus: "reconciliation".into(),
                     direction: ContextDirection::Both,
                     depth: 2,
-                    byte_budget: 2600,
+                    byte_budget: 5000,
                     continuation_token: token,
                     filter: RobotFilter::default(),
                 },
@@ -1179,7 +1304,7 @@ mod tests {
             focus: "reconciliation".into(),
             direction: ContextDirection::Both,
             depth: 2,
-            byte_budget: 3000,
+            byte_budget: 4000,
             continuation_token: None,
             filter: RobotFilter::default(),
         };
