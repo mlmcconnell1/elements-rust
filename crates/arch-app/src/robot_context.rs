@@ -289,7 +289,25 @@ pub fn resolve_anchors<'a>(
     ctx: &'a DatasetContext,
     query: &NormalizedQuery,
 ) -> Vec<ResolvedAnchor<'a>> {
-    let elements = ctx.model.elements().collect::<Vec<_>>();
+    resolve_eligible_anchors(ctx, query, None)
+}
+
+fn resolve_eligible_anchors<'a>(
+    ctx: &'a DatasetContext,
+    query: &NormalizedQuery,
+    allowed: Option<&BTreeSet<String>>,
+) -> Vec<ResolvedAnchor<'a>> {
+    let elements = ctx
+        .model
+        .elements()
+        .filter(|element| {
+            matches!(
+                element.kind,
+                ElementKind::File | ElementKind::Package | ElementKind::CrateTarget
+            )
+        })
+        .filter(|element| allowed.is_none_or(|ids| ids.contains(&element.common.id)))
+        .collect::<Vec<_>>();
     let mut frequency = BTreeMap::<String, usize>::new();
     for term in &query.terms {
         frequency.insert(
@@ -382,6 +400,33 @@ pub fn resolve_anchors<'a>(
     });
     resolved.truncate(64);
     resolved
+}
+
+fn diversify_candidates<'a>(
+    candidates: Vec<ResolvedAnchor<'a>>,
+    limit: usize,
+) -> Vec<ResolvedAnchor<'a>> {
+    let mut selected = Vec::new();
+    let mut deferred = Vec::new();
+    let mut signatures = BTreeSet::new();
+    for candidate in candidates {
+        let exact = !candidate.evidence.protected_matches.is_empty()
+            || !candidate.evidence.exact_matches.is_empty();
+        let candidate_path = path(candidate.element);
+        let subsystem = candidate_path.split('/').next().unwrap_or(&candidate_path);
+        let signature = (
+            format!("{:?}", candidate.element.kind),
+            subsystem.to_owned(),
+        );
+        if exact || signatures.insert(signature) {
+            selected.push(candidate);
+        } else {
+            deferred.push(candidate);
+        }
+    }
+    selected.extend(deferred);
+    selected.truncate(limit);
+    selected
 }
 
 fn elements_len_bucket(frequency: usize) -> i64 {
@@ -482,9 +527,8 @@ fn confidence_policy(candidates: &[ResolvedAnchor<'_>]) -> ContextResolution {
         confidence,
         ambiguous: confidence == ConfidenceClass::Ambiguous,
         selected_anchor_ids,
-        candidates: candidates
+        candidates: diversify_candidates(candidates.to_vec(), 3)
             .iter()
-            .take(3)
             .map(|candidate| ResolutionCandidate {
                 id: candidate.element.common.id.clone(),
                 path: path(candidate.element),
@@ -602,7 +646,8 @@ pub fn context(
     let allowed = filtered_ids(ctx, &options.filter);
     let query = options.focus.to_lowercase();
     let normalized_query = normalize_query(&options.focus);
-    let resolutions = resolve_anchors(ctx, &normalized_query);
+    let pre_filter_resolutions = resolve_anchors(ctx, &normalized_query);
+    let resolutions = resolve_eligible_anchors(ctx, &normalized_query, Some(&allowed));
     let evidence = resolutions
         .iter()
         .map(|candidate| {
@@ -612,18 +657,8 @@ pub fn context(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let pre_filter_match_count = resolutions.len();
-    let filtered_resolutions = resolutions
-        .iter()
-        .filter(|candidate| allowed.contains(&candidate.element.common.id))
-        .filter(|candidate| {
-            matches!(
-                candidate.element.kind,
-                ElementKind::File | ElementKind::Package | ElementKind::CrateTarget
-            )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let pre_filter_match_count = pre_filter_resolutions.len();
+    let filtered_resolutions = resolutions;
     if filtered_resolutions.is_empty() {
         let mut error = MachineError::new(
             ErrorKind::NotFound,
@@ -1290,6 +1325,10 @@ mod tests {
         let context =
             DatasetContext::load(Some(Path::new("large.jsonl")), directory.path()).unwrap();
         let tied = resolve_anchors(&context, &normalize_query("worker"));
+        assert!(tied.iter().all(|candidate| matches!(
+            candidate.element.kind,
+            ElementKind::File | ElementKind::Package | ElementKind::CrateTarget
+        )));
         assert_eq!(tied.len(), 64);
         assert_eq!(tied[0].element.common.id, "item-000");
         let exact = resolve_anchors(&context, &normalize_query("src/item-099.rs"));
