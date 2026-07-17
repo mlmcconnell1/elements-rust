@@ -91,9 +91,10 @@ resolver version. Consumers should branch on `resolution.confidence`. For
 context. For `ambiguous`,
 present the bounded candidates and ask for an exact ID, path, quoted phrase, or
 tag. For `weak`, present the evidence as suggestions only and request a more
-specific architecture term. A `not_found` error with `match_status` set to
-`no_focus_match` means there is no grounded suggestion; `excluded_by_filters`
-means evidence existed but failed the conjunctive semantic filters.
+specific architecture term. A true no-match returns a successful `weak`
+resolution with no candidates and explicit follow-up guidance. A `not_found`
+error with `match_status` set to `excluded_by_filters` means evidence existed
+but failed the conjunctive semantic filters.
 
 ### Resolver evaluation gates
 

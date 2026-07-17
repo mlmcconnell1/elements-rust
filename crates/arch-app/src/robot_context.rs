@@ -924,7 +924,7 @@ pub fn context(
         .collect::<BTreeMap<_, _>>();
     let pre_filter_match_count = pre_filter_resolutions.len();
     let filtered_resolutions = resolutions;
-    if filtered_resolutions.is_empty() {
+    if filtered_resolutions.is_empty() && pre_filter_match_count > 0 {
         let mut error = MachineError::new(
             ErrorKind::NotFound,
             format!("no architecture element matches focus {:?}", options.focus),
@@ -932,16 +932,16 @@ pub fn context(
         )
         .with_detail("filter_semantics", "conjunctive")
         .with_detail("active_filters", normalized_filters(&options.filter));
-        if pre_filter_match_count > 0 {
-            error = error
-                .with_detail("match_status", "excluded_by_filters")
-                .with_detail("pre_filter_match_count", pre_filter_match_count.to_string());
-        } else {
-            error = error.with_detail("match_status", "no_focus_match");
-        }
+        error = error
+            .with_detail("match_status", "excluded_by_filters")
+            .with_detail("pre_filter_match_count", pre_filter_match_count.to_string());
         return Err(error);
     }
-    let resolution = confidence_policy(ctx, &filtered_resolutions, &normalized_query);
+    let resolution = if filtered_resolutions.is_empty() {
+        empty_weak_resolution(&normalized_query)
+    } else {
+        confidence_policy(ctx, &filtered_resolutions, &normalized_query)
+    };
     let effective_byte_budget = if resolution.selected_anchor_ids.is_empty() {
         options
             .resolution_byte_budget
@@ -1051,6 +1051,41 @@ pub fn context(
     })
 }
 
+fn empty_weak_resolution(query: &NormalizedQuery) -> ContextResolution {
+    ContextResolution {
+        resolver_version: ANCHOR_RESOLVER_VERSION,
+        confidence: ConfidenceClass::Weak,
+        ambiguous: false,
+        selection_mode: SelectionMode::None,
+        selected_anchor_ids: Vec::new(),
+        candidates: Vec::new(),
+        decision_evidence: ConfidenceEvidence {
+            matched_salient_terms: 0,
+            total_salient_terms: query.terms.len(),
+            coverage_basis_points: 0,
+            top_score: 0,
+            runner_up_score: None,
+            separation_basis_points: 0,
+            exact_locator_match: false,
+            high_specificity_field: false,
+            rare_specific_match: false,
+            multi_anchor_union_coverage_basis_points: 0,
+            thresholds_met: Vec::new(),
+            thresholds_missed: vec![
+                "exact_locator",
+                "high_specificity_field",
+                "salient_coverage_gte_60pct",
+                "two_terms_or_one_rare_specific",
+                "score_separation_gte_30pct",
+                "multi_anchor_union_coverage_gte_80pct",
+            ],
+        },
+        follow_up_guidance: vec![
+            "no grounded architecture match; retry with an exact ID, repository path, quoted phrase, or namespaced tag".into(),
+        ],
+    }
+}
+
 fn semantic_terms(ctx: &DatasetContext, matched: &[&Element]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for e in matched {
@@ -1102,6 +1137,23 @@ fn distances(
             if allowed.contains(next) && !out.contains_key(next) {
                 out.insert(next.to_owned(), d + 1);
                 q.push_back(next.to_owned());
+            }
+        }
+        // Structural anchors such as crate targets and packages commonly own
+        // files without carrying dependency edges themselves. Descend through
+        // containment so their file-level graph becomes useful context.
+        if ctx.model.element(&id).is_some_and(|element| {
+            matches!(
+                element.kind,
+                ElementKind::Package | ElementKind::Module | ElementKind::CrateTarget
+            )
+        }) {
+            for edge in graph.containments_from(&id) {
+                let next = edge.target();
+                if allowed.contains(next) && !out.contains_key(next) {
+                    out.insert(next.to_owned(), d + 1);
+                    q.push_back(next.to_owned());
+                }
             }
         }
     }
@@ -1651,6 +1703,62 @@ mod tests {
         assert!(ambiguous.resolution.ambiguous);
         assert!(ambiguous.context_nodes.is_empty());
     }
+
+    #[test]
+    fn no_match_is_weak_guidance_instead_of_provider_failure() {
+        let (_directory, context_fixture) = fixture();
+        let response = context(
+            &context_fixture,
+            &ContextOptions {
+                focus: "unknown frobnicator".into(),
+                direction: ContextDirection::Both,
+                depth: 2,
+                byte_budget: 20_000,
+                resolution_byte_budget: None,
+                continuation_token: None,
+                filter: RobotFilter::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(response.resolution.confidence, ConfidenceClass::Weak);
+        assert!(response.resolution.candidates.is_empty());
+        assert!(response.resolution.selected_anchor_ids.is_empty());
+        assert!(response.matched_nodes.is_empty());
+        assert!(response.context_nodes.is_empty());
+        assert!(response.resolution.follow_up_guidance[0].contains("no grounded"));
+    }
+
+    #[test]
+    fn structural_anchor_descends_to_file_dependency_context() {
+        let (_directory, context_fixture) = fixture();
+        let response = context(
+            &context_fixture,
+            &ContextOptions {
+                focus: "pkg".into(),
+                direction: ContextDirection::Both,
+                depth: 2,
+                byte_budget: 20_000,
+                resolution_byte_budget: None,
+                continuation_token: None,
+                filter: RobotFilter::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(response.resolution.selected_anchor_ids, ["pkg"]);
+        assert!(
+            response
+                .context_nodes
+                .iter()
+                .any(|node| node.id == "reconcile")
+        );
+        assert!(
+            response
+                .context_nodes
+                .iter()
+                .any(|node| node.id == "scaffold")
+        );
+    }
+
     #[test]
     fn reconciliation_scaffold_and_session_tasks_are_ranked_deterministically() {
         let (_d, c) = fixture();

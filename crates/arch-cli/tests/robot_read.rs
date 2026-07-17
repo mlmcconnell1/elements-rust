@@ -381,8 +381,14 @@ fn selfhost_context_scale_is_bounded_fast_and_byte_stable() {
     assert!(first["matched_nodes"].as_array().unwrap().len() <= 1);
     assert!(serde_json::to_vec_pretty(&first).unwrap().len() < 12_000);
 
-    let absent = run_failure(&[fixture.to_str().unwrap(), "--robot-context", "quuxblorb"]);
-    assert_eq!(absent["error"]["details"]["match_status"], "no_focus_match");
+    let absent = run(&[fixture.to_str().unwrap(), "--robot-context", "quuxblorb"]);
+    assert_eq!(absent["resolution"]["confidence"], "weak");
+    assert!(
+        absent["resolution"]["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -458,8 +464,14 @@ fn context_reports_conjunctive_filter_exclusion_separately_from_no_match() {
     assert_eq!(filters["language"], "rust");
     assert_eq!(filters["path_prefix"], "pkg/loader");
 
-    let absent = run_failure(&[fixture, "--robot-context", "definitely-absent"]);
-    assert_eq!(absent["error"]["details"]["match_status"], "no_focus_match");
+    let absent = run(&[fixture, "--robot-context", "definitely-absent"]);
+    assert_eq!(absent["resolution"]["confidence"], "weak");
+    assert!(
+        absent["resolution"]["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
