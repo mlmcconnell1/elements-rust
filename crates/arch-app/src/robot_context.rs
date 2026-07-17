@@ -108,7 +108,23 @@ pub struct ContextResolution {
     pub ambiguous: bool,
     pub selected_anchor_ids: Vec<String>,
     pub candidates: Vec<ResolutionCandidate>,
+    pub decision_evidence: ConfidenceEvidence,
     pub follow_up_guidance: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ConfidenceEvidence {
+    pub matched_salient_terms: usize,
+    pub total_salient_terms: usize,
+    pub coverage_basis_points: u16,
+    pub top_score: i64,
+    pub runner_up_score: Option<i64>,
+    pub separation_basis_points: u16,
+    pub exact_locator_match: bool,
+    pub high_specificity_field: bool,
+    pub rare_specific_match: bool,
+    pub thresholds_met: Vec<&'static str>,
+    pub thresholds_missed: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -164,7 +180,15 @@ pub struct AnchorEvidence {
     pub matched_fields: Vec<String>,
     pub exact_matches: Vec<String>,
     pub protected_matches: Vec<String>,
+    pub term_rarity: Vec<TermRarity>,
     pub tie_break_reason: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TermRarity {
+    pub term: String,
+    pub document_frequency: usize,
+    pub score_multiplier: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -176,7 +200,7 @@ pub struct ResolvedAnchor<'a> {
 const CONTEXT_SCHEMA: &str = "robot.context";
 const CONTEXT_SCHEMA_VERSION: &str = "1.2";
 pub const QUERY_NORMALIZATION_VERSION: &str = "1.1";
-pub const ANCHOR_RESOLVER_VERSION: &str = "1.0";
+pub const ANCHOR_RESOLVER_VERSION: &str = "1.1";
 
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "for", "in", "of", "on", "please", "the", "to", "with",
@@ -331,6 +355,7 @@ fn resolve_eligible_anchors<'a>(
             let mut matched_fields = BTreeSet::new();
             let mut exact_matches = Vec::new();
             let mut protected_matches = Vec::new();
+            let mut term_rarity = Vec::new();
             for term in &query.terms {
                 let mut best = 0;
                 for (field, value, weight) in &searchable {
@@ -344,9 +369,15 @@ fn resolve_eligible_anchors<'a>(
                     }
                 }
                 if best > 0 {
-                    let rarity = 1 + elements_len_bucket(frequency.get(term).copied().unwrap_or(1));
+                    let document_frequency = frequency.get(term).copied().unwrap_or(1);
+                    let rarity = 1 + elements_len_bucket(document_frequency);
                     score += best * rarity;
                     matched_terms.push(term.clone());
+                    term_rarity.push(TermRarity {
+                        term: term.clone(),
+                        document_frequency,
+                        score_multiplier: rarity,
+                    });
                 }
             }
             for protected in &query.protected_terms {
@@ -387,6 +418,7 @@ fn resolve_eligible_anchors<'a>(
                     matched_fields: matched_fields.into_iter().collect(),
                     exact_matches,
                     protected_matches,
+                    term_rarity,
                     tie_break_reason: "score_desc_then_canonical_id",
                 },
             })
@@ -473,7 +505,10 @@ fn fields<'a>(ctx: &'a DatasetContext, element: &'a Element) -> Vec<(&'static st
     values
 }
 
-fn confidence_policy(candidates: &[ResolvedAnchor<'_>]) -> ContextResolution {
+fn confidence_policy(
+    candidates: &[ResolvedAnchor<'_>],
+    query: &NormalizedQuery,
+) -> ContextResolution {
     let top = &candidates[0];
     let exact = !top.evidence.protected_matches.is_empty()
         || top
@@ -482,9 +517,14 @@ fn confidence_policy(candidates: &[ResolvedAnchor<'_>]) -> ContextResolution {
             .iter()
             .any(|field| matches!(field.as_str(), "canonical_id" | "path"))
             && !top.evidence.exact_matches.is_empty();
-    let separated = candidates.get(1).is_none_or(|second| {
-        second.evidence.total_score.saturating_mul(100)
-            < top.evidence.total_score.saturating_mul(70)
+    let runner_up_score = candidates.get(1).map(|second| second.evidence.total_score);
+    let separation_basis_points = runner_up_score.map_or(10_000, |runner_up| {
+        if top.evidence.total_score <= 0 {
+            0
+        } else {
+            ((top.evidence.total_score.saturating_sub(runner_up).max(0) * 10_000)
+                / top.evidence.total_score) as u16
+        }
     });
     let high_signal = top.evidence.matched_fields.iter().any(|field| {
         matches!(
@@ -498,7 +538,68 @@ fn confidence_policy(candidates: &[ResolvedAnchor<'_>]) -> ContextResolution {
                 | "architectural_layer"
         )
     });
-    let (confidence, selected_anchor_ids, guidance) = if exact || (high_signal && separated) {
+    let downweighted = query
+        .downweighted_terms
+        .iter()
+        .map(|term| term.value.as_str())
+        .collect::<BTreeSet<_>>();
+    let salient_terms = query
+        .terms
+        .iter()
+        .filter(|term| !downweighted.contains(term.as_str()))
+        .collect::<Vec<_>>();
+    let matched_salient_terms = salient_terms
+        .iter()
+        .filter(|term| top.evidence.matched_terms.contains(term))
+        .count();
+    let coverage_basis_points = if salient_terms.is_empty() {
+        0
+    } else {
+        ((matched_salient_terms * 10_000) / salient_terms.len()) as u16
+    };
+    let specific_field_count = top
+        .evidence
+        .matched_fields
+        .iter()
+        .filter(|field| {
+            matches!(
+                field.as_str(),
+                "canonical_id"
+                    | "path"
+                    | "name"
+                    | "native_tags"
+                    | "annotation_tags"
+                    | "responsibilities"
+                    | "architectural_layer"
+            )
+        })
+        .count();
+    let rare_specific = high_signal
+        && top.evidence.term_rarity.iter().any(|term| {
+            !downweighted.contains(term.term.as_str())
+                && (term.score_multiplier >= 4
+                    || (term.score_multiplier >= 2 && specific_field_count >= 3))
+        });
+    let separated = separation_basis_points >= 3_000;
+    let covered = coverage_basis_points >= 6_000;
+    let enough_terms = matched_salient_terms >= 2 || (matched_salient_terms == 1 && rare_specific);
+    let mut thresholds_met = Vec::new();
+    let mut thresholds_missed = Vec::new();
+    for (met, label) in [
+        (exact, "exact_locator"),
+        (high_signal, "high_specificity_field"),
+        (covered, "salient_coverage_gte_60pct"),
+        (enough_terms, "two_terms_or_one_rare_specific"),
+        (separated, "score_separation_gte_30pct"),
+    ] {
+        if met {
+            thresholds_met.push(label);
+        } else {
+            thresholds_missed.push(label);
+        }
+    }
+    let strong = exact || (high_signal && covered && enough_terms && separated);
+    let (confidence, selected_anchor_ids, guidance) = if strong {
         (
             ConfidenceClass::Strong,
             vec![top.element.common.id.clone()],
@@ -535,6 +636,19 @@ fn confidence_policy(candidates: &[ResolvedAnchor<'_>]) -> ContextResolution {
                 evidence: candidate.evidence.clone(),
             })
             .collect(),
+        decision_evidence: ConfidenceEvidence {
+            matched_salient_terms,
+            total_salient_terms: salient_terms.len(),
+            coverage_basis_points,
+            top_score: top.evidence.total_score,
+            runner_up_score,
+            separation_basis_points,
+            exact_locator_match: exact,
+            high_specificity_field: high_signal,
+            rare_specific_match: rare_specific,
+            thresholds_met,
+            thresholds_missed,
+        },
         follow_up_guidance: guidance,
     }
 }
@@ -676,7 +790,7 @@ pub fn context(
         }
         return Err(error);
     }
-    let resolution = confidence_policy(&filtered_resolutions);
+    let resolution = confidence_policy(&filtered_resolutions, &normalized_query);
     let matched = resolution
         .selected_anchor_ids
         .iter()
@@ -1353,6 +1467,12 @@ mod tests {
         .unwrap();
         assert_eq!(weak.resolution.confidence, ConfidenceClass::Weak);
         assert!(weak.resolution.selected_anchor_ids.is_empty());
+        assert!(
+            weak.resolution
+                .decision_evidence
+                .thresholds_missed
+                .contains(&"high_specificity_field")
+        );
         assert!(weak.matched_nodes.is_empty());
         assert!(weak.context_nodes.is_empty());
 
@@ -1390,6 +1510,8 @@ mod tests {
             .unwrap();
             assert_eq!(r.schema, CONTEXT_SCHEMA);
             assert_eq!(r.schema_version, CONTEXT_SCHEMA_VERSION);
+            assert!(r.resolution.decision_evidence.coverage_basis_points > 0);
+            assert!(!r.resolution.decision_evidence.thresholds_met.is_empty());
             assert_eq!(r.matched_nodes[0].display_name, format!("{focus}.rs"));
             assert!(r.context_nodes.iter().all(|n| {
                 n.inclusion_reasons
@@ -1434,7 +1556,7 @@ mod tests {
             focus: "reconciliation".into(),
             direction: ContextDirection::Both,
             depth: 2,
-            byte_budget: 4000,
+            byte_budget: 5000,
             continuation_token: None,
             filter: RobotFilter::default(),
         };

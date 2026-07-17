@@ -46,7 +46,7 @@ fn selfhost_context_tasks_are_deterministic_and_grounded() {
         assert_eq!(first["schema_version"], "1.2");
         assert_eq!(first["original_query"], focus);
         assert_eq!(first["normalization"]["version"], "1.1");
-        assert_eq!(first["resolution"]["resolver_version"], "1.0");
+        assert_eq!(first["resolution"]["resolver_version"], "1.1");
         let confidence = first["resolution"]["confidence"].as_str().unwrap();
         assert!(matches!(confidence, "strong" | "ambiguous"));
         if confidence == "strong" {

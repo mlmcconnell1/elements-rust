@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -1227,7 +1229,7 @@ fn context_response_schema() -> serde_json::Value {
                 "type":"object","additionalProperties":false,
                 "required":["version","original","terms","phrases","protected_terms","ignored_terms","downweighted_terms"],
                 "properties":{
-                    "version":{"const":"1.0"},"original":{"type":"string"},
+                    "version":{"const":"1.1"},"original":{"type":"string"},
                     "terms":{"type":"array","items":{"type":"string"}},
                     "phrases":{"type":"array","items":{"type":"string"}},
                     "protected_terms":{"type":"array","items":{"$ref":"#/$defs/protected_term"}},
@@ -1237,7 +1239,7 @@ fn context_response_schema() -> serde_json::Value {
             },
             "anchor_evidence":{
                 "type":"object","additionalProperties":false,
-                "required":["total_score","matched_terms","unmatched_terms","matched_fields","exact_matches","protected_matches","tie_break_reason"],
+                "required":["total_score","matched_terms","unmatched_terms","matched_fields","exact_matches","protected_matches","term_rarity","tie_break_reason"],
                 "properties":{
                     "total_score":{"type":"integer"},
                     "matched_terms":{"type":"array","items":{"type":"string"}},
@@ -1245,6 +1247,7 @@ fn context_response_schema() -> serde_json::Value {
                     "matched_fields":{"type":"array","items":{"type":"string"}},
                     "exact_matches":{"type":"array","items":{"type":"string"}},
                     "protected_matches":{"type":"array","items":{"type":"string"}},
+                    "term_rarity":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["term","document_frequency","score_multiplier"],"properties":{"term":{"type":"string"},"document_frequency":{"type":"integer","minimum":1},"score_multiplier":{"type":"integer","minimum":1}}}},
                     "tie_break_reason":{"type":"string"}
                 }
             },
@@ -1254,13 +1257,14 @@ fn context_response_schema() -> serde_json::Value {
             },
             "resolution":{
                 "type":"object","additionalProperties":false,
-                "required":["resolver_version","confidence","ambiguous","selected_anchor_ids","candidates","follow_up_guidance"],
+                "required":["resolver_version","confidence","ambiguous","selected_anchor_ids","candidates","decision_evidence","follow_up_guidance"],
                 "properties":{
-                    "resolver_version":{"const":"1.0"},
+                    "resolver_version":{"const":"1.1"},
                     "confidence":{"enum":["strong","ambiguous","weak"]},
                     "ambiguous":{"type":"boolean"},
                     "selected_anchor_ids":{"type":"array","maxItems":1,"items":{"type":"string"}},
                     "candidates":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/resolution_candidate"}},
+                    "decision_evidence":{"type":"object","additionalProperties":false,"required":["matched_salient_terms","total_salient_terms","coverage_basis_points","top_score","runner_up_score","separation_basis_points","exact_locator_match","high_specificity_field","rare_specific_match","thresholds_met","thresholds_missed"],"properties":{"matched_salient_terms":{"type":"integer"},"total_salient_terms":{"type":"integer"},"coverage_basis_points":{"type":"integer","minimum":0,"maximum":10000},"top_score":{"type":"integer"},"runner_up_score":{"type":["integer","null"]},"separation_basis_points":{"type":"integer","minimum":0,"maximum":10000},"exact_locator_match":{"type":"boolean"},"high_specificity_field":{"type":"boolean"},"rare_specific_match":{"type":"boolean"},"thresholds_met":{"type":"array","items":{"type":"string"}},"thresholds_missed":{"type":"array","items":{"type":"string"}}}},
                     "follow_up_guidance":{"type":"array","items":{"type":"string"}}
                 }
             },
