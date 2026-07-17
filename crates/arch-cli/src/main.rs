@@ -1225,13 +1225,14 @@ fn context_response_schema() -> serde_json::Value {
             },
             "normalization":{
                 "type":"object","additionalProperties":false,
-                "required":["version","original","terms","phrases","protected_terms","ignored_terms"],
+                "required":["version","original","terms","phrases","protected_terms","ignored_terms","downweighted_terms"],
                 "properties":{
                     "version":{"const":"1.0"},"original":{"type":"string"},
                     "terms":{"type":"array","items":{"type":"string"}},
                     "phrases":{"type":"array","items":{"type":"string"}},
                     "protected_terms":{"type":"array","items":{"$ref":"#/$defs/protected_term"}},
-                    "ignored_terms":{"type":"array","items":{"$ref":"#/$defs/ignored_term"}}
+                    "ignored_terms":{"type":"array","items":{"$ref":"#/$defs/ignored_term"}},
+                    "downweighted_terms":{"type":"array","items":{"$ref":"#/$defs/ignored_term"}}
                 }
             },
             "anchor_evidence":{

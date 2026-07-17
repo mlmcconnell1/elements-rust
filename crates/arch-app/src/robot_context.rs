@@ -126,6 +126,7 @@ pub struct NormalizedQuery {
     pub phrases: Vec<String>,
     pub protected_terms: Vec<ProtectedTerm>,
     pub ignored_terms: Vec<IgnoredTerm>,
+    pub downweighted_terms: Vec<DownweightedTerm>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -150,6 +151,12 @@ pub struct IgnoredTerm {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DownweightedTerm {
+    pub value: String,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AnchorEvidence {
     pub total_score: i64,
     pub matched_terms: Vec<String>,
@@ -168,12 +175,14 @@ pub struct ResolvedAnchor<'a> {
 
 const CONTEXT_SCHEMA: &str = "robot.context";
 const CONTEXT_SCHEMA_VERSION: &str = "1.2";
-pub const QUERY_NORMALIZATION_VERSION: &str = "1.0";
+pub const QUERY_NORMALIZATION_VERSION: &str = "1.1";
 pub const ANCHOR_RESOLVER_VERSION: &str = "1.0";
 
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "for", "in", "of", "on", "please", "the", "to", "with",
 ];
+
+const GENERIC_TASK_TERMS: &[&str] = &["change", "implement", "review", "update"];
 
 /// Normalize ordinary task prose without weakening exact architecture locators.
 #[must_use]
@@ -182,6 +191,7 @@ pub fn normalize_query(query: &str) -> NormalizedQuery {
     let mut terms = Vec::new();
     let mut protected_terms = Vec::new();
     let mut ignored_terms = Vec::new();
+    let mut downweighted_terms = Vec::new();
     for raw in unquoted.split_whitespace() {
         let trimmed = raw.trim_matches(|c: char| {
             c.is_ascii_punctuation() && !matches!(c, '/' | '\\' | ':' | '#' | '.' | '-' | '_')
@@ -196,10 +206,7 @@ pub fn normalize_query(query: &str) -> NormalizedQuery {
             });
             continue;
         }
-        for token in trimmed.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if token.is_empty() {
-                continue;
-            }
+        for token in split_compound(trimmed) {
             let lower = token.to_lowercase();
             if STOP_WORDS.binary_search(&lower.as_str()).is_ok() {
                 ignored_terms.push(IgnoredTerm {
@@ -207,7 +214,17 @@ pub fn normalize_query(query: &str) -> NormalizedQuery {
                     reason: "stop_word_v1",
                 });
             } else {
-                terms.push(normalize_variant(&lower));
+                let normalized = normalize_variant(&lower);
+                if GENERIC_TASK_TERMS
+                    .binary_search(&normalized.as_str())
+                    .is_ok()
+                {
+                    downweighted_terms.push(DownweightedTerm {
+                        value: normalized.clone(),
+                        reason: "generic_task_term_v1",
+                    });
+                }
+                terms.push(normalized);
             }
         }
     }
@@ -219,6 +236,8 @@ pub fn normalize_query(query: &str) -> NormalizedQuery {
     protected_terms.dedup();
     ignored_terms.sort_by(|a, b| a.value.cmp(&b.value));
     ignored_terms.dedup();
+    downweighted_terms.sort_by(|a, b| a.value.cmp(&b.value));
+    downweighted_terms.dedup();
     NormalizedQuery {
         version: QUERY_NORMALIZATION_VERSION,
         original: query.to_owned(),
@@ -226,7 +245,39 @@ pub fn normalize_query(query: &str) -> NormalizedQuery {
         phrases,
         protected_terms,
         ignored_terms,
+        downweighted_terms,
     }
+}
+
+fn split_compound(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let characters = value.chars().collect::<Vec<_>>();
+    for (index, character) in characters.iter().copied().enumerate() {
+        if !character.is_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let previous = index.checked_sub(1).and_then(|i| characters.get(i));
+        let next = characters.get(index + 1);
+        let next_next = characters.get(index + 2);
+        let camel_boundary = character.is_uppercase()
+            && !current.is_empty()
+            && (previous.is_some_and(|c| c.is_lowercase())
+                || (previous.is_some_and(|c| c.is_uppercase())
+                    && next.is_some_and(|c| c.is_lowercase())
+                    && next_next.is_some_and(|c| c.is_lowercase())));
+        if camel_boundary {
+            tokens.push(std::mem::take(&mut current));
+        }
+        current.push(character);
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
 }
 
 /// Resolve bounded architecture anchors using explicit evidence weights.
@@ -501,12 +552,15 @@ fn protected_kind(value: &str) -> Option<ProtectedTermKind> {
 
 fn normalize_variant(value: &str) -> String {
     let common_verb = match value {
+        "changed" | "changing" => Some("change"),
         "emitted" | "emitting" => Some("emit"),
         "extracted" | "extracting" => Some("extract"),
         "framed" | "framing" => Some("frame"),
         "implemented" | "implementing" => Some("implement"),
         "persisted" | "persisting" => Some("persist"),
         "planned" | "planning" => Some("plan"),
+        "ranked" | "ranking" => Some("rank"),
+        "reviewed" | "reviewing" => Some("review"),
         "resolved" | "resolving" => Some("resolve"),
         "running" => Some("run"),
         "served" | "serving" => Some("serve"),
@@ -1097,6 +1151,13 @@ mod tests {
                 "planned framed persistence",
                 vec!["frame", "persistence", "plan"],
             ),
+            (
+                "ranking tokenStreams HTTPServer unicode—compound snake_case kebab-case dotted.name",
+                vec![
+                    "case", "compound", "dotted", "http", "kebab", "name", "rank", "server",
+                    "snake", "stream", "token", "unicode",
+                ],
+            ),
         ];
         for (query, expected) in cases {
             let normalized = normalize_query(query);
@@ -1107,6 +1168,27 @@ mod tests {
 
         let protected = normalize_query(
             r#"inspect "Exact API Surface" file:src/lib.rs src/parser.rs#parse layer:domain arch-rust-msf.1"#,
+        );
+        assert_eq!(
+            normalize_query("implement reviewing changed updates").downweighted_terms,
+            [
+                DownweightedTerm {
+                    value: "change".into(),
+                    reason: "generic_task_term_v1"
+                },
+                DownweightedTerm {
+                    value: "implement".into(),
+                    reason: "generic_task_term_v1"
+                },
+                DownweightedTerm {
+                    value: "review".into(),
+                    reason: "generic_task_term_v1"
+                },
+                DownweightedTerm {
+                    value: "update".into(),
+                    reason: "generic_task_term_v1"
+                },
+            ]
         );
         assert_eq!(protected.phrases, ["Exact API Surface"]);
         assert_eq!(
