@@ -190,6 +190,9 @@ fn project(a: &Annotation) -> ProjectedAnnotation {
     if !a.ai.architectural_layer.is_empty() {
         direct.push("architectural_layer".into());
     }
+    if !a.tags.is_empty() {
+        direct.push("tags".into());
+    }
     ProjectedAnnotation {
         summary: a.summary.clone(),
         responsibilities: unique(&[], &a.responsibilities),
@@ -259,6 +262,25 @@ fn inherit_structural(
                     for (child_id, child) in &children {
                         if !child.responsibilities.is_empty() {
                             add_provenance(target, "responsibilities", child_id, child, id);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !target
+                .provenance
+                .direct_fields
+                .iter()
+                .any(|value| value == "tags")
+            {
+                let before = target.tags.len();
+                for (_, child) in &children {
+                    target.tags = unique(&target.tags, &child.tags);
+                }
+                if target.tags.len() > before {
+                    for (child_id, child) in &children {
+                        if !child.tags.is_empty() {
+                            add_provenance(target, "tags", child_id, child, id);
                         }
                     }
                     changed = true;
@@ -512,6 +534,35 @@ mod tests {
                 ]]
             );
         }
+    }
+
+    #[test]
+    fn tags_are_unique_and_inherit_with_leaf_provenance() {
+        let model = model();
+        let mut leaf = annotation("a", "", &[], "");
+        leaf.tags = vec![
+            "capability:reconciliation".into(),
+            "role:public_entrypoint".into(),
+            "capability:reconciliation".into(),
+        ];
+        let overlay = Overlay::build(&model, [leaf], OrphanMode::Reject).unwrap();
+        let direct = overlay.projection_for("a").unwrap();
+        assert_eq!(
+            direct.tags,
+            ["capability:reconciliation", "role:public_entrypoint"]
+        );
+        assert!(direct.provenance.direct_fields.contains(&"tags".into()));
+        let root = overlay.projection_for("crate").unwrap();
+        assert_eq!(root.tags, direct.tags);
+        assert_eq!(root.provenance.inherited_fields["tags"], ["a"]);
+        assert_eq!(
+            root.provenance.inheritance_paths["tags"],
+            [vec![
+                String::from("a"),
+                String::from("module"),
+                String::from("crate"),
+            ]]
+        );
     }
 
     #[test]

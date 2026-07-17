@@ -15,6 +15,7 @@ pub struct LayersOptions {
     pub kinds: BTreeSet<ElementKind>,
     pub limit: Option<usize>,
     pub compact: bool,
+    pub allowed_ids: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -59,6 +60,7 @@ pub struct RollupOptions {
     pub kinds: BTreeSet<ElementKind>,
     pub limit: Option<usize>,
     pub compact: bool,
+    pub allowed_ids: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -75,6 +77,13 @@ pub struct HierarchyNode {
 pub struct RollupResponse {
     pub total_nodes: usize,
     pub total_packages: usize,
+    pub total_hierarchy: usize,
+    pub total_subsystems: usize,
+    pub total_entrypoints: usize,
+    pub total_bridges: usize,
+    pub total_inspection_steps: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub truncated_sections: Vec<String>,
     pub hierarchy: Vec<HierarchyNode>,
     pub subsystems: Vec<Subsystem>,
     pub entrypoints: Vec<Entrypoint>,
@@ -94,6 +103,12 @@ pub struct Subsystem {
     pub production_files: usize,
     pub test_files: usize,
     pub loc: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub layer_distribution: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub primary_layer: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_layer: bool,
     /// Number of visible nodes projected through semantic containment boundaries.
     pub projected_nodes: usize,
     /// Visible files assigned only by the deterministic filesystem fallback.
@@ -150,7 +165,11 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
     let mut nodes = context
         .model
         .elements()
-        .filter(|n| permits(n, &options.kinds) && in_scope(n, &options.scope))
+        .filter(|n| {
+            permits(n, &options.kinds)
+                && in_scope(n, &options.scope)
+                && allowed(n, options.allowed_ids.as_ref())
+        })
         .map(|n| (n, effective_layer(context, n)))
         .collect::<Vec<_>>();
     nodes.sort_by(|a, b| a.0.common.id.cmp(&b.0.common.id));
@@ -307,12 +326,22 @@ fn effective_layer(context: &DatasetContext, node: &Element) -> (String, &'stati
 }
 
 #[must_use]
+#[allow(clippy::too_many_lines)] // orientation assembly keeps totals and caps visibly aligned
 pub fn rollup(context: &DatasetContext, options: &RollupOptions) -> RollupResponse {
     let graph = ArchitectureGraph::from_model(&context.model);
+    let effective_kinds = if options.compact && options.kinds.is_empty() {
+        BTreeSet::from([ElementKind::File, ElementKind::Package])
+    } else {
+        options.kinds.clone()
+    };
     let ids = context
         .model
         .elements()
-        .filter(|n| permits(n, &options.kinds) && in_scope(n, &options.scope))
+        .filter(|n| {
+            permits(n, &effective_kinds)
+                && in_scope(n, &options.scope)
+                && allowed(n, options.allowed_ids.as_ref())
+        })
         .map(|n| n.common.id.clone())
         .collect::<BTreeSet<_>>();
     let bridge_cap = options
@@ -327,9 +356,12 @@ pub fn rollup(context: &DatasetContext, options: &RollupOptions) -> RollupRespon
         node.children = None;
         node.total_children = 0;
     }
-    if let Some(limit) = options.limit {
-        hierarchy.truncate(limit);
-    }
+    let total_hierarchy = hierarchy.len();
+    hierarchy.truncate(
+        options
+            .limit
+            .unwrap_or(if options.compact { 8 } else { usize::MAX }),
+    );
     let total_nodes = ids.len();
     let total_packages = context
         .model
@@ -338,11 +370,22 @@ pub fn rollup(context: &DatasetContext, options: &RollupOptions) -> RollupRespon
         .filter(|n| ids.contains(&n.common.id))
         .count();
     let mut subsystems = build_subsystems(context, &ids);
-    if options.compact {
-        subsystems.truncate(8);
-    }
+    let total_subsystems = subsystems.len();
+    subsystems.truncate(
+        options
+            .limit
+            .unwrap_or(if options.compact { 8 } else { usize::MAX }),
+    );
     let mut entrypoints = collect_entrypoints(context, &ids);
-    let bridges = collect_bridges(&graph, context, &ids, bridge_cap);
+    let total_entrypoints = entrypoints.len();
+    entrypoints.truncate(
+        options
+            .limit
+            .unwrap_or(if options.compact { 5 } else { usize::MAX }),
+    );
+    let all_bridges = collect_bridges(&graph, context, &ids, usize::MAX);
+    let total_bridges = all_bridges.len();
+    let bridges = all_bridges.into_iter().take(bridge_cap).collect::<Vec<_>>();
     let inspection_order = inspection(
         context,
         &graph,
@@ -357,9 +400,31 @@ pub fn rollup(context: &DatasetContext, options: &RollupOptions) -> RollupRespon
             .total_cmp(&a.entry_point_score)
             .then(a.path.cmp(&b.path))
     });
+    let total_inspection_steps = inspection_order.len();
+    let truncated_sections = [
+        ("hierarchy", hierarchy.len(), total_hierarchy),
+        ("subsystems", subsystems.len(), total_subsystems),
+        ("entrypoints", entrypoints.len(), total_entrypoints),
+        ("bridges", bridges.len(), total_bridges),
+        (
+            "inspection_order",
+            inspection_order.len(),
+            total_inspection_steps,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, shown, total)| shown < total)
+    .map(|(name, _, _)| name.to_owned())
+    .collect();
     RollupResponse {
         total_nodes,
         total_packages,
+        total_hierarchy,
+        total_subsystems,
+        total_entrypoints,
+        total_bridges,
+        total_inspection_steps,
+        truncated_sections,
         hierarchy,
         subsystems,
         entrypoints,
@@ -377,7 +442,6 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
     let mut boundaries = [ElementKind::CrateTarget, ElementKind::Package]
         .into_iter()
         .flat_map(|kind| context.model.elements_by_kind(kind))
-        .filter(|node| ids.contains(&node.common.id))
         .collect::<Vec<_>>();
     boundaries.sort_by(|a, b| {
         boundary_rank(a.kind)
@@ -421,11 +485,28 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             });
         let label = if let Some(group) = semantic_group {
             group.to_owned()
+        } else if boundary.kind == ElementKind::CrateTarget {
+            path(boundary)
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&boundary.name)
+                .to_owned()
         } else if inherited_layer {
             format!("layer:{}", projection.unwrap().ai.architectural_layer)
         } else {
             subsystem_label(path(boundary))
         };
+        let mut layer_distribution = BTreeMap::new();
+        for file in &files {
+            let (layer, _, _) = effective_layer(context, file);
+            if !layer.is_empty() {
+                *layer_distribution.entry(layer).or_insert(0) += 1;
+            }
+        }
+        let primary_layer = primary_layer(&layer_distribution);
+        let mixed_layer = layer_distribution.len() > 1;
         let summary = projection.map_or_else(|| boundary.summary.clone(), |p| p.summary.clone());
         result.push(Subsystem {
             label,
@@ -447,6 +528,9 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             production_files,
             test_files,
             loc: files.iter().map(|n| n.loc).sum(),
+            layer_distribution,
+            primary_layer,
+            mixed_layer,
             projected_nodes: files.len() + 1,
             fallback_nodes: 0,
             key_package: boundary.common.id.clone(),
@@ -472,6 +556,9 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             production_files: usize::from(!is_test(file) && !is_generated(file)),
             test_files: usize::from(is_test(file)),
             loc: file.loc,
+            layer_distribution: BTreeMap::new(),
+            primary_layer: String::new(),
+            mixed_layer: false,
             projected_nodes: 0,
             fallback_nodes: 1,
             key_package: String::new(),
@@ -491,6 +578,9 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
                 production_files: 0,
                 test_files: 0,
                 loc: 0,
+                layer_distribution: BTreeMap::new(),
+                primary_layer: String::new(),
+                mixed_layer: false,
                 projected_nodes: 0,
                 fallback_nodes: 0,
                 key_package: String::new(),
@@ -503,6 +593,11 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
         entry.production_files += subsystem.production_files;
         entry.test_files += subsystem.test_files;
         entry.loc += subsystem.loc;
+        for (layer, count) in subsystem.layer_distribution {
+            *entry.layer_distribution.entry(layer).or_insert(0) += count;
+        }
+        entry.primary_layer = primary_layer(&entry.layer_distribution);
+        entry.mixed_layer = entry.layer_distribution.len() > 1;
         entry.projected_nodes += subsystem.projected_nodes;
         entry.fallback_nodes += subsystem.fallback_nodes;
         if entry.key_package.is_empty() {
@@ -525,6 +620,13 @@ fn build_subsystems(context: &DatasetContext, ids: &BTreeSet<String>) -> Vec<Sub
             .then(a.label.cmp(&b.label))
     });
     result
+}
+
+fn primary_layer(distribution: &BTreeMap<String, usize>) -> String {
+    distribution
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .map_or_else(String::new, |(layer, _)| layer.clone())
 }
 
 fn boundary_rank(kind: ElementKind) -> u8 {
@@ -554,13 +656,13 @@ fn descendants<'a>(
     let mut files = Vec::new();
     while let Some(id) = todo.pop() {
         for edge in context.model.children_of_parent(&id) {
-            if !seen.insert(edge.child.clone()) || !ids.contains(&edge.child) {
+            if !seen.insert(edge.child.clone()) {
                 continue;
             }
             if let Some(node) = context.model.element(&edge.child) {
-                if node.kind == ElementKind::File {
+                if node.kind == ElementKind::File && ids.contains(&edge.child) {
                     files.push(node);
-                } else {
+                } else if node.kind != ElementKind::File {
                     todo.push(edge.child.clone());
                 }
             }
@@ -801,6 +903,9 @@ fn hierarchy_leaf(node: &Element, children: Vec<HierarchyNode>) -> HierarchyNode
 fn permits(node: &Element, kinds: &BTreeSet<ElementKind>) -> bool {
     node.kind != ElementKind::Codebase && (kinds.is_empty() || kinds.contains(&node.kind))
 }
+fn allowed(node: &Element, ids: Option<&BTreeSet<String>>) -> bool {
+    ids.is_none_or(|ids| ids.contains(&node.common.id))
+}
 fn path(node: &Element) -> &str {
     node.semantic_locator
         .as_ref()
@@ -916,5 +1021,29 @@ mod tests {
                 .iter()
                 .all(|s| !s.boundary_ids.contains(&"package-a".into()))
         );
+
+        let compact = rollup(
+            &context,
+            &RollupOptions {
+                compact: true,
+                kinds: BTreeSet::from([ElementKind::File, ElementKind::Package]),
+                ..RollupOptions::default()
+            },
+        );
+        assert_eq!(compact.total_nodes, 6);
+        assert!(
+            compact
+                .subsystems
+                .iter()
+                .any(|subsystem| subsystem.boundary_ids.contains(&"crate-a".into()))
+        );
+        assert!(
+            compact
+                .subsystems
+                .iter()
+                .any(|subsystem| subsystem.boundary_ids.contains(&"crate-b".into()))
+        );
+        assert!(compact.hierarchy.len() <= 8);
+        assert!(compact.subsystems.len() <= 8);
     }
 }

@@ -205,6 +205,8 @@ pub struct ViewParams {
     pub in_cycle: Option<bool>,
     #[serde(default)]
     pub package: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(flatten)]
     pub page: PageParams,
 }

@@ -111,7 +111,10 @@ fn robot_help_describes_only_callable_r0_commands() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["manifest_version"], "1");
     let commands = value["commands"].as_array().unwrap();
-    assert_eq!(commands.len(), 17);
+    assert_eq!(commands.len(), 18);
+    assert!(commands.iter().any(|command| {
+        command["name"] == "arch-rust --robot-context" && command["schema"] == "robot.context"
+    }));
     assert!(
         commands
             .iter()

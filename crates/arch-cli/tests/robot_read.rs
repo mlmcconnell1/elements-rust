@@ -17,6 +17,43 @@ fn run(args: &[&str]) -> serde_json::Value {
 }
 
 #[test]
+fn selfhost_context_tasks_are_deterministic_and_grounded() {
+    let fixture = root().join(".arch/arch.scaffold.jsonl");
+    let fixture = fixture.to_str().unwrap();
+    for focus in ["reconciliation", "scaffold", "session"] {
+        let args = [
+            fixture,
+            "--robot-context",
+            focus,
+            "--scope=production",
+            "--direction=both",
+            "--depth=2",
+            "--byte-budget=12000",
+        ];
+        let first = run(&args);
+        let second = run(&args);
+        assert_eq!(first, second, "context changed for {focus}");
+        assert!(
+            !first["matched_nodes"].as_array().unwrap().is_empty(),
+            "{focus}"
+        );
+        assert!(
+            first["matched_nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| {
+                    node["inclusion_reasons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|reason| reason == "focus_match")
+                })
+        );
+    }
+}
+
+#[test]
 fn minimal_summary_matches_contract_totals_and_induced_filter() {
     let fixture = root().join("testdata/ccsm/minimal.jsonl");
     let all = run(&[fixture.to_str().unwrap(), "--robot-summary"]);
@@ -31,6 +68,33 @@ fn minimal_summary_matches_contract_totals_and_induced_filter() {
     ]);
     assert_eq!(packages["total_nodes"], 2);
     assert_eq!(packages["total_edges"], 0);
+}
+
+#[test]
+fn semantic_filters_apply_to_summary_search_and_node_neighborhoods() {
+    let fixture = root().join("testdata/ccsm/minimal.jsonl");
+    let fixture = fixture.to_str().unwrap();
+    let summary = run(&[
+        fixture,
+        "--robot-summary",
+        "--language=go",
+        "--path-prefix=pkg/loader",
+    ]);
+    assert_eq!(summary["total_nodes"], 2);
+    assert_eq!(summary["total_edges"], 0);
+
+    let search = run(&[fixture, "--robot-search", "ccsm", "--package=pkg/loader"]);
+    assert_eq!(search["total_matches"], 1);
+    assert_eq!(search["results"][0]["path"], "pkg/loader/ccsm.go");
+
+    let node = run(&[
+        fixture,
+        "--robot-node",
+        "pkg/loader/ccsm.go",
+        "--path-prefix=pkg/loader",
+    ]);
+    assert_eq!(node["total_dependencies"], 0);
+    assert_eq!(node["dependencies"], serde_json::json!([]));
 }
 
 #[test]

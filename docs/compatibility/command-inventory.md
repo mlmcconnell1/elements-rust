@@ -36,7 +36,7 @@ discovery. Robot loading never writes an absent scaffold: it extracts in memory.
 | `--robot-help` | none; emits capability manifest and schemas | `--format` |
 | `--robot-summary` | — | shared filters |
 | `--robot-node <id-or-path>` | canonical ID, path, or declaration locator | `--limit`, `--compact` |
-| `--robot-graph` | — | `--scope`, `--kinds` |
+| `--robot-graph` | — | `--scope`, `--kinds`; `--byte-budget` or `--token-budget` with optional `--continuation-token` |
 | `--robot-cycles` | — | —; each cycle entry qualifies its relation kinds, structural granularity, and interpretation so file/module SCCs are not presented as package cycles or policy violations |
 | `--robot-hotspots` | —; default top 20 | `--scope`, `--kinds`, `--limit` |
 | `--robot-layers` | — | `--scope`, `--kinds`, `--limit` per layer, `--compact` |
@@ -46,7 +46,8 @@ discovery. Robot loading never writes an absent scaffold: it extracts in memory.
 | `--robot-shortest-path <from> <to>` | IDs or paths | unresolved endpoints are a successful structured `reachable:false` result |
 | `--robot-diff` | required `--old <path> --new <path>` | no positional dataset |
 | `--robot-progress` | optional positional scaffold, `--scaffold`, `--file` | — |
-| `--robot-rollup` | — | all shared filters |
+| `--robot-rollup` | — | all shared filters; `--byte-budget` or `--token-budget` with optional `--continuation-token` |
+| `--robot-context <query-or-element>` | ranked task-focused context bundle | all shared semantic filters; `--direction dependencies|reverse|both`; `--depth`; `--byte-budget` or `--token-budget` with optional `--continuation-token` |
 | `--robot-impact` | `--staged`; or `--base-ref` with optional `--head-ref` (HEAD); `--max-depth` | discovers git changes and reverse blast radius |
 
 Robot shared filters are `--scope all|production|tests`, `--kinds
@@ -54,6 +55,12 @@ file,package,symbol,module,crate_target` (comma-separated; `all` clears),
 non-negative `--limit`, and `--compact`. Supported commands accept both
 `--flag value` and `--flag=value`. Production excludes tests, generated nodes,
 and `testdata`; test scope retains test files/fixtures.
+
+Graph and rollup budgets are hard serialized-output bounds. Budgeted responses
+include complete pre-truncation totals, returned counts, omitted-section names,
+and an opaque deterministic continuation token. Graph pages are induced
+subgraphs: an edge or containment is emitted only when both endpoints occur on
+that page. `--token-budget` uses a conservative four-byte-per-token ceiling.
 
 ## Enrichment commands
 

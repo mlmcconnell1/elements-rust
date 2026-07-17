@@ -22,6 +22,7 @@ pub mod freshness;
 pub mod intent_mutation;
 pub mod merge;
 pub mod robot_analysis;
+pub mod robot_context;
 pub mod robot_graph;
 pub mod robot_impact;
 pub mod robot_layers;

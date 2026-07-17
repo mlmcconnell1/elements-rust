@@ -53,6 +53,7 @@ scaffold is available:
 ```bash
 git status --short --branch
 arch-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
+arch-rust .arch/arch.scaffold.jsonl --robot-context "reconciliation" --scope production --depth 2 --token-budget 4000
 arch-rust .arch/arch.scaffold.jsonl --robot-summary
 ```
 
@@ -95,7 +96,9 @@ arch-rust --repo . --robot-impact
 ```
 
 Shared robot filters include `--scope all|production|tests`, `--kinds`,
-`--limit`, `--compact`, and `--format json|toon`. Repository-aware impact also
+`--path-prefix`, `--language`, `--is-test`, `--is-generated`, `--layer`,
+`--in-cycle`, `--package`, repeatable `--tag`, `--limit`, `--compact`, and
+`--format json|toon`. Repository-aware impact also
 supports `--staged`, `--base-ref`, `--head-ref`, and `--max-depth`.
 
 Scaffold freshness defaults to `--scaffold-check warn`. Use

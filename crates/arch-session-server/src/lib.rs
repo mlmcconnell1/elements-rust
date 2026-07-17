@@ -16,7 +16,8 @@ use arch_app::{
     robot_layers::{LayersOptions, layers},
     robot_plan::{PlanOptions, plan, plan_node},
     robot_read::{
-        RobotFilter, filter_facets, hierarchy, legacy_hierarchy, node, search_cancellable,
+        RobotFilter, filter_facets, filtered_ids, hierarchy, legacy_hierarchy, node,
+        search_cancellable,
     },
     robot_reconcile::{IntentEvaluationOptions, policy, reconciliation},
 };
@@ -570,7 +571,7 @@ impl<W: Write> Server<W> {
                     .map_err(machine_io)?;
                 let value = graph_page(
                     &self.context()?.model,
-                    &graph_filter(&p.view),
+                    &graph_filter(&p.view, Some(self.context()?)),
                     p.root_id.as_deref(),
                     p.depth.unwrap_or(1).min(20) as usize,
                     offset,
@@ -614,7 +615,10 @@ impl<W: Write> Server<W> {
                 let p: ViewParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
-                let value = cycles_response(&self.context()?.model, &graph_filter(&p));
+                let value = cycles_response(
+                    &self.context()?.model,
+                    &graph_filter(&p, Some(self.context()?)),
+                );
                 let mut value = serde_json::to_value(value).map_err(io::Error::other)?;
                 if let Some(cycles) = value.get_mut("cycles").and_then(Value::as_array_mut) {
                     for cycle in cycles {
@@ -652,7 +656,10 @@ impl<W: Write> Server<W> {
                 let p: ViewParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
-                let value = hotspots_response(&self.context()?.model, &graph_filter(&p));
+                let value = hotspots_response(
+                    &self.context()?.model,
+                    &graph_filter(&p, Some(self.context()?)),
+                );
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
@@ -665,12 +672,14 @@ impl<W: Write> Server<W> {
                 self.require_revision(p.revision)?;
                 let page_size = p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize;
                 let kinds_truncated = p.kinds.len() > 200;
+                let allowed_ids = filtered_ids(self.context()?, &filter(&p));
                 let value = layers(
                     self.context()?,
                     &LayersOptions {
                         scope: p.scope,
                         kind_names: p.kinds.into_iter().take(200).collect(),
                         limit: Some(page_size),
+                        allowed_ids: Some(allowed_ids),
                         ..LayersOptions::default()
                     },
                 );
@@ -1155,9 +1164,10 @@ fn filter(p: &ViewParams) -> RobotFilter {
         layer: p.layer.clone(),
         in_cycle: p.in_cycle,
         package: p.package.clone(),
+        tags: p.tags.clone(),
     }
 }
-fn graph_filter(p: &ViewParams) -> GraphFilter {
+fn graph_filter(p: &ViewParams, context: Option<&DatasetContext>) -> GraphFilter {
     let mut kinds = BTreeSet::new();
     for kind in &p.kinds {
         match kind.as_str() {
@@ -1194,6 +1204,7 @@ fn graph_filter(p: &ViewParams) -> GraphFilter {
         tests_only: p.scope == "tests",
         kinds,
         limit: Some(p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize),
+        allowed_ids: context.map(|context| filtered_ids(context, &filter(p))),
     }
 }
 
@@ -1215,10 +1226,13 @@ mod tests {
 
     #[test]
     fn graph_symbol_filter_is_an_umbrella_for_all_symbol_kinds() {
-        let filter = graph_filter(&ViewParams {
-            kinds: vec!["symbol".into()],
-            ..ViewParams::default()
-        });
+        let filter = graph_filter(
+            &ViewParams {
+                kinds: vec!["symbol".into()],
+                ..ViewParams::default()
+            },
+            None,
+        );
         assert_eq!(
             filter.kinds,
             BTreeSet::from([

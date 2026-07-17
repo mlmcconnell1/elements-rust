@@ -101,3 +101,94 @@ fn selfhost_production_graph_cycles_and_hotspots_match_pinned_go_outputs() {
         baseline("selfhost-hotspots")
     );
 }
+
+#[test]
+fn graph_byte_budget_is_hard_and_continuation_does_not_repeat_nodes() {
+    let dataset = root().join("testdata/ccsm/minimal.jsonl");
+    let first_output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+        .arg(&dataset)
+        .args(["--robot-graph", "--byte-budget=800"])
+        .output()
+        .expect("run first budgeted graph page");
+    assert!(first_output.status.success());
+    assert!(first_output.stdout.len() <= 800);
+    let first: serde_json::Value = serde_json::from_slice(&first_output.stdout).unwrap();
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["budget"]["total_nodes"], 4);
+    let token = first["continuation_token"].as_str().unwrap();
+    let token_argument = format!("--continuation-token={token}");
+    let second = run(
+        &dataset,
+        &["--robot-graph", "--byte-budget=800", &token_argument],
+    );
+    let first_ids = first["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        second["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| { !first_ids.contains(node["id"].as_str().unwrap()) })
+    );
+}
+
+#[test]
+fn rollup_orientation_budget_is_hard_and_reports_section_totals() {
+    let dataset = root().join("testdata/ccsm/minimal.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+        .arg(&dataset)
+        .args(["--robot-rollup", "--byte-budget=1100"])
+        .output()
+        .expect("run budgeted rollup");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.len() <= 1100);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["truncated"], true);
+    assert!(
+        value["continuation_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("rollup-budget-v1:")
+    );
+    assert!(value["budget"]["total_entries"].as_u64().unwrap() > 0);
+    assert!(
+        !value["budget"]["omitted_sections"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn semantic_filters_produce_induced_graphs_without_losing_edge_provenance() {
+    let dataset = root().join("testdata/ccsm/minimal.jsonl");
+    let full = run(
+        &dataset,
+        &["--robot-graph", "--language=go", "--path-prefix=pkg/"],
+    );
+    assert_eq!(full["nodes"].as_array().unwrap().len(), 4);
+    assert_eq!(full["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(full["edges"][0]["source"], "deterministic");
+
+    let induced = run(
+        &dataset,
+        &["--robot-graph", "--language=go", "--path-prefix=pkg/loader"],
+    );
+    assert_eq!(induced["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(induced["edges"], serde_json::json!([]));
+    assert!(
+        induced["containments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| { edge["source"] == "deterministic" && edge["confidence"] == 1 })
+    );
+}

@@ -12,10 +12,19 @@ pub struct GraphFilter {
     pub tests_only: bool,
     pub kinds: BTreeSet<ElementKind>,
     pub limit: Option<usize>,
+    /// When present, restrict to IDs selected by the shared semantic filter.
+    pub allowed_ids: Option<BTreeSet<String>>,
 }
 
 impl GraphFilter {
     fn includes(&self, element: &Element) -> bool {
+        if self
+            .allowed_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&element.common.id))
+        {
+            return false;
+        }
         if !self.kinds.is_empty() && !self.kinds.contains(&element.kind) {
             return false;
         }
@@ -85,6 +94,135 @@ pub struct GraphPage {
     pub next_page_offset: Option<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct GraphBudgetMetadata {
+    pub byte_budget: usize,
+    pub total_nodes: usize,
+    pub total_edges: usize,
+    pub total_containments: usize,
+    pub returned_nodes: usize,
+    pub returned_edges: usize,
+    pub returned_containments: usize,
+    pub omitted_sections: Vec<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct BudgetedGraphResponse {
+    #[serde(flatten)]
+    pub graph: GraphResponse,
+    pub budget: GraphBudgetMetadata,
+    pub continuation_token: Option<String>,
+    pub truncated: bool,
+}
+
+/// Return the largest deterministic induced node page whose pretty-printed JSON fits `byte_budget`.
+///
+/// Tokens deliberately contain only a version and stable node offset. The caller must apply the
+/// same dataset and filters when resuming; nodes are ordered by canonical element ID.
+///
+/// # Errors
+///
+/// Returns an error when the continuation token is malformed or out of range, serialization
+/// fails, or the requested budget cannot fit metadata plus one progress-making node.
+pub fn budgeted_graph_response(
+    model: &ArchitectureModel,
+    filter: &GraphFilter,
+    byte_budget: usize,
+    continuation_token: Option<&str>,
+) -> Result<BudgetedGraphResponse, String> {
+    let offset = decode_graph_budget_token(continuation_token)?;
+    let complete = graph_response(model, filter);
+    let total_nodes = complete.nodes.len();
+    if offset > total_nodes {
+        return Err("graph continuation token is beyond the available nodes".into());
+    }
+    let total_edges = complete.edges.len();
+    let total_containments = complete.containments.len();
+    let ids = complete
+        .nodes
+        .iter()
+        .skip(offset)
+        .map(|node| node.id.clone())
+        .collect::<Vec<_>>();
+    let graph = ArchitectureGraph::from_model(model);
+    let mut best = None;
+    for count in 0..=ids.len() {
+        let allowed = ids.iter().take(count).cloned().collect::<BTreeSet<_>>();
+        let page = graph_for_allowed(model, &graph, &allowed);
+        let end = offset + count;
+        let truncated = end < total_nodes;
+        let candidate = make_budgeted_graph(
+            page,
+            byte_budget,
+            total_nodes,
+            total_edges,
+            total_containments,
+            truncated.then(|| format!("graph-budget-v1:{end}")),
+        );
+        let size = serde_json::to_vec_pretty(&candidate)
+            .map_err(|error| format!("serialize graph budget response: {error}"))?
+            .len()
+            + 1;
+        if size > byte_budget {
+            break;
+        }
+        // A resumable page must advance. Accept an empty page only for an empty/exhausted graph.
+        if count > 0 || offset == total_nodes {
+            best = Some(candidate);
+        }
+    }
+    best.ok_or_else(|| {
+        format!("byte budget {byte_budget} is too small for graph response metadata")
+    })
+}
+
+fn make_budgeted_graph(
+    graph: GraphResponse,
+    byte_budget: usize,
+    total_nodes: usize,
+    total_edges: usize,
+    total_containments: usize,
+    continuation_token: Option<String>,
+) -> BudgetedGraphResponse {
+    let returned_nodes = graph.nodes.len();
+    let returned_edges = graph.edges.len();
+    let returned_containments = graph.containments.len();
+    let mut omitted_sections = Vec::new();
+    if returned_nodes < total_nodes {
+        omitted_sections.push("nodes".into());
+    }
+    if returned_edges < total_edges {
+        omitted_sections.push("edges".into());
+    }
+    if returned_containments < total_containments {
+        omitted_sections.push("containments".into());
+    }
+    let truncated = continuation_token.is_some();
+    BudgetedGraphResponse {
+        graph,
+        budget: GraphBudgetMetadata {
+            byte_budget,
+            total_nodes,
+            total_edges,
+            total_containments,
+            returned_nodes,
+            returned_edges,
+            returned_containments,
+            omitted_sections,
+        },
+        continuation_token,
+        truncated,
+    }
+}
+
+fn decode_graph_budget_token(token: Option<&str>) -> Result<usize, String> {
+    let Some(token) = token else { return Ok(0) };
+    token
+        .strip_prefix("graph-budget-v1:")
+        .and_then(|offset| offset.parse().ok())
+        .ok_or_else(|| "invalid graph continuation token".into())
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -595,5 +733,102 @@ mod tests {
         assert_eq!(entry.relation_kinds, ["direct_import"]);
         assert!(entry.interpretation.contains("not_a_package_cycle"));
         assert!(entry.interpretation.contains("not_a_policy_violation"));
+    }
+
+    #[test]
+    fn byte_budget_pages_are_bounded_resumable_and_induced() {
+        let m = model(&[
+            r#"{"record_type":"element","id":"file:a","kind":"file","name":"a"}"#,
+            r#"{"record_type":"element","id":"file:b","kind":"file","name":"b"}"#,
+            r#"{"record_type":"element","id":"file:c","kind":"file","name":"c"}"#,
+            r#"{"record_type":"dependency","id":"ab","source":"file:a","target":"file:b","kind":"import"}"#,
+            r#"{"record_type":"dependency","id":"bc","source":"file:b","target":"file:c","kind":"import"}"#,
+        ]);
+        let filter = GraphFilter::default();
+        let complete = budgeted_graph_response(&m, &filter, 16_000, None).unwrap();
+        let one_node_size = serde_json::to_vec_pretty(&make_budgeted_graph(
+            graph_for_allowed(
+                &m,
+                &ArchitectureGraph::from_model(&m),
+                &BTreeSet::from(["file:a".into()]),
+            ),
+            16_000,
+            3,
+            2,
+            0,
+            Some("graph-budget-v1:1".into()),
+        ))
+        .unwrap()
+        .len()
+            + 1;
+        let first = budgeted_graph_response(&m, &filter, one_node_size, None).unwrap();
+        assert_eq!(first.graph.nodes.len(), 1);
+        assert!(first.graph.edges.is_empty());
+        assert_eq!(first.budget.total_nodes, 3);
+        assert_eq!(first.budget.total_edges, 2);
+        assert_eq!(
+            first.continuation_token.as_deref(),
+            Some("graph-budget-v1:1")
+        );
+        assert!(serde_json::to_vec_pretty(&first).unwrap().len() < one_node_size);
+        let second =
+            budgeted_graph_response(&m, &filter, 16_000, first.continuation_token.as_deref())
+                .unwrap();
+        assert!(
+            first.graph.nodes.iter().all(|node| second
+                .graph
+                .nodes
+                .iter()
+                .all(|next| next.id != node.id))
+        );
+        assert_eq!(complete.graph.nodes.len(), 3);
+    }
+
+    #[test]
+    fn dense_graph_pages_never_exceed_the_hard_budget() {
+        let mut records = (0..40)
+            .map(|index| {
+                format!(
+                    r#"{{"record_type":"element","id":"file:{index:02}","kind":"file","name":"node-{index:02}"}}"#
+                )
+            })
+            .collect::<Vec<_>>();
+        for source in 0..40 {
+            for target in source + 1..(source + 6).min(40) {
+                records.push(format!(
+                    r#"{{"record_type":"dependency","id":"edge-{source:02}-{target:02}","source":"file:{source:02}","target":"file:{target:02}","kind":"import"}}"#
+                ));
+            }
+        }
+        let refs = records.iter().map(String::as_str).collect::<Vec<_>>();
+        let m = model(&refs);
+        let budget = 1_400;
+        let mut token = None;
+        let mut seen = BTreeSet::new();
+        loop {
+            let page =
+                budgeted_graph_response(&m, &GraphFilter::default(), budget, token.as_deref())
+                    .unwrap();
+            assert!(serde_json::to_vec_pretty(&page).unwrap().len() < budget);
+            assert!(page.graph.edges.iter().all(|edge| {
+                page.graph
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == edge.source_id)
+                    && page
+                        .graph
+                        .nodes
+                        .iter()
+                        .any(|node| node.id == edge.target_id)
+            }));
+            for node in &page.graph.nodes {
+                assert!(seen.insert(node.id.clone()), "continuation repeated a node");
+            }
+            token = page.continuation_token;
+            if token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 40);
     }
 }

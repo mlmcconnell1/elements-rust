@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use arch_schema::Annotation;
+use arch_schema::{Annotation, validate_annotation_tag};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -324,6 +324,10 @@ fn validate(context: &DatasetContext, annotation: &Annotation, strict: bool) -> 
             return Err(format!("{name} must not contain blank entries"));
         }
     }
+    for tag in &annotation.tags {
+        validate_annotation_tag(tag)
+            .map_err(|message| format!("invalid tag {tag:?}: {message}"))?;
+    }
     Ok(())
 }
 
@@ -515,6 +519,23 @@ mod tests {
                 .unwrap()
                 .contains("domain")
         );
+    }
+    #[test]
+    fn rejects_malformed_or_unknown_semantic_tag_namespaces() {
+        let (_root, context) = fixture();
+        for tag in ["role:Public", "subsystem:core"] {
+            let error = upsert_patch(
+                &context,
+                &AnnotationPatch {
+                    id: "a".into(),
+                    tags: Some(vec![tag.into()]),
+                    ..AnnotationPatch::default()
+                },
+                &MutationOptions::default(),
+            )
+            .unwrap_err();
+            assert!(error.message.contains("invalid tag"), "{}", error.message);
+        }
     }
     #[test]
     fn batch_is_atomic_ordered_and_reports_duplicates_and_strict_orphans() {

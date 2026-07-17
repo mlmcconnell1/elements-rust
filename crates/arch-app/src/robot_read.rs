@@ -23,6 +23,7 @@ pub struct RobotFilter {
     pub layer: String,
     pub in_cycle: Option<bool>,
     pub package: String,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -406,10 +407,31 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
             true,
         ));
     }
-    let deps = ctx.model.dependencies_from(&e.common.id);
-    let rev = ctx.model.dependencies_to(&e.common.id);
-    let parents = ctx.model.presentation_parents(&e.common.id);
-    let children = ctx.model.children_of_parent(&e.common.id);
+    let visible = filtered_ids(ctx, f);
+    let deps = ctx
+        .model
+        .dependencies_from(&e.common.id)
+        .into_iter()
+        .filter(|dependency| visible.contains(&dependency.target))
+        .collect::<Vec<_>>();
+    let rev = ctx
+        .model
+        .dependencies_to(&e.common.id)
+        .into_iter()
+        .filter(|dependency| visible.contains(&dependency.source))
+        .collect::<Vec<_>>();
+    let parents = ctx
+        .model
+        .presentation_parents(&e.common.id)
+        .into_iter()
+        .filter(|containment| visible.contains(&containment.parent))
+        .collect::<Vec<_>>();
+    let children = ctx
+        .model
+        .children_of_parent(&e.common.id)
+        .into_iter()
+        .filter(|containment| visible.contains(&containment.child))
+        .collect::<Vec<_>>();
     let cap = f.limit.unwrap_or(usize::MAX);
     let mut truncated = [deps.len(), rev.len(), parents.len(), children.len()]
         .into_iter()
@@ -419,7 +441,8 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         .projection_for(&e.common.id)
         .cloned()
         .unwrap_or_default();
-    truncated |= a.responsibilities.len() > cap || e.tags.len() > cap;
+    let merged_tags = merge_tags(&e.tags, &a.tags);
+    truncated |= a.responsibilities.len() > cap || merged_tags.len() > cap;
     let primary = ctx
         .model
         .primary_parent(&e.common.id)
@@ -442,11 +465,24 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
             .cmp(&right.target_display_name)
             .then_with(|| left.target_id.cmp(&right.target_id))
     });
-    let provenance = if a.provenance.direct_fields.is_empty() {
-        Value::Object(Map::new())
-    } else {
-        serde_json::json!({"direct_fields":a.provenance.direct_fields})
-    };
+    let mut provenance = Map::new();
+    if !a.provenance.direct_fields.is_empty() {
+        provenance.insert(
+            "direct_fields".into(),
+            serde_json::json!(a.provenance.direct_fields),
+        );
+    }
+    if !a.provenance.inherited_fields.is_empty() {
+        provenance.insert(
+            "inherited_fields".into(),
+            serde_json::json!(a.provenance.inherited_fields),
+        );
+        provenance.insert(
+            "inheritance_paths".into(),
+            serde_json::json!(a.provenance.inheritance_paths),
+        );
+    }
+    let provenance = Value::Object(provenance);
     Ok(NodeResponse {
         id: e.common.id.clone(),
         kind: kind(e.kind),
@@ -461,10 +497,10 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
             a.summary.clone()
         },
         responsibilities: a.responsibilities.into_iter().take(cap).collect(),
-        tags: if e.tags.is_empty() {
+        tags: if merged_tags.is_empty() {
             vec!["scaffold".into()]
         } else {
-            e.tags.iter().take(cap).cloned().collect()
+            merged_tags.into_iter().take(cap).collect()
         },
         ai: serde_json::to_value(a.ai).unwrap_or_default(),
         annotation_provenance: provenance,
@@ -538,12 +574,15 @@ pub fn search_cancellable(
                     &v.summary
                 }
             });
+            let tags = merge_tags(&e.tags, a.map_or(&[], |value| value.tags.as_slice()));
             let field = if p.to_lowercase().contains(&lower) {
                 "path"
             } else if n.to_lowercase().contains(&lower) {
                 "display_name"
             } else if s.to_lowercase().contains(&lower) {
                 "summary"
+            } else if tags.iter().any(|tag| tag.to_lowercase().contains(&lower)) {
+                "tags"
             } else {
                 return None;
             };
@@ -581,6 +620,18 @@ pub fn search_cancellable(
         results,
         total_matches,
     })
+}
+
+fn merge_tags(scaffold: &[String], enrichment: &[String]) -> Vec<String> {
+    scaffold
+        .iter()
+        .chain(enrichment)
+        .fold(Vec::new(), |mut tags, tag| {
+            if !tags.contains(tag) {
+                tags.push(tag.clone());
+            }
+            tags
+        })
 }
 
 /// Return package roots with bounded crate-target and module expansion for the
@@ -893,6 +944,17 @@ fn included(ctx: &DatasetContext, e: &Element, f: &RobotFilter) -> bool {
         .collect();
     included_with_cycles(ctx, e, f, &cycle_ids)
 }
+
+/// IDs selected by the shared semantic read filter. Graph and orientation
+/// projections consume this set so every robot surface applies identical
+/// enrichment-aware semantics.
+#[must_use]
+pub fn filtered_ids(ctx: &DatasetContext, f: &RobotFilter) -> BTreeSet<String> {
+    filtered(ctx, f)
+        .into_iter()
+        .map(|element| element.common.id.clone())
+        .collect()
+}
 fn included_with_cycles(
     ctx: &DatasetContext,
     e: &Element,
@@ -911,10 +973,7 @@ fn included_with_cycles(
         && (f.language.is_empty() || e.language == f.language)
         && f.is_test.is_none_or(|value| is_test(e) == value)
         && f.is_generated.is_none_or(|value| is_generated(e) == value)
-        && (f.package.is_empty()
-            || e.semantic_locator
-                .as_ref()
-                .is_some_and(|locator| locator.package_path == f.package))
+        && (f.package.is_empty() || belongs_to_package(ctx, e, &f.package))
         && f.in_cycle
             .is_none_or(|value| cycle_ids.contains(&e.common.id) == value)
         && (f.layer.is_empty()
@@ -922,6 +981,39 @@ fn included_with_cycles(
                 .overlay
                 .projection_for(&e.common.id)
                 .is_some_and(|projection| projection.ai.architectural_layer == f.layer))
+        && (f.tags.is_empty()
+            || f.tags.iter().all(|tag| {
+                e.tags.contains(tag)
+                    || ctx
+                        .overlay
+                        .projection_for(&e.common.id)
+                        .is_some_and(|projection| projection.tags.contains(tag))
+            }))
+}
+fn belongs_to_package(ctx: &DatasetContext, element: &Element, package: &str) -> bool {
+    if element
+        .semantic_locator
+        .as_ref()
+        .is_some_and(|locator| locator.package_path == package)
+    {
+        return true;
+    }
+    let mut pending = vec![element.common.id.clone()];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        for containment in ctx.model.presentation_parents(&id) {
+            if let Some(parent) = ctx.model.element(&containment.parent) {
+                if parent.kind == ElementKind::Package && path(parent) == package {
+                    return true;
+                }
+                pending.push(parent.common.id.clone());
+            }
+        }
+    }
+    false
 }
 fn kind(k: ElementKind) -> String {
     serde_json::to_value(k).unwrap().as_str().unwrap().into()
@@ -1236,6 +1328,59 @@ where
 mod hierarchy_tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[test]
+    fn semantic_tags_merge_search_filter_and_report_inheritance_provenance() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"pkg\",\"kind\":\"package\",\"name\":\"pkg\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"rust\",\"package_path\":\"src\",\"repo_relative_path\":\"src\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file\",\"kind\":\"file\",\"name\":\"lib.rs\",\"language\":\"rust\",\"tags\":[\"generated\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/lib.rs\"}}\n",
+                "{\"record_type\":\"containment\",\"id\":\"contains\",\"parent\":\"pkg\",\"child\":\"file\",\"is_primary\":true}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("arch.annotations.jsonl"),
+            "{\"id\":\"file\",\"tags\":[\"capability:reconciliation\",\"role:public_entrypoint\"]}\n",
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let file = node(&context, "file", &RobotFilter::default()).unwrap();
+        assert_eq!(
+            file.tags,
+            [
+                "generated",
+                "capability:reconciliation",
+                "role:public_entrypoint"
+            ]
+        );
+        assert_eq!(file.annotation_provenance["direct_fields"][0], "tags");
+        let package = node(&context, "pkg", &RobotFilter::default()).unwrap();
+        assert_eq!(
+            package.tags,
+            ["capability:reconciliation", "role:public_entrypoint"]
+        );
+        assert_eq!(
+            package.annotation_provenance["inherited_fields"]["tags"][0],
+            "file"
+        );
+        assert_eq!(
+            search(&context, "reconciliation", &RobotFilter::default()).results[0].match_field,
+            "tags"
+        );
+        assert_eq!(
+            filtered_ids(
+                &context,
+                &RobotFilter {
+                    tags: vec!["capability:reconciliation".into()],
+                    ..RobotFilter::default()
+                }
+            ),
+            BTreeSet::from(["file".into(), "pkg".into()])
+        );
+    }
 
     fn hierarchy_fixture(crate_count: usize) -> (tempfile::TempDir, DatasetContext) {
         let root = tempfile::tempdir().unwrap();

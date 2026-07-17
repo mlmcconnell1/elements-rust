@@ -10,13 +10,16 @@ use arch_app::enrich_views::robot_progress;
 use arch_app::robot_analysis::{
     shortest_path_response, topological_sort_response, violations_response,
 };
-use arch_app::robot_graph::{GraphFilter, cycles_response, graph_response, hotspots_response};
+use arch_app::robot_context::{ContextDirection, ContextOptions, context as context_response};
+use arch_app::robot_graph::{
+    GraphFilter, budgeted_graph_response, cycles_response, graph_response, hotspots_response,
+};
 use arch_app::robot_impact::{ChangeMode, ImpactService};
 use arch_app::robot_layers::{
     LayersOptions, RollupOptions, layers as layers_response, rollup as rollup_response,
 };
 use arch_app::robot_plan::{PlanOptions, plan as plan_response, plan_node as plan_node_response};
-use arch_app::robot_read::{RobotFilter, node, search, summary};
+use arch_app::robot_read::{RobotFilter, filtered_ids, node, search, summary};
 use arch_app::robot_reconcile::{IntentEvaluationOptions, reconciliation};
 use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
@@ -381,6 +384,14 @@ enum ScaffoldCheck {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum Direction {
+    Dependencies,
+    Reverse,
+    #[default]
+    Both,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct KindSet(Vec<String>);
 
@@ -416,7 +427,7 @@ impl std::str::FromStr for KindSet {
     "robot_help", "robot_summary", "robot_node", "robot_graph", "robot_cycles",
     "robot_hotspots", "robot_layers", "robot_violations", "robot_search",
     "robot_topo_sort", "robot_shortest_path", "robot_diff", "robot_progress",
-    "robot_rollup", "robot_impact", "robot_plan", "robot_plan_node", "robot_reconcile"
+    "robot_rollup", "robot_context", "robot_impact", "robot_plan", "robot_plan_node", "robot_reconcile"
 ])))]
 #[allow(clippy::struct_excessive_bools)] // mirrors the established Go flag surface
 struct Cli {
@@ -455,6 +466,9 @@ struct Cli {
     robot_progress: bool,
     #[arg(long)]
     robot_rollup: bool,
+    /// Retrieve ranked architecture context for a task query, element ID, or path.
+    #[arg(long, value_name = "QUERY_OR_ELEMENT")]
+    robot_context: Option<String>,
     #[arg(long)]
     robot_impact: bool,
     #[arg(long)]
@@ -472,6 +486,37 @@ struct Cli {
     limit: Option<usize>,
     #[arg(long)]
     compact: bool,
+    /// Hard maximum for serialized graph and rollup output, including the trailing newline.
+    #[arg(long, value_parser = clap::value_parser!(usize))]
+    byte_budget: Option<usize>,
+    /// Approximate token budget, conservatively enforced as four UTF-8 bytes per token.
+    #[arg(long, value_parser = clap::value_parser!(usize), conflicts_with = "byte_budget")]
+    token_budget: Option<usize>,
+    /// Opaque continuation returned by a budget-truncated graph or rollup response.
+    #[arg(long)]
+    continuation_token: Option<String>,
+    /// Dependency traversal direction for --robot-context.
+    #[arg(long, value_enum, default_value_t)]
+    direction: Direction,
+    /// Dependency traversal depth for --robot-context.
+    #[arg(long, default_value_t = 2)]
+    depth: usize,
+    #[arg(long, default_value = "")]
+    path_prefix: String,
+    #[arg(long, default_value = "")]
+    language: String,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    is_test: Option<bool>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    is_generated: Option<bool>,
+    #[arg(long, default_value = "")]
+    layer: String,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    in_cycle: Option<bool>,
+    #[arg(long, default_value = "")]
+    package: String,
+    #[arg(long = "tag", value_delimiter = ',')]
+    tags: Vec<String>,
     #[arg(long, value_enum, default_value_t = ScaffoldCheck::Warn)]
     scaffold_check: ScaffoldCheck,
     #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
@@ -533,6 +578,7 @@ enum RobotCommand {
     },
     Progress,
     Rollup,
+    Context(String),
     Plan {
         options: PlanOptions,
         evaluation: IntentEvaluationOptions,
@@ -555,6 +601,18 @@ struct CommonOptions {
     limit: Option<usize>,
     compact: bool,
     format: OutputFormat,
+    path_prefix: String,
+    language: String,
+    is_test: Option<bool>,
+    is_generated: Option<bool>,
+    layer: String,
+    in_cycle: Option<bool>,
+    package: String,
+    tags: Vec<String>,
+    byte_budget: Option<usize>,
+    continuation_token: Option<String>,
+    direction: Direction,
+    depth: usize,
 }
 
 struct Invocation {
@@ -604,6 +662,8 @@ impl Cli {
             RobotCommand::Progress
         } else if self.robot_rollup {
             RobotCommand::Rollup
+        } else if let Some(focus) = &self.robot_context {
+            RobotCommand::Context(focus.clone())
         } else if self.robot_plan {
             RobotCommand::Plan {
                 options: PlanOptions {
@@ -681,6 +741,16 @@ fn invalid(message: &str) -> MachineError {
 
 fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocation, MachineError> {
     let command = cli.command()?;
+    if (cli.byte_budget.is_some() || cli.token_budget.is_some() || cli.continuation_token.is_some())
+        && !matches!(
+            command,
+            RobotCommand::Graph | RobotCommand::Rollup | RobotCommand::Context(_)
+        )
+    {
+        return Err(invalid(
+            "--byte-budget and --continuation-token apply only to --robot-graph, --robot-rollup, and --robot-context",
+        ));
+    }
     let dataset = match command {
         RobotCommand::Help | RobotCommand::Diff { .. } => None,
         _ => Some(DatasetContext::load_with_repository(
@@ -697,6 +767,20 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
             limit: cli.limit,
             compact: cli.compact,
             format: cli.format,
+            path_prefix: cli.path_prefix,
+            language: cli.language,
+            is_test: cli.is_test,
+            is_generated: cli.is_generated,
+            layer: cli.layer,
+            in_cycle: cli.in_cycle,
+            package: cli.package,
+            byte_budget: cli
+                .byte_budget
+                .or_else(|| cli.token_budget.map(|tokens| tokens.saturating_mul(4))),
+            continuation_token: cli.continuation_token,
+            direction: cli.direction,
+            depth: cli.depth,
+            tags: cli.tags,
         },
         dataset,
     })
@@ -710,8 +794,8 @@ fn dispatch(
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> Result<(), MachineError> {
-    let filter = graph_filter(&invocation.options);
     let context = invocation.dataset.as_ref();
+    let filter = graph_filter(&invocation.options, context);
     let value = match invocation.command {
         RobotCommand::Help => Some(Ok(capability_manifest())),
         RobotCommand::Summary => Some(serde_json::to_value(summary(
@@ -728,10 +812,25 @@ fn dispatch(
             query,
             &read_filter(&invocation.options),
         ))),
-        RobotCommand::Graph => Some(serde_json::to_value(graph_response(
-            &context.expect("dataset initialized").model,
-            &filter,
-        ))),
+        RobotCommand::Graph => Some(if let Some(budget) = invocation.options.byte_budget {
+            serde_json::to_value(
+                budgeted_graph_response(
+                    &context.expect("dataset initialized").model,
+                    &filter,
+                    budget,
+                    invocation.options.continuation_token.as_deref(),
+                )
+                .map_err(|message| invalid(&message))?,
+            )
+        } else {
+            if invocation.options.continuation_token.is_some() {
+                return Err(invalid("--continuation-token requires --byte-budget"));
+            }
+            serde_json::to_value(graph_response(
+                &context.expect("dataset initialized").model,
+                &filter,
+            ))
+        }),
         RobotCommand::Cycles => Some(serde_json::to_value(cycles_response(
             &context.expect("dataset initialized").model,
             &filter,
@@ -748,17 +847,56 @@ fn dispatch(
                 kinds: filter.kinds.clone(),
                 limit: invocation.options.limit,
                 compact: invocation.options.compact,
+                allowed_ids: Some(filtered_ids(
+                    context.expect("dataset initialized"),
+                    &read_filter(&invocation.options),
+                )),
             },
         ))),
-        RobotCommand::Rollup => Some(serde_json::to_value(rollup_response(
+        RobotCommand::Rollup => Some({
+            let value = serde_json::to_value(rollup_response(
+                context.expect("dataset initialized"),
+                &RollupOptions {
+                    scope: scope_name(invocation.options.scope).into(),
+                    kinds: explicit_kinds(&invocation.options.kinds),
+                    limit: invocation.options.limit,
+                    compact: invocation.options.compact,
+                    allowed_ids: Some(filtered_ids(
+                        context.expect("dataset initialized"),
+                        &read_filter(&invocation.options),
+                    )),
+                },
+            ));
+            match (value, invocation.options.byte_budget) {
+                (Ok(value), Some(budget)) => Ok(budget_rollup(
+                    &value,
+                    budget,
+                    invocation.options.continuation_token.as_deref(),
+                )?),
+                (Ok(value), None) => {
+                    if invocation.options.continuation_token.is_some() {
+                        return Err(invalid("--continuation-token requires --byte-budget"));
+                    }
+                    Ok(value)
+                }
+                (Err(error), _) => Err(error),
+            }
+        }),
+        RobotCommand::Context(ref focus) => Some(serde_json::to_value(context_response(
             context.expect("dataset initialized"),
-            &RollupOptions {
-                scope: scope_name(invocation.options.scope).into(),
-                kinds: explicit_kinds(&invocation.options.kinds),
-                limit: invocation.options.limit,
-                compact: invocation.options.compact,
+            &ContextOptions {
+                focus: focus.clone(),
+                direction: match invocation.options.direction {
+                    Direction::Dependencies => ContextDirection::Dependencies,
+                    Direction::Reverse => ContextDirection::Reverse,
+                    Direction::Both => ContextDirection::Both,
+                },
+                depth: invocation.options.depth,
+                byte_budget: invocation.options.byte_budget.unwrap_or(16_000),
+                continuation_token: invocation.options.continuation_token.clone(),
+                filter: read_filter(&invocation.options),
             },
-        ))),
+        )?)),
         RobotCommand::Plan {
             ref options,
             ref evaluation,
@@ -884,6 +1022,98 @@ fn write_output(
     Ok(())
 }
 
+fn budget_rollup(
+    complete: &serde_json::Value,
+    byte_budget: usize,
+    continuation_token: Option<&str>,
+) -> Result<serde_json::Value, MachineError> {
+    const SECTIONS: [&str; 5] = [
+        "hierarchy",
+        "subsystems",
+        "entrypoints",
+        "bridges",
+        "inspection_order",
+    ];
+    let offset = match continuation_token {
+        None => 0,
+        Some(token) => token
+            .strip_prefix("rollup-budget-v1:")
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| invalid("invalid rollup continuation token"))?,
+    };
+    let mut flat = Vec::new();
+    let mut totals = serde_json::Map::new();
+    for section in SECTIONS {
+        let values = complete
+            .get(section)
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        totals.insert(section.into(), serde_json::json!(values.len()));
+        flat.extend(values.into_iter().map(|value| (section, value)));
+    }
+    if offset > flat.len() {
+        return Err(invalid(
+            "rollup continuation token is beyond the available orientation entries",
+        ));
+    }
+    let mut best = None;
+    for count in 0..=flat.len() - offset {
+        let mut candidate = complete.clone();
+        for section in SECTIONS {
+            candidate[section] = serde_json::json!([]);
+        }
+        let mut returned = serde_json::Map::new();
+        for section in SECTIONS {
+            returned.insert(section.into(), serde_json::json!(0));
+        }
+        for (section, value) in flat.iter().skip(offset).take(count) {
+            candidate[*section]
+                .as_array_mut()
+                .expect("rollup section initialized as array")
+                .push(value.clone());
+            returned[*section] = serde_json::json!(returned[*section].as_u64().unwrap_or(0) + 1);
+        }
+        let end = offset + count;
+        let truncated = end < flat.len();
+        let omitted = SECTIONS
+            .into_iter()
+            .filter(|section| {
+                returned[*section].as_u64().unwrap_or(0) < totals[*section].as_u64().unwrap_or(0)
+            })
+            .collect::<Vec<_>>();
+        candidate["budget"] = serde_json::json!({
+            "byte_budget": byte_budget,
+            "total_entries": flat.len(),
+            "section_totals": totals,
+            "returned_entries": count,
+            "returned_by_section": returned,
+            "omitted_sections": omitted,
+        });
+        candidate["continuation_token"] = if truncated {
+            serde_json::json!(format!("rollup-budget-v1:{end}"))
+        } else {
+            serde_json::Value::Null
+        };
+        candidate["truncated"] = serde_json::json!(truncated);
+        let size = serde_json::to_vec_pretty(&candidate)
+            .map_err(|error| invalid(&format!("serialize rollup budget response: {error}")))?
+            .len()
+            + 1;
+        if size > byte_budget {
+            break;
+        }
+        if count > 0 || offset == flat.len() {
+            best = Some(candidate);
+        }
+    }
+    best.ok_or_else(|| {
+        invalid(&format!(
+            "byte budget {byte_budget} is too small for rollup response metadata"
+        ))
+    })
+}
+
 fn output_error(error: &io::Error) -> MachineError {
     MachineError::new(
         arch_app::ErrorKind::Internal,
@@ -903,6 +1133,7 @@ fn capability_manifest() -> serde_json::Value {
         ("--robot-hotspots", "robot.hotspots"),
         ("--robot-layers", "robot.layers"),
         ("--robot-rollup", "robot.rollup"),
+        ("--robot-context", "robot.context"),
         ("--robot-impact", "robot.impact"),
         ("--robot-shortest-path", "robot.shortest_path"),
         ("--robot-topo-sort", "robot.topo_sort"),
@@ -919,7 +1150,20 @@ fn capability_manifest() -> serde_json::Value {
             {"name":"--scope","type":"string","values":["all","production","tests"]},
             {"name":"--kinds","type":"string","values":["file,package,symbol,module,crate_target"]},
             {"name":"--limit","type":"integer"}, {"name":"--compact","type":"boolean"},
+            {"name":"--byte-budget","type":"integer","commands":["--robot-graph","--robot-rollup","--robot-context"]},
+            {"name":"--token-budget","type":"integer","commands":["--robot-graph","--robot-rollup","--robot-context"]},
+            {"name":"--continuation-token","type":"string","commands":["--robot-graph","--robot-rollup","--robot-context"]},
+            {"name":"--direction","type":"string","values":["dependencies","reverse","both"],"commands":["--robot-context"]},
+            {"name":"--depth","type":"integer","commands":["--robot-context"]},
             {"name":"--format","type":"string","values":["json","toon"]}
+            ,{"name":"--path-prefix","type":"string"}
+            ,{"name":"--language","type":"string"}
+            ,{"name":"--is-test","type":"boolean"}
+            ,{"name":"--is-generated","type":"boolean"}
+            ,{"name":"--layer","type":"string"}
+            ,{"name":"--in-cycle","type":"boolean"}
+            ,{"name":"--package","type":"string"}
+            ,{"name":"--tag","type":"string","repeatable":true}
         ],
         "intent_filters":[
             {"name":"--plan-parent-id","type":"string"},
@@ -953,11 +1197,18 @@ fn read_filter(options: &CommonOptions) -> RobotFilter {
         kinds: options.kinds.0.clone(),
         limit: options.limit,
         compact: options.compact,
-        ..RobotFilter::default()
+        path_prefix: options.path_prefix.clone(),
+        language: options.language.clone(),
+        is_test: options.is_test,
+        is_generated: options.is_generated,
+        layer: options.layer.clone(),
+        in_cycle: options.in_cycle,
+        package: options.package.clone(),
+        tags: options.tags.clone(),
     }
 }
 
-fn graph_filter(options: &CommonOptions) -> GraphFilter {
+fn graph_filter(options: &CommonOptions, context: Option<&DatasetContext>) -> GraphFilter {
     let mut kinds = explicit_kinds(&options.kinds);
     if kinds.is_empty() {
         kinds.extend([ElementKind::File, ElementKind::Package]);
@@ -967,6 +1218,7 @@ fn graph_filter(options: &CommonOptions) -> GraphFilter {
         tests_only: options.scope == Scope::Tests,
         kinds,
         limit: options.limit,
+        allowed_ids: context.map(|ctx| filtered_ids(ctx, &read_filter(options))),
     }
 }
 
