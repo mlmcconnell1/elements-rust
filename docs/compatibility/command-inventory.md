@@ -95,6 +95,22 @@ specific architecture term. A `not_found` error with `match_status` set to
 `no_focus_match` means there is no grounded suggestion; `excluded_by_filters`
 means evidence existed but failed the conjunctive semantic filters.
 
+### Resolver evaluation gates
+
+`testdata/context/resolver-evaluation.json` pins semantic paths and kinds for
+realistic implementation, debugging, cursor, boundary, cross-layer, quoted,
+compound, stop-word-heavy, weak, no-evidence, and filter-exclusion prompts. The
+corpus requires at least 90% top-three relevance and 100% precision for selected
+strong anchors, with zero false-strong outcomes. Every ambiguous result must
+offer at least two distinct kind/subsystem signatures. These thresholds favor a
+withheld graph over confidently expanding the wrong architecture context.
+
+The same gate caps candidates at three, serialized responses at 30,000 bytes,
+aggregate debug-test latency at 15 seconds, and a 256-item node-count memory
+proxy (candidates, returned nodes, and boundaries). The time threshold is loose
+enough for unoptimized CI binaries while still detecting accidental superlinear
+regressions; the structural memory proxy remains deterministic across allocators.
+
 ## Enrichment commands
 
 Manifested commands and flags:

@@ -178,6 +178,151 @@ fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
 }
 
 #[test]
+fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
+    let repository = root();
+    let fixture = repository.join(".arch/arch.scaffold.jsonl");
+    let evaluation: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(repository.join("testdata/context/resolver-evaluation.json")).unwrap(),
+    )
+    .unwrap();
+    let thresholds = &evaluation["thresholds"];
+    let started = Instant::now();
+    let mut evaluated = 0_u64;
+    let mut top_k_relevant = 0_u64;
+    let mut strong = 0_u64;
+    let mut safe_strong = 0_u64;
+    let mut false_strong = 0_u64;
+    let mut ambiguous = 0_u64;
+    let mut diverse_ambiguous = 0_u64;
+
+    for case in evaluation["cases"].as_array().unwrap() {
+        let query = case["query"].as_str().unwrap();
+        let mut args = vec![
+            fixture.to_str().unwrap(),
+            "--robot-context",
+            query,
+            "--scope=production",
+            "--byte-budget=30000",
+        ];
+        let language_arg;
+        if let Some(language) = case["language"].as_str() {
+            language_arg = format!("--language={language}");
+            args.push(&language_arg);
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+            .args(&args)
+            .output()
+            .unwrap();
+        if let Some(expected_status) = case["error_match_status"].as_str() {
+            assert!(!output.status.success(), "{query}");
+            assert!(output.stdout.is_empty(), "{query}");
+            let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(
+                error["error"]["details"]["match_status"], expected_status,
+                "{query}"
+            );
+            continue;
+        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.len()
+                <= thresholds["maximum_serialized_bytes"].as_u64().unwrap() as usize,
+            "{query}"
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            response["resolution"]["confidence"], case["confidence"],
+            "{query}"
+        );
+        if let Some(mode) = case["selection_mode"].as_str() {
+            assert_eq!(response["resolution"]["selection_mode"], mode, "{query}");
+        }
+        let candidates = response["resolution"]["candidates"].as_array().unwrap();
+        assert!(candidates.len() <= thresholds["maximum_candidates"].as_u64().unwrap() as usize);
+        let relevant = case["relevant"].as_array().unwrap();
+        let is_relevant = |candidate: &serde_json::Value| {
+            relevant.iter().any(|expected| {
+                candidate["path"] == expected["path"] && candidate["kind"] == expected["kind"]
+            })
+        };
+        evaluated += 1;
+        top_k_relevant += u64::from(candidates.iter().any(is_relevant));
+        let confidence = response["resolution"]["confidence"].as_str().unwrap();
+        if confidence == "strong" {
+            strong += 1;
+            let selected = response["resolution"]["selected_anchor_ids"]
+                .as_array()
+                .unwrap();
+            let all_safe = selected.iter().all(|id| {
+                candidates
+                    .iter()
+                    .find(|candidate| candidate["id"] == *id)
+                    .is_some_and(&is_relevant)
+            });
+            safe_strong += u64::from(all_safe);
+            false_strong += u64::from(!all_safe);
+        } else if confidence == "ambiguous" {
+            ambiguous += 1;
+            let signatures = candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate["kind"].as_str().unwrap(),
+                        candidate["path"]
+                            .as_str()
+                            .unwrap()
+                            .split('/')
+                            .next()
+                            .unwrap(),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            diverse_ambiguous += u64::from(signatures.len() >= 2);
+        }
+        let memory_proxy = candidates.len()
+            + response["matched_nodes"].as_array().unwrap().len()
+            + response["context_nodes"].as_array().unwrap().len()
+            + response["boundaries"].as_array().unwrap().len();
+        assert!(
+            memory_proxy <= thresholds["maximum_node_memory_proxy"].as_u64().unwrap() as usize,
+            "{query}"
+        );
+    }
+
+    let basis_points = |numerator: u64, denominator: u64| numerator * 10_000 / denominator.max(1);
+    assert!(
+        basis_points(top_k_relevant, evaluated)
+            >= thresholds["top_k_precision_basis_points"].as_u64().unwrap()
+    );
+    assert!(
+        basis_points(safe_strong, strong)
+            >= thresholds["safe_winner_precision_basis_points"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        basis_points(false_strong, evaluated)
+            <= thresholds["maximum_false_strong_basis_points"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        basis_points(diverse_ambiguous, ambiguous)
+            >= thresholds["minimum_ambiguous_diverse_basis_points"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        started.elapsed().as_millis()
+            <= thresholds["maximum_elapsed_millis"].as_u64().unwrap() as u128
+    );
+}
+
+#[test]
 fn context_resolution_budget_only_bounds_unselected_responses() {
     let fixture = root().join(".arch/arch.scaffold.jsonl");
     let fixture = fixture.to_str().unwrap();

@@ -1,7 +1,7 @@
 [
   {"query":"reconcile planned architecture","terms":["architecture","plan","reconcile"],"phrases":[],"confidence":"strong","selected_path":"crates/arch-app/src/robot_plan.rs","top_fields":["annotation_summary","canonical_id"]},
   {"query":"extract scaffold facts","terms":["extract","fact","scaffold"],"phrases":[],"confidence":"ambiguous","selected_path":null,"top_fields":["annotation_summary"]},
-  {"query":"serve viewer session transport","terms":["serve","session","transport","viewer"],"phrases":[],"confidence":"strong","selected_path":"crates/arch-session-server","top_fields":["annotation_summary","annotation_tags","architectural_layer","canonical_id","path"]},
+  {"query":"serve viewer session transport","terms":["serve","session","transport","viewer"],"phrases":[],"confidence":"ambiguous","selected_path":null,"top_fields":["annotation_summary","annotation_tags","architectural_layer","canonical_id","path"]},
   {"query":"framed protocol messages","terms":["frame","message","protocol"],"phrases":[],"confidence":"strong","selected_path":"crates/arch-session-protocol","top_fields":["annotation_summary","annotation_tags","architectural_layer","canonical_id","path"]},
   {"query":"persist annotation updates","terms":["annotation","persist","update"],"phrases":[],"confidence":"ambiguous","selected_path":null,"top_fields":["annotation_summary","canonical_id","name","path"]},
   {"query":"emit robot json output","terms":["emit","json","output","robot"],"phrases":[],"confidence":"ambiguous","selected_path":null,"top_fields":["canonical_id"]},

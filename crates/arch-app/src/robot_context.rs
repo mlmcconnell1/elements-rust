@@ -552,13 +552,7 @@ fn confidence_policy(
     query: &NormalizedQuery,
 ) -> ContextResolution {
     let top = &candidates[0];
-    let exact = !top.evidence.protected_matches.is_empty()
-        || top
-            .evidence
-            .matched_fields
-            .iter()
-            .any(|field| matches!(field.as_str(), "canonical_id" | "path"))
-            && !top.evidence.exact_matches.is_empty();
+    let exact = !top.evidence.protected_matches.is_empty();
     let runner_up_score = candidates.get(1).map(|second| second.evidence.total_score);
     let separation_basis_points = runner_up_score.map_or(10_000, |runner_up| {
         if top.evidence.total_score <= 0 {
