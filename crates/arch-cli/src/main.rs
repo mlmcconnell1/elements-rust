@@ -1257,14 +1257,15 @@ fn context_response_schema() -> serde_json::Value {
             },
             "resolution":{
                 "type":"object","additionalProperties":false,
-                "required":["resolver_version","confidence","ambiguous","selected_anchor_ids","candidates","decision_evidence","follow_up_guidance"],
+                "required":["resolver_version","confidence","ambiguous","selection_mode","selected_anchor_ids","candidates","decision_evidence","follow_up_guidance"],
                 "properties":{
-                    "resolver_version":{"const":"1.1"},
+                    "resolver_version":{"const":"1.2"},
                     "confidence":{"enum":["strong","ambiguous","weak"]},
                     "ambiguous":{"type":"boolean"},
-                    "selected_anchor_ids":{"type":"array","maxItems":1,"items":{"type":"string"}},
+                    "selection_mode":{"enum":["none","single","multi"]},
+                    "selected_anchor_ids":{"type":"array","maxItems":3,"items":{"type":"string"}},
                     "candidates":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/resolution_candidate"}},
-                    "decision_evidence":{"type":"object","additionalProperties":false,"required":["matched_salient_terms","total_salient_terms","coverage_basis_points","top_score","runner_up_score","separation_basis_points","exact_locator_match","high_specificity_field","rare_specific_match","thresholds_met","thresholds_missed"],"properties":{"matched_salient_terms":{"type":"integer"},"total_salient_terms":{"type":"integer"},"coverage_basis_points":{"type":"integer","minimum":0,"maximum":10000},"top_score":{"type":"integer"},"runner_up_score":{"type":["integer","null"]},"separation_basis_points":{"type":"integer","minimum":0,"maximum":10000},"exact_locator_match":{"type":"boolean"},"high_specificity_field":{"type":"boolean"},"rare_specific_match":{"type":"boolean"},"thresholds_met":{"type":"array","items":{"type":"string"}},"thresholds_missed":{"type":"array","items":{"type":"string"}}}},
+                    "decision_evidence":{"type":"object","additionalProperties":false,"required":["matched_salient_terms","total_salient_terms","coverage_basis_points","top_score","runner_up_score","separation_basis_points","exact_locator_match","high_specificity_field","rare_specific_match","multi_anchor_union_coverage_basis_points","thresholds_met","thresholds_missed"],"properties":{"matched_salient_terms":{"type":"integer"},"total_salient_terms":{"type":"integer"},"coverage_basis_points":{"type":"integer","minimum":0,"maximum":10000},"top_score":{"type":"integer"},"runner_up_score":{"type":["integer","null"]},"separation_basis_points":{"type":"integer","minimum":0,"maximum":10000},"exact_locator_match":{"type":"boolean"},"high_specificity_field":{"type":"boolean"},"rare_specific_match":{"type":"boolean"},"multi_anchor_union_coverage_basis_points":{"type":"integer","minimum":0,"maximum":10000},"thresholds_met":{"type":"array","items":{"type":"string"}},"thresholds_missed":{"type":"array","items":{"type":"string"}}}},
                     "follow_up_guidance":{"type":"array","items":{"type":"string"}}
                 }
             },

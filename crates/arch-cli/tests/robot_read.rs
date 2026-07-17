@@ -46,7 +46,7 @@ fn selfhost_context_tasks_are_deterministic_and_grounded() {
         assert_eq!(first["schema_version"], "1.2");
         assert_eq!(first["original_query"], focus);
         assert_eq!(first["normalization"]["version"], "1.1");
-        assert_eq!(first["resolution"]["resolver_version"], "1.1");
+        assert_eq!(first["resolution"]["resolver_version"], "1.2");
         let confidence = first["resolution"]["confidence"].as_str().unwrap();
         assert!(matches!(confidence, "strong" | "ambiguous"));
         if confidence == "strong" {
@@ -135,6 +135,20 @@ fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
             case["top_fields"],
             "{query}"
         );
+        if query == "reconcile planned architecture" {
+            assert_eq!(response["resolution"]["selection_mode"], "multi");
+            assert_eq!(
+                response["resolution"]["selected_anchor_ids"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(
+                response["resolution"]["decision_evidence"]["multi_anchor_union_coverage_basis_points"],
+                10_000
+            );
+        }
         if let Some(expected_path) = case["selected_path"].as_str() {
             let selected = response["resolution"]["selected_anchor_ids"][0]
                 .as_str()

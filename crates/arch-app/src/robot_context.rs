@@ -106,10 +106,19 @@ pub struct ContextResolution {
     pub resolver_version: &'static str,
     pub confidence: ConfidenceClass,
     pub ambiguous: bool,
+    pub selection_mode: SelectionMode,
     pub selected_anchor_ids: Vec<String>,
     pub candidates: Vec<ResolutionCandidate>,
     pub decision_evidence: ConfidenceEvidence,
     pub follow_up_guidance: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    None,
+    Single,
+    Multi,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -123,6 +132,7 @@ pub struct ConfidenceEvidence {
     pub exact_locator_match: bool,
     pub high_specificity_field: bool,
     pub rare_specific_match: bool,
+    pub multi_anchor_union_coverage_basis_points: u16,
     pub thresholds_met: Vec<&'static str>,
     pub thresholds_missed: Vec<&'static str>,
 }
@@ -200,7 +210,7 @@ pub struct ResolvedAnchor<'a> {
 const CONTEXT_SCHEMA: &str = "robot.context";
 const CONTEXT_SCHEMA_VERSION: &str = "1.2";
 pub const QUERY_NORMALIZATION_VERSION: &str = "1.1";
-pub const ANCHOR_RESOLVER_VERSION: &str = "1.1";
+pub const ANCHOR_RESOLVER_VERSION: &str = "1.2";
 
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "for", "in", "of", "on", "please", "the", "to", "with",
@@ -461,6 +471,33 @@ fn diversify_candidates<'a>(
     selected
 }
 
+fn displayed_candidates<'a>(
+    candidates: &[ResolvedAnchor<'a>],
+    selected_ids: &[String],
+) -> Vec<ResolvedAnchor<'a>> {
+    let mut displayed = selected_ids
+        .iter()
+        .filter_map(|id| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.element.common.id == *id)
+                .cloned()
+        })
+        .collect::<Vec<_>>();
+    for candidate in diversify_candidates(candidates.to_vec(), 3) {
+        if displayed
+            .iter()
+            .all(|shown| shown.element.common.id != candidate.element.common.id)
+        {
+            displayed.push(candidate);
+        }
+        if displayed.len() == 3 {
+            break;
+        }
+    }
+    displayed
+}
+
 fn elements_len_bucket(frequency: usize) -> i64 {
     match frequency {
         0 | 1 => 4,
@@ -598,10 +635,47 @@ fn confidence_policy(
             thresholds_missed.push(label);
         }
     }
-    let strong = exact || (high_signal && covered && enough_terms && separated);
-    let (confidence, selected_anchor_ids, guidance) = if strong {
+    let multi_anchors = if exact {
+        Vec::new()
+    } else {
+        safe_multi_anchors(candidates, &salient_terms)
+    };
+    let multi_union_terms = multi_anchors
+        .iter()
+        .flat_map(|candidate| candidate.evidence.matched_terms.iter())
+        .filter(|term| {
+            salient_terms
+                .iter()
+                .any(|salient| salient.as_str() == term.as_str())
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
+    let multi_union_coverage_basis_points = if salient_terms.is_empty() {
+        0
+    } else {
+        ((multi_union_terms * 10_000) / salient_terms.len()) as u16
+    };
+    let strong_single = exact || (high_signal && covered && enough_terms && separated);
+    let strong_multi = multi_anchors.len() >= 2 && multi_union_coverage_basis_points >= 8_000;
+    if strong_multi {
+        thresholds_met.push("multi_anchor_union_coverage_gte_80pct");
+    } else {
+        thresholds_missed.push("multi_anchor_union_coverage_gte_80pct");
+    }
+    let (confidence, selection_mode, selected_anchor_ids, guidance) = if strong_multi {
         (
             ConfidenceClass::Strong,
+            SelectionMode::Multi,
+            multi_anchors
+                .iter()
+                .map(|candidate| candidate.element.common.id.clone())
+                .collect(),
+            vec!["inspect selected anchors and their combined bounded graph context".into()],
+        )
+    } else if strong_single {
+        (
+            ConfidenceClass::Strong,
+            SelectionMode::Single,
             vec![top.element.common.id.clone()],
             vec!["inspect selected anchor and bounded graph context".into()],
         )
@@ -611,6 +685,7 @@ fn confidence_policy(
     }) {
         (
             ConfidenceClass::Ambiguous,
+            SelectionMode::None,
             Vec::new(),
             vec![
                 "retry with an exact ID, repository path, quoted phrase, or namespaced tag".into(),
@@ -619,16 +694,19 @@ fn confidence_policy(
     } else {
         (
             ConfidenceClass::Weak,
+            SelectionMode::None,
             Vec::new(),
             vec!["add a more specific architecture term; graph context was not expanded".into()],
         )
     };
+    let displayed = displayed_candidates(candidates, &selected_anchor_ids);
     ContextResolution {
         resolver_version: ANCHOR_RESOLVER_VERSION,
         confidence,
         ambiguous: confidence == ConfidenceClass::Ambiguous,
+        selection_mode,
         selected_anchor_ids,
-        candidates: diversify_candidates(candidates.to_vec(), 3)
+        candidates: displayed
             .iter()
             .map(|candidate| ResolutionCandidate {
                 id: candidate.element.common.id.clone(),
@@ -646,11 +724,59 @@ fn confidence_policy(
             exact_locator_match: exact,
             high_specificity_field: high_signal,
             rare_specific_match: rare_specific,
+            multi_anchor_union_coverage_basis_points: multi_union_coverage_basis_points,
             thresholds_met,
             thresholds_missed,
         },
         follow_up_guidance: guidance,
     }
+}
+
+fn safe_multi_anchors<'a, 'q>(
+    candidates: &'a [ResolvedAnchor<'a>],
+    salient_terms: &[&'q String],
+) -> Vec<&'a ResolvedAnchor<'a>> {
+    if salient_terms.len() < 3 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let top_score = candidates[0].evidence.total_score;
+    let mut selected = Vec::new();
+    let mut covered = BTreeSet::new();
+    for candidate in candidates {
+        let supported = candidate
+            .evidence
+            .matched_terms
+            .iter()
+            .filter(|term| {
+                salient_terms
+                    .iter()
+                    .any(|salient| salient.as_str() == term.as_str())
+            })
+            .collect::<BTreeSet<_>>();
+        let high_specificity = candidate.evidence.matched_fields.iter().any(|field| {
+            matches!(
+                field.as_str(),
+                "canonical_id"
+                    | "path"
+                    | "name"
+                    | "native_tags"
+                    | "annotation_tags"
+                    | "responsibilities"
+                    | "architectural_layer"
+            )
+        });
+        let adds_interpretation = supported.iter().any(|term| !covered.contains(term));
+        let supported_score =
+            candidate.evidence.total_score.saturating_mul(100) >= top_score.saturating_mul(40);
+        if high_specificity && supported_score && adds_interpretation {
+            covered.extend(supported);
+            selected.push(candidate);
+            if selected.len() == 3 {
+                break;
+            }
+        }
+    }
+    selected
 }
 
 fn extract_phrases(query: &str) -> (String, Vec<String>) {
