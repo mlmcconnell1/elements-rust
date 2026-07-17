@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::Command};
+use std::{path::PathBuf, process::Command, time::Instant};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -102,6 +102,84 @@ fn context_ambiguity_and_weak_evidence_never_fabricate_graph_context() {
         "file:pkg/loader/ccsm.go"
     );
     assert!(!exact["matched_nodes"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
+    let repository = root();
+    let fixture = repository.join(".arch/arch.scaffold.jsonl");
+    let corpus: Vec<serde_json::Value> = serde_json::from_slice(
+        &std::fs::read(repository.join("testdata/context/natural-task-corpus.json")).unwrap(),
+    )
+    .unwrap();
+    for case in corpus {
+        let query = case["query"].as_str().unwrap();
+        let response = run(&[
+            fixture.to_str().unwrap(),
+            "--robot-context",
+            query,
+            "--scope=production",
+            "--byte-budget=30000",
+        ]);
+        assert_eq!(response["normalization"]["terms"], case["terms"], "{query}");
+        assert_eq!(
+            response["normalization"]["phrases"], case["phrases"],
+            "{query}"
+        );
+        assert_eq!(
+            response["resolution"]["confidence"], case["confidence"],
+            "{query}"
+        );
+        assert_eq!(
+            response["resolution"]["candidates"][0]["evidence"]["matched_fields"],
+            case["top_fields"],
+            "{query}"
+        );
+        if let Some(expected_path) = case["selected_path"].as_str() {
+            let selected = response["resolution"]["selected_anchor_ids"][0]
+                .as_str()
+                .unwrap();
+            let selected_path = response["resolution"]["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|candidate| candidate["id"] == selected)
+                .unwrap()["path"]
+                .as_str()
+                .unwrap();
+            assert_eq!(selected_path, expected_path, "{query}");
+        } else {
+            assert_eq!(
+                response["resolution"]["selected_anchor_ids"],
+                serde_json::json!([]),
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn selfhost_context_scale_is_bounded_fast_and_byte_stable() {
+    let fixture = root().join(".arch/arch.scaffold.jsonl");
+    let args = [
+        fixture.to_str().unwrap(),
+        "--robot-context",
+        "serve viewer session transport",
+        "--scope=production",
+        "--byte-budget=12000",
+    ];
+    let started = Instant::now();
+    let first = run(&args);
+    for _ in 0..10 {
+        assert_eq!(run(&args), first);
+    }
+    assert!(started.elapsed().as_secs_f64() < 10.0);
+    assert!(first["resolution"]["candidates"].as_array().unwrap().len() <= 3);
+    assert!(first["matched_nodes"].as_array().unwrap().len() <= 1);
+    assert!(serde_json::to_vec_pretty(&first).unwrap().len() < 12_000);
+
+    let absent = run_failure(&[fixture.to_str().unwrap(), "--robot-context", "quuxblorb"]);
+    assert_eq!(absent["error"]["details"]["match_status"], "no_focus_match");
 }
 
 #[test]

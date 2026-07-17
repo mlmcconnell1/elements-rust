@@ -500,21 +500,26 @@ fn protected_kind(value: &str) -> Option<ProtectedTermKind> {
 }
 
 fn normalize_variant(value: &str) -> String {
-    if value.len() > 5 {
-        if let Some(stem) = value.strip_suffix("ies") {
-            return format!("{stem}y");
-        }
-        if let Some(stem) = value.strip_suffix("ing") {
-            let mut chars = stem.chars().rev();
-            let last = chars.next();
-            if last.is_some() && last == chars.next() {
-                return stem[..stem.len() - last.unwrap_or_default().len_utf8()].to_owned();
-            }
-            return stem.to_owned();
-        }
-        if let Some(stem) = value.strip_suffix("ed") {
-            return stem.to_owned();
-        }
+    let common_verb = match value {
+        "emitted" | "emitting" => Some("emit"),
+        "extracted" | "extracting" => Some("extract"),
+        "framed" | "framing" => Some("frame"),
+        "implemented" | "implementing" => Some("implement"),
+        "persisted" | "persisting" => Some("persist"),
+        "planned" | "planning" => Some("plan"),
+        "resolved" | "resolving" => Some("resolve"),
+        "running" => Some("run"),
+        "served" | "serving" => Some("serve"),
+        "updated" | "updating" => Some("update"),
+        _ => None,
+    };
+    if let Some(verb) = common_verb {
+        return verb.to_owned();
+    }
+    if value.len() > 5
+        && let Some(stem) = value.strip_suffix("ies")
+    {
+        return format!("{stem}y");
     }
     if value.len() > 3
         && let Some(stem) = value.strip_suffix('s')
@@ -1088,6 +1093,10 @@ mod tests {
                 vec!["crate", "dependency", "package"],
             ),
             ("café—HTTP APIs", vec!["api", "café", "http"]),
+            (
+                "planned framed persistence",
+                vec!["frame", "persistence", "plan"],
+            ),
         ];
         for (query, expected) in cases {
             let normalized = normalize_query(query);

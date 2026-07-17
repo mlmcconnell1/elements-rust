@@ -80,6 +80,14 @@ anchor candidates, confidence and ambiguity state, selected anchor IDs, and
 follow-up guidance. Graph expansion occurs only for one deterministically strong
 candidate; ambiguous or weak evidence returns suggestions without graph context.
 
+Consumers should branch on `resolution.confidence`. For `strong`, use the sole
+`selected_anchor_ids` entry and the returned graph context. For `ambiguous`,
+present the bounded candidates and ask for an exact ID, path, quoted phrase, or
+tag. For `weak`, present the evidence as suggestions only and request a more
+specific architecture term. A `not_found` error with `match_status` set to
+`no_focus_match` means there is no grounded suggestion; `excluded_by_filters`
+means evidence existed but failed the conjunctive semantic filters.
+
 ## Enrichment commands
 
 Manifested commands and flags:
