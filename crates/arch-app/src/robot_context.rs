@@ -89,8 +89,179 @@ pub struct ContextBudget {
     pub returned_nodes: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NormalizedQuery {
+    pub version: &'static str,
+    pub original: String,
+    pub terms: Vec<String>,
+    pub phrases: Vec<String>,
+    pub protected_terms: Vec<ProtectedTerm>,
+    pub ignored_terms: Vec<IgnoredTerm>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProtectedTerm {
+    pub value: String,
+    pub kind: ProtectedTermKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedTermKind {
+    ExactId,
+    Path,
+    Locator,
+    NamespacedTag,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IgnoredTerm {
+    pub value: String,
+    pub reason: &'static str,
+}
+
 const CONTEXT_SCHEMA: &str = "robot.context";
 const CONTEXT_SCHEMA_VERSION: &str = "1.1";
+pub const QUERY_NORMALIZATION_VERSION: &str = "1.0";
+
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "for", "in", "of", "on", "please", "the", "to", "with",
+];
+
+/// Normalize ordinary task prose without weakening exact architecture locators.
+#[must_use]
+pub fn normalize_query(query: &str) -> NormalizedQuery {
+    let (unquoted, mut phrases) = extract_phrases(query);
+    let mut terms = Vec::new();
+    let mut protected_terms = Vec::new();
+    let mut ignored_terms = Vec::new();
+    for raw in unquoted.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| {
+            c.is_ascii_punctuation() && !matches!(c, '/' | '\\' | ':' | '#' | '.' | '-' | '_')
+        });
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(kind) = protected_kind(trimmed) {
+            protected_terms.push(ProtectedTerm {
+                value: trimmed.to_owned(),
+                kind,
+            });
+            continue;
+        }
+        for token in trimmed.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if token.is_empty() {
+                continue;
+            }
+            let lower = token.to_lowercase();
+            if STOP_WORDS.binary_search(&lower.as_str()).is_ok() {
+                ignored_terms.push(IgnoredTerm {
+                    value: lower,
+                    reason: "stop_word_v1",
+                });
+            } else {
+                terms.push(normalize_variant(&lower));
+            }
+        }
+    }
+    terms.sort();
+    terms.dedup();
+    phrases.sort();
+    phrases.dedup();
+    protected_terms.sort_by(|a, b| a.value.cmp(&b.value));
+    protected_terms.dedup();
+    ignored_terms.sort_by(|a, b| a.value.cmp(&b.value));
+    ignored_terms.dedup();
+    NormalizedQuery {
+        version: QUERY_NORMALIZATION_VERSION,
+        original: query.to_owned(),
+        terms,
+        phrases,
+        protected_terms,
+        ignored_terms,
+    }
+}
+
+fn extract_phrases(query: &str) -> (String, Vec<String>) {
+    let mut unquoted = String::with_capacity(query.len());
+    let mut phrases = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for character in query.chars() {
+        if character == '"' {
+            if quoted {
+                let phrase = current.trim();
+                if !phrase.is_empty() {
+                    phrases.push(phrase.to_owned());
+                }
+                current.clear();
+                quoted = false;
+            } else {
+                quoted = true;
+                unquoted.push(' ');
+            }
+        } else if quoted {
+            current.push(character);
+        } else {
+            unquoted.push(character);
+        }
+    }
+    if quoted {
+        unquoted.push_str(&current);
+    }
+    (unquoted, phrases)
+}
+
+fn protected_kind(value: &str) -> Option<ProtectedTermKind> {
+    if value.contains('#') {
+        return Some(ProtectedTermKind::Locator);
+    }
+    if let Some((namespace, local)) = value.split_once(':')
+        && !namespace.is_empty()
+        && !local.is_empty()
+    {
+        return Some(
+            if matches!(namespace, "file" | "package" | "symbol" | "module") {
+                ProtectedTermKind::ExactId
+            } else {
+                ProtectedTermKind::NamespacedTag
+            },
+        );
+    }
+    if value.contains('/') || value.contains('\\') {
+        return Some(ProtectedTermKind::Path);
+    }
+    if value.contains('-') && value.contains('.') && value.chars().any(|c| c.is_ascii_digit()) {
+        return Some(ProtectedTermKind::ExactId);
+    }
+    None
+}
+
+fn normalize_variant(value: &str) -> String {
+    if value.len() > 5 {
+        if let Some(stem) = value.strip_suffix("ies") {
+            return format!("{stem}y");
+        }
+        if let Some(stem) = value.strip_suffix("ing") {
+            let mut chars = stem.chars().rev();
+            let last = chars.next();
+            if last.is_some() && last == chars.next() {
+                return stem[..stem.len() - last.unwrap_or_default().len_utf8()].to_owned();
+            }
+            return stem.to_owned();
+        }
+        if let Some(stem) = value.strip_suffix("ed") {
+            return stem.to_owned();
+        }
+    }
+    if value.len() > 3
+        && let Some(stem) = value.strip_suffix('s')
+        && !value.ends_with("ss")
+    {
+        return stem.to_owned();
+    }
+    value.to_owned()
+}
 
 /// Build the largest deterministic ranked page fitting the hard serialized byte budget.
 ///
@@ -660,6 +831,80 @@ mod tests {
         .unwrap();
         let c = DatasetContext::load(Some(Path::new("graph.jsonl")), d.path()).unwrap();
         (d, c)
+    }
+
+    #[test]
+    fn task_query_normalization_is_typed_conservative_and_stable() {
+        let cases = [
+            (
+                "Please IMPLEMENT the loaders, running tests!",
+                vec!["implement", "loader", "run", "test"],
+            ),
+            (
+                "Crates, packages; dependencies.",
+                vec!["crate", "dependency", "package"],
+            ),
+            ("café—HTTP APIs", vec!["api", "café", "http"]),
+        ];
+        for (query, expected) in cases {
+            let normalized = normalize_query(query);
+            assert_eq!(normalized.version, QUERY_NORMALIZATION_VERSION);
+            assert_eq!(normalized.original, query);
+            assert_eq!(normalized.terms, expected);
+        }
+
+        let protected = normalize_query(
+            r#"inspect "Exact API Surface" file:src/lib.rs src/parser.rs#parse layer:domain arch-rust-msf.1"#,
+        );
+        assert_eq!(protected.phrases, ["Exact API Surface"]);
+        assert_eq!(
+            protected.protected_terms,
+            [
+                ProtectedTerm {
+                    value: "arch-rust-msf.1".into(),
+                    kind: ProtectedTermKind::ExactId,
+                },
+                ProtectedTerm {
+                    value: "file:src/lib.rs".into(),
+                    kind: ProtectedTermKind::ExactId,
+                },
+                ProtectedTerm {
+                    value: "layer:domain".into(),
+                    kind: ProtectedTermKind::NamespacedTag,
+                },
+                ProtectedTerm {
+                    value: "src/parser.rs#parse".into(),
+                    kind: ProtectedTermKind::Locator,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ignored_and_empty_queries_have_byte_stable_json() {
+        let normalized = normalize_query("the AND to");
+        assert!(normalized.terms.is_empty());
+        assert_eq!(
+            normalized.ignored_terms,
+            [
+                IgnoredTerm {
+                    value: "and".into(),
+                    reason: "stop_word_v1"
+                },
+                IgnoredTerm {
+                    value: "the".into(),
+                    reason: "stop_word_v1"
+                },
+                IgnoredTerm {
+                    value: "to".into(),
+                    reason: "stop_word_v1"
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_vec(&normalized).unwrap(),
+            serde_json::to_vec(&normalize_query("the AND to")).unwrap()
+        );
     }
     #[test]
     fn reconciliation_scaffold_and_session_tasks_are_ranked_deterministically() {
