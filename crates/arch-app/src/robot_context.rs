@@ -62,6 +62,7 @@ pub struct ContextNode {
     pub graph_distance: usize,
     pub score: i64,
     pub inclusion_reasons: Vec<String>,
+    pub anchor_evidence: Option<AnchorEvidence>,
     pub strongest_dependencies: Vec<ContextDependency>,
     pub strongest_reverse_dependencies: Vec<ContextDependency>,
 }
@@ -118,6 +119,23 @@ pub enum ProtectedTermKind {
 pub struct IgnoredTerm {
     pub value: String,
     pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AnchorEvidence {
+    pub total_score: i64,
+    pub matched_terms: Vec<String>,
+    pub unmatched_terms: Vec<String>,
+    pub matched_fields: Vec<String>,
+    pub exact_matches: Vec<String>,
+    pub protected_matches: Vec<String>,
+    pub tie_break_reason: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedAnchor<'a> {
+    pub element: &'a Element,
+    pub evidence: AnchorEvidence,
 }
 
 const CONTEXT_SCHEMA: &str = "robot.context";
@@ -180,6 +198,154 @@ pub fn normalize_query(query: &str) -> NormalizedQuery {
         protected_terms,
         ignored_terms,
     }
+}
+
+/// Resolve bounded architecture anchors using explicit evidence weights.
+///
+/// Complexity is `O(elements * query_terms * searchable_fields)` with one
+/// repository document-frequency pass. At most 64 candidates are returned.
+#[must_use]
+pub fn resolve_anchors<'a>(
+    ctx: &'a DatasetContext,
+    query: &NormalizedQuery,
+) -> Vec<ResolvedAnchor<'a>> {
+    let elements = ctx.model.elements().collect::<Vec<_>>();
+    let mut frequency = BTreeMap::<String, usize>::new();
+    for term in &query.terms {
+        frequency.insert(
+            term.clone(),
+            elements
+                .iter()
+                .filter(|element| {
+                    fields(ctx, element)
+                        .iter()
+                        .any(|(_, value, _)| contains_term(value, term))
+                })
+                .count(),
+        );
+    }
+    let mut resolved = elements
+        .into_iter()
+        .filter_map(|element| {
+            let searchable = fields(ctx, element);
+            let mut score = 0_i64;
+            let mut matched_terms = Vec::new();
+            let mut matched_fields = BTreeSet::new();
+            let mut exact_matches = Vec::new();
+            let mut protected_matches = Vec::new();
+            for term in &query.terms {
+                let mut best = 0;
+                for (field, value, weight) in &searchable {
+                    if contains_term(value, term) {
+                        best = best.max(*weight);
+                        matched_fields.insert((*field).to_owned());
+                        if value.eq_ignore_ascii_case(term) {
+                            exact_matches.push(term.clone());
+                            best += 80;
+                        }
+                    }
+                }
+                if best > 0 {
+                    let rarity = 1 + elements_len_bucket(frequency.get(term).copied().unwrap_or(1));
+                    score += best * rarity;
+                    matched_terms.push(term.clone());
+                }
+            }
+            for protected in &query.protected_terms {
+                if searchable
+                    .iter()
+                    .any(|(_, value, _)| value == &protected.value)
+                {
+                    protected_matches.push(protected.value.clone());
+                    matched_fields.insert("protected".into());
+                    score += 10_000;
+                }
+            }
+            for phrase in &query.phrases {
+                if searchable
+                    .iter()
+                    .any(|(_, value, _)| value.contains(phrase))
+                {
+                    exact_matches.push(phrase.clone());
+                    matched_fields.insert("quoted_phrase".into());
+                    score += 1_000;
+                }
+            }
+            if score == 0 {
+                return None;
+            }
+            let unmatched_terms = query
+                .terms
+                .iter()
+                .filter(|term| !matched_terms.contains(term))
+                .cloned()
+                .collect();
+            Some(ResolvedAnchor {
+                element,
+                evidence: AnchorEvidence {
+                    total_score: score,
+                    matched_terms,
+                    unmatched_terms,
+                    matched_fields: matched_fields.into_iter().collect(),
+                    exact_matches,
+                    protected_matches,
+                    tie_break_reason: "score_desc_then_canonical_id",
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    resolved.sort_by(|a, b| {
+        b.evidence
+            .total_score
+            .cmp(&a.evidence.total_score)
+            .then(a.element.common.id.cmp(&b.element.common.id))
+    });
+    resolved.truncate(64);
+    resolved
+}
+
+fn elements_len_bucket(frequency: usize) -> i64 {
+    match frequency {
+        0 | 1 => 4,
+        2 => 3,
+        3..=5 => 2,
+        6..=10 => 1,
+        _ => 0,
+    }
+}
+
+fn contains_term(value: &str, term: &str) -> bool {
+    value
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|token| normalize_variant(token) == term || token == term)
+}
+
+fn fields<'a>(ctx: &'a DatasetContext, element: &'a Element) -> Vec<(&'static str, String, i64)> {
+    let mut values = vec![
+        ("canonical_id", element.common.id.clone(), 120),
+        ("path", path(element), 100),
+        ("name", element.name.clone(), 90),
+        ("native_tags", element.tags.join(" "), 75),
+        ("native_summary", element.summary.clone(), 35),
+    ];
+    if let Some(projection) = ctx.overlay.projection_for(&element.common.id) {
+        values.extend([
+            ("annotation_tags", projection.tags.join(" "), 80),
+            (
+                "responsibilities",
+                projection.responsibilities.join(" "),
+                70,
+            ),
+            ("annotation_summary", projection.summary.clone(), 40),
+            (
+                "architectural_layer",
+                projection.ai.architectural_layer.clone(),
+                65,
+            ),
+        ]);
+    }
+    values
 }
 
 fn extract_phrases(query: &str) -> (String, Vec<String>) {
@@ -280,10 +446,20 @@ pub fn context(
     }
     let allowed = filtered_ids(ctx, &options.filter);
     let query = options.focus.to_lowercase();
-    let all_matches = ctx
-        .model
-        .elements()
-        .filter(|e| semantic_match(ctx, e, &query))
+    let normalized_query = normalize_query(&options.focus);
+    let resolutions = resolve_anchors(ctx, &normalized_query);
+    let evidence = resolutions
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.element.common.id.clone(),
+                candidate.evidence.clone(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let all_matches = resolutions
+        .iter()
+        .map(|candidate| candidate.element)
         .collect::<Vec<_>>();
     let pre_filter_match_count = all_matches.len();
     let mut matched = all_matches
@@ -349,6 +525,7 @@ pub fn context(
                     &matched_ids,
                     &focus_terms,
                     &query,
+                    evidence.get(id).cloned(),
                 )
             })
         })
@@ -434,31 +611,6 @@ fn focus_rank(element: &Element, query: &str) -> (u8, u8, usize) {
     (textual, kind, path.len())
 }
 
-fn semantic_match(ctx: &DatasetContext, e: &Element, query: &str) -> bool {
-    if e.common.id.to_lowercase() == query || path(e).to_lowercase() == query {
-        return true;
-    }
-    let projection = ctx.overlay.projection_for(&e.common.id);
-    let mut text = vec![
-        e.common.id.clone(),
-        path(e),
-        e.name.clone(),
-        e.summary.clone(),
-        e.tags.join(" "),
-    ];
-    if let Some(p) = projection {
-        text.extend([
-            p.summary.clone(),
-            p.ai.architectural_layer.clone(),
-            p.tags.join(" "),
-            p.responsibilities.join(" "),
-        ]);
-    }
-    query
-        .split_whitespace()
-        .all(|term| text.iter().any(|value| value.to_lowercase().contains(term)))
-}
-
 fn semantic_terms(ctx: &DatasetContext, matched: &[&Element]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for e in matched {
@@ -516,6 +668,7 @@ fn distances(
     out
 }
 
+#[allow(clippy::too_many_arguments)] // ranking inputs are intentionally explicit evidence channels
 fn build_node(
     ctx: &DatasetContext,
     graph: &ArchitectureGraph,
@@ -524,6 +677,7 @@ fn build_node(
     matched: &BTreeSet<String>,
     focus_terms: &BTreeSet<String>,
     query: &str,
+    anchor_evidence: Option<AnchorEvidence>,
 ) -> ContextNode {
     let projection = ctx.overlay.projection_for(&e.common.id);
     let layer = projection.map_or_else(String::new, |p| p.ai.architectural_layer.clone());
@@ -592,6 +746,7 @@ fn build_node(
         graph_distance: distance,
         score,
         inclusion_reasons: reasons,
+        anchor_evidence,
         strongest_dependencies: strongest(ctx, graph.dependencies_from(&e.common.id), true),
         strongest_reverse_dependencies: strongest(ctx, graph.dependencies_to(&e.common.id), false),
     }
@@ -806,7 +961,7 @@ fn invalid(message: &str) -> MachineError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::Path};
+    use std::{fmt::Write as _, fs, path::Path};
     fn fixture() -> (tempfile::TempDir, DatasetContext) {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("graph.jsonl"),concat!(
@@ -905,6 +1060,62 @@ mod tests {
             serde_json::to_vec(&normalized).unwrap(),
             serde_json::to_vec(&normalize_query("the AND to")).unwrap()
         );
+    }
+
+    #[test]
+    fn resolver_scores_partial_parallel_fields_and_exposes_evidence() {
+        let (_d, context) = fixture();
+        let candidates = resolve_anchors(
+            &context,
+            &normalize_query("reconciliation reconcile nonexistent"),
+        );
+        let first = &candidates[0];
+        assert_eq!(first.element.common.id, "reconcile");
+        assert!(
+            first
+                .evidence
+                .matched_terms
+                .contains(&"reconciliation".into())
+        );
+        assert!(
+            first
+                .evidence
+                .unmatched_terms
+                .contains(&"nonexistent".into())
+        );
+        assert!(first.evidence.matched_fields.contains(&"name".into()));
+        assert!(
+            first
+                .evidence
+                .matched_fields
+                .contains(&"native_summary".into())
+        );
+        assert_eq!(
+            first.evidence.tie_break_reason,
+            "score_desc_then_canonical_id"
+        );
+    }
+
+    #[test]
+    fn resolver_preserves_exact_dominance_stable_ties_and_bounds_results() {
+        let (directory, _) = fixture();
+        let mut records = String::new();
+        for index in 0..100 {
+            writeln!(
+                records,
+                "{{\"record_type\":\"element\",\"id\":\"item-{index:03}\",\"kind\":\"file\",\"name\":\"worker\",\"language\":\"rust\",\"semantic_locator\":{{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/item-{index:03}.rs\"}}}}"
+            )
+            .unwrap();
+        }
+        fs::write(directory.path().join("large.jsonl"), records).unwrap();
+        let context =
+            DatasetContext::load(Some(Path::new("large.jsonl")), directory.path()).unwrap();
+        let tied = resolve_anchors(&context, &normalize_query("worker"));
+        assert_eq!(tied.len(), 64);
+        assert_eq!(tied[0].element.common.id, "item-000");
+        let exact = resolve_anchors(&context, &normalize_query("src/item-099.rs"));
+        assert_eq!(exact[0].element.common.id, "item-099");
+        assert_eq!(exact[0].evidence.protected_matches, ["src/item-099.rs"]);
     }
     #[test]
     fn reconciliation_scaffold_and_session_tasks_are_ranked_deterministically() {
