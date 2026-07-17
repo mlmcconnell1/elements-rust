@@ -1,10 +1,15 @@
 //! Task-focused, evidence-grounded architecture context retrieval.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+};
 
 use arch_core::{ArchitectureGraph, GraphEdge};
 use arch_schema::{Element, ElementKind};
 use serde::Serialize;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{
     DatasetContext, ErrorKind, MachineError,
@@ -31,6 +36,8 @@ pub struct ContextOptions {
 
 #[derive(Debug, Serialize)]
 pub struct ContextResponse {
+    pub schema: &'static str,
+    pub schema_version: &'static str,
     pub focus: String,
     pub matched_nodes: Vec<ContextNode>,
     pub context_nodes: Vec<ContextNode>,
@@ -51,6 +58,7 @@ pub struct ContextNode {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub layer: String,
     pub tags: Vec<String>,
+    pub annotation_provenance: Value,
     pub graph_distance: usize,
     pub score: i64,
     pub inclusion_reasons: Vec<String>,
@@ -81,6 +89,9 @@ pub struct ContextBudget {
     pub returned_nodes: usize,
 }
 
+const CONTEXT_SCHEMA: &str = "robot.context";
+const CONTEXT_SCHEMA_VERSION: &str = "1.1";
+
 /// Build the largest deterministic ranked page fitting the hard serialized byte budget.
 ///
 /// # Errors
@@ -96,13 +107,17 @@ pub fn context(
     if options.byte_budget == 0 {
         return Err(invalid("context byte budget must be positive"));
     }
-    let offset = decode_cursor(options.continuation_token.as_deref())?;
     let allowed = filtered_ids(ctx, &options.filter);
     let query = options.focus.to_lowercase();
-    let mut matched = ctx
+    let all_matches = ctx
         .model
         .elements()
-        .filter(|e| allowed.contains(&e.common.id) && semantic_match(ctx, e, &query))
+        .filter(|e| semantic_match(ctx, e, &query))
+        .collect::<Vec<_>>();
+    let pre_filter_match_count = all_matches.len();
+    let mut matched = all_matches
+        .into_iter()
+        .filter(|e| allowed.contains(&e.common.id))
         .collect::<Vec<_>>();
     let has_exact = matched.iter().any(|element| exact_match(element, &query));
     if has_exact {
@@ -122,11 +137,21 @@ pub fn context(
     });
     matched.truncate(5);
     if matched.is_empty() {
-        return Err(MachineError::new(
+        let mut error = MachineError::new(
             ErrorKind::NotFound,
             format!("no architecture element matches focus {:?}", options.focus),
             true,
-        ));
+        )
+        .with_detail("filter_semantics", "conjunctive")
+        .with_detail("active_filters", normalized_filters(&options.filter));
+        if pre_filter_match_count > 0 {
+            error = error
+                .with_detail("match_status", "excluded_by_filters")
+                .with_detail("pre_filter_match_count", pre_filter_match_count.to_string());
+        } else {
+            error = error.with_detail("match_status", "no_focus_match");
+        }
+        return Err(error);
     }
     let matched_ids = matched
         .iter()
@@ -163,6 +188,8 @@ pub fn context(
             .then(a.graph_distance.cmp(&b.graph_distance))
             .then(a.id.cmp(&b.id))
     });
+    let query_digest = query_digest(ctx, options, &ranked)?;
+    let offset = decode_cursor(options.continuation_token.as_deref(), &query_digest)?;
     let total = ranked.len();
     if offset > total {
         return Err(invalid(
@@ -174,6 +201,8 @@ pub fn context(
         let end = offset + count;
         let truncated = end < total;
         let candidate = ContextResponse {
+            schema: CONTEXT_SCHEMA,
+            schema_version: CONTEXT_SCHEMA_VERSION,
             focus: options.focus.clone(),
             matched_nodes: ranked
                 .iter()
@@ -195,7 +224,8 @@ pub fn context(
                 total_ranked_nodes: ranked.len(),
                 returned_nodes: count,
             },
-            continuation_token: truncated.then(|| format!("context-budget-v1:{end}")),
+            continuation_token: truncated
+                .then(|| format!("context-budget-v2:{query_digest}:{end}")),
             truncated,
         };
         let size = serde_json::to_vec_pretty(&candidate)
@@ -387,6 +417,7 @@ fn build_node(
         ),
         layer,
         tags,
+        annotation_provenance: annotation_provenance(projection),
         graph_distance: distance,
         score,
         inclusion_reasons: reasons,
@@ -405,9 +436,9 @@ fn strongest(
             .total_cmp(&edge_confidence(a))
             .then(a.id().cmp(b.id()))
     });
+    let mut seen = BTreeSet::new();
     edges
         .into_iter()
-        .take(3)
         .filter_map(|edge| {
             let GraphEdge::Dependency(d) = edge else {
                 return None;
@@ -417,15 +448,44 @@ fn strongest(
             } else {
                 edge.source()
             };
+            let kind = serde_json::to_value(d.kind).ok()?.as_str()?.to_owned();
+            if !seen.insert((id.to_owned(), kind.clone())) {
+                return None;
+            }
             let e = ctx.model.element(id)?;
             Some(ContextDependency {
                 id: id.into(),
                 path: path(e),
-                kind: serde_json::to_value(d.kind).ok()?.as_str()?.into(),
+                kind,
                 confidence: d.common.confidence.unwrap_or(1.0),
             })
         })
+        .take(3)
         .collect()
+}
+
+fn annotation_provenance(projection: Option<&arch_core::ProjectedAnnotation>) -> Value {
+    let Some(projection) = projection else {
+        return Value::Object(Map::new());
+    };
+    let mut value = Map::new();
+    if !projection.provenance.direct_fields.is_empty() {
+        value.insert(
+            "direct_fields".into(),
+            serde_json::json!(projection.provenance.direct_fields),
+        );
+    }
+    if !projection.provenance.inherited_fields.is_empty() {
+        value.insert(
+            "inherited_fields".into(),
+            serde_json::json!(projection.provenance.inherited_fields),
+        );
+        value.insert(
+            "inheritance_paths".into(),
+            serde_json::json!(projection.provenance.inheritance_paths),
+        );
+    }
+    Value::Object(value)
 }
 fn edge_confidence(edge: &GraphEdge) -> f64 {
     match edge {
@@ -475,13 +535,97 @@ fn path(e: &Element) -> String {
         })
         .unwrap_or_default()
 }
-fn decode_cursor(token: Option<&str>) -> Result<usize, MachineError> {
+
+fn normalized_filters(filter: &RobotFilter) -> String {
+    serde_json::json!({
+        "scope": filter.scope,
+        "kinds": filter.kinds,
+        "path_prefix": filter.path_prefix,
+        "language": filter.language,
+        "is_test": filter.is_test,
+        "is_generated": filter.is_generated,
+        "layer": filter.layer,
+        "in_cycle": filter.in_cycle,
+        "package": filter.package,
+        "tags": filter.tags,
+    })
+    .to_string()
+}
+
+fn query_digest(
+    ctx: &DatasetContext,
+    options: &ContextOptions,
+    ranked: &[ContextNode],
+) -> Result<String, MachineError> {
+    let dataset = fs::read(&ctx.dataset_path).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("read context cursor dataset witness: {error}"),
+            true,
+        )
+        .with_detail("path", ctx.dataset_path.display().to_string())
+    })?;
+    let annotations = match fs::read(&ctx.annotation_path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(MachineError::new(
+                ErrorKind::Internal,
+                format!("read context cursor annotation witness: {error}"),
+                true,
+            )
+            .with_detail("path", ctx.annotation_path.display().to_string()));
+        }
+    };
+    let direction = match options.direction {
+        ContextDirection::Dependencies => "dependencies",
+        ContextDirection::Reverse => "reverse",
+        ContextDirection::Both => "both",
+    };
+    let mut digest = Sha256::new();
+    digest.update(b"arch-rust-robot-context-cursor-v2\n");
+    digest.update(&dataset);
+    digest.update(b"\nannotations\n");
+    digest.update(&annotations);
+    digest.update(b"\nquery\n");
+    digest.update(options.focus.trim().to_lowercase().as_bytes());
+    digest.update(b"\nfilters\n");
+    digest.update(normalized_filters(&options.filter).as_bytes());
+    digest.update(format!(
+        "\ndirection\n{direction}\ndepth\n{}\nranked\n",
+        options.depth
+    ));
+    for node in ranked {
+        digest.update(node.id.as_bytes());
+        digest.update(b"\0");
+        digest.update(node.score.to_le_bytes());
+        digest.update(node.graph_distance.to_le_bytes());
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn decode_cursor(token: Option<&str>, expected_digest: &str) -> Result<usize, MachineError> {
     match token {
         None => Ok(0),
-        Some(t) => t
-            .strip_prefix("context-budget-v1:")
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(|| invalid("invalid context continuation token")),
+        Some(token) => {
+            let mut parts = token.split(':');
+            let valid_prefix = parts.next() == Some("context-budget-v2");
+            let digest = parts.next();
+            let offset = parts.next().and_then(|value| value.parse().ok());
+            if !valid_prefix || parts.next().is_some() || offset.is_none() || digest.is_none() {
+                return Err(invalid("invalid context continuation token"));
+            }
+            if digest != Some(expected_digest) {
+                return Err(MachineError::new(
+                    ErrorKind::StaleState,
+                    "context continuation token does not match current input or query",
+                    true,
+                )
+                .with_detail("cursor_status", "stale_or_mismatched")
+                .with_detail("expected_query_digest", expected_digest));
+            }
+            Ok(offset.unwrap_or_default())
+        }
     }
 }
 fn invalid(message: &str) -> MachineError {
@@ -499,9 +643,21 @@ mod tests {
   "{\"record_type\":\"element\",\"id\":\"reconcile\",\"kind\":\"file\",\"name\":\"reconciliation.rs\",\"language\":\"rust\",\"summary\":\"Reconciles planned and observed architecture\",\"tags\":[\"capability:reconciliation\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"crates/core/reconciliation.rs\"}}\n",
   "{\"record_type\":\"element\",\"id\":\"scaffold\",\"kind\":\"file\",\"name\":\"scaffold.rs\",\"language\":\"rust\",\"summary\":\"Extract scaffold facts\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"crates/app/scaffold.rs\"}}\n",
   "{\"record_type\":\"element\",\"id\":\"session\",\"kind\":\"file\",\"name\":\"session.rs\",\"language\":\"rust\",\"summary\":\"Serve viewer sessions\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"crates/server/session.rs\"}}\n",
+  "{\"record_type\":\"element\",\"id\":\"reconcile-symbol\",\"kind\":\"function\",\"name\":\"reconcile\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"function\",\"language\":\"rust\",\"repo_relative_path\":\"crates/core/reconciliation.rs\",\"qualified_name\":\"reconcile\"}}\n",
   "{\"record_type\":\"containment\",\"id\":\"c\",\"parent\":\"pkg\",\"child\":\"reconcile\",\"is_primary\":true}\n",
+  "{\"record_type\":\"containment\",\"id\":\"c-symbol\",\"parent\":\"reconcile\",\"child\":\"reconcile-symbol\",\"is_primary\":true}\n",
   "{\"record_type\":\"dependency\",\"id\":\"d1\",\"source\":\"reconcile\",\"target\":\"scaffold\",\"kind\":\"call\",\"confidence\":1.0}\n",
+  "{\"record_type\":\"dependency\",\"id\":\"d1-duplicate\",\"source\":\"reconcile\",\"target\":\"scaffold\",\"kind\":\"call\",\"confidence\":0.5}\n",
   "{\"record_type\":\"dependency\",\"id\":\"d2\",\"source\":\"session\",\"target\":\"reconcile\",\"kind\":\"call\",\"confidence\":0.9}\n")).unwrap();
+        fs::write(
+            d.path().join("arch.annotations.jsonl"),
+            concat!(
+                "{\"id\":\"pkg\",\"tags\":[\"capability:architecture\"]}\n",
+                "{\"id\":\"reconcile-symbol\",\"ai\":{\"architectural_layer\":\"core\"}}\n",
+                "{\"id\":\"reconcile\",\"summary\":\"Direct reconciliation summary\"}\n"
+            ),
+        )
+        .unwrap();
         let c = DatasetContext::load(Some(Path::new("graph.jsonl")), d.path()).unwrap();
         (d, c)
     }
@@ -521,6 +677,8 @@ mod tests {
                 },
             )
             .unwrap();
+            assert_eq!(r.schema, CONTEXT_SCHEMA);
+            assert_eq!(r.schema_version, CONTEXT_SCHEMA_VERSION);
             assert_eq!(r.matched_nodes[0].display_name, format!("{focus}.rs"));
             assert!(r.context_nodes.iter().all(|n| {
                 n.inclusion_reasons
@@ -556,5 +714,84 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn provenance_dependencies_and_bound_cursor_are_self_contained() {
+        let (d, c) = fixture();
+        let options = ContextOptions {
+            focus: "reconciliation".into(),
+            direction: ContextDirection::Both,
+            depth: 2,
+            byte_budget: 3000,
+            continuation_token: None,
+            filter: RobotFilter::default(),
+        };
+        let first = context(&c, &options).unwrap();
+        let original_annotations = fs::read(d.path().join("arch.annotations.jsonl")).unwrap();
+        let original_dataset = fs::read(d.path().join("graph.jsonl")).unwrap();
+        let matched = first
+            .matched_nodes
+            .iter()
+            .find(|node| node.id == "reconcile")
+            .unwrap();
+        assert_eq!(matched.annotation_provenance["direct_fields"][0], "summary");
+        let inherited = context(
+            &c,
+            &ContextOptions {
+                focus: "crates/core".into(),
+                byte_budget: 20_000,
+                ..options.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            inherited.matched_nodes[0].annotation_provenance["inherited_fields"]["summary"][0],
+            "reconcile"
+        );
+        assert_eq!(matched.strongest_dependencies.len(), 1);
+        assert!((matched.strongest_dependencies[0].confidence - 1.0).abs() < f64::EPSILON);
+
+        let token = first.continuation_token.unwrap();
+        let mut changed_focus = options.clone();
+        changed_focus.focus = "scaffold".into();
+        changed_focus.continuation_token = Some(token.clone());
+        assert_eq!(
+            context(&c, &changed_focus).unwrap_err().kind,
+            ErrorKind::StaleState
+        );
+
+        let mut changed_filter = options.clone();
+        changed_filter.filter.language = "rust".into();
+        changed_filter.continuation_token = Some(token.clone());
+        assert_eq!(
+            context(&c, &changed_filter).unwrap_err().kind,
+            ErrorKind::StaleState
+        );
+
+        fs::write(
+            d.path().join("arch.annotations.jsonl"),
+            "{\"id\":\"reconcile\",\"summary\":\"Changed\"}\n",
+        )
+        .unwrap();
+        let mut changed_input = options;
+        changed_input.continuation_token = Some(token.clone());
+        assert_eq!(
+            context(&c, &changed_input).unwrap_err().kind,
+            ErrorKind::StaleState
+        );
+        fs::write(
+            d.path().join("arch.annotations.jsonl"),
+            original_annotations,
+        )
+        .unwrap();
+        let mut changed_dataset = original_dataset;
+        changed_dataset.push(b'\n');
+        fs::write(d.path().join("graph.jsonl"), changed_dataset).unwrap();
+        changed_input.continuation_token = Some(token);
+        assert_eq!(
+            context(&c, &changed_input).unwrap_err().kind,
+            ErrorKind::StaleState
+        );
     }
 }

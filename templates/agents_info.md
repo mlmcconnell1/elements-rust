@@ -57,6 +57,11 @@ arch-rust .arch/arch.scaffold.jsonl --robot-context "reconciliation" --scope pro
 arch-rust .arch/arch.scaffold.jsonl --robot-summary
 ```
 
+Semantic filters are conjunctive. Context responses are schema-versioned and
+self-contained with annotation provenance; treat continuation tokens as opaque
+and restart the query if a token is rejected as stale after input or filter
+changes. Inspect the full response contract with `arch-rust --robot-help`.
+
 Use only `--robot-*` commands in agent workflows. If the installed binary may
 not represent the checkout, use `cargo run -q -p arch-rust-cli --` in its place.
 

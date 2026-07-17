@@ -15,6 +15,15 @@ fn run(args: &[&str]) -> serde_json::Value {
     );
     serde_json::from_slice(&output.stdout).unwrap()
 }
+fn run_failure(args: &[&str]) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    serde_json::from_slice(&output.stderr).unwrap()
+}
 
 #[test]
 fn selfhost_context_tasks_are_deterministic_and_grounded() {
@@ -33,6 +42,8 @@ fn selfhost_context_tasks_are_deterministic_and_grounded() {
         let first = run(&args);
         let second = run(&args);
         assert_eq!(first, second, "context changed for {focus}");
+        assert_eq!(first["schema"], "robot.context");
+        assert_eq!(first["schema_version"], "1.1");
         assert!(
             !first["matched_nodes"].as_array().unwrap().is_empty(),
             "{focus}"
@@ -49,6 +60,13 @@ fn selfhost_context_tasks_are_deterministic_and_grounded() {
                         .iter()
                         .any(|reason| reason == "focus_match")
                 })
+        );
+        assert!(
+            first["matched_nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| node.get("annotation_provenance").is_some())
         );
     }
 }
@@ -95,6 +113,39 @@ fn semantic_filters_apply_to_summary_search_and_node_neighborhoods() {
     ]);
     assert_eq!(node["total_dependencies"], 0);
     assert_eq!(node["dependencies"], serde_json::json!([]));
+}
+
+#[test]
+fn context_reports_conjunctive_filter_exclusion_separately_from_no_match() {
+    let fixture = root().join("testdata/ccsm/minimal.jsonl");
+    let fixture = fixture.to_str().unwrap();
+    let excluded = run_failure(&[
+        fixture,
+        "--robot-context",
+        "ccsm",
+        "--language=rust",
+        "--path-prefix=pkg/loader",
+    ]);
+    assert_eq!(excluded["error"]["kind"], "not_found");
+    assert_eq!(
+        excluded["error"]["details"]["match_status"],
+        "excluded_by_filters"
+    );
+    assert_eq!(
+        excluded["error"]["details"]["filter_semantics"],
+        "conjunctive"
+    );
+    let filters: serde_json::Value = serde_json::from_str(
+        excluded["error"]["details"]["active_filters"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(filters["language"], "rust");
+    assert_eq!(filters["path_prefix"], "pkg/loader");
+
+    let absent = run_failure(&[fixture, "--robot-context", "definitely-absent"]);
+    assert_eq!(absent["error"]["details"]["match_status"], "no_focus_match");
 }
 
 #[test]

@@ -56,11 +56,24 @@ non-negative `--limit`, and `--compact`. Supported commands accept both
 `--flag value` and `--flag=value`. Production excludes tests, generated nodes,
 and `testdata`; test scope retains test files/fixtures.
 
+Every supplied semantic filter is conjunctive: a node must satisfy scope,
+kind, path, language, test/generated state, layer, cycle, package, and every tag
+constraint that is present. `robot.context` distinguishes a missing focus from
+a focus that matched before filtering via the machine-error `match_status`, and
+returns the normalized active filters in its diagnostic details.
+
 Graph and rollup budgets are hard serialized-output bounds. Budgeted responses
 include complete pre-truncation totals, returned counts, omitted-section names,
 and an opaque deterministic continuation token. Graph pages are induced
 subgraphs: an edge or containment is emitted only when both endpoints occur on
 that page. `--token-budget` uses a conservative four-byte-per-token ceiling.
+`robot.context` responses identify schema `robot.context` version `1.1`; their
+nodes include direct/inherited annotation provenance. Context continuation
+tokens are v2 cursors bound to the scaffold, annotations, normalized query and
+filters, traversal parameters, and ranked witnesses. A changed input or query
+therefore returns `stale_state` instead of silently resuming the wrong page.
+The full JSON Schema is published by `--robot-help` under
+`schemas["robot.context"]`.
 
 ## Enrichment commands
 

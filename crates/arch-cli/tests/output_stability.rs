@@ -115,6 +115,21 @@ fn robot_help_describes_only_callable_r0_commands() {
     assert!(commands.iter().any(|command| {
         command["name"] == "arch-rust --robot-context" && command["schema"] == "robot.context"
     }));
+    assert_eq!(value["filter_semantics"], "conjunctive");
+    let schema = &value["schemas"]["robot.context"];
+    assert_eq!(schema["properties"]["schema"]["const"], "robot.context");
+    assert_eq!(schema["properties"]["schema_version"]["const"], "1.1");
+    assert!(
+        schema["$defs"]["context_node"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "annotation_provenance")
+    );
+    assert_eq!(
+        schema["$defs"]["context_node"]["properties"]["strongest_dependencies"]["maxItems"],
+        3
+    );
     assert!(
         commands
             .iter()

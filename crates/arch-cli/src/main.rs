@@ -1146,6 +1146,7 @@ fn capability_manifest() -> serde_json::Value {
     serde_json::json!({
         "manifest_version":"1", "engine":{"name":"arch-rust","version":env!("CARGO_PKG_VERSION")},
         "discovery_command":"arch-rust --robot-help",
+        "filter_semantics":"conjunctive",
         "robot_shared_filters":[
             {"name":"--scope","type":"string","values":["all","production","tests"]},
             {"name":"--kinds","type":"string","values":["file,package,symbol,module,crate_target"]},
@@ -1177,12 +1178,85 @@ fn capability_manifest() -> serde_json::Value {
             {"name":"--environment","type":"string"},
             {"name":"--changed-id","type":"string","repeatable":true}
         ],
+        "schemas":{"robot.context":context_response_schema()},
         "commands":commands.into_iter().map(|(name,schema)| serde_json::json!({
             "name":format!("arch-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"],
             "capabilities": if name == "--robot-cycles" {
                 vec!["cycle_relation_kinds", "cycle_granularity", "cycle_interpretation"]
             } else { Vec::<&str>::new() }
         })).collect::<Vec<_>>()
+    })
+}
+
+fn context_response_schema() -> serde_json::Value {
+    serde_json::json!({
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "$id":"https://arch-rust.dev/schemas/robot.context/1.1",
+        "title":"robot.context response",
+        "type":"object",
+        "additionalProperties":false,
+        "required":["schema","schema_version","focus","matched_nodes","context_nodes","boundaries","budget","continuation_token","truncated"],
+        "properties":{
+            "schema":{"const":"robot.context"},
+            "schema_version":{"const":"1.1"},
+            "focus":{"type":"string"},
+            "matched_nodes":{"type":"array","items":{"$ref":"#/$defs/context_node"}},
+            "context_nodes":{"type":"array","items":{"$ref":"#/$defs/context_node"}},
+            "boundaries":{"type":"array","items":{"$ref":"#/$defs/boundary"}},
+            "budget":{"$ref":"#/$defs/budget"},
+            "continuation_token":{
+                "type":["string","null"],
+                "description":"Opaque v2 cursor bound to input artifacts, normalized focus and conjunctive filters, direction, depth, and ranked witnesses."
+            },
+            "truncated":{"type":"boolean"}
+        },
+        "$defs":{
+            "annotation_provenance":{
+                "type":"object",
+                "description":"Direct and structurally inherited annotation fields and their inheritance paths.",
+                "properties":{
+                    "direct_fields":{"type":"array","items":{"type":"string"}},
+                    "inherited_fields":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},
+                    "inheritance_paths":{"type":"object","additionalProperties":{"type":"array","items":{"type":"array","items":{"type":"string"}}}}
+                },
+                "additionalProperties":false
+            },
+            "dependency":{
+                "type":"object",
+                "additionalProperties":false,
+                "required":["id","path","kind","confidence"],
+                "properties":{
+                    "id":{"type":"string"},"path":{"type":"string"},"kind":{"type":"string"},
+                    "confidence":{"type":"number","minimum":0,"maximum":1}
+                }
+            },
+            "context_node":{
+                "type":"object",
+                "additionalProperties":false,
+                "required":["id","kind","path","display_name","tags","annotation_provenance","graph_distance","score","inclusion_reasons","strongest_dependencies","strongest_reverse_dependencies"],
+                "properties":{
+                    "id":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},"display_name":{"type":"string"},
+                    "summary":{"type":"string"},"layer":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},
+                    "annotation_provenance":{"$ref":"#/$defs/annotation_provenance"},
+                    "graph_distance":{"type":"integer","minimum":0},"score":{"type":"integer"},
+                    "inclusion_reasons":{"type":"array","items":{"type":"string"}},
+                    "strongest_dependencies":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/dependency"}},
+                    "strongest_reverse_dependencies":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/dependency"}}
+                }
+            },
+            "boundary":{
+                "type":"object","additionalProperties":false,"required":["id","kind","path","reason"],
+                "properties":{"id":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},"reason":{"type":"string"}}
+            },
+            "budget":{
+                "type":"object","additionalProperties":false,"required":["byte_budget","total_ranked_nodes","returned_nodes"],
+                "properties":{
+                    "byte_budget":{"type":"integer","minimum":1},
+                    "total_ranked_nodes":{"type":"integer","minimum":0},
+                    "returned_nodes":{"type":"integer","minimum":0}
+                }
+            }
+        }
     })
 }
 
@@ -1357,7 +1431,17 @@ where
     match initialize(cli, working_directory).and_then(|value| dispatch(&value, stdout, stderr)) {
         Ok(()) => ExitStatus::Success,
         Err(error) => {
-            let _ = writeln!(stderr, "arch-rust: {}", error.message);
+            let value = serde_json::json!({
+                "error":{
+                    "kind":error.kind.as_str(),
+                    "code":error.code,
+                    "message":error.message,
+                    "recoverable":error.recoverable,
+                    "details":error.details,
+                }
+            });
+            let _ = serde_json::to_writer(&mut *stderr, &value);
+            let _ = writeln!(stderr);
             ExitStatus::Failure
         }
     }
