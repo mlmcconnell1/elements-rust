@@ -330,6 +330,7 @@ pub fn resolve_anchors<'a>(
     resolve_eligible_anchors(ctx, query, None)
 }
 
+#[allow(clippy::too_many_lines)] // scoring keeps all evidence channels in one deterministic pass
 fn resolve_eligible_anchors<'a>(
     ctx: &'a DatasetContext,
     query: &NormalizedQuery,
@@ -448,10 +449,10 @@ fn resolve_eligible_anchors<'a>(
     resolved
 }
 
-fn diversify_candidates<'a>(
-    candidates: Vec<ResolvedAnchor<'a>>,
+fn diversify_candidates(
+    candidates: Vec<ResolvedAnchor<'_>>,
     limit: usize,
-) -> Vec<ResolvedAnchor<'a>> {
+) -> Vec<ResolvedAnchor<'_>> {
     let mut selected = Vec::new();
     let mut deferred = Vec::new();
     let mut signatures = BTreeSet::new();
@@ -546,6 +547,7 @@ fn fields<'a>(ctx: &'a DatasetContext, element: &'a Element) -> Vec<(&'static st
     values
 }
 
+#[allow(clippy::too_many_lines)] // threshold evidence and the decision must be built atomically
 fn confidence_policy(
     ctx: &DatasetContext,
     candidates: &[ResolvedAnchor<'_>],
@@ -558,8 +560,11 @@ fn confidence_policy(
         if top.evidence.total_score <= 0 {
             0
         } else {
-            ((top.evidence.total_score.saturating_sub(runner_up).max(0) * 10_000)
-                / top.evidence.total_score) as u16
+            u16::try_from(
+                (top.evidence.total_score.saturating_sub(runner_up).max(0) * 10_000)
+                    / top.evidence.total_score,
+            )
+            .unwrap_or(10_000)
         }
     });
     let high_signal = top.evidence.matched_fields.iter().any(|field| {
@@ -591,7 +596,7 @@ fn confidence_policy(
     let coverage_basis_points = if salient_terms.is_empty() {
         0
     } else {
-        ((matched_salient_terms * 10_000) / salient_terms.len()) as u16
+        u16::try_from((matched_salient_terms * 10_000) / salient_terms.len()).unwrap_or(10_000)
     };
     let specific_field_count = top
         .evidence
@@ -652,7 +657,7 @@ fn confidence_policy(
     let multi_union_coverage_basis_points = if salient_terms.is_empty() {
         0
     } else {
-        ((multi_union_terms * 10_000) / salient_terms.len()) as u16
+        u16::try_from((multi_union_terms * 10_000) / salient_terms.len()).unwrap_or(10_000)
     };
     let strong_single = exact || (high_signal && covered && enough_terms && separated);
     let strong_multi = multi_anchors.len() >= 2 && multi_union_coverage_basis_points >= 8_000;
@@ -709,7 +714,7 @@ fn confidence_policy(
             .iter()
             .map(|candidate| ResolutionCandidate {
                 id: candidate.element.common.id.clone(),
-                kind: candidate.element.kind.clone(),
+                kind: candidate.element.kind,
                 path: path(candidate.element),
                 summary: compact_candidate_summary(ctx, candidate.element),
                 layer: ctx
@@ -749,9 +754,9 @@ fn compact_candidate_summary(ctx: &DatasetContext, element: &Element) -> String 
     summary.chars().take(240).collect()
 }
 
-fn safe_multi_anchors<'a, 'q>(
+fn safe_multi_anchors<'a>(
     candidates: &'a [ResolvedAnchor<'a>],
-    salient_terms: &[&'q String],
+    salient_terms: &[&String],
 ) -> Vec<&'a ResolvedAnchor<'a>> {
     if salient_terms.len() < 3 || candidates.is_empty() {
         return Vec::new();
@@ -1041,8 +1046,7 @@ pub fn context(
     }
     best.ok_or_else(|| {
         invalid(&format!(
-            "byte budget {} is too small for context response metadata and matched nodes",
-            effective_byte_budget
+            "byte budget {effective_byte_budget} is too small for context response metadata and matched nodes"
         ))
     })
 }

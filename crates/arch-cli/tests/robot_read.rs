@@ -178,6 +178,7 @@ fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one loop computes all coupled corpus quality metrics
 fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
     let repository = root();
     let fixture = repository.join(".arch/arch.scaffold.jsonl");
@@ -230,7 +231,8 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
         );
         assert!(
             output.stdout.len()
-                <= thresholds["maximum_serialized_bytes"].as_u64().unwrap() as usize,
+                <= usize::try_from(thresholds["maximum_serialized_bytes"].as_u64().unwrap())
+                    .unwrap(),
             "{query}"
         );
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -242,7 +244,10 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
             assert_eq!(response["resolution"]["selection_mode"], mode, "{query}");
         }
         let candidates = response["resolution"]["candidates"].as_array().unwrap();
-        assert!(candidates.len() <= thresholds["maximum_candidates"].as_u64().unwrap() as usize);
+        assert!(
+            candidates.len()
+                <= usize::try_from(thresholds["maximum_candidates"].as_u64().unwrap()).unwrap()
+        );
         let relevant = case["relevant"].as_array().unwrap();
         let is_relevant = |candidate: &serde_json::Value| {
             relevant.iter().any(|expected| {
@@ -288,7 +293,9 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
             + response["context_nodes"].as_array().unwrap().len()
             + response["boundaries"].as_array().unwrap().len();
         assert!(
-            memory_proxy <= thresholds["maximum_node_memory_proxy"].as_u64().unwrap() as usize,
+            memory_proxy
+                <= usize::try_from(thresholds["maximum_node_memory_proxy"].as_u64().unwrap(),)
+                    .unwrap(),
             "{query}"
         );
     }
@@ -318,7 +325,7 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
     );
     assert!(
         started.elapsed().as_millis()
-            <= thresholds["maximum_elapsed_millis"].as_u64().unwrap() as u128
+            <= u128::from(thresholds["maximum_elapsed_millis"].as_u64().unwrap())
     );
 }
 
