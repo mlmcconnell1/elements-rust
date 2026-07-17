@@ -30,6 +30,7 @@ pub struct ContextOptions {
     pub direction: ContextDirection,
     pub depth: usize,
     pub byte_budget: usize,
+    pub resolution_byte_budget: Option<usize>,
     pub continuation_token: Option<String>,
     pub filter: RobotFilter,
 }
@@ -140,7 +141,10 @@ pub struct ConfidenceEvidence {
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolutionCandidate {
     pub id: String,
+    pub kind: ElementKind,
     pub path: String,
+    pub summary: String,
+    pub layer: String,
     pub evidence: AnchorEvidence,
 }
 
@@ -543,6 +547,7 @@ fn fields<'a>(ctx: &'a DatasetContext, element: &'a Element) -> Vec<(&'static st
 }
 
 fn confidence_policy(
+    ctx: &DatasetContext,
     candidates: &[ResolvedAnchor<'_>],
     query: &NormalizedQuery,
 ) -> ContextResolution {
@@ -710,7 +715,15 @@ fn confidence_policy(
             .iter()
             .map(|candidate| ResolutionCandidate {
                 id: candidate.element.common.id.clone(),
+                kind: candidate.element.kind.clone(),
                 path: path(candidate.element),
+                summary: compact_candidate_summary(ctx, candidate.element),
+                layer: ctx
+                    .overlay
+                    .projection_for(&candidate.element.common.id)
+                    .map_or_else(String::new, |projection| {
+                        projection.ai.architectural_layer.clone()
+                    }),
                 evidence: candidate.evidence.clone(),
             })
             .collect(),
@@ -730,6 +743,16 @@ fn confidence_policy(
         },
         follow_up_guidance: guidance,
     }
+}
+
+fn compact_candidate_summary(ctx: &DatasetContext, element: &Element) -> String {
+    let summary = ctx
+        .overlay
+        .projection_for(&element.common.id)
+        .map(|projection| projection.summary.as_str())
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or(&element.summary);
+    summary.chars().take(240).collect()
 }
 
 fn safe_multi_anchors<'a, 'q>(
@@ -883,6 +906,9 @@ pub fn context(
     if options.byte_budget == 0 {
         return Err(invalid("context byte budget must be positive"));
     }
+    if options.resolution_byte_budget == Some(0) {
+        return Err(invalid("resolution byte budget must be positive"));
+    }
     let allowed = filtered_ids(ctx, &options.filter);
     let query = options.focus.to_lowercase();
     let normalized_query = normalize_query(&options.focus);
@@ -916,7 +942,14 @@ pub fn context(
         }
         return Err(error);
     }
-    let resolution = confidence_policy(&filtered_resolutions, &normalized_query);
+    let resolution = confidence_policy(ctx, &filtered_resolutions, &normalized_query);
+    let effective_byte_budget = if resolution.selected_anchor_ids.is_empty() {
+        options
+            .resolution_byte_budget
+            .unwrap_or(options.byte_budget)
+    } else {
+        options.byte_budget
+    };
     let matched = resolution
         .selected_anchor_ids
         .iter()
@@ -993,7 +1026,7 @@ pub fn context(
                 .collect(),
             boundaries: boundaries(ctx, &ranked[offset..end]),
             budget: ContextBudget {
-                byte_budget: options.byte_budget,
+                byte_budget: effective_byte_budget,
                 total_ranked_nodes: ranked.len(),
                 returned_nodes: count,
             },
@@ -1005,7 +1038,7 @@ pub fn context(
             .map_err(|e| invalid(&format!("serialize context response: {e}")))?
             .len()
             + 1;
-        if size > options.byte_budget {
+        if size > effective_byte_budget {
             break;
         }
         if count > 0 || offset == total {
@@ -1015,7 +1048,7 @@ pub fn context(
     best.ok_or_else(|| {
         invalid(&format!(
             "byte budget {} is too small for context response metadata and matched nodes",
-            options.byte_budget
+            effective_byte_budget
         ))
     })
 }
@@ -1586,6 +1619,7 @@ mod tests {
                 direction: ContextDirection::Both,
                 depth: 2,
                 byte_budget: 20_000,
+                resolution_byte_budget: None,
                 continuation_token: None,
                 filter: RobotFilter::default(),
             },
@@ -1609,6 +1643,7 @@ mod tests {
                 direction: ContextDirection::Both,
                 depth: 2,
                 byte_budget: 20_000,
+                resolution_byte_budget: None,
                 continuation_token: None,
                 filter: RobotFilter::default(),
             },
@@ -1629,6 +1664,7 @@ mod tests {
                     direction: ContextDirection::Both,
                     depth: 2,
                     byte_budget: 20_000,
+                    resolution_byte_budget: None,
                     continuation_token: None,
                     filter: RobotFilter::default(),
                 },
@@ -1659,6 +1695,7 @@ mod tests {
                     direction: ContextDirection::Both,
                     depth: 2,
                     byte_budget: 5000,
+                    resolution_byte_budget: None,
                     continuation_token: token,
                     filter: RobotFilter::default(),
                 },
@@ -1683,6 +1720,7 @@ mod tests {
             direction: ContextDirection::Both,
             depth: 2,
             byte_budget: 5000,
+            resolution_byte_budget: None,
             continuation_token: None,
             filter: RobotFilter::default(),
         };
@@ -1700,6 +1738,7 @@ mod tests {
             &ContextOptions {
                 focus: "crates/core".into(),
                 byte_budget: 20_000,
+                resolution_byte_budget: None,
                 ..options.clone()
             },
         )

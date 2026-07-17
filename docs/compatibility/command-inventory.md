@@ -47,7 +47,7 @@ discovery. Robot loading never writes an absent scaffold: it extracts in memory.
 | `--robot-diff` | required `--old <path> --new <path>` | no positional dataset |
 | `--robot-progress` | optional positional scaffold, `--scaffold`, `--file` | — |
 | `--robot-rollup` | — | all shared filters; `--byte-budget` or `--token-budget` with optional `--continuation-token` |
-| `--robot-context <query-or-element>` | ranked task-focused context bundle | all shared semantic filters; `--direction dependencies|reverse|both`; `--depth`; `--byte-budget` or `--token-budget` with optional `--continuation-token` |
+| `--robot-context <query-or-element>` | ranked task-focused context bundle | all shared semantic filters; `--direction dependencies|reverse|both`; `--depth`; `--byte-budget` or `--token-budget` with optional `--continuation-token`; optional `--resolution-byte-budget` for unselected results |
 | `--robot-impact` | `--staged`; or `--base-ref` with optional `--head-ref` (HEAD); `--max-depth` | discovers git changes and reverse blast radius |
 
 Robot shared filters are `--scope all|production|tests`, `--kinds
@@ -69,19 +69,26 @@ subgraphs: an edge or containment is emitted only when both endpoints occur on
 that page. `--token-budget` uses a conservative four-byte-per-token ceiling.
 `robot.context` responses identify schema `robot.context` version `1.2`; their
 nodes include direct/inherited annotation provenance. Context continuation
-tokens are v2 cursors bound to the scaffold, annotations, normalized query and
+tokens are v3 cursors bound to the scaffold, annotations, normalized query and
 filters, traversal parameters, and ranked witnesses. A changed input or query
 therefore returns `stale_state` instead of silently resuming the wrong page.
 The full JSON Schema is published by `--robot-help` under
 `schemas["robot.context"]`.
 
 Version 1.2 also reports the original and normalized query, bounded weighted
-anchor candidates, confidence and ambiguity state, selected anchor IDs, and
-follow-up guidance. Graph expansion occurs only for one deterministically strong
-candidate; ambiguous or weak evidence returns suggestions without graph context.
+anchor candidates (including kind, compact summary, and architectural layer),
+confidence decision evidence, and up to three selected anchor IDs. Graph
+expansion occurs only for deterministically strong single- or multi-anchor
+resolution; ambiguous or weak evidence returns suggestions without graph context.
+`--resolution-byte-budget` optionally gives those unselected responses a smaller
+hard bound without reducing graph capacity for strong responses.
 
-Consumers should branch on `resolution.confidence`. For `strong`, use the sole
-`selected_anchor_ids` entry and the returned graph context. For `ambiguous`,
+Normalization, filtering, bounds, provenance, selected-anchor evidence, and
+cursor validation are guaranteed contract behavior. Candidate ordering and
+confidence are deterministic heuristics and may evolve with the advertised
+resolver version. Consumers should branch on `resolution.confidence`. For
+`strong`, use every `selected_anchor_ids` entry and the returned combined graph
+context. For `ambiguous`,
 present the bounded candidates and ask for an exact ID, path, quoted phrase, or
 tag. For `weak`, present the evidence as suggestions only and request a more
 specific architecture term. A `not_found` error with `match_status` set to

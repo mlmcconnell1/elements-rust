@@ -116,6 +116,15 @@ fn robot_help_describes_only_callable_r0_commands() {
         command["name"] == "arch-rust --robot-context" && command["schema"] == "robot.context"
     }));
     assert_eq!(value["filter_semantics"], "conjunctive");
+    assert_eq!(
+        value["robot_context_capabilities"]["selected_anchor_cardinality"]["maximum"],
+        3
+    );
+    assert_eq!(
+        value["robot_context_capabilities"]["multi_anchor"]["supported"],
+        true
+    );
+    assert_eq!(value["robot_context_capabilities"]["cursor"]["version"], 3);
     let schema = &value["schemas"]["robot.context"];
     assert_eq!(schema["properties"]["schema"]["const"], "robot.context");
     assert_eq!(schema["properties"]["schema_version"]["const"], "1.2");
@@ -133,6 +142,10 @@ fn robot_help_describes_only_callable_r0_commands() {
     assert_eq!(
         schema["$defs"]["context_node"]["properties"]["strongest_dependencies"]["maxItems"],
         3
+    );
+    assert_eq!(
+        schema["$defs"]["resolution_candidate"]["properties"]["summary"]["maxLength"],
+        240
     );
     assert!(
         commands

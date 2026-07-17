@@ -491,6 +491,9 @@ struct Cli {
     /// Hard maximum for serialized graph and rollup output, including the trailing newline.
     #[arg(long, value_parser = clap::value_parser!(usize))]
     byte_budget: Option<usize>,
+    /// Hard maximum used only when context resolution selects no graph anchors.
+    #[arg(long, value_parser = clap::value_parser!(usize))]
+    resolution_byte_budget: Option<usize>,
     /// Approximate token budget, conservatively enforced as four UTF-8 bytes per token.
     #[arg(long, value_parser = clap::value_parser!(usize), conflicts_with = "byte_budget")]
     token_budget: Option<usize>,
@@ -612,6 +615,7 @@ struct CommonOptions {
     package: String,
     tags: Vec<String>,
     byte_budget: Option<usize>,
+    resolution_byte_budget: Option<usize>,
     continuation_token: Option<String>,
     direction: Direction,
     depth: usize,
@@ -753,6 +757,11 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
             "--byte-budget and --continuation-token apply only to --robot-graph, --robot-rollup, and --robot-context",
         ));
     }
+    if cli.resolution_byte_budget.is_some() && !matches!(command, RobotCommand::Context(_)) {
+        return Err(invalid(
+            "--resolution-byte-budget applies only to --robot-context",
+        ));
+    }
     let dataset = match command {
         RobotCommand::Help | RobotCommand::Diff { .. } => None,
         _ => Some(DatasetContext::load_with_repository(
@@ -779,6 +788,7 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
             byte_budget: cli
                 .byte_budget
                 .or_else(|| cli.token_budget.map(|tokens| tokens.saturating_mul(4))),
+            resolution_byte_budget: cli.resolution_byte_budget,
             continuation_token: cli.continuation_token,
             direction: cli.direction,
             depth: cli.depth,
@@ -895,6 +905,7 @@ fn dispatch(
                 },
                 depth: invocation.options.depth,
                 byte_budget: invocation.options.byte_budget.unwrap_or(16_000),
+                resolution_byte_budget: invocation.options.resolution_byte_budget,
                 continuation_token: invocation.options.continuation_token.clone(),
                 filter: read_filter(&invocation.options),
             },
@@ -1154,6 +1165,7 @@ fn capability_manifest() -> serde_json::Value {
             {"name":"--kinds","type":"string","values":["file,package,symbol,module,crate_target"]},
             {"name":"--limit","type":"integer"}, {"name":"--compact","type":"boolean"},
             {"name":"--byte-budget","type":"integer","commands":["--robot-graph","--robot-rollup","--robot-context"]},
+            {"name":"--resolution-byte-budget","type":"integer","commands":["--robot-context"]},
             {"name":"--token-budget","type":"integer","commands":["--robot-graph","--robot-rollup","--robot-context"]},
             {"name":"--continuation-token","type":"string","commands":["--robot-graph","--robot-rollup","--robot-context"]},
             {"name":"--direction","type":"string","values":["dependencies","reverse","both"],"commands":["--robot-context"]},
@@ -1181,6 +1193,15 @@ fn capability_manifest() -> serde_json::Value {
             {"name":"--changed-id","type":"string","repeatable":true}
         ],
         "schemas":{"robot.context":context_response_schema()},
+        "robot_context_capabilities":{
+            "query_normalization":{"supported":true,"version":"1.1"},
+            "weighted_resolution":{"supported":true,"version":"1.2","decision_evidence":true},
+            "ambiguity_classes":["strong","ambiguous","weak"],
+            "selected_anchor_cardinality":{"minimum":0,"maximum":3},
+            "multi_anchor":{"supported":true,"policy":"evidence_distinct_union_coverage"},
+            "cursor":{"version":3,"prefix":"context-budget-v3"},
+            "resolution_only_budget":true
+        },
         "commands":commands.into_iter().map(|(name,schema)| serde_json::json!({
             "name":format!("arch-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"],
             "capabilities": if name == "--robot-cycles" {
@@ -1252,8 +1273,8 @@ fn context_response_schema() -> serde_json::Value {
                 }
             },
             "resolution_candidate":{
-                "type":"object","additionalProperties":false,"required":["id","path","evidence"],
-                "properties":{"id":{"type":"string"},"path":{"type":"string"},"evidence":{"$ref":"#/$defs/anchor_evidence"}}
+                "type":"object","additionalProperties":false,"required":["id","kind","path","summary","layer","evidence"],
+                "properties":{"id":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},"summary":{"type":"string","maxLength":240},"layer":{"type":"string"},"evidence":{"$ref":"#/$defs/anchor_evidence"}}
             },
             "resolution":{
                 "type":"object","additionalProperties":false,

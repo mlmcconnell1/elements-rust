@@ -135,6 +135,11 @@ fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
             case["top_fields"],
             "{query}"
         );
+        for candidate in response["resolution"]["candidates"].as_array().unwrap() {
+            assert!(candidate["kind"].is_string());
+            assert!(candidate["summary"].is_string());
+            assert!(candidate["layer"].is_string());
+        }
         if query == "reconcile planned architecture" {
             assert_eq!(response["resolution"]["selection_mode"], "multi");
             assert_eq!(
@@ -170,6 +175,38 @@ fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
             );
         }
     }
+}
+
+#[test]
+fn context_resolution_budget_only_bounds_unselected_responses() {
+    let fixture = root().join(".arch/arch.scaffold.jsonl");
+    let fixture = fixture.to_str().unwrap();
+    let ambiguous = run(&[
+        fixture,
+        "--robot-context",
+        "emit robot json output",
+        "--scope=production",
+        "--byte-budget=12000",
+        "--resolution-byte-budget=8000",
+    ]);
+    assert!(
+        ambiguous["resolution"]["selected_anchor_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(ambiguous["budget"]["byte_budget"], 8000);
+
+    let strong = run(&[
+        fixture,
+        "--robot-context",
+        "crates/arch-app/src/robot_context.rs",
+        "--scope=production",
+        "--byte-budget=12000",
+        "--resolution-byte-budget=1",
+    ]);
+    assert_eq!(strong["resolution"]["selection_mode"], "single");
+    assert_eq!(strong["budget"]["byte_budget"], 12000);
 }
 
 #[test]
