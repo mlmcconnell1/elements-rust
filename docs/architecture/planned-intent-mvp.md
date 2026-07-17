@@ -104,12 +104,18 @@ Accepted, applicable planned elements reconcile as follows:
 | Mapping satisfies cardinality | `satisfied` | Planned element has observed implementation |
 | Explicit descendant lies outside an explicitly mapped parent | `violated` | Planned containment disagrees with observed containment |
 | Planned relationship is not observed | `missing` | Required dependency is absent |
-| Planned relationship is observed | `satisfied` | Required dependency exists |
+| Planned relationship is observed | `satisfied` | Required dependency exists between the mapped endpoints or their contained descendants |
 
 Unexpected observed elements are not reported merely because the plan is
 partial. Existing allowed relationship rules may still opt into reporting
 undeclared observed edges. The MVP does not claim that every observed element
 must have a planned counterpart.
+
+Relationship reconciliation rolls observed dependencies up through transitive
+containment. For example, a package-to-package planned relationship is
+satisfied by a matching import between files contained by those packages. The
+observed dependency remains the finding evidence, so its concrete endpoints
+and provenance are not replaced by a synthetic package edge.
 
 Stable finding IDs are derived from category and intent ID (plus a fixed child
 or relationship key when needed), never from state or candidate matches. Thus a

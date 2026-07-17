@@ -574,17 +574,19 @@ fn evaluate_planned_relationship(
             .expect("checked")
             .observed_ids
             .iter()
+            .map(String::as_str)
             .collect::<BTreeSet<_>>();
         let target_ids = target
             .expect("checked")
             .observed_ids
             .iter()
+            .map(String::as_str)
             .collect::<BTreeSet<_>>();
         model
             .dependencies()
             .filter(|dependency| {
-                source_ids.contains(&dependency.source)
-                    && target_ids.contains(&dependency.target)
+                has_ancestor(model, &dependency.source, &source_ids)
+                    && has_ancestor(model, &dependency.target, &target_ids)
                     && relationship.observed_kinds.contains(&dependency.kind)
             })
             .collect::<Vec<_>>()
@@ -1296,5 +1298,36 @@ mod tests {
             finding.category == ReconciliationCategory::PlannedRelationship
                 && finding.state == ReconciliationState::Missing
         }));
+    }
+
+    #[test]
+    fn planned_package_relationship_rolls_up_dependencies_between_contained_files() {
+        let records = [
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:app","provenance":"declared","name":"App","specificity":"package","lifecycle":"accepted","realization":"expected","mappings":[{"id":"package","element_ids":["pkg:app"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:core","provenance":"declared","name":"Core","specificity":"package","lifecycle":"accepted","realization":"expected","mappings":[{"id":"package","element_ids":["pkg:core"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_relationship","id":"plan-rel:app-core","provenance":"declared","source_id":"plan:app","target_id":"plan:core","kind":"depends_on","lifecycle":"accepted","realization":"expected","observed_kinds":["import"]}"#,
+        ]
+        .into_iter()
+        .map(planned)
+        .collect::<Vec<_>>();
+
+        let result = reconcile(&observed(), &records, &IntentContext::default(), None);
+        let relationship = result
+            .findings
+            .iter()
+            .find(|finding| finding.intent_id == "plan-rel:app-core")
+            .unwrap();
+
+        assert_eq!(relationship.state, ReconciliationState::Satisfied);
+        assert!(relationship.evidence.iter().any(|evidence| {
+            evidence.id == "dep:allowed"
+                && evidence.source_id == "file:app"
+                && evidence.target_id == "file:core"
+        }));
+        assert!(
+            !relationship.evidence.iter().any(|evidence| {
+                evidence.id == "dep:forbidden" || evidence.id == "dep:unexpected"
+            })
+        );
     }
 }
