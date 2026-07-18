@@ -1174,7 +1174,7 @@ fn common(record_type: RecordType, id: String, path: &str, confidence: f64) -> C
         confidence: Some(confidence),
         source: (!path.is_empty()).then(|| SourceTrace {
             file: path.into(),
-            extractor: "arch-rust".into(),
+            extractor: "elements-rust".into(),
             ..SourceTrace::default()
         }),
     }

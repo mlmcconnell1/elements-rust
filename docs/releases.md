@@ -8,7 +8,7 @@ criteria are defined in
 
 ## Versioning
 
-Application releases use semantic versions. The Rust crates and `arch-rust`
+Application releases use semantic versions. The Rust crates and `elements-rust`
 binary normally share one release version. Session protocol and artifact schema
 versions are independent `major.minor` contracts:
 
@@ -61,7 +61,7 @@ difference. Never refresh a golden fixture merely to make a failing test green.
 
 ## Two-binary releases
 
-R2 and later ship `arch-rust` with a compatible Go viewer. A paired release must:
+R2 and later ship `elements-rust` with a compatible Go viewer. A paired release must:
 
 - publish an explicit engine/viewer compatibility matrix;
 - install or discover both binaries on each supported platform;
@@ -74,9 +74,9 @@ R2 and later ship `arch-rust` with a compatible Go viewer. A paired release must
 The two applications may have different application versions. Packaging must pin
 or constrain a known-compatible pair; “latest” is not a compatibility policy.
 
-The R2 preview packages the pair as `bin/archv` and `bin/arch-rust` (with
+The R2 preview packages the pair as `bin/archv` and `bin/elements-rust` (with
 `.exe` suffixes on Windows). The viewer discovers the engine through
-`ARCH_RUST_BIN`, then as a sibling of its own executable, then through `PATH`.
+`ELEMENTS_RUST_BIN`, then as a sibling of its own executable, then through `PATH`.
 The compatibility manifest is maintained in the adjacent Go repository at
 `release/compatibility.json`; package manifests record both application version
 outputs and both source commits. Supported preview artifacts are Linux x86-64

@@ -10,7 +10,7 @@ Install [rustup](https://rustup.rs/) and clone both repositories as siblings:
 
 ```text
 Source/
-  arch-rust/
+  elements-rust/
   arch-viewer/
 ```
 
@@ -95,7 +95,7 @@ copy of the contract.
 ## Landing a bead
 
 Run the relevant full gates in every changed repository. Commit and push product
-changes in `arch-rust` first, then update the bead in `arch-viewer`:
+changes in `elements-rust` first, then update the bead in `arch-viewer`:
 
 ```bash
 git status
@@ -121,4 +121,3 @@ git push
 Omit an empty Beads commit. Finish by verifying that each changed repository is
 clean and its `main` branch is synchronized with `origin/main`. File beads for
 known follow-up work rather than leaving it only in a commit message.
-

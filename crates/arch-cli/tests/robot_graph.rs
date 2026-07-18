@@ -5,7 +5,7 @@ fn root() -> PathBuf {
 }
 
 fn run(dataset: &std::path::Path, arguments: &[&str]) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .arg(dataset)
         .args(arguments)
         .output()
@@ -105,7 +105,7 @@ fn selfhost_production_graph_cycles_and_hotspots_match_pinned_go_outputs() {
 #[test]
 fn graph_byte_budget_is_hard_and_continuation_does_not_repeat_nodes() {
     let dataset = root().join("testdata/ccsm/minimal.jsonl");
-    let first_output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let first_output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .arg(&dataset)
         .args(["--robot-graph", "--byte-budget=800"])
         .output()
@@ -139,7 +139,7 @@ fn graph_byte_budget_is_hard_and_continuation_does_not_repeat_nodes() {
 #[test]
 fn rollup_orientation_budget_is_hard_and_reports_section_totals() {
     let dataset = root().join("testdata/ccsm/minimal.jsonl");
-    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .arg(&dataset)
         .args(["--robot-rollup", "--byte-budget=1100"])
         .output()

@@ -190,7 +190,7 @@ pub(crate) fn evaluation_guidance(
         }],
         vec![EvaluationAction {
             code: "review_lifecycle_promotion",
-            command: "arch-rust intent promotion --all-proposed",
+            command: "elements-rust intent promotion --all-proposed",
             requires_human_approval: true,
         }],
     )

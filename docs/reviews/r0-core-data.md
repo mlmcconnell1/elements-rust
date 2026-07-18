@@ -1,6 +1,6 @@
 # R0 core data review
 
-Review baseline: `arch-rust` commit `17cd94ef8866cf88655245527a1b343ffe2a4b4c`.
+Review baseline: `elements-rust` commit `17cd94ef8866cf88655245527a1b343ffe2a4b4c`.
 
 ## Scope demonstrated
 

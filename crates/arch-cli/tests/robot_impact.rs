@@ -18,9 +18,13 @@ fn repository() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join(".arch")).unwrap();
     fs::create_dir_all(root.path().join("pkg/loader")).unwrap();
-    fs::create_dir_all(root.path().join("cmd/arch-rust")).unwrap();
+    fs::create_dir_all(root.path().join("cmd/elements-rust")).unwrap();
     fs::write(root.path().join("pkg/loader/ccsm.go"), "package loader\n").unwrap();
-    fs::write(root.path().join("cmd/arch-rust/main.go"), "package main\n").unwrap();
+    fs::write(
+        root.path().join("cmd/elements-rust/main.go"),
+        "package main\n",
+    )
+    .unwrap();
     fs::write(
         root.path().join(".arch/arch.scaffold.jsonl"),
         include_str!("../../../testdata/ccsm/minimal.jsonl"),
@@ -38,7 +42,7 @@ fn repository() -> tempfile::TempDir {
 }
 
 fn run(root: &Path, args: &[&str]) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .current_dir(root)
         .args(args)
         .output()
@@ -53,7 +57,7 @@ fn run(root: &Path, args: &[&str]) -> serde_json::Value {
 }
 
 fn run_output(root: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .current_dir(root)
         .args(args)
         .output()

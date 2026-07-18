@@ -4,7 +4,7 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 fn run(args: &[&str]) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .args(args)
         .output()
         .unwrap();
@@ -16,7 +16,7 @@ fn run(args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 fn run_failure(args: &[&str]) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .args(args)
         .output()
         .unwrap();
@@ -210,7 +210,7 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
             language_arg = format!("--language={language}");
             args.push(&language_arg);
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+        let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
             .args(&args)
             .output()
             .unwrap();
@@ -504,7 +504,7 @@ fn node_resolves_presentation_and_qualified_declaration_locators() {
     let qualified = run(&[fixture, "--robot-node", "symbol:src/lib.rs#First.run"]);
     assert_eq!(qualified["id"], "method:first");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .args([fixture, "--robot-node", "src/lib.rs#run"])
         .output()
         .unwrap();

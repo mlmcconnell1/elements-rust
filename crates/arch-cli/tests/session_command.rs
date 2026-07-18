@@ -38,7 +38,7 @@ fn session_subcommand_runs_framed_lifecycle_with_clean_stdout() {
     for message in [&init, &shutdown, &exit] {
         write_frame(&mut input, message).unwrap();
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .arg("session")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -63,7 +63,7 @@ fn session_subcommand_runs_framed_lifecycle_with_clean_stdout() {
 
 #[test]
 fn malformed_session_transport_keeps_stdout_empty() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_arch-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .arg("session")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -79,5 +79,5 @@ fn malformed_session_transport_keeps_stdout_empty() {
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("arch-rust session:"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("elements-rust session:"));
 }

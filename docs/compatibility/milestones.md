@@ -97,7 +97,7 @@ Acceptance gates:
 - A versioned, language-neutral protocol defines requests, responses, events,
   capabilities, structured errors, and viewer projections. Generated or validated
   Go and Rust types pass the same golden-message conformance suite.
-- Go starts `arch-rust session` as a child process and completes initialization,
+- Go starts `elements-rust session` as a child process and completes initialization,
   capability/version negotiation, repository loading, and clean shutdown over
   framed stdio. Protocol stdout cannot be polluted by logs or diagnostics.
 - Every state-derived response includes a model revision. The viewer discards

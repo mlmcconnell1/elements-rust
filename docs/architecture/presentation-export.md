@@ -3,7 +3,7 @@
 The Rust engine owns the canonical presentation export used by `merge`:
 
 ```text
-arch-rust merge --scaffold .arch/arch.scaffold.jsonl \
+elements-rust merge --scaffold .arch/arch.scaffold.jsonl \
   --annotations .arch/arch.annotations.jsonl \
   --out .arch/arch.merged.jsonl
 ```

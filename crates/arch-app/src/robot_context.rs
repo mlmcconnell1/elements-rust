@@ -1403,7 +1403,7 @@ fn query_digest(
         ContextDirection::Both => "both",
     };
     let mut digest = Sha256::new();
-    digest.update(b"arch-rust-robot-context-cursor-v3\n");
+    digest.update(b"elements-rust-robot-context-cursor-v3\n");
     digest.update(&dataset);
     digest.update(b"\nannotations\n");
     digest.update(&annotations);

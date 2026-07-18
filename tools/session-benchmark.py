@@ -268,7 +268,7 @@ def lifecycle_probe(binary: Path, cwd: Path, fixture: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=Path("target/release/arch-session"))
-    parser.add_argument("--arch-binary", type=Path, default=Path("target/release/arch-rust"))
+    parser.add_argument("--arch-binary", type=Path, default=Path("target/release/elements-rust"))
     parser.add_argument("--large-nodes", type=int, default=DEFAULT_LARGE_NODES)
     parser.add_argument("--repeat", type=int, default=DEFAULT_REPEAT)
     parser.add_argument("--output", type=Path)

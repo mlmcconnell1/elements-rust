@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::Command};
 
 fn binary() -> &'static str {
-    env!("CARGO_BIN_EXE_arch-rust")
+    env!("CARGO_BIN_EXE_elements-rust")
 }
 
 fn fixture() -> PathBuf {
@@ -113,7 +113,7 @@ fn robot_help_describes_only_callable_r0_commands() {
     let commands = value["commands"].as_array().unwrap();
     assert_eq!(commands.len(), 18);
     assert!(commands.iter().any(|command| {
-        command["name"] == "arch-rust --robot-context" && command["schema"] == "robot.context"
+        command["name"] == "elements-rust --robot-context" && command["schema"] == "robot.context"
     }));
     assert_eq!(value["filter_semantics"], "conjunctive");
     assert_eq!(

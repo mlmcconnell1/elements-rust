@@ -28,7 +28,7 @@ use arch_schema::ElementKind;
 use clap::{ArgGroup, Parser, ValueEnum};
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust scaffold")]
+#[command(name = "elements-rust scaffold")]
 struct ScaffoldCli {
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -44,7 +44,7 @@ struct ScaffoldCli {
 
 #[derive(Clone, Debug, Parser)]
 #[command(
-    name = "arch-rust merge",
+    name = "elements-rust merge",
     about = "Export presentation-only JSONL from a CCSM scaffold and annotations"
 )]
 struct MergeCli {
@@ -90,7 +90,7 @@ enum RequestFormat {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust enrich request")]
+#[command(name = "elements-rust enrich request")]
 struct EnrichRequestCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
@@ -131,7 +131,7 @@ struct EnrichRequestCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust enrich import")]
+#[command(name = "elements-rust enrich import")]
 struct EnrichImportCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
@@ -148,7 +148,7 @@ struct EnrichImportCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust enrich upsert")]
+#[command(name = "elements-rust enrich upsert")]
 #[allow(clippy::struct_excessive_bools)]
 struct EnrichUpsertCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
@@ -196,7 +196,7 @@ struct EnrichUpsertCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust enrich view")]
+#[command(name = "elements-rust enrich view")]
 struct EnrichViewCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
@@ -228,7 +228,7 @@ struct EnrichViewCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust enrich pending")]
+#[command(name = "elements-rust enrich pending")]
 struct EnrichPendingCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
@@ -255,7 +255,7 @@ struct EnrichPendingCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust enrich audit")]
+#[command(name = "elements-rust enrich audit")]
 struct EnrichAuditCli {
     #[arg(long)]
     scaffold: Option<PathBuf>,
@@ -266,7 +266,7 @@ struct EnrichAuditCli {
 const DEFAULT_INTENT: &str = ".arch/arch.intent.jsonl";
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust intent validate")]
+#[command(name = "elements-rust intent validate")]
 struct IntentValidateCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -277,7 +277,7 @@ struct IntentValidateCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust intent view")]
+#[command(name = "elements-rust intent view")]
 struct IntentViewCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -290,7 +290,7 @@ struct IntentViewCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust intent import")]
+#[command(name = "elements-rust intent import")]
 struct IntentImportCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -303,7 +303,7 @@ struct IntentImportCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust intent upsert")]
+#[command(name = "elements-rust intent upsert")]
 struct IntentUpsertCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -316,7 +316,7 @@ struct IntentUpsertCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust intent mapping")]
+#[command(name = "elements-rust intent mapping")]
 struct IntentMappingCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
@@ -327,7 +327,7 @@ struct IntentMappingCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust intent promotion")]
+#[command(name = "elements-rust intent promotion")]
 struct IntentPromotionCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -345,7 +345,7 @@ struct IntentPromotionCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "arch-rust intent promote")]
+#[command(name = "elements-rust intent promote")]
 struct IntentPromoteCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -421,7 +421,7 @@ impl std::str::FromStr for KindSet {
 
 #[derive(Clone, Debug, Parser)]
 #[command(
-    name = "arch-rust",
+    name = "elements-rust",
     version,
     about = "Architecture engine for agents and automation"
 )]
@@ -1013,12 +1013,12 @@ fn write_output(
                 }
                 writeln!(
                     stderr,
-                    "arch-rust: tru encoding failed; falling back to JSON"
+                    "elements-rust: tru encoding failed; falling back to JSON"
                 )
                 .map_err(|e| output_error(&e))?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                writeln!(stderr, "arch-rust: tru not found; falling back to JSON")
+                writeln!(stderr, "elements-rust: tru not found; falling back to JSON")
                     .map_err(|e| output_error(&e))?;
             }
             Err(error) => {
@@ -1157,8 +1157,8 @@ fn capability_manifest() -> serde_json::Value {
         ("--robot-reconcile", "robot.reconciliation"),
     ];
     serde_json::json!({
-        "manifest_version":"1", "engine":{"name":"arch-rust","version":env!("CARGO_PKG_VERSION")},
-        "discovery_command":"arch-rust --robot-help",
+        "manifest_version":"1", "engine":{"name":"elements-rust","version":env!("CARGO_PKG_VERSION")},
+        "discovery_command":"elements-rust --robot-help",
         "filter_semantics":"conjunctive",
         "robot_shared_filters":[
             {"name":"--scope","type":"string","values":["all","production","tests"]},
@@ -1203,7 +1203,7 @@ fn capability_manifest() -> serde_json::Value {
             "resolution_only_budget":true
         },
         "commands":commands.into_iter().map(|(name,schema)| serde_json::json!({
-            "name":format!("arch-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"],
+            "name":format!("elements-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"],
             "capabilities": if name == "--robot-cycles" {
                 vec!["cycle_relation_kinds", "cycle_granularity", "cycle_interpretation"]
             } else { Vec::<&str>::new() }
@@ -1215,7 +1215,7 @@ fn capability_manifest() -> serde_json::Value {
 fn context_response_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema":"https://json-schema.org/draft/2020-12/schema",
-        "$id":"https://arch-rust.dev/schemas/robot.context/1.2",
+        "$id":"https://elements-rust.dev/schemas/robot.context/1.2",
         "title":"robot.context response",
         "type":"object",
         "additionalProperties":false,
@@ -1505,7 +1505,7 @@ where
         }
     };
     if let Err(error) = prepare_scaffold(&cli, working_directory, stderr) {
-        let _ = writeln!(stderr, "arch-rust: {error}");
+        let _ = writeln!(stderr, "elements-rust: {error}");
         return ExitStatus::Failure;
     }
     match initialize(cli, working_directory).and_then(|value| dispatch(&value, stdout, stderr)) {
@@ -1560,11 +1560,11 @@ fn run_intent(
 }
 
 const fn top_level_help() -> &'static str {
-    "Architecture engine for agents and automation\n\nUsage: arch-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold  Extract deterministic architecture facts from a repository\n  intent    Validate, inspect, import, and update planned architecture intent\n  merge     Export presentation-only JSONL from scaffold and annotations\n  enrich    Inspect and update enrichment, reconciliation, policy, and freshness\n  session   Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'arch-rust intent --help', 'arch-rust scaffold --help', or\n'arch-rust enrich <command> --help' for command-specific options.\n"
+    "Architecture engine for agents and automation\n\nUsage: elements-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold  Extract deterministic architecture facts from a repository\n  intent    Validate, inspect, import, and update planned architecture intent\n  merge     Export presentation-only JSONL from scaffold and annotations\n  enrich    Inspect and update enrichment, reconciliation, policy, and freshness\n  session   Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'elements-rust intent --help', 'elements-rust scaffold --help', or\n'elements-rust enrich <command> --help' for command-specific options.\n"
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: arch-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate   Validate an intent file or input stream\n  view       Inspect filtered intent records\n  import     Atomically merge an intent batch\n  upsert     Atomically insert or replace one intent record\n  mapping    Suggest a deterministic mapping from an observed element\n  promotion  Generate a read-only proposed-to-accepted review proposal\n  promote    Apply an explicitly approved, digest-bound proposal\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate   Validate an intent file or input stream\n  view       Inspect filtered intent records\n  import     Atomically merge an intent batch\n  upsert     Atomically insert or replace one intent record\n  mapping    Suggest a deterministic mapping from an observed element\n  promotion  Generate a read-only proposed-to-accepted review proposal\n  promote    Apply an explicitly approved, digest-bound proposal\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn intent_path(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
@@ -1954,7 +1954,7 @@ fn run_enrich_request(
     let kind = match cli.kind.as_deref().map(parse_element_kind).transpose() {
         Ok(kind) => kind,
         Err(message) => {
-            let _ = writeln!(stderr, "arch-rust: {message}");
+            let _ = writeln!(stderr, "elements-rust: {message}");
             return ExitStatus::Failure;
         }
     };
@@ -1971,7 +1971,7 @@ fn run_enrich_request(
     ) {
         Ok(context) => context,
         Err(error) => {
-            let _ = writeln!(stderr, "arch-rust: {}", error.message);
+            let _ = writeln!(stderr, "elements-rust: {}", error.message);
             return ExitStatus::Failure;
         }
     };
@@ -2025,7 +2025,10 @@ fn run_enrich_request(
         }),
     };
     if let Err(error) = result {
-        let _ = writeln!(stderr, "arch-rust: serialize enrichment request: {error}");
+        let _ = writeln!(
+            stderr,
+            "elements-rust: serialize enrichment request: {error}"
+        );
         ExitStatus::Failure
     } else {
         ExitStatus::Success
@@ -2225,7 +2228,7 @@ fn run_enrich_upsert(
 }
 
 fn mutation_error(stderr: &mut impl io::Write, message: &str) -> ExitStatus {
-    let _ = writeln!(stderr, "arch-rust: {message}");
+    let _ = writeln!(stderr, "elements-rust: {message}");
     ExitStatus::Failure
 }
 
@@ -2394,14 +2397,14 @@ fn prepare_scaffold(
     match cli.scaffold_check {
         ScaffoldCheck::Warn => writeln!(
             stderr,
-            "arch-rust: warning: scaffold {} looks stale; re-run with --scaffold-check refresh",
+            "elements-rust: warning: scaffold {} looks stale; re-run with --scaffold-check refresh",
             artifact.display()
         )
         .map_err(|error| error.to_string()),
         ScaffoldCheck::Refresh => {
             writeln!(
                 stderr,
-                "arch-rust: refreshing stale scaffold {}",
+                "elements-rust: refreshing stale scaffold {}",
                 artifact.display()
             )
             .map_err(|error| error.to_string())?;
@@ -2414,7 +2417,7 @@ fn prepare_scaffold(
             .map_err(|error| error.to_string())?;
             arch_app::scaffold::write_artifact(&output, &artifact)
                 .map_err(|error| error.to_string())?;
-            writeln!(stderr, "arch-rust: refreshed {}", artifact.display())
+            writeln!(stderr, "elements-rust: refreshed {}", artifact.display())
                 .map_err(|error| error.to_string())
         }
         ScaffoldCheck::Off => Ok(()),
@@ -2464,11 +2467,15 @@ fn run_scaffold(
                 ExitStatus::Success
             }
             Ok(false) => {
-                let _ = writeln!(stderr, "arch-rust: scaffold is stale: {}", out.display());
+                let _ = writeln!(
+                    stderr,
+                    "elements-rust: scaffold is stale: {}",
+                    out.display()
+                );
                 ExitStatus::Failure
             }
             Err(error) => {
-                let _ = writeln!(stderr, "arch-rust: {error}");
+                let _ = writeln!(stderr, "elements-rust: {error}");
                 ExitStatus::Failure
             }
         },
@@ -2478,12 +2485,12 @@ fn run_scaffold(
                 ExitStatus::Success
             }
             Err(error) => {
-                let _ = writeln!(stderr, "arch-rust: {error}");
+                let _ = writeln!(stderr, "elements-rust: {error}");
                 ExitStatus::Failure
             }
         },
         Err(error) => {
-            let _ = writeln!(stderr, "arch-rust: {error}");
+            let _ = writeln!(stderr, "elements-rust: {error}");
             ExitStatus::Failure
         }
     }
@@ -2525,12 +2532,12 @@ fn run_merge(
     let output = (!output_is_stdout).then(|| resolve(cli.out));
     let _ = writeln!(
         stderr,
-        "arch-rust: warning: `arch-rust merge` exports a presentation artifact only; it is not a canonical dataset"
+        "elements-rust: warning: `elements-rust merge` exports a presentation artifact only; it is not a canonical dataset"
     );
     let (bytes, result) = match arch_app::merge::export(&scaffold, annotations.as_deref()) {
         Ok(value) => value,
         Err(error) => {
-            let _ = writeln!(stderr, "arch-rust merge: {}", error.message);
+            let _ = writeln!(stderr, "elements-rust merge: {}", error.message);
             return ExitStatus::Failure;
         }
     };
@@ -2546,11 +2553,11 @@ fn run_merge(
         })
     };
     if let Err(error) = write_result {
-        let _ = writeln!(stderr, "arch-rust merge: {}", error.message);
+        let _ = writeln!(stderr, "elements-rust merge: {}", error.message);
         return ExitStatus::Failure;
     }
     for warning in result.warnings {
-        let _ = writeln!(stderr, "arch-rust merge: warning: {warning}");
+        let _ = writeln!(stderr, "elements-rust merge: warning: {warning}");
     }
     if let Some(path) = output {
         let _ = writeln!(
@@ -2571,7 +2578,7 @@ fn main() -> ExitCode {
         let working_directory = match std::env::current_dir() {
             Ok(path) => path,
             Err(error) => {
-                eprintln!("arch-rust: determine current directory: {error}");
+                eprintln!("elements-rust: determine current directory: {error}");
                 return ExitCode::FAILURE;
             }
         };
@@ -2581,7 +2588,7 @@ fn main() -> ExitCode {
         return match server.run(&mut io::BufReader::new(stdin)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("arch-rust session: {error}");
+                eprintln!("elements-rust session: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -2589,7 +2596,7 @@ fn main() -> ExitCode {
     let working_directory = match std::env::current_dir() {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("arch-rust: determine current directory: {error}");
+            eprintln!("elements-rust: determine current directory: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -3075,7 +3082,7 @@ mod tests {
         assert_eq!(
             run_from(
                 [
-                    "arch-rust",
+                    "elements-rust",
                     "merge",
                     "--scaffold",
                     "data/scaffold.jsonl",
@@ -3101,7 +3108,7 @@ mod tests {
         assert_eq!(
             run_from(
                 [
-                    "arch-rust",
+                    "elements-rust",
                     "merge",
                     "--scaffold",
                     "data/scaffold.jsonl",
@@ -3127,13 +3134,13 @@ mod tests {
     fn accepts_dataset_before_or_after_robot_flag_and_common_options() {
         for args in [
             vec![
-                "arch-rust",
+                "elements-rust",
                 "data.jsonl",
                 "--robot-summary",
                 "--scope=production",
             ],
             vec![
-                "arch-rust",
+                "elements-rust",
                 "--robot-summary",
                 "--scope",
                 "production",

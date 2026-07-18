@@ -5,7 +5,7 @@ Date: 2026-07-14
 ## Project and scenario
 
 The MVP was exercised against a newly created Rust project outside this
-repository at `/tmp/arch-rust-intent-trial-20260714`. The plan was written
+repository at `/tmp/elements-rust-intent-trial-20260714`. The plan was written
 before the audit implementation and contained:
 
 - a conceptual-only application component;
@@ -14,7 +14,7 @@ before the audit implementation and contained:
 - an expected `emit` function using an exact semantic locator; and
 - an expected import relationship from the entrypoint to the audit file.
 
-The trial used the locally built `target/debug/arch-rust` binary and the
+The trial used the locally built `target/debug/elements-rust` binary and the
 canonical `.arch/arch.intent.jsonl` and `.arch/arch.scaffold.jsonl` sidecars.
 
 ## Checkpoints
@@ -24,10 +24,10 @@ canonical `.arch/arch.intent.jsonl` and `.arch/arch.scaffold.jsonl` sidecars.
 Commands:
 
 ```bash
-arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-arch-rust intent validate --file .arch/arch.intent.jsonl
-arch-rust .arch/arch.scaffold.jsonl --robot-plan --compact
-arch-rust .arch/arch.scaffold.jsonl --robot-reconcile --compact
+elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+elements-rust intent validate --file .arch/arch.intent.jsonl
+elements-rust .arch/arch.scaffold.jsonl --robot-plan --compact
+elements-rust .arch/arch.scaffold.jsonl --robot-reconcile --compact
 ```
 
 Validation accepted all six records. Reconciliation correctly reported the

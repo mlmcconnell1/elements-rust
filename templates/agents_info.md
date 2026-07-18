@@ -1,9 +1,9 @@
-<!-- arch-rust-agent-instructions-v1 -->
+<!-- elements-rust-agent-instructions-v1 -->
 ---
 
-## arch-rust Agent Guide
+## elements-rust Agent Guide
 
-`arch-rust` is the authoritative architecture engine for the arch-viewer product
+`elements-rust` is the authoritative architecture engine for the arch-viewer product
 family. It owns architecture semantics, deterministic extraction, graph and
 policy analysis, enrichment, robot output, and the long-lived viewer session.
 The sibling Go repository, `../arch-viewer`, owns the interactive terminal UI.
@@ -34,7 +34,7 @@ arch-session-server -> arch-session-protocol
   extraction, overlays, lineage, intent, graph indexes, and algorithms.
 - `arch-app`: transport-independent scaffold, enrichment, freshness, merge,
   impact, reconciliation, and robot-query services.
-- `arch-cli`: the `arch-rust` binary; argument parsing, process I/O, output
+- `arch-cli`: the `elements-rust` binary; argument parsing, process I/O, output
   formats, diagnostics, and exit behavior.
 - `arch-session-protocol`: language-neutral JSON-RPC request, response, event,
   and error types for viewer session protocol 1.0.
@@ -52,18 +52,18 @@ scaffold is available:
 
 ```bash
 git status --short --branch
-arch-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
-arch-rust .arch/arch.scaffold.jsonl --robot-context "reconciliation" --scope production --depth 2 --token-budget 4000
-arch-rust .arch/arch.scaffold.jsonl --robot-summary
+elements-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
+elements-rust .arch/arch.scaffold.jsonl --robot-context "reconciliation" --scope production --depth 2 --token-budget 4000
+elements-rust .arch/arch.scaffold.jsonl --robot-summary
 ```
 
 Semantic filters are conjunctive. Context responses are schema-versioned and
 self-contained with annotation provenance; treat continuation tokens as opaque
 and restart the query if a token is rejected as stale after input or filter
-changes. Inspect the full response contract with `arch-rust --robot-help`.
+changes. Inspect the full response contract with `elements-rust --robot-help`.
 
 Use only `--robot-*` commands in agent workflows. If the installed binary may
-not represent the checkout, use `cargo run -q -p arch-rust-cli --` in its place.
+not represent the checkout, use `cargo run -q -p elements-rust-cli --` in its place.
 
 The local `.beads` database is intentionally absent. Product and migration work
 is currently tracked in `../arch-viewer/.beads`:
@@ -75,29 +75,29 @@ br show <issue>
 br update <issue> --status=in_progress
 ```
 
-Use `bv` only with `--robot-*` flags. Return to `arch-rust` before changing Rust
+Use `bv` only with `--robot-*` flags. Return to `elements-rust` before changing Rust
 files. Cross-repository work must leave both repositories independently
 buildable and record both commit IDs in the bead or handoff.
 
 ### Canonical Scaffold and Robot Commands
 
-`arch-rust` is the canonical writer of deterministic architecture artifacts.
+`elements-rust` is the canonical writer of deterministic architecture artifacts.
 The default scaffold and persistent identity registry are
 `.arch/arch.scaffold.jsonl` and `.arch/arch.registry.jsonl`.
 
 ```bash
-arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-arch-rust .arch/arch.scaffold.jsonl --robot-help
-arch-rust .arch/arch.scaffold.jsonl --robot-node crates/arch-core/src/graph.rs
-arch-rust .arch/arch.scaffold.jsonl --robot-search graph --kinds file,package
-arch-rust .arch/arch.scaffold.jsonl --robot-graph --scope production --compact
-arch-rust .arch/arch.scaffold.jsonl --robot-cycles
-arch-rust .arch/arch.scaffold.jsonl --robot-hotspots --limit 10
-arch-rust .arch/arch.scaffold.jsonl --robot-layers
-arch-rust .arch/arch.scaffold.jsonl --robot-violations
-arch-rust .arch/arch.scaffold.jsonl --robot-topo-sort
-arch-rust .arch/arch.scaffold.jsonl --robot-shortest-path <from> <to>
-arch-rust --repo . --robot-impact
+elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+elements-rust .arch/arch.scaffold.jsonl --robot-help
+elements-rust .arch/arch.scaffold.jsonl --robot-node crates/arch-core/src/graph.rs
+elements-rust .arch/arch.scaffold.jsonl --robot-search graph --kinds file,package
+elements-rust .arch/arch.scaffold.jsonl --robot-graph --scope production --compact
+elements-rust .arch/arch.scaffold.jsonl --robot-cycles
+elements-rust .arch/arch.scaffold.jsonl --robot-hotspots --limit 10
+elements-rust .arch/arch.scaffold.jsonl --robot-layers
+elements-rust .arch/arch.scaffold.jsonl --robot-violations
+elements-rust .arch/arch.scaffold.jsonl --robot-topo-sort
+elements-rust .arch/arch.scaffold.jsonl --robot-shortest-path <from> <to>
+elements-rust --repo . --robot-impact
 ```
 
 Shared robot filters include `--scope all|production|tests`, `--kinds`,
@@ -117,13 +117,13 @@ AI summaries into extraction or present inferred relationships as grounded
 facts.
 
 ```bash
-arch-rust enrich pending --summary
-arch-rust enrich pending --jsonl
-arch-rust enrich request --pending --compact
-arch-rust enrich request --id file:path/to/file.rs
-arch-rust enrich upsert --id file:path/to/file.rs --summary "..." --layer domain --confidence 0.90
-arch-rust enrich import --stdin < annotations.jsonl
-arch-rust enrich audit
+elements-rust enrich pending --summary
+elements-rust enrich pending --jsonl
+elements-rust enrich request --pending --compact
+elements-rust enrich request --id file:path/to/file.rs
+elements-rust enrich upsert --id file:path/to/file.rs --summary "..." --layer domain --confidence 0.90
+elements-rust enrich import --stdin < annotations.jsonl
+elements-rust enrich audit
 ```
 
 If source structure changes and committed `.arch` artifacts are in scope,
@@ -133,7 +133,7 @@ do not hand-edit generated scaffold or compatibility captures.
 
 ### Session Boundary
 
-The production viewer entry point is `arch-rust session`. It uses JSON-RPC 2.0
+The production viewer entry point is `elements-rust session`. It uses JSON-RPC 2.0
 messages framed as `Content-Length: N\r\n\r\n` plus exactly `N` UTF-8 JSON bytes.
 Protocol fixtures live under `protocol/`; Rust bindings live in
 `arch-session-protocol`.
@@ -210,4 +210,4 @@ Then close or update the issue from `../arch-viewer`, run
 repository. Finish with every changed repository clean and synchronized with
 `origin/main`. Record remaining work as beads rather than only in prose.
 
-<!-- end-arch-rust-agent-instructions -->
+<!-- end-elements-rust-agent-instructions -->

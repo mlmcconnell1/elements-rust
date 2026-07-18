@@ -31,7 +31,7 @@ The server reads transport frames concurrently with ordered request execution. A
 
 Execution remains ordered rather than running semantic reads concurrently against a changing model. Refresh, shutdown, and their events cannot overtake earlier requests. Shutdown waits for preceding work (or its cancellation response), replies, then accepts `exit` and terminates the reader cleanly.
 
-Shutdown is two phase: the client requests `shutdown`, waits for its response, then sends the `exit` notification and closes stdin. An `exit` received before shutdown emits a `session/diagnostics` event with code `exit_before_shutdown` and the server continues serving; requests other than `exit` after shutdown receive `invalid_request`. The production entry point is `arch-rust session`; its stdout contains frames only.
+Shutdown is two phase: the client requests `shutdown`, waits for its response, then sends the `exit` notification and closes stdin. An `exit` received before shutdown emits a `session/diagnostics` event with code `exit_before_shutdown` and the server continues serving; requests other than `exit` after shutdown receive `invalid_request`. The production entry point is `elements-rust session`; its stdout contains frames only.
 
 ## Typed surface
 

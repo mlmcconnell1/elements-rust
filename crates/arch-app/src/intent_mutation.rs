@@ -460,7 +460,7 @@ fn build_promotion_proposal(
         warnings,
         mutation_preview,
         apply: PromotionApplyInstruction {
-            command: "arch-rust intent promote <same selection> --confirm-proposal <proposal_digest>",
+            command: "elements-rust intent promote <same selection> --confirm-proposal <proposal_digest>",
             proposal_digest,
             selected_ids,
             requires_explicit_human_approval: true,
@@ -684,7 +684,7 @@ fn promotion_digest(
     preview: &[IntentRecord],
 ) -> Result<String, MachineError> {
     let mut digest = Sha256::new();
-    digest.update(b"arch-rust-intent-promotion-v1\ncurrent\n");
+    digest.update(b"elements-rust-intent-promotion-v1\ncurrent\n");
     for record in records {
         serde_json::to_writer(DigestWriter(&mut digest), record).map_err(|error| {
             MachineError::new(

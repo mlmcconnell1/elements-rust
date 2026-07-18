@@ -40,15 +40,15 @@ If I tell you to do something, even if it goes against what follows below, YOU M
 
 ## Project Stage
 
-`arch-rust` is an early-stage fork/migration project. The repository may contain planning docs before the full Rust implementation lands.
+`elements-rust` is an early-stage fork/migration project. The repository may contain planning docs before the full Rust implementation lands.
 
 ### Project and Issue History
 
 This repository was built out of the sibling `arch-viewer` repository. Before
-`arch-rust` received its own `.beads` database, Rust migration and architecture
+`elements-rust` received its own `.beads` database, Rust migration and architecture
 engine work was tracked in `../arch-viewer/.beads`; in particular, see the
 `arch-viewer-do4n` epic and its children for the pre-existing intent,
-enrichment, reconciliation, and maintenance history. New `arch-rust` work is
+enrichment, reconciliation, and maintenance history. New `elements-rust` work is
 tracked in this repository's `.beads` database, but agents should consult the
 sibling history when a task depends on earlier design decisions or migration
 context.

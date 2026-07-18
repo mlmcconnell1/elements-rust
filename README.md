@@ -1,6 +1,6 @@
-# arch-rust
+# elements-rust
 
-`arch-rust` is the authoritative architecture engine for the arch-viewer
+`elements-rust` is the authoritative architecture engine for the arch-viewer
 product family. It owns architecture semantics and agent-facing operations;
 the sibling Go `arch-viewer` repository owns the interactive terminal UI.
 
@@ -14,25 +14,25 @@ the sibling Go `arch-viewer` repository owns the interactive terminal UI.
 - headless JSON/JSONL interfaces and robot commands
 - a typed long-lived session used by the Go viewer
 
-The Go viewer starts an `arch-rust` session, initializes a repository once,
+The Go viewer starts an `elements-rust` session, initializes a repository once,
 then exchanges typed requests, responses, and events over a versioned local
 protocol.
 
 ## Canonical scaffold and agent workflow
 
-`arch-rust` is the canonical writer of deterministic architecture artifacts.
+`elements-rust` is the canonical writer of deterministic architecture artifacts.
 Generate and inspect a repository without invoking the Go implementation:
 
 ```bash
-arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-arch-rust .arch/arch.scaffold.jsonl --robot-summary
-arch-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
-arch-rust .arch/arch.scaffold.jsonl --robot-cycles
+elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+elements-rust .arch/arch.scaffold.jsonl --robot-summary
+elements-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
+elements-rust .arch/arch.scaffold.jsonl --robot-cycles
 ```
 
 The companion `archv` viewer may still describe scaffold authoring while the
 cutover is in progress. For this repository, treat that text as compatibility
-guidance: `arch-rust scaffold` owns canonical artifact creation and `archv`
+guidance: `elements-rust scaffold` owns canonical artifact creation and `archv`
 owns interactive presentation.
 
 Planned architecture intent can capture desired components at conceptual,
@@ -42,8 +42,8 @@ the scaffold. See
 for greenfield and brownfield examples, lifecycle and supersession guidance,
 and copy-paste authoring and robot commands.
 
-For human-reviewed lifecycle changes, `arch-rust intent promotion` generates a
-read-only proposed-to-accepted review and `arch-rust intent promote` applies it
+For human-reviewed lifecycle changes, `elements-rust intent promotion` generates a
+read-only proposed-to-accepted review and `elements-rust intent promote` applies it
 only with the exact reviewed digest. Agents must obtain explicit human approval
 before invoking the mutating command.
 

@@ -4,7 +4,7 @@
 
 This document defines compatibility during and after the split of arch-viewer into two applications:
 
-- `arch-rust` is the authoritative architecture engine and agent-facing command-line application.
+- `elements-rust` is the authoritative architecture engine and agent-facing command-line application.
 - `arch-viewer` is the Go human-facing terminal viewer.
 
 Compatibility means preserving observable product contracts where they remain useful. It does not mean translating Go implementation details into Rust or maintaining two independent definitions of architectural meaning.
@@ -13,7 +13,7 @@ Compatibility means preserving observable product contracts where they remain us
 
 ### Rust owns architectural meaning
 
-`arch-rust` is authoritative for:
+`elements-rust` is authoritative for:
 
 - record schemas, validation, normalization, and stable identities;
 - registry and alias resolution;
@@ -155,4 +155,3 @@ A migration milestone is compatible only when:
 - deterministic-output tests pass under repeated and parallel execution;
 - stdout, stderr, diagnostics, and exit-status tests pass;
 - the current Go viewer successfully consumes the supported Rust protocol and artifacts without implementing fallback architectural semantics.
-

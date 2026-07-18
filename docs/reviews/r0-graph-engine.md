@@ -1,6 +1,6 @@
 # R0 graph engine review
 
-Review baseline: `arch-rust` commit `7c9ae45`.
+Review baseline: `elements-rust` commit `7c9ae45`.
 
 ## Semantics reviewed
 

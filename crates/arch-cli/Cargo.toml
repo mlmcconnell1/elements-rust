@@ -1,6 +1,6 @@
 [package]
-name = "arch-rust-cli"
-description = "Headless and agent-facing command-line interface for arch-rust"
+name = "elements-rust-cli"
+description = "Headless and agent-facing command-line interface for elements-rust"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "arch-rust"
+name = "elements-rust"
 path = "src/main.rs"
 
 [dependencies]

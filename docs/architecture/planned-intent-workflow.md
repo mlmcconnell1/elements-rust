@@ -27,26 +27,26 @@ will satisfy it:
 Validate the prospective stream, preview the mutation, then import it:
 
 ```bash
-arch-rust intent validate --input .arch/initial-plan.jsonl
-arch-rust intent import --input .arch/initial-plan.jsonl --dry-run
-arch-rust intent import --input .arch/initial-plan.jsonl
-arch-rust intent view --record-type planned_element
+elements-rust intent validate --input .arch/initial-plan.jsonl
+elements-rust intent import --input .arch/initial-plan.jsonl --dry-run
+elements-rust intent import --input .arch/initial-plan.jsonl
+elements-rust intent view --record-type planned_element
 ```
 
 After source files exist, scaffold and compare the plan with reality:
 
 ```bash
-arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-arch-rust .arch/arch.scaffold.jsonl --robot-plan
-arch-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:api-handler
-arch-rust .arch/arch.scaffold.jsonl --robot-reconcile
+elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+elements-rust .arch/arch.scaffold.jsonl --robot-plan
+elements-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:api-handler
+elements-rust .arch/arch.scaffold.jsonl --robot-reconcile
 ```
 
 Generate canonical mapping clauses from an observed ID or path instead of
 copying identity fields by hand:
 
 ```bash
-arch-rust intent mapping --scaffold .arch/arch.scaffold.jsonl \
+elements-rust intent mapping --scaffold .arch/arch.scaffold.jsonl \
   --id src/api/handler.rs --mapping-id handler-file
 ```
 
@@ -67,8 +67,8 @@ not change, and siblings can remain conceptual:
 ```
 
 ```bash
-arch-rust intent import --input .arch/api-refinement.jsonl --dry-run
-arch-rust intent import --input .arch/api-refinement.jsonl
+elements-rust intent import --input .arch/api-refinement.jsonl --dry-run
+elements-rust intent import --input .arch/api-refinement.jsonl
 ```
 
 `proposed` records are reviewable but not evaluated. Change the complete record
@@ -80,7 +80,7 @@ When a plan contains many related proposed elements and relationships, generate
 a bounded promotion proposal instead of editing each record by hand:
 
 ```bash
-arch-rust intent promotion --all-proposed > .arch/promotion-review.json
+elements-rust intent promotion --all-proposed > .arch/promotion-review.json
 ```
 
 The command is read-only. Its JSON includes every selected record, parent and
@@ -96,11 +96,11 @@ human explicitly approves that exact proposal. After approval, use the same
 selection and bind confirmation to its digest:
 
 ```bash
-arch-rust intent promote --all-proposed \
+elements-rust intent promote --all-proposed \
   --confirm-proposal 'sha256:<reviewed-digest>' \
   --dry-run
 
-arch-rust intent promote --all-proposed \
+elements-rust intent promote --all-proposed \
   --confirm-proposal 'sha256:<reviewed-digest>'
 ```
 
@@ -124,8 +124,8 @@ An existing repository does not need a retrospective plan for every file.
 Scaffold it first, then add intent only for the new audit capability:
 
 ```bash
-arch-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-arch-rust .arch/arch.scaffold.jsonl --robot-summary
+elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
+elements-rust .arch/arch.scaffold.jsonl --robot-summary
 ```
 
 ```jsonl
@@ -134,10 +134,10 @@ arch-rust .arch/arch.scaffold.jsonl --robot-summary
 ```
 
 ```bash
-arch-rust intent validate --input .arch/audit-plan.jsonl
-arch-rust intent import --input .arch/audit-plan.jsonl
-arch-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:audit-writer
-arch-rust .arch/arch.scaffold.jsonl --robot-reconcile
+elements-rust intent validate --input .arch/audit-plan.jsonl
+elements-rust intent import --input .arch/audit-plan.jsonl
+elements-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:audit-writer
+elements-rust .arch/arch.scaffold.jsonl --robot-reconcile
 ```
 
 Unrelated brownfield files are not `unexpected`. Planned intent is open-world;
@@ -148,7 +148,7 @@ report undeclared edges when that closed-world behavior is wanted.
 For agent implementation loops, request only actionable deviations:
 
 ```bash
-arch-rust .arch/arch.scaffold.jsonl --robot-plan --actionable-only
+elements-rust .arch/arch.scaffold.jsonl --robot-plan --actionable-only
 ```
 
 Every plan node and relationship has a `conformance` value (`conforming`,
@@ -173,17 +173,17 @@ old record with lifecycle `superseded`. Validate both changes as one prospective
 batch before importing them:
 
 ```bash
-arch-rust intent validate --input .arch/supersession.jsonl
-arch-rust intent import --input .arch/supersession.jsonl --dry-run
-arch-rust intent import --input .arch/supersession.jsonl
+elements-rust intent validate --input .arch/supersession.jsonl
+elements-rust intent import --input .arch/supersession.jsonl --dry-run
+elements-rust intent import --input .arch/supersession.jsonl
 ```
 
 `intent import` merges records by stable ID and preserves unrelated records.
 `intent upsert` accepts exactly one complete record:
 
 ```bash
-arch-rust intent upsert --input .arch/one-reviewed-record.json
-arch-rust intent view --id plan:api --limit 1
+elements-rust intent upsert --input .arch/one-reviewed-record.json
+elements-rust intent view --id plan:api --limit 1
 ```
 
 Canonical intent uses `declared` or `imported` provenance. Agent-authored

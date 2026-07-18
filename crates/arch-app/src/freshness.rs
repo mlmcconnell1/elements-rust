@@ -201,7 +201,7 @@ fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
             ),
             vec![action(
                 RefreshActionCode::Scaffold,
-                "arch-rust scaffold --repo .",
+                "elements-rust scaffold --repo .",
                 FreshnessReasonCode::SourceNewer,
             )],
         ),
@@ -212,7 +212,7 @@ fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
             ),
             vec![action(
                 RefreshActionCode::Scaffold,
-                "arch-rust scaffold --repo .",
+                "elements-rust scaffold --repo .",
                 FreshnessReasonCode::NoFreshnessEvidence,
             )],
         ),
@@ -235,7 +235,7 @@ fn annotation_assessment(context: &DatasetContext, scaffold: FreshnessState) -> 
             ArtifactKind::Annotations,
             &context.annotation_path,
             RefreshActionCode::Enrich,
-            "arch-rust enrich request --pending",
+            "elements-rust enrich request --pending",
         );
     }
     let orphans = context.overlay.orphan_ids().to_vec();
@@ -250,7 +250,7 @@ fn annotation_assessment(context: &DatasetContext, scaffold: FreshnessState) -> 
             }],
             vec![action(
                 RefreshActionCode::Enrich,
-                "arch-rust enrich request --pending",
+                "elements-rust enrich request --pending",
                 FreshnessReasonCode::AnnotationOrphan,
             )],
         )
@@ -264,7 +264,7 @@ fn annotation_assessment(context: &DatasetContext, scaffold: FreshnessState) -> 
             )],
             vec![action(
                 RefreshActionCode::Scaffold,
-                "arch-rust scaffold --repo .",
+                "elements-rust scaffold --repo .",
                 FreshnessReasonCode::UpstreamStale,
             )],
         )
@@ -293,7 +293,7 @@ fn annotation_assessment(context: &DatasetContext, scaffold: FreshnessState) -> 
             )],
             vec![action(
                 RefreshActionCode::Enrich,
-                "arch-rust enrich request --pending",
+                "elements-rust enrich request --pending",
                 FreshnessReasonCode::NoFreshnessEvidence,
             )],
         )
@@ -405,7 +405,7 @@ fn policy_assessment(
             )],
             vec![action(
                 RefreshActionCode::ReconcilePolicy,
-                "arch-rust enrich policy",
+                "elements-rust enrich policy",
                 FreshnessReasonCode::NoApplicableIntent,
             )],
         );

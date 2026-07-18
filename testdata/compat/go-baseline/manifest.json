@@ -530,10 +530,10 @@
       "comparison_tier": "intentional",
       "normalization": "text-v1",
       "cwd": "go_repo",
-      "command": "archv --robot-summary ../arch-rust/testdata/compat/malformed.jsonl",
+      "command": "archv --robot-summary ../elements-rust/testdata/compat/malformed.jsonl",
       "inputs": [
         {
-          "path": "../arch-rust/testdata/compat/malformed.jsonl",
+          "path": "../elements-rust/testdata/compat/malformed.jsonl",
           "sha256": "b5bcf6d5ce1264b2eaf165995bf27e490af33f5568d04ee52675cdca08d67a1b"
         }
       ],
@@ -544,11 +544,11 @@
       },
       "stderr": {
         "file": "failure-malformed-jsonl.stderr",
-        "sha256": "b8e782d5839826a94573e3cdf8de637cef809a4272c7411daa5dbfdd49aa30ed"
+        "sha256": "1202c335e513205c86593f5fd0eff1a0924a49fa00e7fb792fe057c348f2c344"
       },
       "normalized": {
         "file": "failure-malformed-jsonl.normalized",
-        "sha256": "b8e782d5839826a94573e3cdf8de637cef809a4272c7411daa5dbfdd49aa30ed"
+        "sha256": "1202c335e513205c86593f5fd0eff1a0924a49fa00e7fb792fe057c348f2c344"
       }
     }
   ]
