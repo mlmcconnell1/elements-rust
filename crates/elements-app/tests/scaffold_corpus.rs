@@ -1,0 +1,289 @@
+use elements_app::DatasetContext;
+use elements_app::robot_read::{RobotFilter, summary};
+use elements_app::scaffold::{ScaffoldOptions, default_extractors, generate};
+use elements_core::{ArchitectureModel, registry::Registry};
+use elements_schema::Record;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    process::Command,
+};
+
+fn write(root: &std::path::Path, path: &str, body: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+#[test]
+fn mixed_language_corpus_is_valid_stable_and_conservative() {
+    let repo = tempfile::tempdir().unwrap();
+    write(repo.path(), "go.mod", "module example.test/mixed\n");
+    write(
+        repo.path(),
+        "main.go",
+        "package main\nimport _ \"example.test/mixed/lib\"\nfunc main(){}\n",
+    );
+    write(
+        repo.path(),
+        "lib/lib.go",
+        "package lib\nfunc Value() int { return 1 }\n",
+    );
+    write(repo.path(), "pkg/__init__.py", "");
+    write(
+        repo.path(),
+        "pkg/app.py",
+        "from . import util\ndef run(x): return util.value\n",
+    );
+    write(repo.path(), "pkg/util.py", "value = 1\n");
+    write(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname='mixed'\nversion='0.1.0'\n",
+    );
+    write(
+        repo.path(),
+        "src/lib.rs",
+        "use crate::missing;\npub fn broken( {\n",
+    );
+    let options = ScaffoldOptions {
+        languages: BTreeSet::from(["go".into(), "python".into(), "rust".into()]),
+    };
+    let mut ids = Registry::new();
+    let first = generate(repo.path(), &options, &default_extractors(), &mut ids).unwrap();
+    let bytes = first.to_jsonl().unwrap();
+    let second = generate(repo.path(), &options, &default_extractors(), &mut ids).unwrap();
+    assert_eq!(
+        bytes,
+        second.to_jsonl().unwrap(),
+        "unchanged extraction must be byte stable"
+    );
+    assert!(
+        !first.warnings.is_empty(),
+        "broken and unresolved input stays visible"
+    );
+    let records = bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|line| serde_json::from_slice::<Record>(line).unwrap())
+        .collect::<Vec<_>>();
+    let packages = records
+        .iter()
+        .filter(|r| matches!(r,Record::Element(e) if e.kind==elements_schema::ElementKind::Package))
+        .count();
+    let dependencies = records
+        .iter()
+        .filter(|r| matches!(r, Record::Dependency(_)))
+        .count();
+    assert!(
+        packages >= 4,
+        "mixed scaffold must preserve language package boundaries"
+    );
+    assert!(
+        dependencies >= 2,
+        "resolved Go and Python imports must become dependency edges"
+    );
+    for line in bytes.split(|byte| *byte == b'\n').filter(|line| {
+        !line.is_empty()
+            && serde_json::from_slice::<serde_json::Value>(line)
+                .is_ok_and(|value| value["record_type"] == "dependency")
+    }) {
+        let line = std::str::from_utf8(line).unwrap();
+        assert_eq!(
+            line.matches("\"source\":").count(),
+            1,
+            "dependency JSON must contain exactly one source key: {line}"
+        );
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(
+            value["source"].is_string(),
+            "dependency source must be an element ID string: {line}"
+        );
+    }
+    ArchitectureModel::from_records(records)
+        .expect("scaffold has valid CCSM and no dangling references");
+}
+
+#[test]
+fn normalized_differential_documents_only_identity_and_provenance_deviations() {
+    let repo = tempfile::tempdir().unwrap();
+    write(repo.path(), "go.mod", "module example.test/diff\n");
+    write(
+        repo.path(),
+        "cmd/main.go",
+        "package main\nimport _ \"example.test/diff/lib\"\nfunc main(){}\n",
+    );
+    write(
+        repo.path(),
+        "lib/lib.go",
+        "package lib\nfunc Value() int{return 1}\n",
+    );
+    write(repo.path(), "py/__init__.py", "");
+    write(
+        repo.path(),
+        "py/app.py",
+        "from . import util\ndef run(): return util.value\n",
+    );
+    write(repo.path(), "py/util.py", "value=1\n");
+    let mut registry = Registry::new();
+    let rust = generate(
+        repo.path(),
+        &ScaffoldOptions {
+            languages: BTreeSet::from(["go".into(), "python".into()]),
+        },
+        &default_extractors(),
+        &mut registry,
+    )
+    .unwrap()
+    .to_jsonl()
+    .unwrap();
+    let go_repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../elements-viewer");
+    if !go_repo.join("go.mod").is_file() {
+        eprintln!("skipping sibling Go differential: {}", go_repo.display());
+        return;
+    }
+    let go_out = repo.path().join("go-scaffold.jsonl");
+    let status = Command::new("go")
+        .current_dir(&go_repo)
+        .args([
+            "run",
+            "./cmd/elements-viewer",
+            "scaffold",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--out",
+            go_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "Go reference scaffold failed");
+    let go = fs::read(go_out).unwrap();
+    let (rust_nodes, rust_edges) = semantic_projection(&rust);
+    let (go_nodes, go_edges) = semantic_projection(&go);
+    assert_eq!(
+        rust_nodes, go_nodes,
+        "file/package path+language facts differ; opaque IDs, provenance, declarations, confidence and serializer shape are explicit deviations"
+    );
+    assert_eq!(
+        rust_edges, go_edges,
+        "resolved file import edges differ after ID-to-path normalization"
+    );
+}
+
+type SemanticNodes = BTreeSet<(String, String, String)>;
+type SemanticEdges = BTreeSet<(String, String)>;
+fn semantic_projection(bytes: &[u8]) -> (SemanticNodes, SemanticEdges) {
+    let values = bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let mut ids = BTreeMap::new();
+    let mut nodes = BTreeSet::new();
+    for v in &values {
+        if v["record_type"] != "element" {
+            continue;
+        }
+        let kind = v["kind"].as_str().unwrap_or("");
+        if !matches!(kind, "file" | "package") {
+            continue;
+        }
+        let locator = &v["semantic_locator"];
+        let path = locator["repo_relative_path"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .or_else(|| locator["package_path"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let language = v["language"].as_str().unwrap_or("").to_owned();
+        if let Some(id) = v["id"].as_str() {
+            ids.insert(id.to_owned(), (path.clone(), kind.to_owned()));
+        }
+        nodes.insert((kind.into(), path, language));
+    }
+    let edges = values
+        .iter()
+        .filter(|v| v["record_type"] == "dependency")
+        .filter_map(|v| {
+            Some((
+                ids.get(v["source"].as_str()?)?.clone(),
+                ids.get(v["target"].as_str()?)?.clone(),
+            ))
+        })
+        .filter_map(|((source, source_kind), (target, target_kind))| {
+            (source_kind == "file" && target_kind == "file").then_some((source, target))
+        })
+        .collect();
+    (nodes, edges)
+}
+
+#[test]
+fn selfhost_scaffold_is_structural_loadable_and_robot_consumable() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let mut identities = Registry::new();
+    let output = generate(
+        &repo,
+        &ScaffoldOptions::default(),
+        &default_extractors(),
+        &mut identities,
+    )
+    .expect("selfhost extraction");
+    let records = &output.records;
+    let count = |kind| {
+        records
+            .iter()
+            .filter(|record| matches!(record, Record::Element(element) if element.kind == kind))
+            .count()
+    };
+    assert!(
+        count(elements_schema::ElementKind::Package) > 0,
+        "selfhost must contain packages"
+    );
+    assert!(
+        count(elements_schema::ElementKind::CrateTarget) > 0,
+        "selfhost must contain Cargo targets"
+    );
+    assert!(
+        count(elements_schema::ElementKind::Module) > 0,
+        "selfhost must contain logical Rust modules"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record, Record::Dependency(_))),
+        "selfhost must contain resolved dependency edges"
+    );
+
+    let methods = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Element(element) if element.kind == elements_schema::ElementKind::Method => {
+                element.semantic_locator.as_ref()
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !methods.is_empty(),
+        "selfhost must preserve method declarations"
+    );
+    assert!(
+        methods.iter().all(
+            |locator| locator.qualified_name.contains('.') && !locator.receiver_type.is_empty()
+        ),
+        "method identities must be Receiver.method qualified"
+    );
+
+    let artifact_dir = tempfile::tempdir().unwrap();
+    let artifact = artifact_dir.path().join("selfhost.jsonl");
+    fs::write(&artifact, output.to_jsonl().unwrap()).unwrap();
+    let context = DatasetContext::load_with_repository(Some(&artifact), &repo, Some(&repo))
+        .expect("reload generated selfhost scaffold");
+    let response = summary(&context, &RobotFilter::default());
+    assert!(response.total_nodes > count(elements_schema::ElementKind::File));
+    assert!(response.total_edges > 0);
+    assert!(!response.packages.is_empty());
+}

@@ -267,8 +267,8 @@ def lifecycle_probe(binary: Path, cwd: Path, fixture: Path) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=Path, default=Path("target/release/arch-session"))
-    parser.add_argument("--arch-binary", type=Path, default=Path("target/release/elements-rust"))
+    parser.add_argument("--binary", type=Path, default=Path("target/release/elements-session"))
+    parser.add_argument("--elements-binary", type=Path, default=Path("target/release/elements-rust"))
     parser.add_argument("--large-nodes", type=int, default=DEFAULT_LARGE_NODES)
     parser.add_argument("--repeat", type=int, default=DEFAULT_REPEAT)
     parser.add_argument("--output", type=Path)
@@ -276,19 +276,19 @@ def main() -> int:
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     binary = (root / args.binary).resolve() if not args.binary.is_absolute() else args.binary
-    arch_binary = (root / args.arch_binary).resolve() if not args.arch_binary.is_absolute() else args.arch_binary
-    if not binary.is_file() or not arch_binary.is_file():
+    elements_binary = (root / args.elements_binary).resolve() if not args.elements_binary.is_absolute() else args.elements_binary
+    if not binary.is_file() or not elements_binary.is_file():
         parser.error("release binaries missing; run cargo build --release --workspace --all-features")
 
-    with tempfile.TemporaryDirectory(prefix="arch-session-bench-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="elements-session-bench-") as temporary:
         temp = Path(temporary)
         selfhost = temp / "selfhost.scaffold.jsonl"
-        subprocess.run([str(arch_binary), "scaffold", "--repo", str(root), "--out", str(selfhost), "--registry", str(temp / "registry.jsonl")], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(elements_binary), "scaffold", "--repo", str(root), "--out", str(selfhost), "--registry", str(temp / "registry.jsonl")], check=True, stdout=subprocess.DEVNULL)
         large = temp / "large.scaffold.jsonl"
         write_large(large, args.large_nodes)
         fixtures = [
             ("minimal", root / "testdata/ccsm/minimal.jsonl", "file:pkg/loader/ccsm.go"),
-            ("self-host", selfhost, "crates/arch-session-server/src/lib.rs"),
+            ("self-host", selfhost, "crates/elements-session-server/src/lib.rs"),
             ("large", large, "n0"),
         ]
         results = [benchmark_fixture(binary, root, label, path, node, args.repeat) for label, path, node in fixtures]

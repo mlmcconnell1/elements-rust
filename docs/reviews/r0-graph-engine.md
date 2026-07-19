@@ -20,8 +20,8 @@ Review baseline: `elements-rust` commit `7c9ae45`.
 ## Correctness evidence
 
 ```bash
-cargo test --locked -p arch-core analysis::
-cargo test --locked -p arch-core graph::
+cargo test --locked -p elements-core analysis::
+cargo test --locked -p elements-core graph::
 ```
 
 All 13 analysis tests and all four graph tests passed. The wider workspace suite
@@ -31,7 +31,7 @@ canonical CCSM records.
 ## Scale evidence
 
 ```bash
-cargo run --locked --release -p arch-core --example graph_scale -- 10000 4
+cargo run --locked --release -p elements-core --example graph_scale -- 10000 4
 ```
 
 The review run processed 10,000 nodes and 40,000 dependency edges in 0.60 seconds

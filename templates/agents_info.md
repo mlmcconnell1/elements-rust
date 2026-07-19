@@ -21,24 +21,24 @@ Do not update the toolchain pin or dependencies incidentally.
 The primary dependency direction and session boundary are:
 
 ```text
-arch-cli -> arch-app -> arch-core -> arch-schema
-arch-cli -> arch-session-server
-arch-session-server -> arch-app
-arch-session-server -> arch-schema
-arch-session-server -> arch-session-protocol
+elements-cli -> elements-app -> elements-core -> elements-schema
+elements-cli -> elements-session-server
+elements-session-server -> elements-app
+elements-session-server -> elements-schema
+elements-session-server -> elements-session-protocol
 ```
 
-- `arch-schema`: versioned wire records, annotations, CCSM and intent schemas,
+- `elements-schema`: versioned wire records, annotations, CCSM and intent schemas,
   identity types, and validation.
-- `arch-core`: normalized model, JSONL, registries, deterministic Rust/Go/Python
+- `elements-core`: normalized model, JSONL, registries, deterministic Rust/Go/Python
   extraction, overlays, lineage, intent, graph indexes, and algorithms.
-- `arch-app`: transport-independent scaffold, enrichment, freshness, merge,
+- `elements-app`: transport-independent scaffold, enrichment, freshness, merge,
   impact, reconciliation, and robot-query services.
-- `arch-cli`: the `elements-rust` binary; argument parsing, process I/O, output
+- `elements-cli`: the `elements-rust` binary; argument parsing, process I/O, output
   formats, diagnostics, and exit behavior.
-- `arch-session-protocol`: language-neutral JSON-RPC request, response, event,
+- `elements-session-protocol`: language-neutral JSON-RPC request, response, event,
   and error types for viewer session protocol 1.0.
-- `arch-session-server`: the `arch-session` binary and long-lived framed stdio
+- `elements-session-server`: the `elements-session` binary and long-lived framed stdio
   server used by the Go viewer.
 
 Keep dependencies flowing inward through these boundaries. Application and
@@ -63,7 +63,7 @@ and restart the query if a token is rejected as stale after input or filter
 changes. Inspect the full response contract with `elements-rust --robot-help`.
 
 Use only `--robot-*` commands in agent workflows. If the installed binary may
-not represent the checkout, use `cargo run -q -p elements-rust-cli --` in its place.
+not represent the checkout, use `cargo run -q -p elements-cli --` in its place.
 
 Product and migration work is tracked in the local `.beads` database:
 
@@ -87,7 +87,7 @@ The default scaffold and persistent identity registry are
 ```bash
 elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl
 elements-rust .elements/elements.scaffold.jsonl --robot-help
-elements-rust .elements/elements.scaffold.jsonl --robot-node crates/arch-core/src/graph.rs
+elements-rust .elements/elements.scaffold.jsonl --robot-node crates/elements-core/src/graph.rs
 elements-rust .elements/elements.scaffold.jsonl --robot-search graph --kinds file,package
 elements-rust .elements/elements.scaffold.jsonl --robot-graph --scope production --compact
 elements-rust .elements/elements.scaffold.jsonl --robot-cycles
@@ -135,7 +135,7 @@ do not hand-edit generated scaffold or compatibility captures.
 The production viewer entry point is `elements-rust session`. It uses JSON-RPC 2.0
 messages framed as `Content-Length: N\r\n\r\n` plus exactly `N` UTF-8 JSON bytes.
 Protocol fixtures live under `protocol/`; Rust bindings live in
-`arch-session-protocol`.
+`elements-session-protocol`.
 
 - `initialize` must occur before session requests.
 - `session/open` creates an opaque session ID and revisioned model.

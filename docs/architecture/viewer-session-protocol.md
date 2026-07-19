@@ -2,7 +2,7 @@
 
 The Go viewer and Rust engine communicate over stdin/stdout using JSON-RPC 2.0 messages. Each UTF-8 JSON message is framed as `Content-Length: N\r\n\r\n` followed by exactly `N` bytes. Frames larger than 16 MiB are rejected. Stdout is reserved for frames; diagnostics use stderr.
 
-The language-neutral manifest is [`protocol/viewer-session-v1.json`](../../protocol/viewer-session-v1.json). Rust bindings live in `arch-session-protocol`; the Go viewer validates its bindings against the same manifest.
+The language-neutral manifest is [`protocol/viewer-session-v1.json`](../../protocol/viewer-session-v1.json). Rust bindings live in `elements-session-protocol`; the Go viewer validates its bindings against the same manifest.
 
 ## Lifecycle and compatibility
 

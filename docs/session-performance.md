@@ -16,7 +16,7 @@ python3 tools/session-benchmark.py --output /tmp/session-benchmark.json
 ```
 
 The harness uses only the Python standard library. It speaks the actual framed
-stdio protocol to `target/release/arch-session`, samples `VmRSS` from `/proc`,
+stdio protocol to `target/release/elements-session`, samples `VmRSS` from `/proc`,
 generates the large corpus without randomness, and exits nonzero when a budget
 is exceeded. `--large-nodes` and `--repeat` may reduce exploratory runs;
 release evidence uses their defaults of 5,000 nodes and 200 repeated searches.

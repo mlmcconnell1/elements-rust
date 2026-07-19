@@ -5,7 +5,7 @@ owned by architecture, execution-lineage, context-provider, and client
 subsystems. They carry identity and provenance; they do not copy or redefine
 the referenced objects.
 
-The canonical Rust contract is `arch_core::SharedStrand`. Its current contract
+The canonical Rust contract is `elements_core::SharedStrand`. Its current contract
 version is `1.0`, exposed by `SHARED_STRAND_CONTRACT_VERSION`.
 
 ## References and ownership
@@ -36,6 +36,6 @@ such as `subject`, `inspection`, `context`, or `consumer`.
 Consumers must reject unsupported versions, empty required values, empty
 strands, duplicate positions or references, and unknown engine-owned
 references. The fixture at
-`crates/arch-core/testdata/strands/v1/shared-strand.json` covers all four
+`crates/elements-core/testdata/strands/v1/shared-strand.json` covers all four
 reference namespaces, deliberately uses non-canonical input order, and is
 exercised by serde round-trip and deterministic canonicalization tests.

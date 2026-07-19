@@ -4,7 +4,7 @@ Rust owns both decisions. Freshness answers whether an artifact reflects its
 inputs; applicability answers whether it is meaningful for the active model and
 intent context. Consumers must not collapse the two axes into a boolean.
 
-`arch_app::freshness::assess` returns ordered artifact assessments for scaffold,
+`elements_app::freshness::assess` returns ordered artifact assessments for scaffold,
 intent, annotations, policy results, lineage, and requested derived outputs.
 Every non-current state includes stable reason codes and refresh-action codes;
 messages and commands are display aids, not machine identity.

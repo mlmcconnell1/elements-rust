@@ -1,12 +1,12 @@
 # Graph scale harness
 
-`arch-core` includes a deterministic, dependency-free release-mode scale
+`elements-core` includes a deterministic, dependency-free release-mode scale
 harness. It covers model and graph construction, strongly connected
 components, shortest paths, reverse closure, degree metrics, layer grouping,
 and architecture rollup.
 
 ```bash
-cargo run --release -p arch-core --example graph_scale -- 10000 4
+cargo run --release -p elements-core --example graph_scale -- 10000 4
 ```
 
 The arguments are node count and requested fan-out. The generated graph uses a
@@ -44,9 +44,9 @@ measurement out of automated assertions because it is platform-dependent.
 
 ```bash
 rustc --version
-cargo run --release -p arch-core --example graph_scale -- 10000 4
-cargo run --release -p arch-core --example graph_scale -- 10000 4
-/usr/bin/time -v cargo run --release -p arch-core --example graph_scale -- 50000 4
+cargo run --release -p elements-core --example graph_scale -- 10000 4
+cargo run --release -p elements-core --example graph_scale -- 10000 4
+/usr/bin/time -v cargo run --release -p elements-core --example graph_scale -- 50000 4
 ```
 
 Initial baseline recorded 2026-07-12 on Linux x86-64 with Rust 1.96.1:

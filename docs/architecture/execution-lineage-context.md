@@ -1,6 +1,6 @@
 # Execution Lineage and Agent Context
 
-`arch-core` owns transport-independent contracts for connecting architecture
+`elements-core` owns transport-independent contracts for connecting architecture
 elements to execution history and bounded agent context. Adapters may persist
 or transport these records through memory, JSONL, a database, a session
 protocol, or another service; none of those mechanisms defines the semantics.
@@ -39,7 +39,7 @@ coupling the engine to a particular agent protocol or prompt format.
 
 ## Conformance
 
-The `arch-core::lineage` tests cover version rejection, element and parent
+The `elements-core::lineage` tests cover version rejection, element and parent
 validation, deterministic history, provider-order independence, strict item and
 UTF-8 byte bounds, and stable serde field/enum representation. New adapters
 should run these semantics against their own storage or transport boundary.

@@ -23,7 +23,7 @@ provenance and hashes in `testdata/ccsm/README.md`.
 Command:
 
 ```bash
-cargo test --locked -p arch-core --test core_conformance -- --nocapture
+cargo test --locked -p elements-core --test core_conformance -- --nocapture
 ```
 
 Result: six of six tests passed. They cover byte-stable JSONL round trips,

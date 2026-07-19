@@ -25,11 +25,11 @@ file removal remains separately permission-gated.
 
 | R1 semantic gate | Evidence and result |
 |---|---|
-| Overlay, annotations, provenance, merge | `arch-core::overlay`, `arch-app::merge`, byte-level Go merge golden, orphan/conflict/inheritance tests, atomic output tests. PASS. |
-| Enrichment pending/request/upsert/import/audit/progress | Shared `arch-app` selection/request/mutation/view services and CLI routes; `testdata/enrichment-parity` covers incomplete records, aliases, conflicts, imports, progress/dashboard denominator, stale inputs, and mutation diagnostics. PASS. |
-| Intent schema and validation | Versioned `arch-schema::intent` records, cross-record validation, applicability references, unsupported/malformed diagnostics, and `testdata/ccsm/intent-policy.jsonl`. PASS. |
-| Reconciliation and policy | `arch-core::analysis::reconciliation` is the single evaluator used by application, robot, CLI enrichment, and session services. Stable finding IDs, evidence, applicability, changed-ID reevaluation, and intent-policy goldens pass. PASS. |
-| Freshness and applicability | `arch-app::freshness` reports scaffold, intent, annotation, policy, lineage, and derived-artifact state with typed reason/action codes. CLI/session use the shared report; compatibility coarse fields remain projections. PASS. |
+| Overlay, annotations, provenance, merge | `elements-core::overlay`, `elements-app::merge`, byte-level Go merge golden, orphan/conflict/inheritance tests, atomic output tests. PASS. |
+| Enrichment pending/request/upsert/import/audit/progress | Shared `elements-app` selection/request/mutation/view services and CLI routes; `testdata/enrichment-parity` covers incomplete records, aliases, conflicts, imports, progress/dashboard denominator, stale inputs, and mutation diagnostics. PASS. |
+| Intent schema and validation | Versioned `elements-schema::intent` records, cross-record validation, applicability references, unsupported/malformed diagnostics, and `testdata/ccsm/intent-policy.jsonl`. PASS. |
+| Reconciliation and policy | `elements-core::analysis::reconciliation` is the single evaluator used by application, robot, CLI enrichment, and session services. Stable finding IDs, evidence, applicability, changed-ID reevaluation, and intent-policy goldens pass. PASS. |
+| Freshness and applicability | `elements-app::freshness` reports scaffold, intent, annotation, policy, lineage, and derived-artifact state with typed reason/action codes. CLI/session use the shared report; compatibility coarse fields remain projections. PASS. |
 | Lineage and bounded context | Version `1.0` execution records/store and context-provider contracts validate architecture links, parents, deterministic ordering, item/UTF-8 byte bounds, and serde shape. PASS. |
 | Shared strands | Version `1.0` architecture/execution/context/client references, provenance, canonical ordering, engine-owned validation, and compatibility fixture pass. PASS. |
 | Robot and session service convergence | Robot summary/node/graph/layers/impact/progress/violations and session projections call Rust application services. Robot violations uses the same architecture-intent policy evaluator rather than a hard-coded or Go policy path. PASS. |

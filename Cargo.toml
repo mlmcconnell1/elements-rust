@@ -1,19 +1,19 @@
 [workspace]
 members = [
-    "crates/arch-app",
-    "crates/arch-cli",
-    "crates/arch-core",
-    "crates/arch-schema",
-    "crates/arch-session-protocol",
-    "crates/arch-session-server",
+    "crates/elements-app",
+    "crates/elements-cli",
+    "crates/elements-core",
+    "crates/elements-schema",
+    "crates/elements-session-protocol",
+    "crates/elements-session-server",
 ]
 default-members = [
-    "crates/arch-app",
-    "crates/arch-cli",
-    "crates/arch-core",
-    "crates/arch-schema",
-    "crates/arch-session-protocol",
-    "crates/arch-session-server",
+    "crates/elements-app",
+    "crates/elements-cli",
+    "crates/elements-core",
+    "crates/elements-schema",
+    "crates/elements-session-protocol",
+    "crates/elements-session-server",
 ]
 resolver = "3"
 
