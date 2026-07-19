@@ -1910,7 +1910,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            root.path().join("arch.intent.jsonl"),
+            root.path().join("elements.intent.jsonl"),
             concat!(
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\"}\n",
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:b\",\"provenance\":\"declared\",\"name\":\"B\",\"specificity\":\"capability\",\"lifecycle\":\"accepted\"}\n",

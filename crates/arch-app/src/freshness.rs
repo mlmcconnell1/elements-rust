@@ -123,7 +123,7 @@ pub fn assess(context: &DatasetContext, options: &FreshnessOptions) -> Freshness
     let lineage_path = options
         .lineage_path
         .clone()
-        .unwrap_or_else(|| context.artifact_root.join("arch.lineage.jsonl"));
+        .unwrap_or_else(|| context.artifact_root.join("elements.lineage.jsonl"));
     let lineage = lineage_assessment(context, &lineage_path, scaffold.freshness);
     let mut artifacts = vec![scaffold, intent, annotations, policy, lineage];
     for (index, path) in options.derived_outputs.iter().enumerate() {
@@ -324,7 +324,7 @@ fn intent_assessment(
                 ArtifactKind::Intent,
                 &path,
                 RefreshActionCode::ReviewIntent,
-                "create .arch/arch.intent.jsonl",
+                "create .elements/elements.intent.jsonl",
             ),
             None,
         ),
@@ -375,7 +375,7 @@ fn intent_assessment(
                 vec![reason(FreshnessReasonCode::ArtifactInvalid, &error.message)],
                 vec![action(
                     RefreshActionCode::ReviewIntent,
-                    "review .arch/arch.intent.jsonl",
+                    "review .elements/elements.intent.jsonl",
                     FreshnessReasonCode::ArtifactInvalid,
                 )],
             ),
@@ -695,8 +695,8 @@ mod tests {
     use super::*;
     use std::fs;
     fn context(root: &Path) -> DatasetContext {
-        fs::create_dir_all(root.join(".arch")).unwrap();
-        let scaffold = root.join(".arch/arch.scaffold.jsonl");
+        fs::create_dir_all(root.join(".elements")).unwrap();
+        let scaffold = root.join(".elements/elements.scaffold.jsonl");
         fs::write(&scaffold, "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n").unwrap();
         DatasetContext::load(Some(&scaffold), root).unwrap()
     }
@@ -736,17 +736,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let _ = context(root.path());
         fs::write(
-            root.path().join(".arch/arch.annotations.jsonl"),
+            root.path().join(".elements/elements.annotations.jsonl"),
             "{\"id\":\"gone\",\"summary\":\"x\"}\n",
         )
         .unwrap();
-        fs::write(root.path().join(".arch/arch.intent.jsonl"), concat!("{\"schema_version\":\"1.0\",\"record_type\":\"ownership\",\"id\":\"own\",\"provenance\":\"declared\",\"subject\":{\"element_ids\":[\"a\"]},\"owners\":[\"team\"]}\n", "{\"schema_version\":\"1.0\",\"record_type\":\"applicability\",\"id\":\"apply\",\"provenance\":\"declared\",\"intent_ids\":[\"own\"],\"branches\":[\"release/*\"]}\n")).unwrap();
-        let lineage = root.path().join(".arch/arch.lineage.jsonl");
+        fs::write(root.path().join(".elements/elements.intent.jsonl"), concat!("{\"schema_version\":\"1.0\",\"record_type\":\"ownership\",\"id\":\"own\",\"provenance\":\"declared\",\"subject\":{\"element_ids\":[\"a\"]},\"owners\":[\"team\"]}\n", "{\"schema_version\":\"1.0\",\"record_type\":\"applicability\",\"id\":\"apply\",\"provenance\":\"declared\",\"intent_ids\":[\"own\"],\"branches\":[\"release/*\"]}\n")).unwrap();
+        let lineage = root.path().join(".elements/elements.lineage.jsonl");
         fs::write(&lineage, "{\"contract_version\":\"1.0\",\"execution_id\":\"e\",\"sequence\":1,\"operation\":\"x\",\"status\":\"succeeded\",\"element_ids\":[\"gone\"],\"inputs\":[],\"outputs\":[],\"attributes\":{}}\n").unwrap();
         let derived = root.path().join("out.json");
         fs::write(&derived, "{}\n").unwrap();
         let context = DatasetContext::load(
-            Some(&root.path().join(".arch/arch.scaffold.jsonl")),
+            Some(&root.path().join(".elements/elements.scaffold.jsonl")),
             root.path(),
         )
         .unwrap();

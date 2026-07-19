@@ -57,8 +57,8 @@ struct CargoTarget {
     path: Option<String>,
 }
 
-pub const DEFAULT_OUTPUT: &str = ".arch/arch.scaffold.jsonl";
-pub const DEFAULT_REGISTRY: &str = ".arch/arch.registry.jsonl";
+pub const DEFAULT_OUTPUT: &str = ".elements/elements.scaffold.jsonl";
+pub const DEFAULT_REGISTRY: &str = ".elements/elements.registry.jsonl";
 
 /// Detect the Git repository owning an artifact or source path.
 ///
@@ -1348,7 +1348,7 @@ pub fn freshness_status(repo_root: Option<&Path>, artifact: &Path) -> &'static s
         "Cargo.lock",
         "pyproject.toml",
         "requirements.txt",
-        ".arch/layers.yaml",
+        ".elements/layers.yaml",
     ] {
         if fs::metadata(repo_root.join(manifest))
             .and_then(|metadata| metadata.modified())

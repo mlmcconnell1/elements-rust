@@ -16,7 +16,7 @@ fn git(root: &Path, args: &[&str]) {
 
 fn repository() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    fs::create_dir(root.path().join(".arch")).unwrap();
+    fs::create_dir(root.path().join(".elements")).unwrap();
     fs::create_dir_all(root.path().join("pkg/loader")).unwrap();
     fs::create_dir_all(root.path().join("cmd/elements-rust")).unwrap();
     fs::write(root.path().join("pkg/loader/ccsm.go"), "package loader\n").unwrap();
@@ -26,7 +26,7 @@ fn repository() -> tempfile::TempDir {
     )
     .unwrap();
     fs::write(
-        root.path().join(".arch/arch.scaffold.jsonl"),
+        root.path().join(".elements/elements.scaffold.jsonl"),
         include_str!("../../../testdata/ccsm/minimal.jsonl"),
     )
     .unwrap();
@@ -123,7 +123,11 @@ fn external_artifact_uses_cwd_repository_or_explicit_repo() {
     .unwrap();
     let artifacts = tempfile::tempdir().unwrap();
     let dataset = artifacts.path().join("portable.jsonl");
-    fs::copy(root.path().join(".arch/arch.scaffold.jsonl"), &dataset).unwrap();
+    fs::copy(
+        root.path().join(".elements/elements.scaffold.jsonl"),
+        &dataset,
+    )
+    .unwrap();
 
     let from_cwd = run(root.path(), &["--robot-impact", dataset.to_str().unwrap()]);
     assert_eq!(from_cwd["summary"]["nodes_changed"], 1);

@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::{DatasetContext, ErrorKind, MachineError};
 
-pub const DEFAULT_INTENT_FILE: &str = "arch.intent.jsonl";
+pub const DEFAULT_INTENT_FILE: &str = "elements.intent.jsonl";
 
 #[derive(Clone, Debug, Default)]
 pub struct IntentEvaluationOptions {
@@ -247,7 +247,7 @@ mod tests {
     use super::*;
 
     fn context(root: &std::path::Path) -> DatasetContext {
-        let dataset = root.join("arch.scaffold.jsonl");
+        let dataset = root.join("elements.scaffold.jsonl");
         fs::write(
             &dataset,
             concat!(

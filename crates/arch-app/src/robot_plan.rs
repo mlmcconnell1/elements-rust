@@ -604,7 +604,7 @@ mod tests {
     use super::*;
 
     fn context(root: &std::path::Path) -> DatasetContext {
-        let dataset = root.join("arch.scaffold.jsonl");
+        let dataset = root.join("elements.scaffold.jsonl");
         fs::write(
             &dataset,
             concat!(
@@ -789,7 +789,7 @@ mod tests {
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/planned-intent");
         let context =
-            DatasetContext::load(Some(&fixture.join("arch.scaffold.jsonl")), &fixture).unwrap();
+            DatasetContext::load(Some(&fixture.join("elements.scaffold.jsonl")), &fixture).unwrap();
         let response = plan(
             &context,
             &IntentEvaluationOptions::default(),

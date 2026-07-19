@@ -1481,7 +1481,7 @@ mod tests {
   "{\"record_type\":\"dependency\",\"id\":\"d1-duplicate\",\"source\":\"reconcile\",\"target\":\"scaffold\",\"kind\":\"call\",\"confidence\":0.5}\n",
   "{\"record_type\":\"dependency\",\"id\":\"d2\",\"source\":\"session\",\"target\":\"reconcile\",\"kind\":\"call\",\"confidence\":0.9}\n")).unwrap();
         fs::write(
-            d.path().join("arch.annotations.jsonl"),
+            d.path().join("elements.annotations.jsonl"),
             concat!(
                 "{\"id\":\"pkg\",\"tags\":[\"capability:architecture\"]}\n",
                 "{\"id\":\"reconcile-symbol\",\"ai\":{\"architectural_layer\":\"core\"}}\n",
@@ -1831,7 +1831,7 @@ mod tests {
             filter: RobotFilter::default(),
         };
         let first = context(&c, &options).unwrap();
-        let original_annotations = fs::read(d.path().join("arch.annotations.jsonl")).unwrap();
+        let original_annotations = fs::read(d.path().join("elements.annotations.jsonl")).unwrap();
         let original_dataset = fs::read(d.path().join("graph.jsonl")).unwrap();
         let matched = first
             .matched_nodes
@@ -1874,7 +1874,7 @@ mod tests {
         );
 
         fs::write(
-            d.path().join("arch.annotations.jsonl"),
+            d.path().join("elements.annotations.jsonl"),
             "{\"id\":\"reconcile\",\"summary\":\"Changed\"}\n",
         )
         .unwrap();
@@ -1885,7 +1885,7 @@ mod tests {
             ErrorKind::StaleState
         );
         fs::write(
-            d.path().join("arch.annotations.jsonl"),
+            d.path().join("elements.annotations.jsonl"),
             original_annotations,
         )
         .unwrap();

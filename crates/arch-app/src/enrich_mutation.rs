@@ -484,10 +484,10 @@ mod tests {
     use std::fs;
     fn fixture() -> (tempfile::TempDir, DatasetContext) {
         let root = tempfile::tempdir().unwrap();
-        let scaffold = root.path().join("arch.scaffold.jsonl");
+        let scaffold = root.path().join("elements.scaffold.jsonl");
         fs::write(&scaffold, "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n").unwrap();
         fs::write(
-            root.path().join("arch.annotations.jsonl"),
+            root.path().join("elements.annotations.jsonl"),
             "{\"id\":\"a\",\"summary\":\"old\",\"tags\":[\"keep\"]}\n",
         )
         .unwrap();
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(a.tags, ["keep", "new"]);
         assert_eq!(summary.updated, 1);
         assert!(
-            !fs::read_to_string(root.path().join("arch.annotations.jsonl"))
+            !fs::read_to_string(root.path().join("elements.annotations.jsonl"))
                 .unwrap()
                 .contains("domain")
         );
@@ -567,7 +567,7 @@ mod tests {
         assert_eq!((result.updated, result.rejected), (1, 2));
         assert_eq!(result.diagnostics[0].code, "duplicate_id");
         assert_eq!(result.diagnostics[1].code, "validation");
-        let disk = fs::read_to_string(root.path().join("arch.annotations.jsonl")).unwrap();
+        let disk = fs::read_to_string(root.path().join("elements.annotations.jsonl")).unwrap();
         assert!(disk.contains("new"));
         assert!(!disk.contains("conflict"));
     }

@@ -122,7 +122,7 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), MachineError> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("arch.merged.jsonl");
+        .unwrap_or("elements.merged.jsonl");
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
     let mut file = OpenOptions::new()

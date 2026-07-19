@@ -131,10 +131,10 @@ mod tests {
     use std::fs;
     fn fixture() -> (tempfile::TempDir, DatasetContext) {
         let root = tempfile::tempdir().unwrap();
-        let scaffold = root.path().join("arch.scaffold.jsonl");
+        let scaffold = root.path().join("elements.scaffold.jsonl");
         fs::write(&scaffold, concat!("{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n", "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n", "{\"record_type\":\"dependency\",\"id\":\"d\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\"}\n")).unwrap();
-        fs::write(root.path().join("arch.annotations.jsonl"), "{\"id\":\"b\",\"summary\":\"done\",\"last_analyzed_at\":\"2026-01-01T00:00:00Z\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n").unwrap();
-        fs::write(root.path().join("arch.intent.jsonl"), "{\"schema_version\":\"1.0\",\"record_type\":\"relationship_rule\",\"id\":\"deny\",\"provenance\":\"declared\",\"disposition\":\"forbidden\",\"sources\":{\"element_ids\":[\"a\"]},\"targets\":{\"element_ids\":[\"b\"]},\"relationship_kinds\":[\"import\"],\"enforcement\":\"error\"}\n").unwrap();
+        fs::write(root.path().join("elements.annotations.jsonl"), "{\"id\":\"b\",\"summary\":\"done\",\"last_analyzed_at\":\"2026-01-01T00:00:00Z\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n").unwrap();
+        fs::write(root.path().join("elements.intent.jsonl"), "{\"schema_version\":\"1.0\",\"record_type\":\"relationship_rule\",\"id\":\"deny\",\"provenance\":\"declared\",\"disposition\":\"forbidden\",\"sources\":{\"element_ids\":[\"a\"]},\"targets\":{\"element_ids\":[\"b\"]},\"relationship_kinds\":[\"import\"],\"enforcement\":\"error\"}\n").unwrap();
         let context = DatasetContext::load(Some(&scaffold), root.path()).unwrap();
         (root, context)
     }

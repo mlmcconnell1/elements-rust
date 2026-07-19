@@ -3,9 +3,9 @@
 The Rust engine owns the canonical presentation export used by `merge`:
 
 ```text
-elements-rust merge --scaffold .arch/arch.scaffold.jsonl \
-  --annotations .arch/arch.annotations.jsonl \
-  --out .arch/arch.merged.jsonl
+elements-rust merge --scaffold .elements/elements.scaffold.jsonl \
+  --annotations .elements/elements.annotations.jsonl \
+  --out .elements/elements.merged.jsonl
 ```
 
 This output is not a canonical CCSM dataset. Each JSONL line pairs a complete

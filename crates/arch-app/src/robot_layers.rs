@@ -931,7 +931,7 @@ mod tests {
                 "{\"record_type\":\"element\",\"id\":\"file\",\"kind\":\"file\",\"name\":\"lib.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"pkg/core/lib.rs\"}}\n",
             "{\"record_type\":\"containment\",\"id\":\"contains\",\"parent\":\"pkg\",\"child\":\"file\",\"is_primary\":true}\n")).unwrap();
         fs::write(
-            root.path().join("arch.annotations.jsonl"),
+            root.path().join("elements.annotations.jsonl"),
             "{\"id\":\"pkg\",\"ai\":{\"architectural_layer\":\"domain\"}}\n",
         )
         .unwrap();
@@ -980,7 +980,7 @@ mod tests {
         ].join("\n");
         fs::write(root.path().join("data.jsonl"), format!("{records}\n")).unwrap();
         fs::write(
-            root.path().join("arch.annotations.jsonl"),
+            root.path().join("elements.annotations.jsonl"),
             concat!(
                 "{\"id\":\"crate-a\",\"tags\":[\"subsystem:runtime\"]}\n",
                 "{\"id\":\"crate-b\",\"tags\":[\"subsystem:runtime\"]}\n"

@@ -86,13 +86,13 @@ go mod tidy
 These are the intended MVP commands. If the implementation is incomplete, treat them as target behavior.
 
 ```bash
-archv .arch/arch.merged.jsonl
+archv .elements/elements.merged.jsonl
 archv --graph
 archv --focus file:pkg/loader/loader.go
 archv --robot-summary
 archv --robot-node file:pkg/loader/loader.go
 archv --robot-cycles
-archv scaffold --repo . --language go --out .arch/arch.scaffold.jsonl
+archv scaffold --repo . --language go --out .elements/elements.scaffold.jsonl
 ```
 
 ### Probable Core Dependencies
@@ -241,11 +241,11 @@ Build a CLI/TUI tool that can:
 ```text
 repo
   -> deterministic scaffold extractor plugin(s)
-  -> .arch/arch.scaffold.jsonl
+  -> .elements/elements.scaffold.jsonl
   -> AI enrichment pass
-  -> .arch/arch.annotations.jsonl
+  -> .elements/elements.annotations.jsonl
   -> runtime overlay in archv
-  -> optional .arch/arch.merged.jsonl presentation export
+  -> optional .elements/elements.merged.jsonl presentation export
   -> arch-viewer TUI / robot commands
 ```
 
@@ -379,8 +379,8 @@ This should become the default orientation call for agents. It is intended to re
 ### Planned Scaffold Commands
 
 ```bash
-archv scaffold --repo . --out .arch/arch.scaffold.jsonl
-archv scaffold --repo . --language go --out .arch/arch.scaffold.jsonl
+archv scaffold --repo . --out .elements/elements.scaffold.jsonl
+archv scaffold --repo . --language go --out .elements/elements.scaffold.jsonl
 ```
 
 ### Agent Expectations
@@ -498,7 +498,7 @@ Avoid pretending to know exact cross-file call relationships when the data does 
 ## Definition Of Done For The MVP
 
 - `archv` builds and runs cleanly
-- `archv .arch/arch.scaffold.jsonl` opens a usable TUI
+- `archv .elements/elements.scaffold.jsonl` opens a usable TUI
 - graph mode works for file dependency exploration
 - robot commands return stable architecture JSON
 - the Go plugin can scaffold the project's own source tree
@@ -693,7 +693,7 @@ git push                # Push to remote
 ---
 ## Architecture Workflow Integration
 
-  This project uses [arch-viewer](https://github.com/Dicklesworthstone/arch-viewer) (`archv`) as a terminal-first architecture explorer for source repositories. It loads deterministic scaffold data from `.arch/arch.scaffold.jsonl`, overlays AI annotations from `.arch/arch.annotations.jsonl`, and exposes stable machine-readable outputs for agents.
+  This project uses [arch-viewer](https://github.com/Dicklesworthstone/arch-viewer) (`archv`) as a terminal-first architecture explorer for source repositories. It loads deterministic scaffold data from `.elements/elements.scaffold.jsonl`, overlays AI annotations from `.elements/elements.annotations.jsonl`, and exposes stable machine-readable outputs for agents.
 
   ### Using archv as an AI sidecar
 
@@ -737,7 +737,7 @@ git push                # Push to remote
   ### Common archv Commands
 
   # Refresh deterministic architecture facts
-  archv scaffold --repo . --out .arch/arch.scaffold.jsonl
+  archv scaffold --repo . --out .elements/elements.scaffold.jsonl
 
   # Find records still missing enrichment
   archv enrich pending --summary
@@ -771,7 +771,7 @@ git push                # Push to remote
   Minimum required workflow:
 
   # 1. Refresh scaffold facts
-  archv scaffold --repo . --out .arch/arch.scaffold.jsonl
+  archv scaffold --repo . --out .elements/elements.scaffold.jsonl
 
   # 2. Check what still needs enrichment
   archv enrich pending --summary
@@ -787,7 +787,7 @@ git push                # Push to remote
   - If you add a new production file, add enrichment for it.
   - If you add a new test file or package and the repo tracks enrichment for those nodes, update that enrichment too.
   - Do not leave newly introduced tracked nodes in a permanently pending enrichment state without noting it.
-  - Commit the updated .arch/ artifacts alongside the code change.
+  - Commit the updated .elements/ artifacts alongside the code change.
 
   ### Best Practices
 

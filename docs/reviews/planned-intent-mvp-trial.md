@@ -15,7 +15,7 @@ before the audit implementation and contained:
 - an expected import relationship from the entrypoint to the audit file.
 
 The trial used the locally built `target/debug/elements-rust` binary and the
-canonical `.arch/arch.intent.jsonl` and `.arch/arch.scaffold.jsonl` sidecars.
+canonical `.elements/elements.intent.jsonl` and `.elements/elements.scaffold.jsonl` sidecars.
 
 ## Checkpoints
 
@@ -24,10 +24,10 @@ canonical `.arch/arch.intent.jsonl` and `.arch/arch.scaffold.jsonl` sidecars.
 Commands:
 
 ```bash
-elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-elements-rust intent validate --file .arch/arch.intent.jsonl
-elements-rust .arch/arch.scaffold.jsonl --robot-plan --compact
-elements-rust .arch/arch.scaffold.jsonl --robot-reconcile --compact
+elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl
+elements-rust intent validate --file .elements/elements.intent.jsonl
+elements-rust .elements/elements.scaffold.jsonl --robot-plan --compact
+elements-rust .elements/elements.scaffold.jsonl --robot-reconcile --compact
 ```
 
 Validation accepted all six records. Reconciliation correctly reported the

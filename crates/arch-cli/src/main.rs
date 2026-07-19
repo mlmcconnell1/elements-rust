@@ -263,7 +263,7 @@ struct EnrichAuditCli {
     annotations: Option<PathBuf>,
 }
 
-const DEFAULT_INTENT: &str = ".arch/arch.intent.jsonl";
+const DEFAULT_INTENT: &str = ".elements/elements.intent.jsonl";
 
 #[derive(Clone, Debug, Parser)]
 #[command(name = "elements-rust intent validate")]
@@ -2368,7 +2368,7 @@ fn prepare_scaffold(
         };
         (path
             .file_name()
-            .is_some_and(|name| name == "arch.scaffold.jsonl"))
+            .is_some_and(|name| name == "elements.scaffold.jsonl"))
         .then_some(path)
     } else {
         working_directory
@@ -2624,7 +2624,7 @@ mod tests {
     #[test]
     fn intent_dry_run_emits_json_without_writing() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(root.path().join("input.json"), intent_layer("one", 1)).unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -2654,7 +2654,7 @@ mod tests {
     #[test]
     fn intent_import_and_upsert_preserve_unrelated_records() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
             root.path().join("import.json"),
             format!("[{},{}]", intent_layer("one", 1), intent_layer("two", 2)),
@@ -2719,9 +2719,9 @@ mod tests {
     #[test]
     fn intent_promotion_requires_reviewed_digest_and_is_atomic() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
-            root.path().join(".arch/arch.intent.jsonl"),
+            root.path().join(".elements/elements.intent.jsonl"),
             concat!(
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"file\",\"lifecycle\":\"proposed\"}\n",
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:b\",\"provenance\":\"declared\",\"name\":\"B\",\"specificity\":\"file\",\"lifecycle\":\"proposed\"}\n",
@@ -2784,7 +2784,7 @@ mod tests {
             "dry_run"
         );
         assert!(
-            fs::read_to_string(root.path().join(".arch/arch.intent.jsonl"))
+            fs::read_to_string(root.path().join(".elements/elements.intent.jsonl"))
                 .unwrap()
                 .contains("\"lifecycle\":\"proposed\"")
         );
@@ -2808,7 +2808,7 @@ mod tests {
         );
         assert!(stderr.is_empty());
         assert_eq!(
-            fs::read_to_string(root.path().join(".arch/arch.intent.jsonl"))
+            fs::read_to_string(root.path().join(".elements/elements.intent.jsonl"))
                 .unwrap()
                 .matches("\"lifecycle\":\"accepted\"")
                 .count(),
@@ -2819,14 +2819,14 @@ mod tests {
     #[test]
     fn proposed_plan_review_state_is_independent_of_enrichment_progress() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
-            root.path().join(".arch/arch.scaffold.jsonl"),
+            root.path().join(".elements/elements.scaffold.jsonl"),
             "{\"record_type\":\"element\",\"id\":\"file:a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/a.rs\"}}\n",
         )
         .unwrap();
         fs::write(
-            root.path().join(".arch/arch.intent.jsonl"),
+            root.path().join(".elements/elements.intent.jsonl"),
             "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"file\",\"lifecycle\":\"proposed\"}\n",
         )
         .unwrap();
@@ -2858,7 +2858,7 @@ mod tests {
     #[test]
     fn invalid_intent_upsert_is_atomic_and_input_conflict_is_rejected() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
             root.path().join(DEFAULT_INTENT),
             format!("{}\n", intent_layer("one", 1)),
@@ -2909,9 +2909,9 @@ mod tests {
     #[allow(clippy::too_many_lines)] // one end-to-end fixture covers the shared plan command surface
     fn planned_architecture_robot_commands_share_context_and_filters() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
-            root.path().join(".arch/arch.scaffold.jsonl"),
+            root.path().join(".elements/elements.scaffold.jsonl"),
             "{\"record_type\":\"element\",\"id\":\"file:core\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/core.rs\"}}\n",
         )
         .unwrap();
@@ -3051,9 +3051,9 @@ mod tests {
 
     fn fixture() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
-            root.path().join(".arch/arch.scaffold.jsonl"),
+            root.path().join(".elements/elements.scaffold.jsonl"),
             format!(
                 "{{\"record_type\":\"model\",\"id\":\"model\",\"name\":\"test\",\"version\":\"{}\"}}\n",
                 arch_app::schema_crate_name().replace("arch-schema", "0.1.0")
@@ -3198,14 +3198,14 @@ mod tests {
         let root = fixture();
         let nested = root.path().join("a/b");
         fs::create_dir_all(&nested).unwrap();
-        fs::write(root.path().join(".arch/arch.annotations.jsonl"), "").unwrap();
+        fs::write(root.path().join(".elements/elements.annotations.jsonl"), "").unwrap();
         let cli = Cli::try_parse_from(["x", "--robot-summary"]).unwrap();
         let invocation = initialize(cli, &nested).unwrap();
         let context = invocation.dataset.unwrap();
         assert_eq!(context.artifact_root, root.path());
         assert_eq!(
             context.annotation_path,
-            root.path().join(".arch/arch.annotations.jsonl")
+            root.path().join(".elements/elements.annotations.jsonl")
         );
     }
 
@@ -3279,8 +3279,16 @@ mod tests {
             ),
             ExitStatus::Success
         );
-        assert!(root.path().join(".arch/arch.scaffold.jsonl").is_file());
-        assert!(root.path().join(".arch/arch.registry.jsonl").is_file());
+        assert!(
+            root.path()
+                .join(".elements/elements.scaffold.jsonl")
+                .is_file()
+        );
+        assert!(
+            root.path()
+                .join(".elements/elements.registry.jsonl")
+                .is_file()
+        );
         stdout.clear();
         stderr.clear();
         assert_eq!(
@@ -3405,7 +3413,7 @@ mod tests {
     #[test]
     fn enrich_request_cli_supports_pending_compact_and_jsonl() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::create_dir(root.path().join("src")).unwrap();
         fs::write(
             root.path().join("src/lib.rs"),
@@ -3413,7 +3421,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            root.path().join(".arch/arch.scaffold.jsonl"),
+            root.path().join(".elements/elements.scaffold.jsonl"),
             "{\"record_type\":\"element\",\"id\":\"file:lib\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/lib.rs\"}}\n",
         ).unwrap();
         let mut stdout = Vec::new();
@@ -3447,8 +3455,8 @@ mod tests {
     #[test]
     fn enrich_import_and_patch_upsert_keep_stdout_disciplined() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
-        fs::write(root.path().join(".arch/arch.scaffold.jsonl"), "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n").unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        fs::write(root.path().join(".elements/elements.scaffold.jsonl"), "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n").unwrap();
         fs::write(
             root.path().join("input.jsonl"),
             "{\"id\":\"a\",\"summary\":\"original\",\"tags\":[\"keep\"]}\n",
@@ -3503,7 +3511,7 @@ mod tests {
         assert_eq!(preview["tags"], serde_json::json!(["keep", "new"]));
         assert_eq!(preview["ai"]["architectural_layer"], "domain");
         assert!(
-            !fs::read_to_string(root.path().join(".arch/arch.annotations.jsonl"))
+            !fs::read_to_string(root.path().join(".elements/elements.annotations.jsonl"))
                 .unwrap()
                 .contains("domain")
         );
@@ -3514,10 +3522,10 @@ mod tests {
     #[test]
     fn enrichment_views_match_robot_progress_and_shared_policy() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
-        fs::write(root.path().join(".arch/arch.scaffold.jsonl"), concat!("{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n", "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n", "{\"record_type\":\"dependency\",\"id\":\"d\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\"}\n")).unwrap();
-        fs::write(root.path().join(".arch/arch.annotations.jsonl"), "{\"id\":\"b\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n").unwrap();
-        fs::write(root.path().join(".arch/arch.intent.jsonl"), "{\"schema_version\":\"1.0\",\"record_type\":\"relationship_rule\",\"id\":\"deny\",\"provenance\":\"declared\",\"disposition\":\"forbidden\",\"sources\":{\"element_ids\":[\"a\"]},\"targets\":{\"element_ids\":[\"b\"]},\"relationship_kinds\":[\"import\"],\"enforcement\":\"error\"}\n").unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        fs::write(root.path().join(".elements/elements.scaffold.jsonl"), concat!("{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n", "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n", "{\"record_type\":\"dependency\",\"id\":\"d\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\"}\n")).unwrap();
+        fs::write(root.path().join(".elements/elements.annotations.jsonl"), "{\"id\":\"b\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n").unwrap();
+        fs::write(root.path().join(".elements/elements.intent.jsonl"), "{\"schema_version\":\"1.0\",\"record_type\":\"relationship_rule\",\"id\":\"deny\",\"provenance\":\"declared\",\"disposition\":\"forbidden\",\"sources\":{\"element_ids\":[\"a\"]},\"targets\":{\"element_ids\":[\"b\"]},\"relationship_kinds\":[\"import\"],\"enforcement\":\"error\"}\n").unwrap();
         let mut compact_progress = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
@@ -3602,9 +3610,9 @@ mod tests {
     #[test]
     fn enrichment_pending_and_audit_use_shared_coverage() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".arch")).unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
-            root.path().join(".arch/arch.scaffold.jsonl"),
+            root.path().join(".elements/elements.scaffold.jsonl"),
             concat!(
                 "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n",
                 "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n"
@@ -3612,7 +3620,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            root.path().join(".arch/arch.annotations.jsonl"),
+            root.path().join(".elements/elements.annotations.jsonl"),
             "{\"id\":\"b\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n",
         )
         .unwrap();
@@ -3643,7 +3651,7 @@ mod tests {
                     "enrich",
                     "audit",
                     "--scaffold",
-                    ".arch/arch.scaffold.jsonl"
+                    ".elements/elements.scaffold.jsonl"
                 ],
                 root.path(),
                 &mut stdout,

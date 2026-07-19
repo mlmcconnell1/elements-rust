@@ -27,7 +27,7 @@ fn run_failure(args: &[&str]) -> serde_json::Value {
 
 #[test]
 fn selfhost_context_tasks_are_deterministic_and_grounded() {
-    let fixture = root().join(".arch/arch.scaffold.jsonl");
+    let fixture = root().join(".elements/elements.scaffold.jsonl");
     let fixture = fixture.to_str().unwrap();
     for focus in ["reconciliation", "scaffold", "session"] {
         let args = [
@@ -107,7 +107,7 @@ fn context_ambiguity_and_weak_evidence_never_fabricate_graph_context() {
 #[test]
 fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
     let repository = root();
-    let fixture = repository.join(".arch/arch.scaffold.jsonl");
+    let fixture = repository.join(".elements/elements.scaffold.jsonl");
     let corpus: Vec<serde_json::Value> = serde_json::from_slice(
         &std::fs::read(repository.join("testdata/context/natural-task-corpus.json")).unwrap(),
     )
@@ -181,7 +181,7 @@ fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
 #[allow(clippy::too_many_lines)] // one loop computes all coupled corpus quality metrics
 fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
     let repository = root();
-    let fixture = repository.join(".arch/arch.scaffold.jsonl");
+    let fixture = repository.join(".elements/elements.scaffold.jsonl");
     let evaluation: serde_json::Value = serde_json::from_slice(
         &std::fs::read(repository.join("testdata/context/resolver-evaluation.json")).unwrap(),
     )
@@ -331,7 +331,7 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
 
 #[test]
 fn context_resolution_budget_only_bounds_unselected_responses() {
-    let fixture = root().join(".arch/arch.scaffold.jsonl");
+    let fixture = root().join(".elements/elements.scaffold.jsonl");
     let fixture = fixture.to_str().unwrap();
     let ambiguous = run(&[
         fixture,
@@ -363,7 +363,7 @@ fn context_resolution_budget_only_bounds_unselected_responses() {
 
 #[test]
 fn selfhost_context_scale_is_bounded_fast_and_byte_stable() {
-    let fixture = root().join(".arch/arch.scaffold.jsonl");
+    let fixture = root().join(".elements/elements.scaffold.jsonl");
     let args = [
         fixture.to_str().unwrap(),
         "--robot-context",

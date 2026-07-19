@@ -24,10 +24,10 @@ protocol.
 Generate and inspect a repository without invoking the Go implementation:
 
 ```bash
-elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-elements-rust .arch/arch.scaffold.jsonl --robot-summary
-elements-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
-elements-rust .arch/arch.scaffold.jsonl --robot-cycles
+elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl
+elements-rust .elements/elements.scaffold.jsonl --robot-summary
+elements-rust .elements/elements.scaffold.jsonl --robot-rollup --scope production --compact
+elements-rust .elements/elements.scaffold.jsonl --robot-cycles
 ```
 
 The companion `archv` viewer may still describe scaffold authoring while the
@@ -47,7 +47,7 @@ read-only proposed-to-accepted review and `elements-rust intent promote` applies
 only with the exact reviewed digest. Agents must obtain explicit human approval
 before invoking the mutating command.
 
-The persistent identity registry is updated at `.arch/arch.registry.jsonl` by
+The persistent identity registry is updated at `.elements/elements.registry.jsonl` by
 default. Robot commands consume the same typed Rust model and analysis services
 as future session clients. The Go viewer may render Rust artifacts or session
 responses, but must not silently regenerate them or fall back to independent Go

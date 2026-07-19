@@ -31,7 +31,7 @@ pub mod robot_read;
 pub mod robot_reconcile;
 pub mod scaffold;
 
-pub const DEFAULT_SCAFFOLD: &str = ".arch/arch.scaffold.jsonl";
+pub const DEFAULT_SCAFFOLD: &str = ".elements/elements.scaffold.jsonl";
 
 /// Fully initialized, reusable state for one-shot commands and future sessions.
 #[derive(Debug)]
@@ -165,7 +165,7 @@ pub fn discover_dataset(
 
 fn dataset_root(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if parent.file_name().is_some_and(|name| name == ".arch") {
+    if parent.file_name().is_some_and(|name| name == ".elements") {
         parent.parent().unwrap_or(parent).to_path_buf()
     } else {
         parent.to_path_buf()

@@ -7,7 +7,7 @@ observed CCSM graph. A plan may stop at conceptual components or refine any
 branch into packages, files, declarations, or members. Reconciliation compares
 only claims that the plan actually makes; omitted detail is not a violation.
 
-The canonical artifact remains `.arch/arch.intent.jsonl`. Existing boundary,
+The canonical artifact remains `.elements/elements.intent.jsonl`. Existing boundary,
 relationship-rule, layer, ownership, and applicability records continue to
 describe policies over observed elements. Planned records add desired elements
 and desired relationships; they do not replace those policy records.

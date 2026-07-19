@@ -259,7 +259,7 @@ mod tests {
         for start in [
             &source,
             source.parent().expect("source parent"),
-            &temp.path().join(".arch/out.jsonl"),
+            &temp.path().join(".elements/out.jsonl"),
         ] {
             assert_eq!(detect_repo_root(start).expect("detect root"), temp.path());
         }

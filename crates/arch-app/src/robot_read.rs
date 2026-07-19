@@ -1342,7 +1342,7 @@ mod hierarchy_tests {
         )
         .unwrap();
         fs::write(
-            root.path().join("arch.annotations.jsonl"),
+            root.path().join("elements.annotations.jsonl"),
             "{\"id\":\"file\",\"tags\":[\"capability:reconciliation\",\"role:public_entrypoint\"]}\n",
         )
         .unwrap();

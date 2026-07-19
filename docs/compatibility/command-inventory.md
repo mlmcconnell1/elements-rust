@@ -14,9 +14,9 @@ decisions for every inventoried surface are tracked in the
 | Surface | Arguments and flags | Behavior |
 |---|---|---|
 | TUI | `[dataset]`, `--graph`, `--focus <id-or-path>` | Loads a scaffold plus adjacent annotation overlay (or a non-scaffold dataset); focuses by canonical ID, path, or declaration locator. Bare invocation opens the default live view. |
-| `scaffold` | `--repo <path>` (`.`), `--out <path>` (`<repo>/.arch/arch.scaffold.jsonl`), `--language <lang>`, `--registry <path>` (`<repo>/.arch/registry.json`) | Writes deterministic CCSM JSONL and updates the persistent ID registry. Registered extractors are Go, Python, and Rust. Completion/progress is stderr. |
+| `scaffold` | `--repo <path>` (`.`), `--out <path>` (`<repo>/.elements/elements.scaffold.jsonl`), `--language <lang>`, `--registry <path>` (`<repo>/.elements/elements.registry.jsonl`) | Writes deterministic CCSM JSONL and updates the persistent ID registry. Registered extractors are Go, Python, and Rust. Completion/progress is stderr. |
 | `merge` | required `--scaffold`, optional `--annotations` (adjacent sidecar), required `--out` | Exports presentation JSONL; explicitly not canonical. Warning, merge warnings, and count/path go to stderr. |
-| `enrich` | commands below; global `--file <annotations.jsonl>` accepted anywhere | Reads/writes the annotation sidecar, normally repo-root `.arch/arch.annotations.jsonl`. |
+| `enrich` | commands below; global `--file <annotations.jsonl>` accepted anywhere | Reads/writes the annotation sidecar, normally repo-root `.elements/elements.annotations.jsonl`. |
 | metadata/help | `--version`; `--help`/`-h`; `help [scaffold\|merge\|enrich\|robot-topic]` | Version is `archv <version> [revision=<VCS hash>] [dirty]`, sourced from Go build info. Help and version use stdout and succeed. |
 
 Global `--scaffold-check <warn|refresh|off>` (also `=` form) is removed before
@@ -156,8 +156,8 @@ contracts.
 
 ## Input and artifact discovery
 
-- Default names are `.arch/arch.scaffold.jsonl` and
-  `.arch/arch.annotations.jsonl` under the detected repository root.
+- Default names are `.elements/elements.scaffold.jsonl` and
+  `.elements/elements.annotations.jsonl` under the detected repository root.
 - An explicit dataset path is used literally. A path recognized as a scaffold
   is loaded as a live scaffold+overlay view; other JSONL is loaded directly.
 - Default discovery tries the current relative path, then the detected repo

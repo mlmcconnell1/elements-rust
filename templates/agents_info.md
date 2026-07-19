@@ -52,9 +52,9 @@ scaffold is available:
 
 ```bash
 git status --short --branch
-elements-rust .arch/arch.scaffold.jsonl --robot-rollup --scope production --compact
-elements-rust .arch/arch.scaffold.jsonl --robot-context "reconciliation" --scope production --depth 2 --token-budget 4000
-elements-rust .arch/arch.scaffold.jsonl --robot-summary
+elements-rust .elements/elements.scaffold.jsonl --robot-rollup --scope production --compact
+elements-rust .elements/elements.scaffold.jsonl --robot-context "reconciliation" --scope production --depth 2 --token-budget 4000
+elements-rust .elements/elements.scaffold.jsonl --robot-summary
 ```
 
 Semantic filters are conjunctive. Context responses are schema-versioned and
@@ -83,20 +83,20 @@ buildable and record both commit IDs in the bead or handoff.
 
 `elements-rust` is the canonical writer of deterministic architecture artifacts.
 The default scaffold and persistent identity registry are
-`.arch/arch.scaffold.jsonl` and `.arch/arch.registry.jsonl`.
+`.elements/elements.scaffold.jsonl` and `.elements/elements.registry.jsonl`.
 
 ```bash
-elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-elements-rust .arch/arch.scaffold.jsonl --robot-help
-elements-rust .arch/arch.scaffold.jsonl --robot-node crates/arch-core/src/graph.rs
-elements-rust .arch/arch.scaffold.jsonl --robot-search graph --kinds file,package
-elements-rust .arch/arch.scaffold.jsonl --robot-graph --scope production --compact
-elements-rust .arch/arch.scaffold.jsonl --robot-cycles
-elements-rust .arch/arch.scaffold.jsonl --robot-hotspots --limit 10
-elements-rust .arch/arch.scaffold.jsonl --robot-layers
-elements-rust .arch/arch.scaffold.jsonl --robot-violations
-elements-rust .arch/arch.scaffold.jsonl --robot-topo-sort
-elements-rust .arch/arch.scaffold.jsonl --robot-shortest-path <from> <to>
+elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl
+elements-rust .elements/elements.scaffold.jsonl --robot-help
+elements-rust .elements/elements.scaffold.jsonl --robot-node crates/arch-core/src/graph.rs
+elements-rust .elements/elements.scaffold.jsonl --robot-search graph --kinds file,package
+elements-rust .elements/elements.scaffold.jsonl --robot-graph --scope production --compact
+elements-rust .elements/elements.scaffold.jsonl --robot-cycles
+elements-rust .elements/elements.scaffold.jsonl --robot-hotspots --limit 10
+elements-rust .elements/elements.scaffold.jsonl --robot-layers
+elements-rust .elements/elements.scaffold.jsonl --robot-violations
+elements-rust .elements/elements.scaffold.jsonl --robot-topo-sort
+elements-rust .elements/elements.scaffold.jsonl --robot-shortest-path <from> <to>
 elements-rust --repo . --robot-impact
 ```
 
@@ -126,7 +126,7 @@ elements-rust enrich import --stdin < annotations.jsonl
 elements-rust enrich audit
 ```
 
-If source structure changes and committed `.arch` artifacts are in scope,
+If source structure changes and committed `.elements` artifacts are in scope,
 refresh the scaffold, inspect pending enrichment, and commit corresponding
 registry/annotation changes. Preserve stable identities through the registry;
 do not hand-edit generated scaffold or compatibility captures.

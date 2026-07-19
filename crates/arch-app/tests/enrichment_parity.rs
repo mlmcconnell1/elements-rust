@@ -15,10 +15,10 @@ fn fixture(name: &str) -> std::path::PathBuf {
 
 fn copied_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let root = tempfile::tempdir().unwrap();
-    fs::create_dir(root.path().join(".arch")).unwrap();
+    fs::create_dir(root.path().join(".elements")).unwrap();
     fs::create_dir(root.path().join("src")).unwrap();
-    let scaffold = root.path().join(".arch/arch.scaffold.jsonl");
-    let annotations = root.path().join(".arch/arch.annotations.jsonl");
+    let scaffold = root.path().join(".elements/elements.scaffold.jsonl");
+    let annotations = root.path().join(".elements/elements.annotations.jsonl");
     fs::copy(fixture("scaffold.jsonl"), &scaffold).unwrap();
     fs::copy(fixture("annotations.jsonl"), &annotations).unwrap();
     fs::write(root.path().join("src/a.rs"), "use crate::b;\n").unwrap();

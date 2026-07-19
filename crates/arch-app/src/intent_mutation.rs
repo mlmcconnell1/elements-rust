@@ -879,7 +879,7 @@ fn write_atomic(path: &Path, records: &[IntentRecord]) -> Result<(), MachineErro
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
-        .unwrap_or("arch.intent.jsonl");
+        .unwrap_or("elements.intent.jsonl");
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
     let mut file = OpenOptions::new()
@@ -957,7 +957,7 @@ mod tests {
     #[test]
     fn mapping_suggestion_is_exact_and_kind_qualifies_paths() {
         let root = tempfile::tempdir().unwrap();
-        let dataset = root.path().join("arch.scaffold.jsonl");
+        let dataset = root.path().join("elements.scaffold.jsonl");
         fs::write(
             &dataset,
             concat!(
@@ -989,7 +989,7 @@ mod tests {
     #[test]
     fn dry_run_previews_without_writing() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("arch.intent.jsonl");
+        let path = root.path().join("elements.intent.jsonl");
         let response = import_intent(
             &path,
             vec![record("one")],
@@ -1004,7 +1004,7 @@ mod tests {
     #[test]
     fn import_and_upsert_preserve_order_and_unrelated_records() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("arch.intent.jsonl");
+        let path = root.path().join("elements.intent.jsonl");
         import_intent(
             &path,
             vec![record("one"), record("two")],
@@ -1025,7 +1025,7 @@ mod tests {
     #[test]
     fn invalid_prospective_stream_does_not_replace_file() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("arch.intent.jsonl");
+        let path = root.path().join("elements.intent.jsonl");
         import_intent(&path, vec![record("one")], &MutationOptions::default()).unwrap();
         let before = fs::read(&path).unwrap();
         let applicability: IntentRecord = serde_json::from_str(
@@ -1040,7 +1040,7 @@ mod tests {
     #[test]
     fn view_filters_and_bounds_without_reordering() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("arch.intent.jsonl");
+        let path = root.path().join("elements.intent.jsonl");
         import_intent(
             &path,
             vec![record("one"), record("two")],
@@ -1064,7 +1064,7 @@ mod tests {
     #[test]
     fn promotion_proposal_is_stable_complete_and_read_only() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("arch.intent.jsonl");
+        let path = root.path().join("elements.intent.jsonl");
         let records = planned_records();
         write_records(&path, &records);
         let before = fs::read(&path).unwrap();
@@ -1095,7 +1095,7 @@ mod tests {
     #[test]
     fn promotion_filters_include_internal_relationships_and_warn_about_omissions() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("arch.intent.jsonl");
+        let path = root.path().join("elements.intent.jsonl");
         write_records(&path, &planned_records());
         let subtree = propose_promotion(
             &path,
@@ -1171,7 +1171,7 @@ mod tests {
     #[test]
     fn promotion_requires_exact_confirmation_and_rejects_stale_or_repeated_apply() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("arch.intent.jsonl");
+        let path = root.path().join("elements.intent.jsonl");
         write_records(&path, &planned_records());
         let options = PromotionOptions {
             all_proposed: true,
@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn stale_and_invalid_promotions_leave_the_artifact_unchanged() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("arch.intent.jsonl");
+        let path = root.path().join("elements.intent.jsonl");
         let mut records = planned_records();
         write_records(&path, &records);
         let options = PromotionOptions {

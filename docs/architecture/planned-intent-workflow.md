@@ -8,13 +8,13 @@ turning an inference into a requirement.
 
 The canonical files are:
 
-- `.arch/arch.scaffold.jsonl` — deterministic observed facts;
-- `.arch/arch.annotations.jsonl` — semantic enrichment of observed IDs;
-- `.arch/arch.intent.jsonl` — desired elements, relationships, and policies.
+- `.elements/elements.scaffold.jsonl` — deterministic observed facts;
+- `.elements/elements.annotations.jsonl` — semantic enrichment of observed IDs;
+- `.elements/elements.intent.jsonl` — desired elements, relationships, and policies.
 
 ## Greenfield: start broad and refine one branch
 
-Create `.arch/initial-plan.jsonl` before implementation. A conceptual element
+Create `.elements/initial-plan.jsonl` before implementation. A conceptual element
 does not need a mapping. A more specific child can state exactly what evidence
 will satisfy it:
 
@@ -27,26 +27,26 @@ will satisfy it:
 Validate the prospective stream, preview the mutation, then import it:
 
 ```bash
-elements-rust intent validate --input .arch/initial-plan.jsonl
-elements-rust intent import --input .arch/initial-plan.jsonl --dry-run
-elements-rust intent import --input .arch/initial-plan.jsonl
+elements-rust intent validate --input .elements/initial-plan.jsonl
+elements-rust intent import --input .elements/initial-plan.jsonl --dry-run
+elements-rust intent import --input .elements/initial-plan.jsonl
 elements-rust intent view --record-type planned_element
 ```
 
 After source files exist, scaffold and compare the plan with reality:
 
 ```bash
-elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-elements-rust .arch/arch.scaffold.jsonl --robot-plan
-elements-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:api-handler
-elements-rust .arch/arch.scaffold.jsonl --robot-reconcile
+elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl
+elements-rust .elements/elements.scaffold.jsonl --robot-plan
+elements-rust .elements/elements.scaffold.jsonl --robot-plan-node plan:api-handler
+elements-rust .elements/elements.scaffold.jsonl --robot-reconcile
 ```
 
 Generate canonical mapping clauses from an observed ID or path instead of
 copying identity fields by hand:
 
 ```bash
-elements-rust intent mapping --scaffold .arch/arch.scaffold.jsonl \
+elements-rust intent mapping --scaffold .elements/elements.scaffold.jsonl \
   --id src/api/handler.rs --mapping-id handler-file
 ```
 
@@ -67,8 +67,8 @@ not change, and siblings can remain conceptual:
 ```
 
 ```bash
-elements-rust intent import --input .arch/api-refinement.jsonl --dry-run
-elements-rust intent import --input .arch/api-refinement.jsonl
+elements-rust intent import --input .elements/api-refinement.jsonl --dry-run
+elements-rust intent import --input .elements/api-refinement.jsonl
 ```
 
 `proposed` records are reviewable but not evaluated. Change the complete record
@@ -80,7 +80,7 @@ When a plan contains many related proposed elements and relationships, generate
 a bounded promotion proposal instead of editing each record by hand:
 
 ```bash
-elements-rust intent promotion --all-proposed > .arch/promotion-review.json
+elements-rust intent promotion --all-proposed > .elements/promotion-review.json
 ```
 
 The command is read-only. Its JSON includes every selected record, parent and
@@ -124,8 +124,8 @@ An existing repository does not need a retrospective plan for every file.
 Scaffold it first, then add intent only for the new audit capability:
 
 ```bash
-elements-rust scaffold --repo . --out .arch/arch.scaffold.jsonl
-elements-rust .arch/arch.scaffold.jsonl --robot-summary
+elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl
+elements-rust .elements/elements.scaffold.jsonl --robot-summary
 ```
 
 ```jsonl
@@ -134,10 +134,10 @@ elements-rust .arch/arch.scaffold.jsonl --robot-summary
 ```
 
 ```bash
-elements-rust intent validate --input .arch/audit-plan.jsonl
-elements-rust intent import --input .arch/audit-plan.jsonl
-elements-rust .arch/arch.scaffold.jsonl --robot-plan-node plan:audit-writer
-elements-rust .arch/arch.scaffold.jsonl --robot-reconcile
+elements-rust intent validate --input .elements/audit-plan.jsonl
+elements-rust intent import --input .elements/audit-plan.jsonl
+elements-rust .elements/elements.scaffold.jsonl --robot-plan-node plan:audit-writer
+elements-rust .elements/elements.scaffold.jsonl --robot-reconcile
 ```
 
 Unrelated brownfield files are not `unexpected`. Planned intent is open-world;
@@ -148,7 +148,7 @@ report undeclared edges when that closed-world behavior is wanted.
 For agent implementation loops, request only actionable deviations:
 
 ```bash
-elements-rust .arch/arch.scaffold.jsonl --robot-plan --actionable-only
+elements-rust .elements/elements.scaffold.jsonl --robot-plan --actionable-only
 ```
 
 Every plan node and relationship has a `conformance` value (`conforming`,
@@ -173,16 +173,16 @@ old record with lifecycle `superseded`. Validate both changes as one prospective
 batch before importing them:
 
 ```bash
-elements-rust intent validate --input .arch/supersession.jsonl
-elements-rust intent import --input .arch/supersession.jsonl --dry-run
-elements-rust intent import --input .arch/supersession.jsonl
+elements-rust intent validate --input .elements/supersession.jsonl
+elements-rust intent import --input .elements/supersession.jsonl --dry-run
+elements-rust intent import --input .elements/supersession.jsonl
 ```
 
 `intent import` merges records by stable ID and preserves unrelated records.
 `intent upsert` accepts exactly one complete record:
 
 ```bash
-elements-rust intent upsert --input .arch/one-reviewed-record.json
+elements-rust intent upsert --input .elements/one-reviewed-record.json
 elements-rust intent view --id plan:api --limit 1
 ```
 
@@ -210,7 +210,7 @@ Existing version `1.0` `intended_boundary`, `relationship_rule`, `layer`,
 `ownership`, and `applicability` records remain valid and coexist with version
 `1.1` planned records in the same JSONL stream. No bulk conversion is required:
 
-1. Validate the existing `.arch/arch.intent.jsonl` unchanged.
+1. Validate the existing `.elements/elements.intent.jsonl` unchanged.
 2. Add `planned_element` records only where durable desired structure is useful.
 3. Add `planned_relationship` records only when both planned endpoints exist.
 4. Keep policy records for observed-graph constraints; do not duplicate them

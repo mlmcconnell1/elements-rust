@@ -268,13 +268,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("src")).unwrap();
         fs::write(root.path().join("src/a.rs"), "// docs\nfn a() {}\n").unwrap();
-        let dataset = root.path().join("arch.scaffold.jsonl");
+        let dataset = root.path().join("elements.scaffold.jsonl");
         fs::write(&dataset, concat!(
             "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"tags\":[\"bulky\"],\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/a.rs\"},\"top_level_symbols\":[\"a\"]}\n",
             "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/b.rs\"}}\n",
             "{\"record_type\":\"dependency\",\"id\":\"d\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\"}\n"
         )).unwrap();
-        fs::write(root.path().join("arch.annotations.jsonl"), "{\"id\":\"b\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n").unwrap();
+        fs::write(root.path().join("elements.annotations.jsonl"), "{\"id\":\"b\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n").unwrap();
         let context = DatasetContext::load(Some(&dataset), root.path()).unwrap();
         (root, context)
     }

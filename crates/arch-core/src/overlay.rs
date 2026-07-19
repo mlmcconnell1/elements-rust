@@ -175,7 +175,7 @@ pub fn adjacent_annotation_path(scaffold: &Path) -> PathBuf {
     if let Some(prefix) = name.strip_suffix(".scaffold.jsonl") {
         scaffold.with_file_name(format!("{prefix}.annotations.jsonl"))
     } else {
-        scaffold.with_file_name("arch.annotations.jsonl")
+        scaffold.with_file_name("elements.annotations.jsonl")
     }
 }
 
@@ -568,12 +568,12 @@ mod tests {
     #[test]
     fn chooses_adjacent_sidecar_path_like_go() {
         assert_eq!(
-            adjacent_annotation_path(Path::new(".arch/foo.scaffold.jsonl")),
-            PathBuf::from(".arch/foo.annotations.jsonl")
+            adjacent_annotation_path(Path::new(".elements/foo.scaffold.jsonl")),
+            PathBuf::from(".elements/foo.annotations.jsonl")
         );
         assert_eq!(
             adjacent_annotation_path(Path::new("fixture.jsonl")),
-            PathBuf::from("arch.annotations.jsonl")
+            PathBuf::from("elements.annotations.jsonl")
         );
     }
 }

@@ -10,7 +10,7 @@ fn fixture() -> PathBuf {
 
 fn normalized<T: serde::Serialize>(value: T) -> serde_json::Value {
     let mut value = serde_json::to_value(value).unwrap();
-    value["intent_path"] = serde_json::Value::String("<fixture>/arch.intent.jsonl".into());
+    value["intent_path"] = serde_json::Value::String("<fixture>/elements.intent.jsonl".into());
     value
 }
 

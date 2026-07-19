@@ -459,7 +459,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, DatasetContext) {
         let root = tempfile::tempdir().unwrap();
-        let scaffold = root.path().join("arch.scaffold.jsonl");
+        let scaffold = root.path().join("elements.scaffold.jsonl");
         fs::write(&scaffold, concat!(
             "{\"record_type\":\"element\",\"id\":\"file:hub\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/hub.rs\"}}\n",
             "{\"record_type\":\"element\",\"id\":\"file:leaf\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/leaf.rs\"}}\n",
@@ -467,7 +467,7 @@ mod tests {
             "{\"record_type\":\"element\",\"id\":\"pkg:src\",\"kind\":\"package\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"rust\",\"package_path\":\"src\"}}\n",
             "{\"record_type\":\"dependency\",\"id\":\"d1\",\"source\":\"file:leaf\",\"target\":\"file:hub\",\"kind\":\"import\"}\n"
         )).unwrap();
-        fs::write(root.path().join("arch.annotations.jsonl"), concat!(
+        fs::write(root.path().join("elements.annotations.jsonl"), concat!(
             "{\"id\":\"file:leaf\",\"summary\":\"partial\"}\n",
             "{\"id\":\"pkg:src\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n"
         )).unwrap();
