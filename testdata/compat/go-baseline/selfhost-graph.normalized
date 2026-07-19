@@ -6,6 +6,13 @@
       "kind": "package_reference",
       "source": "deterministic",
       "source_id": "el:package-analysis-4b6x1vpqtqs0",
+      "target_id": "el:package-schema-sgh9m5ynhnd1"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-analysis-4b6x1vpqtqs0",
       "target_id": "el:package-graph-cqj84zqsagb8"
     },
     {
@@ -41,6 +48,13 @@
       "kind": "package_reference",
       "source": "deterministic",
       "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-rustextract-1rgq325tr8n9"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
       "target_id": "el:package-model-0my9c91qs264"
     },
     {
@@ -56,6 +70,13 @@
       "source": "deterministic",
       "source_id": "el:package-archv-eye3j0gj2t0y",
       "target_id": "el:package-scaffold-dg0q0pe5km1c"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-sessionclient-16jfjaw44zqa"
     },
     {
       "confidence": 1,
@@ -250,6 +271,13 @@
       "confidence": 1,
       "kind": "package_reference",
       "source": "deterministic",
+      "source_id": "el:package-rustextract-1rgq325tr8n9",
+      "target_id": "el:package-api-f6xbjgnhmwe8"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
       "source_id": "el:package-scaffold-dg0q0pe5km1c",
       "target_id": "el:package-schema-sgh9m5ynhnd1"
     },
@@ -266,6 +294,13 @@
       "source": "deterministic",
       "source_id": "el:package-scaffold-dg0q0pe5km1c",
       "target_id": "el:package-pyextract-qbepefjx2te7"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-rustextract-1rgq325tr8n9"
     },
     {
       "confidence": 1,
@@ -313,6 +348,13 @@
       "confidence": 1,
       "kind": "package_reference",
       "source": "deterministic",
+      "source_id": "el:package-sessionclient-16jfjaw44zqa",
+      "target_id": "el:package-sessionprotocol-8phc9kmjvay0"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
       "source_id": "el:package-ui-1hhbmewcgnch",
       "target_id": "el:package-schema-sgh9m5ynhnd1"
     },
@@ -328,6 +370,13 @@
       "kind": "package_reference",
       "source": "deterministic",
       "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-robot-9q3wqjr75ka6"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-ui-1hhbmewcgnch",
       "target_id": "el:package-graph-cqj84zqsagb8"
     },
     {
@@ -335,7 +384,21 @@
       "kind": "package_reference",
       "source": "deterministic",
       "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-sessionprotocol-8phc9kmjvay0"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-ui-1hhbmewcgnch",
       "target_id": "el:package-analysis-4b6x1vpqtqs0"
+    },
+    {
+      "confidence": 1,
+      "kind": "package_reference",
+      "source": "deterministic",
+      "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-sessionclient-16jfjaw44zqa"
     }
   ],
   "nodes": [
@@ -430,6 +493,12 @@
       "path": "pkg/robot"
     },
     {
+      "id": "el:package-rustextract-1rgq325tr8n9",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/plugins/rustextract"
+    },
+    {
       "id": "el:package-scaffold-dg0q0pe5km1c",
       "kind": "package",
       "language": "go",
@@ -440,6 +509,18 @@
       "kind": "package",
       "language": "go",
       "path": "pkg/schema"
+    },
+    {
+      "id": "el:package-sessionclient-16jfjaw44zqa",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/sessionclient"
+    },
+    {
+      "id": "el:package-sessionprotocol-8phc9kmjvay0",
+      "kind": "package",
+      "language": "go",
+      "path": "pkg/sessionprotocol"
     },
     {
       "id": "el:package-ui-1hhbmewcgnch",

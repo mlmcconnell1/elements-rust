@@ -6,54 +6,54 @@
       "kind": "file",
       "display_name": "main.go",
       "fan_in": 0,
-      "fan_out": 23,
+      "fan_out": 36,
       "rolled_up_fan_in": 0,
-      "rolled_up_fan_out": 23,
-      "score": 23
+      "rolled_up_fan_out": 36,
+      "score": 36
+    },
+    {
+      "id": "el:file-index-go-am2f5kwkw3yt",
+      "path": "pkg/model/index.go",
+      "kind": "file",
+      "display_name": "index.go",
+      "fan_in": 14,
+      "fan_out": 4,
+      "rolled_up_fan_in": 14,
+      "rolled_up_fan_out": 4,
+      "score": 18
+    },
+    {
+      "id": "el:file-index-query-go-kfyqe0v3ss3q",
+      "path": "pkg/model/index_query.go",
+      "kind": "file",
+      "display_name": "index_query.go",
+      "fan_in": 14,
+      "fan_out": 4,
+      "rolled_up_fan_in": 14,
+      "rolled_up_fan_out": 4,
+      "score": 18
+    },
+    {
+      "id": "el:file-model-go-3k3hnwk1f8zn",
+      "path": "pkg/model/model.go",
+      "kind": "file",
+      "display_name": "model.go",
+      "fan_in": 14,
+      "fan_out": 4,
+      "rolled_up_fan_in": 14,
+      "rolled_up_fan_out": 4,
+      "score": 18
     },
     {
       "id": "el:file-annotation-go-pf4pvpzg1kvh",
       "path": "pkg/schema/annotation.go",
       "kind": "file",
       "display_name": "annotation.go",
-      "fan_in": 15,
+      "fan_in": 17,
       "fan_out": 0,
-      "rolled_up_fan_in": 15,
+      "rolled_up_fan_in": 17,
       "rolled_up_fan_out": 0,
-      "score": 15
-    },
-    {
-      "id": "el:file-ccsm-go-yn2ty8jr6c0a",
-      "path": "pkg/schema/ccsm.go",
-      "kind": "file",
-      "display_name": "ccsm.go",
-      "fan_in": 15,
-      "fan_out": 0,
-      "rolled_up_fan_in": 15,
-      "rolled_up_fan_out": 0,
-      "score": 15
-    },
-    {
-      "id": "el:file-ccsm-validate-go-avtmvm67gts3",
-      "path": "pkg/schema/ccsm_validate.go",
-      "kind": "file",
-      "display_name": "ccsm_validate.go",
-      "fan_in": 15,
-      "fan_out": 0,
-      "rolled_up_fan_in": 15,
-      "rolled_up_fan_out": 0,
-      "score": 15
-    },
-    {
-      "id": "el:file-schema-go-4q15zfpt3qcp",
-      "path": "pkg/schema/schema.go",
-      "kind": "file",
-      "display_name": "schema.go",
-      "fan_in": 15,
-      "fan_out": 0,
-      "rolled_up_fan_in": 15,
-      "rolled_up_fan_out": 0,
-      "score": 15
+      "score": 17
     }
   ]
 }

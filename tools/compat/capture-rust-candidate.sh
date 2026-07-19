@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 rust_repo=$(cd -- "$script_dir/../.." && pwd)
-go_repo=${ARCH_VIEWER_GO_REPO:-"$(cd -- "$rust_repo/../arch-viewer" && pwd)"}
+go_repo=${ELEMENTS_VIEWER_GO_REPO:-"$(cd -- "$rust_repo/../elements-viewer" && pwd)"}
 case_file=${ARCHV_COMPAT_CASES:-"$script_dir/cases.tsv"}
 output_dir=${1:-${ARCHV_COMPAT_OUTPUT:-"$rust_repo/target/compat/rust-candidate"}}
 

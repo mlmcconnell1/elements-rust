@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 rust_repo=$(cd -- "$script_dir/../.." && pwd)
-go_repo=${ARCH_VIEWER_GO_REPO:-"$(cd -- "$rust_repo/../arch-viewer" && pwd)"}
+go_repo=${ELEMENTS_VIEWER_GO_REPO:-"$(cd -- "$rust_repo/../elements-viewer" && pwd)"}
 case_file=${ARCHV_COMPAT_CASES:-"$script_dir/cases.tsv"}
 output_dir=${ARCHV_COMPAT_OUTPUT:-"$rust_repo/testdata/compat/go-baseline"}
 
@@ -77,7 +77,7 @@ done <"$case_file"
 jq -s \
   --arg format_version "1" --arg normalization_version "1" \
   --arg go_commit "$go_commit" --arg go_version "$go_version" --arg binary_sha256 "$binary_sha256" \
-  '{format_version:$format_version,normalization_version:$normalization_version,reference:{repository:"arch-viewer",commit:$go_commit,go_version:$go_version,binary_sha256:$binary_sha256,build_command:"go build -trimpath -o <OUTPUT_DIR>/.reference-binary ./cmd/archv"},cases:.}' \
+  '{format_version:$format_version,normalization_version:$normalization_version,reference:{repository:"elements-viewer",commit:$go_commit,go_version:$go_version,binary_sha256:$binary_sha256,build_command:"go build -trimpath -o <OUTPUT_DIR>/.reference-binary ./cmd/archv"},cases:.}' \
   "$manifest_rows" >"$output_dir/manifest.json"
 
-printf 'captured %s cases from arch-viewer %s in %s\n' "$(jq '.cases | length' "$output_dir/manifest.json")" "$go_commit" "$output_dir"
+printf 'captured %s cases from elements-viewer %s in %s\n' "$(jq '.cases | length' "$output_dir/manifest.json")" "$go_commit" "$output_dir"

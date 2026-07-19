@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       viewer_ref:
-        description: arch-viewer ref to pair with this engine revision
+        description: elements-viewer ref to pair with this engine revision
         required: false
         default: main
 
@@ -21,13 +21,13 @@ jobs:
           path: elements-rust
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          repository: mlmcconnell1/arch-viewer
+          repository: mlmcconnell1/elements-viewer
           ref: ${{ inputs.viewer_ref || 'main' }}
-          path: arch-viewer
+          path: elements-viewer
           token: ${{ secrets.CROSS_REPO_TOKEN }}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: arch-viewer/go.mod
+          go-version-file: elements-viewer/go.mod
           cache: false
       - name: Use pinned Rust toolchain
         run: rustup show active-toolchain
@@ -35,6 +35,6 @@ jobs:
       - name: Package this engine with the selected viewer
         env:
           ELEMENTS_RUST_REPO: ${{ github.workspace }}/elements-rust
-        run: arch-viewer/tools/release/package-pair.sh "$RUNNER_TEMP/dist"
+        run: elements-viewer/tools/release/package-pair.sh "$RUNNER_TEMP/dist"
       - name: Verify extracted pair
-        run: arch-viewer/tools/release/smoke-clean-install.sh "$RUNNER_TEMP/dist/arch-viewer-r2-linux-x86_64.tar.gz"
+        run: elements-viewer/tools/release/smoke-clean-install.sh "$RUNNER_TEMP/dist/elements-viewer-r2-linux-x86_64.tar.gz"

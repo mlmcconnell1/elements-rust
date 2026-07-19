@@ -1,4 +1,4 @@
-{"record_type":"model","id":"ccsm-decl-fixture","name":"arch-viewer declaration test fixture","version":"0.1.0","provenance":"declared","confidence":1.0}
+{"record_type":"model","id":"ccsm-decl-fixture","name":"elements-viewer declaration test fixture","version":"0.1.0","provenance":"declared","confidence":1.0}
 {"record_type":"element","id":"el:codebase-repo","kind":"codebase","name":"test-repo","semantic_locator":{"kind":"codebase"},"provenance":"declared","confidence":1.0}
 {"record_type":"element","id":"el:pkg-loader","kind":"package","name":"loader","language":"go","origin":"handwritten","semantic_locator":{"kind":"package","language":"go","package_path":"pkg/loader"},"provenance":"extracted","confidence":1.0}
 {"record_type":"element","id":"el:file-loader-go","kind":"file","name":"loader.go","language":"go","origin":"handwritten","semantic_locator":{"kind":"file","language":"go","repo_relative_path":"pkg/loader/loader.go"},"loc":120,"provenance":"extracted","confidence":1.0}

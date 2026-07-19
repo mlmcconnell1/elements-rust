@@ -1,3 +1,4 @@
 archv: loading ../elements-rust/testdata/compat/malformed.jsonl: load: 2 error(s):
   line 1: record_type is required
   line 2: invalid JSON: unexpected end of JSON input
+

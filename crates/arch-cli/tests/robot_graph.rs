@@ -26,7 +26,10 @@ fn baseline(name: &str) -> serde_json::Value {
         .expect("baseline is JSON")
 }
 
-fn without_rust_cycle_qualifiers(mut value: serde_json::Value) -> serde_json::Value {
+fn without_rust_cycle_additions(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("truncated");
+    }
     if let Some(entries) = value
         .get_mut("cycle_entries")
         .and_then(|v| v.as_array_mut())
@@ -47,7 +50,7 @@ fn minimal_graph_cycles_and_hotspots_match_pinned_go_outputs() {
     let dataset = root().join("testdata/ccsm/minimal.jsonl");
     assert_eq!(run(&dataset, &["--robot-graph"]), baseline("minimal-graph"));
     assert_eq!(
-        run(&dataset, &["--robot-cycles"]),
+        without_rust_cycle_additions(run(&dataset, &["--robot-cycles"])),
         baseline("minimal-cycles")
     );
     assert_eq!(
@@ -59,7 +62,7 @@ fn minimal_graph_cycles_and_hotspots_match_pinned_go_outputs() {
 #[test]
 fn selfhost_production_graph_cycles_and_hotspots_match_pinned_go_outputs() {
     // The compatibility source is owned by the adjacent Go viewer repository.
-    let dataset = root().join("../arch-viewer/testdata/selfhost/arch.scaffold.jsonl");
+    let dataset = root().join("../elements-viewer/testdata/selfhost/elements.scaffold.jsonl");
     if !dataset.is_file() {
         eprintln!("skipping cross-repository fixture: {}", dataset.display());
         return;
@@ -73,7 +76,7 @@ fn selfhost_production_graph_cycles_and_hotspots_match_pinned_go_outputs() {
     );
     let cycles = run(&dataset, &["--robot-cycles"]);
     assert_eq!(
-        without_rust_cycle_qualifiers(cycles.clone()),
+        without_rust_cycle_additions(cycles.clone()),
         baseline("selfhost-cycles")
     );
     let entries = cycles["cycle_entries"].as_array().unwrap();

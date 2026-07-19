@@ -8,14 +8,14 @@ minimal-search	semantic	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-sear
 minimal-rollup	semantic	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-rollup testdata/ccsm_minimal.jsonl --limit=3 --compact
 minimal-hotspots	semantic	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-hotspots testdata/ccsm_minimal.jsonl --limit=3 --compact
 minimal-layers	semantic	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-layers testdata/ccsm_minimal.jsonl --limit=3 --compact
-selfhost-summary	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-summary testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --compact
-selfhost-node	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-node pkg/loader/loader.go testdata/selfhost/arch.scaffold.jsonl --limit=5 --compact
-selfhost-graph	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-graph testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=package
-selfhost-cycles	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-cycles testdata/selfhost/arch.scaffold.jsonl
-selfhost-search	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-search loader testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact
-selfhost-rollup	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-rollup testdata/selfhost/arch.scaffold.jsonl --scope=production --limit=5 --compact
-selfhost-hotspots	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-hotspots testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact
-selfhost-layers	semantic	json-v1	go_repo	testdata/selfhost/arch.scaffold.jsonl,testdata/selfhost/arch.annotations.jsonl	--robot-layers testdata/selfhost/arch.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact
+selfhost-summary	semantic	json-v1	go_repo	testdata/selfhost/elements.scaffold.jsonl,testdata/selfhost/elements.annotations.jsonl	--robot-summary testdata/selfhost/elements.scaffold.jsonl --scope=production --kinds=file,package --compact
+selfhost-node	semantic	json-v1	go_repo	testdata/selfhost/elements.scaffold.jsonl,testdata/selfhost/elements.annotations.jsonl	--robot-node pkg/loader/loader.go testdata/selfhost/elements.scaffold.jsonl --limit=5 --compact
+selfhost-graph	semantic	json-v1	go_repo	testdata/selfhost/elements.scaffold.jsonl,testdata/selfhost/elements.annotations.jsonl	--robot-graph testdata/selfhost/elements.scaffold.jsonl --scope=production --kinds=package
+selfhost-cycles	semantic	json-v1	go_repo	testdata/selfhost/elements.scaffold.jsonl,testdata/selfhost/elements.annotations.jsonl	--robot-cycles testdata/selfhost/elements.scaffold.jsonl
+selfhost-search	semantic	json-v1	go_repo	testdata/selfhost/elements.scaffold.jsonl,testdata/selfhost/elements.annotations.jsonl	--robot-search loader testdata/selfhost/elements.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact
+selfhost-rollup	semantic	json-v1	go_repo	testdata/selfhost/elements.scaffold.jsonl,testdata/selfhost/elements.annotations.jsonl	--robot-rollup testdata/selfhost/elements.scaffold.jsonl --scope=production --limit=5 --compact
+selfhost-hotspots	semantic	json-v1	go_repo	testdata/selfhost/elements.scaffold.jsonl,testdata/selfhost/elements.annotations.jsonl	--robot-hotspots testdata/selfhost/elements.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact
+selfhost-layers	semantic	json-v1	go_repo	testdata/selfhost/elements.scaffold.jsonl,testdata/selfhost/elements.annotations.jsonl	--robot-layers testdata/selfhost/elements.scaffold.jsonl --scope=production --kinds=file,package --limit=5 --compact
 failure-missing-input	intentional	text-v1	go_repo	-	--robot-summary testdata/does-not-exist.jsonl
 failure-node-not-found	intentional	json-v1	go_repo	testdata/ccsm_minimal.jsonl	--robot-node file:missing.go testdata/ccsm_minimal.jsonl
 failure-malformed-jsonl	intentional	text-v1	go_repo	../elements-rust/testdata/compat/malformed.jsonl	--robot-summary ../elements-rust/testdata/compat/malformed.jsonl

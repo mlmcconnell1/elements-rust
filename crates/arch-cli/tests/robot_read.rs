@@ -576,7 +576,7 @@ fn exact_file_path_wins_over_declarations_and_summary_computes_cycles_and_main()
 
 #[test]
 fn parallel_selfhost_matches_twenty_pinned_go_projections() {
-    let fixture = root().join("../arch-viewer/testdata/selfhost/arch.scaffold.jsonl");
+    let fixture = root().join("../elements-viewer/testdata/selfhost/elements.scaffold.jsonl");
     if !fixture.is_file() {
         return;
     } // the parallel-repository differential is additive in standalone clones

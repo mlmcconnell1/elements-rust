@@ -75,7 +75,7 @@ Acceptance gates:
 - Rust-generated scaffold, annotation, merged, and diagnostic outputs pass the
   fixture matrix. Every Go difference is either resolved or recorded as an
   approved intentional deviation with migration impact.
-- The Rust engine successfully scaffolds the pinned live `arch-viewer` repository,
+- The Rust engine successfully scaffolds the pinned live `elements-viewer` repository,
   reloads its own output, applies annotations/intent, evaluates policies, and
   serves agent queries within the agreed resource budget.
 - Versioned schema artifacts and compatibility fixtures are published for the Go

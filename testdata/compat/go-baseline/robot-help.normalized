@@ -1,6 +1,6 @@
 {
   "manifest_version": "1",
-  "archv_version": "archv 0.102 revision=e319a577f7417ba126bb4182a37f68c197b73de7 dirty",
+  "archv_version": "archv 0.102 revision=0f6ba81f0658442712784c9ff9d0867f513cd4cd",
   "discovery_command": "archv --robot-help",
   "robot_shared_filters": [
     {
@@ -590,7 +590,7 @@
       ],
       "examples": [
         "archv --robot-progress",
-        "archv --robot-progress --scaffold .arch/arch.scaffold.jsonl --file .arch/arch.annotations.jsonl"
+        "archv --robot-progress --scaffold .elements/elements.scaffold.jsonl --file .elements/elements.annotations.jsonl"
       ]
     },
     {

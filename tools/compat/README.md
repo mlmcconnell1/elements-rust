@@ -15,7 +15,7 @@ artifacts. Its manifest remains independently valid while parity differences
 are being resolved.
 
 `capture-go-baseline.sh` builds the reference binary from the current tracked
-`arch-viewer` checkout and captures a bounded set of observable contracts. It
+`elements-viewer` checkout and captures a bounded set of observable contracts. It
 does not use an installed `archv`. The script refuses a Go checkout with tracked
 changes so the recorded commit identifies the source used to build the binary.
 
@@ -25,8 +25,8 @@ Run it from either repository:
 tools/compat/capture-go-baseline.sh
 ```
 
-Set `ARCH_VIEWER_GO_REPO` when the Go repository is not the sibling
-`../arch-viewer`. Set `ARCHV_COMPAT_OUTPUT` to capture into a scratch directory
+Set `ELEMENTS_VIEWER_GO_REPO` when the Go repository is not the sibling
+`../elements-viewer`. Set `ARCHV_COMPAT_OUTPUT` to capture into a scratch directory
 for repeatability checks.
 
 Cases are declared in `cases.tsv`. Its tab-separated columns are case ID,

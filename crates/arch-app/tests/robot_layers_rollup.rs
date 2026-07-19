@@ -85,7 +85,7 @@ fn layers_limit_is_per_layer_and_does_not_change_totals() {
 
 #[test]
 fn selfhost_production_layers_and_rollup_match_pinned_go_baselines() {
-    let repository = root().join("../arch-viewer/testdata/selfhost/arch.scaffold.jsonl");
+    let repository = root().join("../elements-viewer/testdata/selfhost/elements.scaffold.jsonl");
     if !repository.is_file() {
         eprintln!(
             "skipping cross-repository fixture: {}",
@@ -94,7 +94,7 @@ fn selfhost_production_layers_and_rollup_match_pinned_go_baselines() {
         return;
     }
     let context = DatasetContext::load(Some(&repository), &root()).unwrap();
-    let layers_actual = serde_json::to_value(layers(
+    let mut layers_actual = serde_json::to_value(layers(
         &context,
         &LayersOptions {
             scope: "production".into(),
@@ -106,6 +106,8 @@ fn selfhost_production_layers_and_rollup_match_pinned_go_baselines() {
         },
     ))
     .unwrap();
+    assert_eq!(layers_actual["truncated"], true);
+    layers_actual.as_object_mut().unwrap().remove("truncated");
     let rollup_actual = serde_json::to_value(rollup(
         &context,
         &RollupOptions {

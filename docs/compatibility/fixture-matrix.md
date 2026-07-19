@@ -50,10 +50,10 @@ machine output; diagnostics belong on stderr.
 | Python layouts | `python_src`, `python_namespace`, `python_cli`, `python_unresolved` under `testdata/fixtures` | `src` layout, namespace packages, CLI entrypoint, unresolved imports, warnings, and path identity. |
 | Rust hierarchy | `testdata/fixtures/rust_hierarchy` plus `expected_hierarchy.json` | Workspace crates and targets, module containment, aliases, gated modules, collision cases, build/example/bench/test/fuzz targets. |
 | Rust variants | `rust_standalone` and `rust_workspace` under `testdata/fixtures` | Standalone and workspace discovery, exclusions, nonstandard paths, broken/generated/test sources, and stable hierarchy. |
-| Self-host medium/large | `testdata/selfhost/arch.scaffold.jsonl`, `arch.annotations.jsonl`, and `arch.merged.jsonl` | Realistic scale, overlays, reverse dependencies, search/filter/rollup/hotspot/layer output, enrichment, merge, and deterministic repeated runs. |
+| Self-host medium/large | `testdata/selfhost/elements.scaffold.jsonl`, `elements.annotations.jsonl`, and `elements.merged.jsonl` | Realistic scale, overlays, reverse dependencies, search/filter/rollup/hotspot/layer output, enrichment, merge, and deterministic repeated runs. |
 
 The self-host fixture is the committed medium fixture. A large-repository case is
-captured from the live `arch-viewer` checkout at a pinned Git commit; its manifest
+captured from the live `elements-viewer` checkout at a pinned Git commit; its manifest
 records the commit and input hashes. Large outputs need not be committed in full
 when size is prohibitive, but checksums, counts, timings, invariants, and a durable
 artifact location are required.

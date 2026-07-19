@@ -91,6 +91,12 @@
       "language": "go"
     },
     {
+      "id": "el:package-rustextract-1rgq325tr8n9",
+      "kind": "package",
+      "path": "pkg/plugins/rustextract",
+      "language": "go"
+    },
+    {
       "id": "el:package-scaffold-dg0q0pe5km1c",
       "kind": "package",
       "path": "pkg/scaffold",
@@ -103,6 +109,18 @@
       "language": "go"
     },
     {
+      "id": "el:package-sessionclient-16jfjaw44zqa",
+      "kind": "package",
+      "path": "pkg/sessionclient",
+      "language": "go"
+    },
+    {
+      "id": "el:package-sessionprotocol-8phc9kmjvay0",
+      "kind": "package",
+      "path": "pkg/sessionprotocol",
+      "language": "go"
+    },
+    {
       "id": "el:package-ui-1hhbmewcgnch",
       "kind": "package",
       "path": "pkg/ui",
@@ -110,6 +128,13 @@
     }
   ],
   "edges": [
+    {
+      "source_id": "el:package-analysis-4b6x1vpqtqs0",
+      "target_id": "el:package-schema-sgh9m5ynhnd1",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
     {
       "source_id": "el:package-analysis-4b6x1vpqtqs0",
       "target_id": "el:package-graph-cqj84zqsagb8",
@@ -147,6 +172,13 @@
     },
     {
       "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-rustextract-1rgq325tr8n9",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "source_id": "el:package-archv-eye3j0gj2t0y",
       "target_id": "el:package-model-0my9c91qs264",
       "kind": "package_reference",
       "confidence": 1,
@@ -162,6 +194,13 @@
     {
       "source_id": "el:package-archv-eye3j0gj2t0y",
       "target_id": "el:package-scaffold-dg0q0pe5km1c",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "source_id": "el:package-archv-eye3j0gj2t0y",
+      "target_id": "el:package-sessionclient-16jfjaw44zqa",
       "kind": "package_reference",
       "confidence": 1,
       "source": "deterministic"
@@ -356,6 +395,13 @@
       "source": "deterministic"
     },
     {
+      "source_id": "el:package-rustextract-1rgq325tr8n9",
+      "target_id": "el:package-api-f6xbjgnhmwe8",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
       "source_id": "el:package-scaffold-dg0q0pe5km1c",
       "target_id": "el:package-schema-sgh9m5ynhnd1",
       "kind": "package_reference",
@@ -372,6 +418,13 @@
     {
       "source_id": "el:package-scaffold-dg0q0pe5km1c",
       "target_id": "el:package-pyextract-qbepefjx2te7",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "source_id": "el:package-scaffold-dg0q0pe5km1c",
+      "target_id": "el:package-rustextract-1rgq325tr8n9",
       "kind": "package_reference",
       "confidence": 1,
       "source": "deterministic"
@@ -419,6 +472,13 @@
       "source": "deterministic"
     },
     {
+      "source_id": "el:package-sessionclient-16jfjaw44zqa",
+      "target_id": "el:package-sessionprotocol-8phc9kmjvay0",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
       "source_id": "el:package-ui-1hhbmewcgnch",
       "target_id": "el:package-schema-sgh9m5ynhnd1",
       "kind": "package_reference",
@@ -434,6 +494,13 @@
     },
     {
       "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-robot-9q3wqjr75ka6",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "source_id": "el:package-ui-1hhbmewcgnch",
       "target_id": "el:package-graph-cqj84zqsagb8",
       "kind": "package_reference",
       "confidence": 1,
@@ -441,7 +508,21 @@
     },
     {
       "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-sessionprotocol-8phc9kmjvay0",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "source_id": "el:package-ui-1hhbmewcgnch",
       "target_id": "el:package-analysis-4b6x1vpqtqs0",
+      "kind": "package_reference",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
+      "source_id": "el:package-ui-1hhbmewcgnch",
+      "target_id": "el:package-sessionclient-16jfjaw44zqa",
       "kind": "package_reference",
       "confidence": 1,
       "source": "deterministic"

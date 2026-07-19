@@ -79,6 +79,15 @@
       "source": "deterministic"
     },
     {
+      "target_id": "el:file-ccsm-rust-target-test-go-qj2jrn2c7zj3",
+      "target_path": "pkg/scaffold/ccsm_rust_target_test.go",
+      "target_kind": "file",
+      "target_display_name": "ccsm_rust_target_test.go",
+      "kind": "direct_import",
+      "confidence": 1,
+      "source": "deterministic"
+    },
+    {
       "target_id": "el:file-ccsm-test-go-azb88kbccb0z",
       "target_path": "pkg/scaffold/ccsm_test.go",
       "target_kind": "file",
@@ -92,15 +101,6 @@
       "target_path": "cmd/archv/enrich.go",
       "target_kind": "file",
       "target_display_name": "enrich.go",
-      "kind": "direct_import",
-      "confidence": 1,
-      "source": "deterministic"
-    },
-    {
-      "target_id": "el:file-enrich-select-go-zx0n2t3j7d6q",
-      "target_path": "cmd/archv/enrich_select.go",
-      "target_kind": "file",
-      "target_display_name": "enrich_select.go",
       "kind": "direct_import",
       "confidence": 1,
       "source": "deterministic"
@@ -143,9 +143,9 @@
     }
   ],
   "primary_parent_id": "el:package-loader-z2r5ey117nkj",
-  "fan_in": 14,
+  "fan_in": 16,
   "fan_out": 3,
-  "rolled_up_fan_in": 14,
+  "rolled_up_fan_in": 16,
   "rolled_up_fan_out": 3,
   "tags": [
     "scaffold"
@@ -153,6 +153,6 @@
   "total_parents": 1,
   "total_children": 3,
   "total_dependencies": 3,
-  "total_reverse_dependencies": 14,
+  "total_reverse_dependencies": 16,
   "truncated": true
 }

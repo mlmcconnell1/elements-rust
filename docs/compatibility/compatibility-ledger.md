@@ -25,11 +25,11 @@ because it appears here.
 
 | Surface | Target | Authoritative replacement / ownership | Evidence | Status and migration impact |
 |---|---:|---|---|---|
-| Go TUI `[dataset]`, `--graph`, `--focus` | Tier 3 product split | Go viewer owns interaction and rendering; `elements-rust session` owns all repository-derived projections. | `arch-viewer/docs/rust-authoritative-cutover.md`; `arch-viewer/pkg/ui/core.go`; `arch-viewer/tests/review_test.go` | Proven for the ownership split. This is not output parity: users retain the human workflow while semantic reads move to Rust. |
+| Go TUI `[dataset]`, `--graph`, `--focus` | Tier 3 product split | Go viewer owns interaction and rendering; `elements-rust session` owns all repository-derived projections. | `elements-viewer/docs/rust-authoritative-cutover.md`; `elements-viewer/pkg/ui/core.go`; `elements-viewer/tests/review_test.go` | Proven for the ownership split. This is not output parity: users retain the human workflow while semantic reads move to Rust. |
 | `scaffold` | Tier 2 generally; Tier 1 for pinned normalized JSONL | `elements-rust scaffold` and `arch-app::scaffold` | `crates/arch-app/tests/scaffold_corpus.rs`; scaffold unit tests; R1 review | Partial. Determinism and corpus evidence exist, but `testdata/compat/go-baseline/manifest.json` has no scaffold cases or per-language tier records. |
 | `merge` | Tier 1 for pinned presentation JSONL; Tier 2 for diagnostics/discovery | `elements-rust merge` and `arch-app::merge` | `crates/arch-cli/src/main.rs` merge golden test; `testdata/merge/expected.jsonl`; R1 review | Partial. The pinned bytes are covered, but the compatibility manifest does not record merge success/failure/discovery cases. |
 | `enrich` family | Tier 2 unless a row below says proposed Tier 3 | Rust enrichment application services and CLI | `crates/arch-app/tests/enrichment_parity.rs`; `testdata/enrichment-parity`; R1 review | Partial; see the command ledger below. |
-| `--version` | Tier 2 | `elements-rust --version` reports the engine identity/version; paired packages carry viewer/engine versions separately. | Clap binary surface; `release/compatibility.json` in arch-viewer | Gap. No captured help/version case proves streams, exit status, and paired-version migration behavior. |
+| `--version` | Tier 2 | `elements-rust --version` reports the engine identity/version; paired packages carry viewer/engine versions separately. | Clap binary surface; `release/compatibility.json` in elements-viewer | Gap. No captured help/version case proves streams, exit status, and paired-version migration behavior. |
 | `--help`, `-h`, topic help | Tier 2 for callable Rust commands; proposed Tier 3 for Go-only topics | Rust human help plus `elements-rust --robot-help` machine discovery | `crates/arch-cli/tests/output_stability.rs` covers the robot manifest only | Gap. Human help, missing topics, and exit/stream behavior are not in the fixture manifest. Go-only topic removal needs an approved Tier 3 decision. |
 | global `--scaffold-check=warn|refresh|off` | Tier 2 | Rust robot loading/freshness path | `crates/arch-cli/src/main.rs` parser and unit tests | Partial. Parser behavior exists; no Go differential cases prove discovery, writes, warnings, and refresh side effects. |
 | input/artifact discovery precedence | Tier 2 | `arch-app::DatasetContext` and Rust repository/artifact discovery | robot-read and impact integration tests; three captured failure cases | Partial. Explicit missing/malformed cases are captured; implicit discovery, adjacent annotations, subdirectory use, and no-write robot behavior are not fully manifested. |
@@ -49,9 +49,9 @@ the differential baseline actually assigns a tier.
 | `--robot-summary` | same flag | `minimal-summary`, `selfhost-summary`; robot-read tests | Proven Tier 2 for captured cases. |
 | `--robot-node` | same flag | `minimal-node`, `selfhost-node`, `failure-node-not-found` | Proven Tier 2 successes; approved Tier 3 diagnostic prose deviation for not-found. |
 | `--robot-graph` | same flag | `minimal-graph`, `selfhost-graph`; robot-graph tests | Proven Tier 2 for captured cases. |
-| `--robot-cycles` | same flag | `minimal-cycles`, `selfhost-cycles`; output-stability tests | Proven Tier 2 for captured cases. Additive relation/granularity qualification is the documented Rust contract. |
+| `--robot-cycles` | same flag | `minimal-cycles`, `selfhost-cycles`; output-stability tests | Proven Tier 2 for captured cases. Additive relation/granularity qualification and the explicit `truncated` boolean are the documented Rust contract; Go omits the boolean. |
 | `--robot-hotspots` | same flag | `minimal-hotspots`, `selfhost-hotspots` | Proven Tier 2 for captured cases. |
-| `--robot-layers` | same flag | `minimal-layers`, `selfhost-layers` | Proven Tier 2 for captured cases. |
+| `--robot-layers` | same flag | `minimal-layers`, `selfhost-layers` | Proven Tier 2 for captured cases. Rust additively reports `truncated` when bounded lists are capped; Go omits this field. Decision recorded 2026-07-19 during the elements rename cutover. |
 | `--robot-violations` | same flag, backed by Rust intent/policy | output-stability typed-result test; intent-policy goldens | Partial Tier 2. No Go differential case is in the compatibility manifest; the old Go layer-policy interpretation is replaced by documented Rust architecture intent. |
 | `--robot-search` | same flag | `minimal-search`, `selfhost-search`; robot-read tests | Proven Tier 2 for captured cases. |
 | `--robot-topo-sort` | same flag | output-stability repeatability and typed-result tests | Partial Tier 2. No fixture-manifest case or Go normalized comparison. |
@@ -90,7 +90,7 @@ not make an unimplemented Go command compatible. Commands marked “proposed Tie
 
 ## Session protocol ledger
 
-The language-neutral contract is `arch-viewer/protocol/viewer-session-v1.json`.
+The language-neutral contract is `elements-viewer/protocol/viewer-session-v1.json`.
 All methods, events, framing, negotiation, revision checks, cancellation, and
 typed errors target Tier 2 semantic compatibility between Rust server and Go
 bindings. Golden frames may be compared byte-for-byte only where a test names
@@ -124,8 +124,8 @@ them as Tier 1; the protocol as a whole is not Tier 1.
 | architecture intent/policy | Tier 2; intentional replacement of Go layer-policy meaning | Rust intent/reconciliation/policy services | intent-policy fixture and goldens; R1 decision | Proven as a Rust contract, not Go semantic parity. Migration requires users to adopt versioned architecture intent. |
 | freshness/applicability projections | Tier 2 | Rust freshness service | freshness tests and R1 review | Proven as a Rust contract; only compatibility projection fields should be treated as legacy parity. |
 | lineage/context and strands | Tier 2 | Rust versioned contracts | Rust conformance suites and R1 review | Proven as Rust contracts; no equivalent Go command surface. |
-| session protocol fixture/schema | Tier 2, with exact golden-message tests where named | Rust server plus language-neutral spec | `arch-viewer/protocol/viewer-session-v1.*`, Go/Rust conformance tests | Proven for protocol 1.0; additive capability evolution remains negotiation-gated. |
-| paired release compatibility metadata | Tier 2 | paired packaging metadata | `arch-viewer/release/compatibility.json`; R2 preview evidence | Proven for the reviewed preview pair only; future release pairs require regenerated evidence. |
+| session protocol fixture/schema | Tier 2, with exact golden-message tests where named | Rust server plus language-neutral spec | `elements-viewer/protocol/viewer-session-v1.*`, Go/Rust conformance tests | Proven for protocol 1.0; additive capability evolution remains negotiation-gated. |
+| paired release compatibility metadata | Tier 2 | paired packaging metadata | `elements-viewer/release/compatibility.json`; R2 preview evidence | Proven for the reviewed preview pair only; future release pairs require regenerated evidence. |
 
 ## Deferred decisions that block a clean compatibility gate
 

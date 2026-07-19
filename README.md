@@ -1,8 +1,8 @@
 # elements-rust
 
-`elements-rust` is the authoritative architecture engine for the arch-viewer
+`elements-rust` is the authoritative architecture engine for the elements-viewer
 product family. It owns architecture semantics and agent-facing operations;
-the sibling Go `arch-viewer` repository owns the interactive terminal UI.
+the sibling Go `elements-viewer` repository owns the interactive terminal UI.
 
 ## Intended responsibilities
 
@@ -54,10 +54,10 @@ responses, but must not silently regenerate them or fall back to independent Go
 architecture semantics. Go-produced fixtures remain only as pinned differential
 compatibility evidence during the cutover.
 
-Implementation work is tracked in the sibling `arch-viewer` repository until
-cross-repository issue ownership is established. The dependency-ordered roadmap
-is stored in that repository's `.beads` database under the `rust-port` labels;
-cross-repository compatibility contracts live in [`docs/compatibility`](docs/compatibility).
+Implementation work is tracked in this repository's `.beads` database.
+Cross-repository compatibility contracts live in
+[`docs/compatibility`](docs/compatibility), and paired changes must keep the
+sibling `elements-viewer` repository synchronized.
 
 Contributor guidance:
 
@@ -69,7 +69,7 @@ Contributor guidance:
   — per-surface tiers, evidence, deferred decisions, and migration impact
 
 Operator installation, automation migration, data safety, and rollback are
-documented in `docs/split-product-migration.md` in the sibling `arch-viewer`
+documented in `docs/split-product-migration.md` in the sibling `elements-viewer`
 repository.
 
 ## Repository policy

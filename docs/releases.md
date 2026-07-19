@@ -95,7 +95,7 @@ clean environment and repeat the smoke workflow. Record in the release evidence:
 - compatibility matrix and approved deviations;
 - remaining work with bead IDs.
 
-Finally update and sync Beads in `arch-viewer`, commit and push that tracking
+Finally update and sync Beads in `elements-rust`, commit and push that tracking
 state, and verify both `main` branches are clean and synchronized. A release is
 not complete until all required commits, tags, artifacts, and Beads updates are
 published successfully.

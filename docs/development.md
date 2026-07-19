@@ -1,8 +1,9 @@
 # Local development workflow
 
 This repository contains the authoritative Rust engine. The sibling
-`../arch-viewer` repository contains the Go viewer and, for now, the shared
-Beads roadmap. Keep semantic behavior in Rust and presentation behavior in Go.
+`../elements-viewer` repository contains the Go viewer. Work is tracked in this
+repository's Beads database. Keep semantic behavior in Rust and presentation
+behavior in Go.
 
 ## Setup
 
@@ -11,7 +12,7 @@ Install [rustup](https://rustup.rs/) and clone both repositories as siblings:
 ```text
 Source/
   elements-rust/
-  arch-viewer/
+  elements-viewer/
 ```
 
 Rust commands automatically use the toolchain pinned in
@@ -21,10 +22,10 @@ update is a reviewed compatibility change and must pass all gates below.
 
 ## Starting work
 
-The issue database currently lives in `../arch-viewer/.beads`:
+The issue database lives in this repository's `.beads` directory:
 
 ```bash
-cd ../arch-viewer
+cd ../elements-rust
 bv --robot-triage
 br show <issue>
 br update <issue> --status=in_progress
@@ -95,7 +96,7 @@ copy of the contract.
 ## Landing a bead
 
 Run the relevant full gates in every changed repository. Commit and push product
-changes in `elements-rust` first, then update the bead in `arch-viewer`:
+changes in `elements-rust` first, then commit and push `elements-viewer`:
 
 ```bash
 git status
@@ -105,7 +106,7 @@ git pull --rebase
 git push
 ```
 
-Then, from `arch-viewer`, close or update the issue, export Beads, commit any
+Then close or update the issue in `elements-rust`, export Beads, commit any
 tracking changes, and push:
 
 ```bash

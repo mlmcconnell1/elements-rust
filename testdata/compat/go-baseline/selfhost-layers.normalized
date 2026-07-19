@@ -1,6 +1,6 @@
 {
   "architectural_node_covered": 28,
-  "architectural_node_total": 55,
+  "architectural_node_total": 75,
   "coverage_mode": "effective_layer_assignment",
   "direct_annotated": 14,
   "inherited_covered": 14,
@@ -364,13 +364,12 @@
   ],
   "scope": "production",
   "total_layers": 13,
-  "total_nodes": 55,
+  "total_nodes": 75,
   "unlabeled": [
     "el:file-annotation-go-4bxgj5p2p1h0",
     "el:file-annotation-go-pf4pvpzg1kvh",
     "el:file-ccsm-go-d8hp3khh09pz",
     "el:file-ccsm-go-yn2ty8jr6c0a",
     "el:file-ccsm-go-ypnbvv94haen"
-  ],
-  "truncated": true
+  ]
 }

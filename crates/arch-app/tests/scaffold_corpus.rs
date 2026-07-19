@@ -137,7 +137,7 @@ fn normalized_differential_documents_only_identity_and_provenance_deviations() {
     .unwrap()
     .to_jsonl()
     .unwrap();
-    let go_repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../arch-viewer");
+    let go_repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../elements-viewer");
     if !go_repo.join("go.mod").is_file() {
         eprintln!("skipping sibling Go differential: {}", go_repo.display());
         return;

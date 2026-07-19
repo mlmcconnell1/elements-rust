@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_NAME: &str = "arch-viewer-session";
+pub const PROTOCOL_NAME: &str = "elements-viewer-session";
 pub const PROTOCOL_MAJOR: u32 = 1;
 pub const PROTOCOL_MINOR: u32 = 0;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;

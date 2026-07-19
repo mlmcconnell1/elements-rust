@@ -16,7 +16,7 @@ command -v sha256sum >/dev/null || fail 'sha256sum is required'
 jq -e '
   .format_version == "1" and
   .normalization_version == "1" and
-  (.reference.repository == "arch-viewer") and
+  (.reference.repository == "elements-viewer") and
   (.reference.commit | type == "string" and length == 40) and
   (.cases | type == "array" and length > 0) and
   (all(.cases[];
@@ -40,6 +40,6 @@ while IFS=$'\t' read -r case_id kind file expected; do
   [[ "$actual" == "$expected" ]] || fail "$case_id $kind hash mismatch for $file"
 done < <(jq -r '.cases[] | .id as $id | to_entries[] | select(.key == "stdout" or .key == "stderr" or .key == "normalized") | [$id, .key, .value.file, .value.sha256] | @tsv' "$manifest")
 
-printf 'verified %s compatibility cases from arch-viewer %s\n' \
+printf 'verified %s compatibility cases from elements-viewer %s\n' \
   "$(jq '.cases | length' "$manifest")" \
   "$(jq -r '.reference.commit' "$manifest")"

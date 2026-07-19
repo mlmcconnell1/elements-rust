@@ -1,4 +1,4 @@
-# AGENTS.md - arch-viewer
+# AGENTS.md - elements-rust
 
 > Guidelines for AI coding agents working in this Rust codebase.
 
@@ -44,9 +44,9 @@ If I tell you to do something, even if it goes against what follows below, YOU M
 
 ### Project and Issue History
 
-This repository was built out of the sibling `arch-viewer` repository. Before
+This repository was built out of the sibling `elements-viewer` repository. Before
 `elements-rust` received its own `.beads` database, Rust migration and architecture
-engine work was tracked in `../arch-viewer/.beads`; in particular, see the
+engine work was tracked in `../elements-viewer/.beads`; in particular, see the
 `arch-viewer-do4n` epic and its children for the pre-existing intent,
 enrichment, reconciliation, and maintenance history. New `elements-rust` work is
 tracked in this repository's `.beads` database, but agents should consult the
@@ -212,9 +212,9 @@ For parsing and extraction:
 
 ---
 
-## arch-viewer - This Project
+## elements-viewer - Companion Project
 
-`arch-viewer` is a terminal-first architecture explorer for source repositories. The MVP centers on a normalized JSONL architecture graph plus a Go-based deterministic scaffold extractor and optional AI enrichment.
+`elements-viewer` is the terminal-first companion viewer for source repositories. The MVP centers on a normalized JSONL architecture graph plus deterministic scaffold extraction and optional AI enrichment.
 
 ### Product Goal
 
@@ -229,7 +229,7 @@ Build a CLI/TUI tool that can:
 
 ### Scope Boundary
 
-`arch-viewer` is for **repository architecture exploration**.
+`elements-viewer` is for **repository architecture exploration**.
 
 - It is **not** a full static analyzer.
 - It is **not** a runtime tracer.
@@ -246,7 +246,7 @@ repo
   -> .elements/elements.annotations.jsonl
   -> runtime overlay in archv
   -> optional .elements/elements.merged.jsonl presentation export
-  -> arch-viewer TUI / robot commands
+  -> elements-viewer TUI / robot commands
 ```
 
 ### Design Principles
@@ -693,7 +693,7 @@ git push                # Push to remote
 ---
 ## Architecture Workflow Integration
 
-  This project uses [arch-viewer](https://github.com/Dicklesworthstone/arch-viewer) (`archv`) as a terminal-first architecture explorer for source repositories. It loads deterministic scaffold data from `.elements/elements.scaffold.jsonl`, overlays AI annotations from `.elements/elements.annotations.jsonl`, and exposes stable machine-readable outputs for agents.
+  This project uses [elements-viewer](https://github.com/mlmcconnell1/elements-viewer) (`archv`) as a terminal-first architecture explorer for source repositories. It loads deterministic scaffold data from `.elements/elements.scaffold.jsonl`, overlays AI annotations from `.elements/elements.annotations.jsonl`, and exposes stable machine-readable outputs for agents.
 
   ### Using archv as an AI sidecar
 

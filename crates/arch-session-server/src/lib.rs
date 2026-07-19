@@ -869,7 +869,7 @@ impl<W: Write> Server<W> {
                 protocol_name: protocol::PROTOCOL_NAME.into(),
                 negotiated_version: version,
                 server: PeerInfo {
-                    name: "arch-core".into(),
+                    name: "elements-rust".into(),
                     version: env!("CARGO_PKG_VERSION").into(),
                 },
                 capabilities: ServerCapabilities {

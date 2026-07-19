@@ -2,10 +2,10 @@
 
 ## Purpose
 
-This document defines compatibility during and after the split of arch-viewer into two applications:
+This document defines compatibility between the two elements applications:
 
 - `elements-rust` is the authoritative architecture engine and agent-facing command-line application.
-- `arch-viewer` is the Go human-facing terminal viewer.
+- `elements-viewer` is the Go human-facing terminal viewer.
 
 Compatibility means preserving observable product contracts where they remain useful. It does not mean translating Go implementation details into Rust or maintaining two independent definitions of architectural meaning.
 
@@ -29,7 +29,7 @@ The Rust engine is the only component that decides what a record means, which in
 
 ### Go owns human interaction
 
-`arch-viewer` owns:
+`elements-viewer` owns:
 
 - terminal lifecycle, rendering, and layout;
 - keyboard and navigation workflows;

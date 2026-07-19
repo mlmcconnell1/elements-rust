@@ -98,38 +98,38 @@
   "hotspots": [
     {
       "fan_in": 0,
-      "fan_out": 23,
+      "fan_out": 36,
       "id": "el:file-main-go-4kfr7dbd7dk6",
       "path": "cmd/archv/main.go",
-      "score": 23
+      "score": 36
     },
     {
-      "fan_in": 15,
+      "fan_in": 14,
+      "fan_out": 4,
+      "id": "el:file-index-go-am2f5kwkw3yt",
+      "path": "pkg/model/index.go",
+      "score": 18
+    },
+    {
+      "fan_in": 14,
+      "fan_out": 4,
+      "id": "el:file-index-query-go-kfyqe0v3ss3q",
+      "path": "pkg/model/index_query.go",
+      "score": 18
+    },
+    {
+      "fan_in": 14,
+      "fan_out": 4,
+      "id": "el:file-model-go-3k3hnwk1f8zn",
+      "path": "pkg/model/model.go",
+      "score": 18
+    },
+    {
+      "fan_in": 17,
       "fan_out": 0,
       "id": "el:file-annotation-go-pf4pvpzg1kvh",
       "path": "pkg/schema/annotation.go",
-      "score": 15
-    },
-    {
-      "fan_in": 15,
-      "fan_out": 0,
-      "id": "el:file-ccsm-go-yn2ty8jr6c0a",
-      "path": "pkg/schema/ccsm.go",
-      "score": 15
-    },
-    {
-      "fan_in": 15,
-      "fan_out": 0,
-      "id": "el:file-ccsm-validate-go-avtmvm67gts3",
-      "path": "pkg/schema/ccsm_validate.go",
-      "score": 15
-    },
-    {
-      "fan_in": 15,
-      "fan_out": 0,
-      "id": "el:file-schema-go-4q15zfpt3qcp",
-      "path": "pkg/schema/schema.go",
-      "score": 15
+      "score": 17
     }
   ],
   "kinds": [
@@ -137,27 +137,27 @@
     "package"
   ],
   "languages": {
-    "go": 55
+    "go": 75
   },
   "node_kinds": {
-    "file": 37,
-    "package": 18
+    "file": 54,
+    "package": 21
   },
   "packages": [
     {
       "fan_in": 0,
-      "fan_out": 14,
-      "file_count": 6,
+      "fan_out": 16,
+      "file_count": 8,
       "has_tests": false,
       "id": "el:package-archv-eye3j0gj2t0y",
       "in_cycle": false,
       "is_test_only": false,
       "layer": "entrypoint",
-      "loc": 11067,
+      "loc": 13707,
       "path": "cmd/archv",
-      "production_files": 6,
+      "production_files": 8,
       "rolled_up_fan_in": 0,
-      "rolled_up_fan_out": 14,
+      "rolled_up_fan_out": 16,
       "summary": "CLI entrypoint that dispatches scaffold, merge, robot, and TUI commands based on flags and arguments.",
       "test_files": 0
     },
@@ -180,14 +180,14 @@
     },
     {
       "fan_in": 2,
-      "fan_out": 2,
+      "fan_out": 3,
       "file_count": 1,
       "has_tests": false,
       "id": "el:package-analysis-4b6x1vpqtqs0",
       "in_cycle": false,
       "is_test_only": false,
       "layer": "analysis",
-      "loc": 722,
+      "loc": 987,
       "path": "pkg/analysis",
       "production_files": 1,
       "rolled_up_fan_in": 2,
@@ -203,7 +203,7 @@
       "id": "el:package-enrich-z9ymsns4vtkm",
       "in_cycle": false,
       "is_test_only": false,
-      "loc": 1195,
+      "loc": 1246,
       "path": "pkg/enrich",
       "production_files": 2,
       "rolled_up_fan_in": 2,
@@ -219,7 +219,7 @@
       "in_cycle": false,
       "is_test_only": false,
       "layer": "core",
-      "loc": 1293,
+      "loc": 1963,
       "path": "pkg/graph",
       "production_files": 1,
       "rolled_up_fan_in": 4,
@@ -236,7 +236,7 @@
       "in_cycle": false,
       "is_test_only": false,
       "layer": "data_access",
-      "loc": 1558,
+      "loc": 1874,
       "path": "pkg/loader",
       "production_files": 3,
       "rolled_up_fan_in": 2,
@@ -270,7 +270,7 @@
       "in_cycle": false,
       "is_test_only": false,
       "layer": "domain",
-      "loc": 1687,
+      "loc": 1860,
       "path": "pkg/model",
       "production_files": 3,
       "rolled_up_fan_in": 7,
@@ -294,7 +294,7 @@
       "test_files": 0
     },
     {
-      "fan_in": 4,
+      "fan_in": 5,
       "fan_out": 0,
       "file_count": 1,
       "has_tests": false,
@@ -302,10 +302,10 @@
       "in_cycle": false,
       "is_test_only": false,
       "layer": "plugin_interface",
-      "loc": 757,
+      "loc": 840,
       "path": "pkg/plugins/api",
       "production_files": 1,
-      "rolled_up_fan_in": 4,
+      "rolled_up_fan_in": 5,
       "rolled_up_fan_out": 0,
       "summary": "Defines the language plugin interface, extraction request/response types, and a thread-safe plugin registry.",
       "test_files": 0
@@ -319,7 +319,7 @@
       "in_cycle": false,
       "is_test_only": false,
       "layer": "plugin_implementation",
-      "loc": 1719,
+      "loc": 2794,
       "path": "pkg/plugins/goextract",
       "production_files": 1,
       "rolled_up_fan_in": 1,
@@ -335,9 +335,24 @@
       "id": "el:package-pyextract-qbepefjx2te7",
       "in_cycle": false,
       "is_test_only": false,
-      "loc": 3258,
+      "loc": 4126,
       "path": "pkg/plugins/pyextract",
       "production_files": 3,
+      "rolled_up_fan_in": 1,
+      "rolled_up_fan_out": 1,
+      "test_files": 0
+    },
+    {
+      "fan_in": 2,
+      "fan_out": 1,
+      "file_count": 4,
+      "has_tests": false,
+      "id": "el:package-rustextract-1rgq325tr8n9",
+      "in_cycle": false,
+      "is_test_only": false,
+      "loc": 2806,
+      "path": "pkg/plugins/rustextract",
+      "production_files": 4,
       "rolled_up_fan_in": 1,
       "rolled_up_fan_out": 1,
       "test_files": 0
@@ -367,7 +382,7 @@
       "id": "el:package-registry-94cggbbn266k",
       "in_cycle": false,
       "is_test_only": false,
-      "loc": 2689,
+      "loc": 2842,
       "path": "pkg/registry",
       "production_files": 4,
       "rolled_up_fan_in": 1,
@@ -375,32 +390,32 @@
       "test_files": 0
     },
     {
-      "fan_in": 1,
+      "fan_in": 2,
       "fan_out": 5,
-      "file_count": 1,
+      "file_count": 5,
       "has_tests": false,
       "id": "el:package-robot-9q3wqjr75ka6",
       "in_cycle": false,
       "is_test_only": false,
       "layer": "output",
-      "loc": 2647,
+      "loc": 7381,
       "path": "pkg/robot",
-      "production_files": 1,
-      "rolled_up_fan_in": 1,
+      "production_files": 5,
+      "rolled_up_fan_in": 2,
       "rolled_up_fan_out": 4,
       "summary": "Produces stable machine-readable JSON outputs for automation, covering summary, node detail, graph export, cycles, layers, hotspots, search, and diff.",
       "test_files": 0
     },
     {
       "fan_in": 1,
-      "fan_out": 9,
+      "fan_out": 10,
       "file_count": 2,
       "has_tests": false,
       "id": "el:package-scaffold-dg0q0pe5km1c",
       "in_cycle": false,
       "is_test_only": false,
       "layer": "extraction",
-      "loc": 4428,
+      "loc": 6318,
       "path": "pkg/scaffold",
       "production_files": 2,
       "rolled_up_fan_in": 1,
@@ -409,7 +424,7 @@
       "test_files": 0
     },
     {
-      "fan_in": 9,
+      "fan_in": 10,
       "fan_out": 0,
       "file_count": 4,
       "has_tests": false,
@@ -417,7 +432,7 @@
       "in_cycle": false,
       "is_test_only": false,
       "layer": "schema",
-      "loc": 2447,
+      "loc": 2641,
       "path": "pkg/schema",
       "production_files": 4,
       "rolled_up_fan_in": 7,
@@ -426,24 +441,54 @@
       "test_files": 0
     },
     {
+      "fan_in": 2,
+      "fan_out": 1,
+      "file_count": 4,
+      "has_tests": false,
+      "id": "el:package-sessionclient-16jfjaw44zqa",
+      "in_cycle": false,
+      "is_test_only": false,
+      "loc": 1805,
+      "path": "pkg/sessionclient",
+      "production_files": 4,
+      "rolled_up_fan_in": 2,
+      "rolled_up_fan_out": 1,
+      "test_files": 0
+    },
+    {
+      "fan_in": 2,
+      "fan_out": 0,
+      "file_count": 2,
+      "has_tests": false,
+      "id": "el:package-sessionprotocol-8phc9kmjvay0",
+      "in_cycle": false,
+      "is_test_only": false,
+      "loc": 1002,
+      "path": "pkg/sessionprotocol",
+      "production_files": 2,
+      "rolled_up_fan_in": 2,
+      "rolled_up_fan_out": 0,
+      "test_files": 0
+    },
+    {
       "fan_in": 1,
-      "fan_out": 4,
-      "file_count": 1,
+      "fan_out": 7,
+      "file_count": 2,
       "has_tests": false,
       "id": "el:package-ui-1hhbmewcgnch",
       "in_cycle": false,
       "is_test_only": false,
       "layer": "presentation",
-      "loc": 3305,
+      "loc": 7239,
       "path": "pkg/ui",
-      "production_files": 1,
+      "production_files": 2,
       "rolled_up_fan_in": 1,
-      "rolled_up_fan_out": 3,
+      "rolled_up_fan_out": 6,
       "summary": "Bubbletea-based terminal UI providing list, detail, and graph views with keyboard navigation, filtering, and focus modes.",
       "test_files": 0
     }
   ],
-  "production_files": 37,
+  "production_files": 54,
   "scaffold_status": "stale",
   "scope": "production",
   "test_files": 0,
@@ -452,6 +497,6 @@
     "internal",
     "pkg"
   ],
-  "total_edges": 194,
-  "total_nodes": 55
+  "total_edges": 277,
+  "total_nodes": 75
 }

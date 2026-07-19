@@ -138,7 +138,7 @@ def write_large(path: Path, count: int) -> None:
 
 def initialize(session: Session) -> float:
     _, elapsed = session.request("initialize", {
-        "protocol_name": "arch-viewer-session",
+        "protocol_name": "elements-viewer-session",
         "supported_versions": {"min": {"major": 1, "minor": 0}, "max": {"major": 1, "minor": 0}},
         "client": {"name": "session-benchmark", "version": "1"},
         "capabilities": {},

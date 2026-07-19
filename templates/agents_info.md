@@ -3,10 +3,10 @@
 
 ## elements-rust Agent Guide
 
-`elements-rust` is the authoritative architecture engine for the arch-viewer product
+`elements-rust` is the authoritative architecture engine for the elements-viewer product
 family. It owns architecture semantics, deterministic extraction, graph and
 policy analysis, enrichment, robot output, and the long-lived viewer session.
-The sibling Go repository, `../arch-viewer`, owns the interactive terminal UI.
+The sibling Go repository, `../elements-viewer`, owns the interactive terminal UI.
 
 Do not move semantic decisions into the Go viewer or reproduce Rust behavior
 there. The viewer may render Rust artifacts and session responses, but Rust is
@@ -65,11 +65,10 @@ changes. Inspect the full response contract with `elements-rust --robot-help`.
 Use only `--robot-*` commands in agent workflows. If the installed binary may
 not represent the checkout, use `cargo run -q -p elements-rust-cli --` in its place.
 
-The local `.beads` database is intentionally absent. Product and migration work
-is currently tracked in `../arch-viewer/.beads`:
+Product and migration work is tracked in the local `.beads` database:
 
 ```bash
-cd ../arch-viewer
+cd ../elements-rust
 bv --robot-triage
 br show <issue>
 br update <issue> --status=in_progress
@@ -205,9 +204,9 @@ git push
 git status
 ```
 
-Then close or update the issue from `../arch-viewer`, run
-`br sync --flush-only`, commit changed `.beads/` data if any, and push that
-repository. Finish with every changed repository clean and synchronized with
+Then close or update the issue in `elements-rust`, run `br sync --flush-only`,
+commit changed `.beads/` data if any, and push the repository. Finish with every
+changed repository clean and synchronized with
 `origin/main`. Record remaining work as beads rather than only in prose.
 
 <!-- end-elements-rust-agent-instructions -->
