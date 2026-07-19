@@ -71,10 +71,23 @@ tools/compat/check-conformance.sh \
 ```
 
 Comparison requires the same case set, format and normalization versions,
-comparison tiers, normalization modes, exit codes, and normalized artifact
-hashes. Raw stdout and stderr remain available beside each manifest for useful
-failure diagnosis. Exit status `0` means validation/conformance passed, `1`
-means valid captures differ, and `2` means a manifest or artifact is invalid.
+comparison tiers, normalization modes, and exit codes. Exact cases and semantic
+cases without an approved profile require identical normalized artifact hashes.
+Seven semantic JSON cases have narrow field-aware profiles: cycles ignore the
+documented Rust cycle qualification fields, layers ignore `truncated`, rollup
+ignores additive projection explanations, the self-host rollup also compares the
+Go sections at the captured limit and omits the differently defined node total,
+and the minimal summary omits its capture-context-dependent scaffold status.
+Every other field and array item must still agree. Raw stdout and stderr remain
+available beside each manifest for useful failure diagnosis. Exit status `0`
+means validation/conformance passed, `1` means valid captures differ, and `2`
+means a manifest or artifact is invalid.
+
+Run the comparator regression tests with:
+
+```sh
+python3 -m unittest discover -s tools/compat -p 'test_*.py'
+```
 
 ## CI verification and repeatability
 

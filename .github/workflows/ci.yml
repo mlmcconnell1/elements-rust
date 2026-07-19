@@ -43,6 +43,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: Verify captured Go baseline
         run: tools/compat/verify-go-baseline.sh
+      - name: Test compatibility comparator
+        run: python3 -m unittest discover -s tools/compat -p 'test_*.py'
 
   dependencies:
     name: Dependency policy and audit

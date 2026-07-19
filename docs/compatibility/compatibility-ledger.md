@@ -46,19 +46,19 @@ the differential baseline actually assigns a tier.
 | Go surface | Rust replacement | Evidence | Status |
 |---|---|---|---|
 | `--robot-help` | `elements-rust --robot-help` | `robot-help`, approved intentional decision in `fixture-matrix.md`; output-stability manifest test | Proven Tier 3: Rust advertises callable engine surfaces, not Go viewer/enrichment inventory. |
-| `--robot-summary` | same flag | `minimal-summary`, `selfhost-summary`; robot-read tests | Proven Tier 2 for captured cases. |
+| `--robot-summary` | same flag | `minimal-summary`, `selfhost-summary`; robot-read tests | Proven Tier 2 for captured cases. The minimal fixture's capture-context-dependent freshness status uses the documented field-aware projection. |
 | `--robot-node` | same flag | `minimal-node`, `selfhost-node`, `failure-node-not-found` | Proven Tier 2 successes; approved Tier 3 diagnostic prose deviation for not-found. |
 | `--robot-graph` | same flag | `minimal-graph`, `selfhost-graph`; robot-graph tests | Proven Tier 2 for captured cases. |
-| `--robot-cycles` | same flag | `minimal-cycles`, `selfhost-cycles`; output-stability tests | Proven Tier 2 for captured cases. Additive relation/granularity qualification and the explicit `truncated` boolean are the documented Rust contract; Go omits the boolean. |
+| `--robot-cycles` | same flag | `minimal-cycles`, `selfhost-cycles`; output-stability tests | Proven Tier 2 with a field-aware comparison for additive relation/granularity qualification and the explicit `truncated` boolean. |
 | `--robot-hotspots` | same flag | `minimal-hotspots`, `selfhost-hotspots` | Proven Tier 2 for captured cases. |
-| `--robot-layers` | same flag | `minimal-layers`, `selfhost-layers` | Proven Tier 2 for captured cases. Rust additively reports `truncated` when bounded lists are capped; Go omits this field. Decision recorded 2026-07-19 during the elements rename cutover. |
+| `--robot-layers` | same flag | `minimal-layers`, `selfhost-layers` | Proven Tier 2 with a field-aware comparison for Rust's additive `truncated` field. Decision recorded 2026-07-19 during the elements rename cutover. |
 | `--robot-violations` | same flag, backed by Rust intent/policy | output-stability typed-result test; intent-policy goldens | Partial Tier 2. No Go differential case is in the compatibility manifest; the old Go layer-policy interpretation is replaced by documented Rust architecture intent. |
 | `--robot-search` | same flag | `minimal-search`, `selfhost-search`; robot-read tests | Proven Tier 2 for captured cases. |
 | `--robot-topo-sort` | same flag | output-stability repeatability and typed-result tests | Partial Tier 2. No fixture-manifest case or Go normalized comparison. |
 | `--robot-shortest-path` | same flag | output-stability repeatability and reachable-result tests | Partial Tier 2. No captured reachable/unreachable differential case. |
 | `--robot-diff` | same flag | Rust dispatch/application implementation | Gap at Tier 2. No case in output-stability or the compatibility manifest proves old/new behavior or diagnostics. |
 | `--robot-progress` | same flag, Rust enrichment view service | output-stability repeatability; enrichment parity tests | Partial Tier 2. No fixture-manifest differential case. |
-| `--robot-rollup` | same flag | `minimal-rollup`, `selfhost-rollup` | Proven Tier 2 for captured cases. |
+| `--robot-rollup` | same flag | `minimal-rollup`, `selfhost-rollup` | Proven Tier 2 with documented projections for additive Rust explanations, per-section limiting, and the filtered architectural-node total. |
 | `--robot-impact` | same flag, Rust Git impact service | `crates/arch-cli/tests/robot_impact.rs` | Partial Tier 2. Working-tree/staged/ref-pair tests exist, but no fixture-manifest case assigns comparison evidence. |
 | shared `--scope`, `--kinds`, `--limit`, `--compact` | same flags | captured minimal/self-host commands plus robot integration tests | Partial Tier 2. Coverage is command-specific; it must not be inferred for uncaptured command/filter combinations. |
 | `--format=json|toon` | same flag | TOON fallback test | Partial Tier 2. Unsupported format and all-command encoding cases required by the fixture matrix are missing. |

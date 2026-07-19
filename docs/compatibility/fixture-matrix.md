@@ -21,7 +21,8 @@ Compatibility comparisons distinguish:
 
 - **Exact:** byte-for-byte output, including stable ordering.
 - **Semantic:** parsed records and values agree; documented formatting or field
-  ordering may differ.
+  ordering may differ. Field-aware projections are allowed only for named cases
+  and fields recorded below; they do not change the captured artifacts.
 - **Diagnostic:** exit status and structured error category agree; prose may be
   intentionally improved.
 - **Intentional:** a decision-logged product-boundary or diagnostic-presentation
@@ -119,3 +120,17 @@ defect; undocumented drift fails CI.
 Successful semantic robot outputs receive no exemption. New intentional cases
 require both a decision row here and an explicit case-tier change; the comparator
 never infers an exemption from a mismatch.
+
+## Tier 2 field-aware projections
+
+These profiles preserve semantic comparison for approved additive or
+capture-context differences. Exact cases never use them, and semantic cases not
+listed here still require identical normalized hashes.
+
+| Cases | Projected fields | Preserved comparison |
+|---|---|---|
+| `minimal-cycles`, `selfhost-cycles` | Top-level `truncated`; per-entry `granularity`, `interpretation`, and `relation_kinds` | Cycle counts, members, entries, ordering, and all legacy fields. |
+| `minimal-layers`, `selfhost-layers` | `truncated` | Coverage, labels, unlabeled nodes, totals, scope, and ordering. |
+| `minimal-rollup`, `selfhost-rollup` | Additive projection totals and subsystem explanation fields | Hierarchy, entrypoints, bridges, inspection order, and legacy subsystem fields. |
+| `selfhost-rollup` | Go bounded sections are projected to the captured limit of five; `total_nodes` is omitted because Go counts all structural records while Rust counts filtered architectural nodes. | The first five ordered records in every bounded section and every other legacy field. |
+| `minimal-summary` | `scaffold_status`; Go lacks repository freshness context for the explicit fixture while Rust reports it stale. | All repository counts, hierarchy, languages, kinds, cycles, entrypoints, and directory fields. |
