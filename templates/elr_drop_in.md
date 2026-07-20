@@ -6,11 +6,12 @@
 
 This project uses elements-rust to maintain an architecture reference and guard against architectural drift caused by multiple agents working on the project in parallel.
 
+`elr` is the installed command alias for `elements-rust`; both names invoke the same architecture engine. Examples below use `elements-rust` for portability.
+
 **Scope boundary:** `elr` handles the architectural shape of the codebase (packages, files, functions, dependencies).
 
 `br` handles work state: creating, modifying, and closing beads.
 
-`elr` is the installed command alias for `elements-rust`; both names invoke the same architecture engine. Examples below use `elements-rust` for portability.
 
 ### What elements-rust provides
 

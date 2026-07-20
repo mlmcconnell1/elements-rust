@@ -1,7 +1,7 @@
 {
   "manifest_version": "1",
-  "archv_version": "archv 0.102 revision=0f6ba81f0658442712784c9ff9d0867f513cd4cd",
-  "discovery_command": "archv --robot-help",
+  "elements_viewer_version": "elements-viewer 0.102 revision=3491fa2edc369028b7460c1e91853e3d4e0683b2",
+  "discovery_command": "elements-viewer --robot-help",
   "robot_shared_filters": [
     {
       "name": "--scope",
@@ -122,7 +122,7 @@
   ],
   "commands": [
     {
-      "name": "archv --robot-help",
+      "name": "elements-viewer --robot-help",
       "category": "robot",
       "summary": "Machine-readable command, filter, and schema discovery manifest.",
       "outputs": [
@@ -142,12 +142,12 @@
         }
       ],
       "examples": [
-        "archv --robot-help",
-        "archv --robot-help --format toon"
+        "elements-viewer --robot-help",
+        "elements-viewer --robot-help --format toon"
       ]
     },
     {
-      "name": "archv --robot-summary",
+      "name": "elements-viewer --robot-summary",
       "category": "robot",
       "summary": "Repo stats, top-level structure, hotspots, and scaffold freshness status.",
       "accepts_dataset_path": true,
@@ -167,12 +167,12 @@
         }
       ],
       "examples": [
-        "archv --robot-summary",
-        "archv --robot-summary --scope=production --compact"
+        "elements-viewer --robot-summary",
+        "elements-viewer --robot-summary --scope=production --compact"
       ]
     },
     {
-      "name": "archv --robot-node",
+      "name": "elements-viewer --robot-node",
       "category": "robot",
       "summary": "One node with dependencies, reverse dependencies, and containment context.",
       "args": [
@@ -210,12 +210,12 @@
         }
       ],
       "examples": [
-        "archv --robot-node pkg/loader/loader.go",
-        "archv --robot-node pkg/loader/loader.go#LoadFile --compact"
+        "elements-viewer --robot-node pkg/loader/loader.go",
+        "elements-viewer --robot-node pkg/loader/loader.go#LoadFile --compact"
       ]
     },
     {
-      "name": "archv --robot-graph",
+      "name": "elements-viewer --robot-graph",
       "category": "robot",
       "summary": "Graph export with dropped nodes and edges kept internally consistent.",
       "flags": [
@@ -255,12 +255,12 @@
         }
       ],
       "examples": [
-        "archv --robot-graph --kinds=file,package",
-        "archv --robot-graph --kinds=file,package --scope=production"
+        "elements-viewer --robot-graph --kinds=file,package",
+        "elements-viewer --robot-graph --kinds=file,package --scope=production"
       ]
     },
     {
-      "name": "archv --robot-cycles",
+      "name": "elements-viewer --robot-cycles",
       "category": "robot",
       "summary": "Strongly connected components and cycle listings.",
       "accepts_dataset_path": true,
@@ -279,11 +279,11 @@
         }
       ],
       "examples": [
-        "archv --robot-cycles"
+        "elements-viewer --robot-cycles"
       ]
     },
     {
-      "name": "archv --robot-hotspots",
+      "name": "elements-viewer --robot-hotspots",
       "category": "robot",
       "summary": "High fan-in/fan-out nodes, recomputed from the filtered subgraph when filters are active.",
       "flags": [
@@ -328,12 +328,12 @@
         }
       ],
       "examples": [
-        "archv --robot-hotspots",
-        "archv --robot-hotspots --scope=production --kinds=file,package --limit=10"
+        "elements-viewer --robot-hotspots",
+        "elements-viewer --robot-hotspots --scope=production --kinds=file,package --limit=10"
       ]
     },
     {
-      "name": "archv --robot-layers",
+      "name": "elements-viewer --robot-layers",
       "category": "robot",
       "summary": "Architectural layer buckets with optional per-layer list caps.",
       "flags": [
@@ -383,11 +383,11 @@
         }
       ],
       "examples": [
-        "archv --robot-layers --kinds=file,package --compact"
+        "elements-viewer --robot-layers --kinds=file,package --compact"
       ]
     },
     {
-      "name": "archv --robot-violations",
+      "name": "elements-viewer --robot-violations",
       "category": "robot",
       "summary": "Layer-policy violations resolved against the dataset's repository root.",
       "accepts_dataset_path": true,
@@ -406,11 +406,11 @@
         }
       ],
       "examples": [
-        "archv --robot-violations"
+        "elements-viewer --robot-violations"
       ]
     },
     {
-      "name": "archv --robot-search",
+      "name": "elements-viewer --robot-search",
       "category": "robot",
       "summary": "Search nodes by path, display name, summary, and tags.",
       "args": [
@@ -462,11 +462,11 @@
         }
       ],
       "examples": [
-        "archv --robot-search loader --kinds=file,package --limit=20"
+        "elements-viewer --robot-search loader --kinds=file,package --limit=20"
       ]
     },
     {
-      "name": "archv --robot-topo-sort",
+      "name": "elements-viewer --robot-topo-sort",
       "category": "robot",
       "summary": "Topological node ordering for acyclic enough graphs.",
       "accepts_dataset_path": true,
@@ -485,11 +485,11 @@
         }
       ],
       "examples": [
-        "archv --robot-topo-sort"
+        "elements-viewer --robot-topo-sort"
       ]
     },
     {
-      "name": "archv --robot-shortest-path",
+      "name": "elements-viewer --robot-shortest-path",
       "category": "robot",
       "summary": "Shortest dependency path between two nodes.",
       "args": [
@@ -520,11 +520,11 @@
         }
       ],
       "examples": [
-        "archv --robot-shortest-path cmd/archv/main.go pkg/loader/loader.go"
+        "elements-viewer --robot-shortest-path cmd/elements-viewer/main.go pkg/loader/loader.go"
       ]
     },
     {
-      "name": "archv --robot-diff",
+      "name": "elements-viewer --robot-diff",
       "category": "robot",
       "summary": "Compare two datasets and emit structural changes.",
       "flags": [
@@ -554,11 +554,11 @@
         }
       ],
       "examples": [
-        "archv --robot-diff --old before.jsonl --new after.jsonl"
+        "elements-viewer --robot-diff --old before.jsonl --new after.jsonl"
       ]
     },
     {
-      "name": "archv --robot-progress",
+      "name": "elements-viewer --robot-progress",
       "category": "robot",
       "summary": "Production-scope enrichment coverage summary built directly from scaffold plus annotations.",
       "flags": [
@@ -589,12 +589,12 @@
         }
       ],
       "examples": [
-        "archv --robot-progress",
-        "archv --robot-progress --scaffold .elements/elements.scaffold.jsonl --file .elements/elements.annotations.jsonl"
+        "elements-viewer --robot-progress",
+        "elements-viewer --robot-progress --scaffold .elements/elements.scaffold.jsonl --file .elements/elements.annotations.jsonl"
       ]
     },
     {
-      "name": "archv --robot-rollup",
+      "name": "elements-viewer --robot-rollup",
       "category": "robot",
       "summary": "Agent-oriented orientation rollup with subsystems, bridges, and inspection order.",
       "flags": [
@@ -644,12 +644,12 @@
         }
       ],
       "examples": [
-        "archv --robot-rollup",
-        "archv --robot-rollup --scope=production --compact"
+        "elements-viewer --robot-rollup",
+        "elements-viewer --robot-rollup --scope=production --compact"
       ]
     },
     {
-      "name": "archv --robot-impact",
+      "name": "elements-viewer --robot-impact",
       "category": "robot",
       "summary": "Git-aware blast radius for worktree, staged, or ref-pair changes.",
       "flags": [
@@ -690,13 +690,13 @@
         }
       ],
       "examples": [
-        "archv --robot-impact",
-        "archv --robot-impact --staged",
-        "archv --robot-impact --base-ref main --head-ref HEAD"
+        "elements-viewer --robot-impact",
+        "elements-viewer --robot-impact --staged",
+        "elements-viewer --robot-impact --base-ref main --head-ref HEAD"
       ]
     },
     {
-      "name": "archv enrich list",
+      "name": "elements-viewer enrich list",
       "category": "enrich",
       "summary": "List enrichment annotations joined against scaffold display fields.",
       "flags": [
@@ -746,11 +746,11 @@
         }
       ],
       "examples": [
-        "archv enrich list --status partial"
+        "elements-viewer enrich list --status partial"
       ]
     },
     {
-      "name": "archv enrich pending",
+      "name": "elements-viewer enrich pending",
       "category": "enrich",
       "summary": "Pending enrichment candidates in the default production-file scope.",
       "flags": [
@@ -832,13 +832,13 @@
         }
       ],
       "examples": [
-        "archv enrich pending --summary",
-        "archv enrich pending --scope packages --summary",
-        "archv enrich pending --jsonl --limit 10"
+        "elements-viewer enrich pending --summary",
+        "elements-viewer enrich pending --scope packages --summary",
+        "elements-viewer enrich pending --jsonl --limit 10"
       ]
     },
     {
-      "name": "archv enrich request",
+      "name": "elements-viewer enrich request",
       "category": "enrich",
       "summary": "Emit enrichment request bundles with scaffold facts, source text, and dependency context.",
       "flags": [
@@ -935,13 +935,13 @@
         }
       ],
       "examples": [
-        "archv enrich request --pending --compact",
-        "archv enrich request --scope packages --pending --compact",
-        "archv enrich request --path-prefix cmd/ --format jsonl"
+        "elements-viewer enrich request --pending --compact",
+        "elements-viewer enrich request --scope packages --pending --compact",
+        "elements-viewer enrich request --path-prefix cmd/ --format jsonl"
       ]
     },
     {
-      "name": "archv enrich handoff",
+      "name": "elements-viewer enrich handoff",
       "category": "enrich",
       "summary": "Request bundles plus an import-ready stub for each selected node.",
       "flags": [
@@ -1038,12 +1038,12 @@
         }
       ],
       "examples": [
-        "archv enrich handoff --pending --compact",
-        "archv enrich handoff --pending --format jsonl"
+        "elements-viewer enrich handoff --pending --compact",
+        "elements-viewer enrich handoff --pending --format jsonl"
       ]
     },
     {
-      "name": "archv enrich next",
+      "name": "elements-viewer enrich next",
       "category": "enrich",
       "summary": "Rank likely next enrichment targets from production-scope scaffold data.",
       "flags": [
@@ -1133,12 +1133,12 @@
         }
       ],
       "examples": [
-        "archv enrich next",
-        "archv enrich next --strategy hotspot --with-commands"
+        "elements-viewer enrich next",
+        "elements-viewer enrich next --strategy hotspot --with-commands"
       ]
     },
     {
-      "name": "archv enrich dashboard",
+      "name": "elements-viewer enrich dashboard",
       "category": "enrich",
       "summary": "Coverage dashboard by directory and optional architectural layer.",
       "flags": [
@@ -1198,11 +1198,11 @@
         }
       ],
       "examples": [
-        "archv enrich dashboard --by-layer --sort missing"
+        "elements-viewer enrich dashboard --by-layer --sort missing"
       ]
     },
     {
-      "name": "archv enrich lint",
+      "name": "elements-viewer enrich lint",
       "category": "enrich",
       "summary": "Quality checks for enriched records.",
       "flags": [
@@ -1247,11 +1247,11 @@
         }
       ],
       "examples": [
-        "archv enrich lint --strict"
+        "elements-viewer enrich lint --strict"
       ]
     },
     {
-      "name": "archv enrich audit",
+      "name": "elements-viewer enrich audit",
       "category": "enrich",
       "summary": "Coverage audit over one scaffold/annotation pair or every discovered pair in the repo.",
       "flags": [
@@ -1295,11 +1295,11 @@
         }
       ],
       "examples": [
-        "archv enrich audit --json"
+        "elements-viewer enrich audit --json"
       ]
     },
     {
-      "name": "archv enrich show",
+      "name": "elements-viewer enrich show",
       "category": "enrich",
       "summary": "Show one merged annotation record keyed by canonical element ID or repo-relative path.",
       "args": [
@@ -1350,11 +1350,11 @@
         }
       ],
       "examples": [
-        "archv enrich show file:pkg/loader/loader.go"
+        "elements-viewer enrich show file:pkg/loader/loader.go"
       ]
     },
     {
-      "name": "archv enrich import",
+      "name": "elements-viewer enrich import",
       "category": "enrich",
       "summary": "Parse annotation objects from stdin and apply them to the annotation sidecar.",
       "flags": [
@@ -1420,11 +1420,11 @@
         }
       ],
       "examples": [
-        "archv enrich import --stdin \u003c generated.annotations.jsonl"
+        "elements-viewer enrich import --stdin \u003c generated.annotations.jsonl"
       ]
     },
     {
-      "name": "archv enrich upsert",
+      "name": "elements-viewer enrich upsert",
       "category": "enrich",
       "summary": "Create or update a single annotation via flags or one stdin record.",
       "flags": [
@@ -1605,8 +1605,8 @@
         }
       ],
       "examples": [
-        "archv enrich upsert --id file:pkg/loader/loader.go --summary \"JSONL loader\" --layer ingest",
-        "echo '{\"id\":\"file:pkg/loader/loader.go\",\"summary\":\"Loader\"}' | archv enrich upsert --stdin"
+        "elements-viewer enrich upsert --id file:pkg/loader/loader.go --summary \"JSONL loader\" --layer ingest",
+        "echo '{\"id\":\"file:pkg/loader/loader.go\",\"summary\":\"Loader\"}' | elements-viewer enrich upsert --stdin"
       ]
     }
   ],
@@ -1617,9 +1617,6 @@
       "schema": {
         "type": "object",
         "properties": {
-          "archv_version": {
-            "type": "string"
-          },
           "commands": {
             "type": "array",
             "items": {
@@ -1737,6 +1734,9 @@
             }
           },
           "discovery_command": {
+            "type": "string"
+          },
+          "elements_viewer_version": {
             "type": "string"
           },
           "enrich_shared_filters": {
@@ -1857,9 +1857,9 @@
           }
         },
         "required": [
-          "archv_version",
           "commands",
           "discovery_command",
+          "elements_viewer_version",
           "manifest_version",
           "schemas"
         ]
@@ -7305,9 +7305,9 @@
     }
   ],
   "notes": [
-    "Use archv --robot-help for machine-readable discovery instead of scraping prose help output.",
+    "Use elements-viewer --robot-help for machine-readable discovery instead of scraping prose help output.",
     "Commands that advertise jsonl output emit one JSON object per line using the listed element schema.",
-    "Commands that advertise toon output keep the same schema as json output; when tru is unavailable, archv warns on stderr and falls back to JSON.",
+    "Commands that advertise toon output keep the same schema as json output; when tru is unavailable, elements-viewer warns on stderr and falls back to JSON.",
     "enrich import and enrich upsert write their apply summaries to stderr as json or toon; stdout is reserved for dry-run record payloads."
   ]
 }

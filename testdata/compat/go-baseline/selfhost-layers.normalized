@@ -139,13 +139,13 @@
           "display_name": "main.go",
           "id": "el:file-main-go-4kfr7dbd7dk6",
           "kind": "file",
-          "path": "cmd/archv/main.go"
+          "path": "cmd/elements-viewer/main.go"
         },
         {
-          "display_name": "archv",
+          "display_name": "elements-viewer",
           "id": "el:package-archv-eye3j0gj2t0y",
           "kind": "package",
-          "path": "cmd/archv"
+          "path": "cmd/elements-viewer"
         }
       ],
       "source": "ai",

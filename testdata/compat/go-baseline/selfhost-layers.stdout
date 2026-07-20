@@ -138,15 +138,15 @@
       "nodes": [
         {
           "id": "el:file-main-go-4kfr7dbd7dk6",
-          "path": "cmd/archv/main.go",
+          "path": "cmd/elements-viewer/main.go",
           "kind": "file",
           "display_name": "main.go"
         },
         {
           "id": "el:package-archv-eye3j0gj2t0y",
-          "path": "cmd/archv",
+          "path": "cmd/elements-viewer",
           "kind": "package",
-          "display_name": "archv"
+          "display_name": "elements-viewer"
         }
       ],
       "count": 2,

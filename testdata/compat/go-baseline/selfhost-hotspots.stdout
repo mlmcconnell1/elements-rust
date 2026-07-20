@@ -2,7 +2,7 @@
   "hotspots": [
     {
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/archv/main.go",
+      "path": "cmd/elements-viewer/main.go",
       "kind": "file",
       "display_name": "main.go",
       "fan_in": 0,

@@ -1,12 +1,12 @@
 {
-  "total_nodes": 3553,
+  "total_nodes": 3564,
   "total_packages": 21,
   "hierarchy": [
     {
       "id": "el:package-archv-eye3j0gj2t0y",
       "kind": "package",
-      "path": "cmd/archv",
-      "display_name": "archv",
+      "path": "cmd/elements-viewer",
+      "display_name": "elements-viewer",
       "children": null,
       "total_children": 0
     },
@@ -193,7 +193,7 @@
   "entrypoints": [
     {
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/archv/main.go",
+      "path": "cmd/elements-viewer/main.go",
       "has_main": true,
       "entry_point_score": 1
     }
@@ -244,7 +244,7 @@
     {
       "rank": 1,
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/archv/main.go",
+      "path": "cmd/elements-viewer/main.go",
       "kind": "file",
       "reasons": [
         "has_main",

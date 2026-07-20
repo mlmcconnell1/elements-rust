@@ -8,7 +8,7 @@
       "entry_point_score": 1,
       "has_main": true,
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/archv/main.go"
+      "path": "cmd/elements-viewer/main.go"
     }
   ],
   "follow_ups": [],
@@ -16,10 +16,10 @@
   "hierarchy": [
     {
       "children": null,
-      "display_name": "archv",
+      "display_name": "elements-viewer",
       "id": "el:package-archv-eye3j0gj2t0y",
       "kind": "package",
-      "path": "cmd/archv",
+      "path": "cmd/elements-viewer",
       "total_children": 0
     },
     {
@@ -100,7 +100,7 @@
       "fan_in": 0,
       "fan_out": 36,
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/archv/main.go",
+      "path": "cmd/elements-viewer/main.go",
       "score": 36
     },
     {
@@ -154,7 +154,7 @@
       "is_test_only": false,
       "layer": "entrypoint",
       "loc": 13707,
-      "path": "cmd/archv",
+      "path": "cmd/elements-viewer",
       "production_files": 8,
       "rolled_up_fan_in": 0,
       "rolled_up_fan_out": 16,
@@ -463,7 +463,7 @@
       "id": "el:package-sessionprotocol-8phc9kmjvay0",
       "in_cycle": false,
       "is_test_only": false,
-      "loc": 1002,
+      "loc": 1035,
       "path": "pkg/sessionprotocol",
       "production_files": 2,
       "rolled_up_fan_in": 2,
@@ -489,7 +489,7 @@
     }
   ],
   "production_files": 54,
-  "scaffold_status": "stale",
+  "scaffold_status": "fresh",
   "scope": "production",
   "test_files": 0,
   "top_level_dirs": [

@@ -418,7 +418,7 @@
       "id": "el:package-archv-eye3j0gj2t0y",
       "kind": "package",
       "language": "go",
-      "path": "cmd/archv"
+      "path": "cmd/elements-viewer"
     },
     {
       "id": "el:package-datasource-bca55mptbyf1",

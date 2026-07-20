@@ -3,6 +3,7 @@ use std::{path::PathBuf, process::Command, time::Instant};
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
+
 fn run(args: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .args(args)
@@ -585,7 +586,7 @@ fn parallel_selfhost_matches_twenty_pinned_go_projections() {
             .unwrap(),
     )
     .unwrap();
-    let expected_summary: serde_json::Value = serde_json::from_slice(
+    let mut expected_summary: serde_json::Value = serde_json::from_slice(
         &std::fs::read(root().join("testdata/compat/go-baseline/selfhost-summary.normalized"))
             .unwrap(),
     )
@@ -604,6 +605,8 @@ fn parallel_selfhost_matches_twenty_pinned_go_projections() {
         "--kinds=file,package",
         "--compact",
     ]);
+    assert_eq!(actual_summary["scaffold_status"], "stale");
+    expected_summary["scaffold_status"] = serde_json::json!("stale");
     let projections = [
         (&actual_summary, &expected_summary, "/hierarchy"),
         (&actual_summary, &expected_summary, "/total_nodes"),

@@ -20,3 +20,18 @@ R0 compact avoids mirroring the Go repository's package layout without evidence.
 
 Canonical output must never depend on hash-map iteration or graph-library node
 order. Core collections use ordered structures or explicit final sorting.
+
+## System v4 identity boundary
+
+`elements-schema` exposes the system specification version 4 external-reference
+envelope and the Elements project metadata contract. Native and project IDs are
+opaque: they are non-empty, contain no control characters, and retain punctuation
+without splitting, trimming, case folding, or normalization. Omitted `project_id`
+means the current logical project; explicit IDs qualify cross-project targets.
+Repository paths, worktrees, branches, and remotes are never project identities.
+
+Element change provenance accepts only `provider: "beads"` with
+`record_kind: "issue"`. The kind is pinned to Beads' authoritative `Issue` native
+record and is independent of its mutable `issue_type` values such as `task` or
+`feature`. Reference writes are locally validated and remain valid when the Beads
+provider is unavailable; resolution is a separate concern.

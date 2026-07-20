@@ -140,7 +140,7 @@
       "target_display_name": "enrich.go",
       "target_id": "el:file-enrich-go-bdzka8gfwtx3",
       "target_kind": "file",
-      "target_path": "cmd/archv/enrich.go"
+      "target_path": "cmd/elements-viewer/enrich.go"
     }
   ],
   "rolled_up_fan_in": 16,
