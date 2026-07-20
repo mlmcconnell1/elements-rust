@@ -136,6 +136,18 @@ opaque_id!(
     /// Stable opaque identity of a logical software project.
     ProjectId
 );
+opaque_id!(
+    /// Stable Elements-issued identity of an observed or intended Element.
+    ElementId
+);
+opaque_id!(
+    /// Stable Elements-issued identity of an immutable Element change.
+    ElementChangeId
+);
+opaque_id!(
+    /// Stable Elements-issued identity of an immutable change amendment.
+    ChangeAmendmentId
+);
 
 /// Why a provider identifier or record kind is syntactically invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

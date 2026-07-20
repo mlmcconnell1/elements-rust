@@ -35,3 +35,11 @@ Element change provenance accepts only `provider: "beads"` with
 record and is independent of its mutable `issue_type` values such as `task` or
 `feature`. Reference writes are locally validated and remain valid when the Beads
 provider is unavailable; resolution is a separate concern.
+
+The change-ledger implementation follows the same dependency direction. Schema
+defines immutable `element_change` and `change_amendment` records. Core replays
+them, rejects broken forward references and cycles, derives effective corrected
+views, and retains Element tombstones. Application services perform fully
+validated durable file appends and filtered inspection. The CLI only maps the
+`change append|inspect|correct|invalidate|supersede` transport surface onto those
+services.

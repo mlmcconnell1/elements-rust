@@ -269,6 +269,30 @@ struct EnrichAuditCli {
 const DEFAULT_INTENT: &str = ".elements/elements.intent.jsonl";
 
 #[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust change inspect")]
+struct ChangeInspectCli {
+    #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
+    file: PathBuf,
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long = "element-id")]
+    element_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust change mutation")]
+struct ChangeMutationCli {
+    #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
+    file: PathBuf,
+    #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
 #[command(name = "elements-rust intent validate")]
 struct IntentValidateCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
@@ -1419,6 +1443,7 @@ fn explicit_kinds(kinds: &KindSet) -> BTreeSet<ElementKind> {
     expanded
 }
 
+#[allow(clippy::too_many_lines)] // centralized top-level routing keeps command precedence explicit
 fn run_from<I, T>(
     arguments: I,
     working_directory: &std::path::Path,
@@ -1445,6 +1470,12 @@ where
     }
     if arguments.get(1).is_some_and(|argument| argument == "merge") {
         return run_merge(arguments, working_directory, stdout, stderr);
+    }
+    if arguments
+        .get(1)
+        .is_some_and(|argument| argument == "change")
+    {
+        return run_change(arguments, working_directory, stdout, stderr);
     }
     if arguments
         .get(1)
@@ -1563,7 +1594,109 @@ fn run_intent(
 }
 
 const fn top_level_help() -> &'static str {
-    "Architecture engine for agents and automation\n\nUsage: elements-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold  Extract deterministic architecture facts from a repository\n  intent    Validate, inspect, import, and update planned architecture intent\n  merge     Export presentation-only JSONL from scaffold and annotations\n  enrich    Inspect and update enrichment, reconciliation, policy, and freshness\n  session   Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'elements-rust intent --help', 'elements-rust scaffold --help', or\n'elements-rust enrich <command> --help' for command-specific options.\n"
+    "Architecture engine for agents and automation\n\nUsage: elements-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold  Extract deterministic architecture facts from a repository\n  intent    Validate, inspect, import, and update planned architecture intent\n  change    Append and inspect durable Element implementation changes\n  merge     Export presentation-only JSONL from scaffold and annotations\n  enrich    Inspect and update enrichment, reconciliation, policy, and freshness\n  session   Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'elements-rust change --help', 'elements-rust intent --help',\n'elements-rust scaffold --help', or 'elements-rust enrich <command> --help'\nfor command-specific options.\n"
+}
+
+const fn change_help() -> &'static str {
+    "Manage the append-only Element change ledger\n\nUsage: elements-rust change <COMMAND> [OPTIONS]\n\nCommands:\n  inspect     Inspect immutable and effective change history\n  append      Append one immutable element_change record\n  correct     Append a correction amendment\n  invalidate  Append an invalidation amendment\n  supersede   Append a supersession amendment\n\nMutation input is one canonical JSON object supplied with --input or --stdin.\nLocal writes validate v4 bead_refs without contacting Beads.\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn run_change(
+    mut arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let command = arguments
+        .get(2)
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    if arguments.len() < 3
+        || arguments
+            .get(2)
+            .is_some_and(|argument| argument == "--help" || argument == "-h")
+    {
+        let _ = write!(stdout, "{}", change_help());
+        return ExitStatus::Success;
+    }
+    arguments.drain(1..=2);
+    match command.as_str() {
+        "inspect" => run_change_inspect(arguments, cwd, stdout, stderr),
+        "append" | "correct" | "invalidate" | "supersede" => {
+            run_change_mutation(&command, arguments, cwd, stdout, stderr)
+        }
+        _ => mutation_error(stderr, &format!("unknown change command {command:?}")),
+    }
+}
+
+fn run_change_inspect(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match ChangeInspectCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let change_id = match cli.id.map(arch_schema::ElementChangeId::new).transpose() {
+        Ok(id) => id,
+        Err(error) => return mutation_error(stderr, &format!("invalid change id: {error}")),
+    };
+    let element_id = match cli.element_id.map(arch_schema::ElementId::new).transpose() {
+        Ok(id) => id,
+        Err(error) => return mutation_error(stderr, &format!("invalid Element id: {error}")),
+    };
+    match arch_app::change_ledger::inspect(
+        &intent_path(&cli.file, cwd),
+        change_id.as_ref(),
+        element_id.as_ref(),
+    ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_change_mutation(
+    command: &str,
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match ChangeMutationCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let stdin_path = std::path::Path::new("-");
+    let bytes = match read_mutation_input(
+        if cli.stdin {
+            Some(stdin_path)
+        } else {
+            cli.input.as_deref()
+        },
+        cwd,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    let record = match arch_app::change_ledger::parse_record(&bytes) {
+        Ok(record) => record,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    let path = intent_path(&cli.file, cwd);
+    let response = match command {
+        "append" => arch_app::change_ledger::append_change(&path, record, cli.dry_run),
+        "correct" => arch_app::change_ledger::correct(&path, record, cli.dry_run),
+        "invalidate" => arch_app::change_ledger::invalidate(&path, record, cli.dry_run),
+        "supersede" => arch_app::change_ledger::supersede(&path, record, cli.dry_run),
+        _ => unreachable!("change command was validated by dispatcher"),
+    };
+    match response {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
 }
 
 const fn intent_help() -> &'static str {
@@ -2617,6 +2750,125 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn change_record(id: &str) -> String {
+        format!(
+            r#"{{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"{id}","revision":1,"action":"modify","reason":"CLI fixture","element_ids":["el:api"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{{}},"outcome":"completed"}}"#
+        )
+    }
+
+    #[test]
+    fn change_commands_append_amend_and_inspect_without_erasing_history() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("change.json"), change_record("change:a")).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "change", "append", "--input", "change.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let appended: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(appended["native_id"], "change:a");
+        assert_eq!(appended["sequence"], 1);
+        fs::write(
+            root.path().join("correction.json"),
+            r#"{"schema_version":"elements.change_amendment/1.0","record_type":"change_amendment","amendment_id":"amendment:a","target_change_id":"change:a","revision":1,"action":{"kind":"correction","fields":{"outcome":"partial"}},"reason":"Correct scope","producer":"test","recorded_at":"2026-07-20T01:00:00Z"}"#,
+        )
+        .unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "change", "correct", "--input", "correction.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "change", "inspect", "--id", "change:a"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let inspected: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(inspected["records"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            inspected["effective_changes"][0]["original"]["outcome"],
+            "completed"
+        );
+        assert_eq!(
+            inspected["effective_changes"][0]["effective"]["outcome"],
+            "partial"
+        );
+        assert!(stderr.is_empty());
+        assert_eq!(
+            fs::read_to_string(
+                root.path()
+                    .join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)
+            )
+            .unwrap()
+            .lines()
+            .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn change_command_dry_run_and_wrong_operation_do_not_write() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("change.json"), change_record("change:a")).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "change",
+                    "append",
+                    "--input",
+                    "change.json",
+                    "--dry-run",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert!(
+            !root
+                .path()
+                .join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)
+                .exists()
+        );
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "change", "invalidate", "--input", "change.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        assert!(
+            !root
+                .path()
+                .join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)
+                .exists()
+        );
+    }
 
     fn intent_layer(id: &str, rank: i32) -> String {
         format!(

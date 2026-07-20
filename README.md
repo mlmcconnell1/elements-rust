@@ -42,6 +42,13 @@ the scaffold. See
 for greenfield and brownfield examples, lifecycle and supersession guidance,
 and copy-paste authoring and robot commands.
 
+Durable implementation history lives in the append-only
+`.elements/elements.changes.jsonl` ledger. `elements-rust change append` records
+an immutable, exact Element change; `change correct`, `change invalidate`, and
+`change supersede` append amendments without rewriting earlier evidence; and
+`change inspect` returns both original and effective history. See
+[`docs/architecture/change-ledger.md`](docs/architecture/change-ledger.md).
+
 For human-reviewed lifecycle changes, `elements-rust intent promotion` generates a
 read-only proposed-to-accepted review and `elements-rust intent promote` applies it
 only with the exact reviewed digest. Agents must obtain explicit human approval

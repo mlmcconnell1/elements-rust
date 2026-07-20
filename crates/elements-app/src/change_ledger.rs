@@ -1,0 +1,462 @@
+//! Durable append-only Element-change storage and application operations.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+use elements_core::change_ledger::{EffectiveElementChange, ElementChangeLedger};
+use elements_schema::{
+    ChangeAmendmentAction, ElementChangeId, ElementChangeLedgerRecord, ElementId,
+};
+use serde::Serialize;
+
+use crate::{ErrorKind, MachineError};
+
+/// Default authoritative project change ledger.
+pub const DEFAULT_CHANGE_LEDGER: &str = ".elements/elements.changes.jsonl";
+
+/// Result of one validated append operation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AppendResponse {
+    /// Stable native identity appended or proposed.
+    pub native_id: String,
+    /// One-based position in authoritative ledger order.
+    pub sequence: usize,
+    /// Whether validation ran without a durable write.
+    pub dry_run: bool,
+    /// Immutable canonical record.
+    pub record: ElementChangeLedgerRecord,
+}
+
+/// Original and effective history returned by inspection.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct InspectResponse {
+    /// Original records and amendments in append order.
+    pub records: Vec<ElementChangeLedgerRecord>,
+    /// Effective changes in original change-entry order.
+    pub effective_changes: Vec<EffectiveElementChange>,
+    /// Stable Element identities retained as tombstones.
+    pub tombstoned_element_ids: Vec<ElementId>,
+    /// Total record count before filters.
+    pub total_records: usize,
+    /// Total original change count before filters.
+    pub total_changes: usize,
+}
+
+/// Parses one canonical Element change or amendment object.
+///
+/// # Errors
+///
+/// Returns a typed invalid-input failure for empty, malformed, or multi-record input.
+pub fn parse_record(input: &[u8]) -> Result<ElementChangeLedgerRecord, MachineError> {
+    let value: serde_json::Value = serde_json::from_slice(input)
+        .map_err(|error| invalid(format!("invalid Element change input: {error}")))?;
+    if !value.is_object() {
+        return Err(invalid("Element change input must be one JSON object"));
+    }
+    serde_json::from_value(value)
+        .map_err(|error| invalid(format!("invalid Element change record: {error}")))
+}
+
+/// Loads and fully replays an authoritative change ledger.
+///
+/// # Errors
+///
+/// Returns a typed failure for I/O, syntax, schema, or replay invariant errors.
+pub fn load(path: &Path) -> Result<ElementChangeLedger, MachineError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ElementChangeLedger::new());
+        }
+        Err(error) => return Err(io_error("read Element change ledger", path, &error)),
+    };
+    let mut records = Vec::new();
+    for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
+        let bytes = line.map_err(|error| io_error("read Element change ledger", path, &error))?;
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
+            invalid(format!(
+                "{}:{}: Element change ledger is not valid UTF-8: {error}",
+                path.display(),
+                index + 1
+            ))
+        })?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        records.push(serde_json::from_str(trimmed).map_err(|error| {
+            invalid(format!(
+                "{}:{}: invalid Element change record: {error}",
+                path.display(),
+                index + 1
+            ))
+        })?);
+    }
+    ElementChangeLedger::replay(records).map_err(|error| {
+        invalid(format!(
+            "invalid Element change ledger {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Appends one immutable implementation change after replaying all existing history.
+///
+/// External Bead targets are not contacted. The locally valid v4 envelope is
+/// preserved exactly.
+///
+/// # Errors
+///
+/// Returns a typed failure without writing when validation or persistence fails.
+pub fn append_change(
+    path: &Path,
+    record: ElementChangeLedgerRecord,
+    dry_run: bool,
+) -> Result<AppendResponse, MachineError> {
+    if !matches!(record, ElementChangeLedgerRecord::Change(_)) {
+        return Err(invalid("change append requires an element_change record"));
+    }
+    append_validated(path, record, dry_run)
+}
+
+/// Appends a correction after replaying and validating its effective target state.
+///
+/// # Errors
+///
+/// Returns a typed failure without writing for the wrong action or invalid history.
+pub fn correct(
+    path: &Path,
+    record: ElementChangeLedgerRecord,
+    dry_run: bool,
+) -> Result<AppendResponse, MachineError> {
+    expect_amendment_action(&record, "correction", |action| {
+        matches!(action, ChangeAmendmentAction::Correction { .. })
+    })?;
+    append_validated(path, record, dry_run)
+}
+
+/// Appends an invalidation while retaining the original change and earlier amendments.
+///
+/// # Errors
+///
+/// Returns a typed failure without writing for the wrong action or invalid history.
+pub fn invalidate(
+    path: &Path,
+    record: ElementChangeLedgerRecord,
+    dry_run: bool,
+) -> Result<AppendResponse, MachineError> {
+    expect_amendment_action(&record, "invalidation", |action| {
+        matches!(action, ChangeAmendmentAction::Invalidation)
+    })?;
+    append_validated(path, record, dry_run)
+}
+
+/// Appends a supersession while retaining predecessor changes and amendments.
+///
+/// # Errors
+///
+/// Returns a typed failure without writing for the wrong action or invalid history.
+pub fn supersede(
+    path: &Path,
+    record: ElementChangeLedgerRecord,
+    dry_run: bool,
+) -> Result<AppendResponse, MachineError> {
+    expect_amendment_action(&record, "supersession", |action| {
+        matches!(action, ChangeAmendmentAction::Supersession { .. })
+    })?;
+    append_validated(path, record, dry_run)
+}
+
+fn expect_amendment_action(
+    record: &ElementChangeLedgerRecord,
+    expected: &str,
+    predicate: impl FnOnce(&ChangeAmendmentAction) -> bool,
+) -> Result<(), MachineError> {
+    let ElementChangeLedgerRecord::Amendment(amendment) = record else {
+        return Err(invalid(format!(
+            "change {expected} requires a change_amendment record"
+        )));
+    };
+    if !predicate(amendment.action()) {
+        return Err(invalid(format!(
+            "change {expected} received the wrong amendment action"
+        )));
+    }
+    Ok(())
+}
+
+fn append_validated(
+    path: &Path,
+    record: ElementChangeLedgerRecord,
+    dry_run: bool,
+) -> Result<AppendResponse, MachineError> {
+    let mut ledger = load(path)?;
+    ledger
+        .append_record(record.clone())
+        .map_err(|error| invalid(format!("cannot append Element change: {error}")))?;
+    let response = AppendResponse {
+        native_id: record.native_id().to_owned(),
+        sequence: ledger.records().len(),
+        dry_run,
+        record,
+    };
+    if !dry_run {
+        append_durable(path, &response.record)?;
+    }
+    Ok(response)
+}
+
+fn append_durable(path: &Path, record: &ElementChangeLedgerRecord) -> Result<(), MachineError> {
+    let mut encoded = serde_json::to_vec(record).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("serialize Element change record: {error}"),
+            true,
+        )
+    })?;
+    encoded.push(b'\n');
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| io_error("create Element change ledger directory", parent, &error))?;
+    let existed = path.exists();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)
+        .map_err(|error| io_error("open Element change ledger", path, &error))?;
+    let length = file
+        .metadata()
+        .map_err(|error| io_error("inspect Element change ledger", path, &error))?
+        .len();
+    if length > 0 {
+        file.seek(SeekFrom::End(-1))
+            .map_err(|error| io_error("inspect Element change ledger", path, &error))?;
+        let mut tail = [0_u8; 1];
+        file.read_exact(&mut tail)
+            .map_err(|error| io_error("inspect Element change ledger", path, &error))?;
+        if tail[0] != b'\n' {
+            file.write_all(b"\n")
+                .map_err(|error| io_error("append Element change ledger", path, &error))?;
+        }
+    }
+    file.write_all(&encoded)
+        .map_err(|error| io_error("append Element change ledger", path, &error))?;
+    file.sync_all()
+        .map_err(|error| io_error("synchronize Element change ledger", path, &error))?;
+    if !existed && let Ok(directory) = fs::File::open(parent) {
+        directory.sync_all().map_err(|error| {
+            io_error(
+                "synchronize Element change ledger directory",
+                parent,
+                &error,
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Inspects immutable and effective history with optional exact filters.
+///
+/// # Errors
+///
+/// Returns a typed failure for an unreadable or invalid ledger, unknown exact
+/// change identity, or malformed replay state.
+pub fn inspect(
+    path: &Path,
+    change_id: Option<&ElementChangeId>,
+    element_id: Option<&ElementId>,
+) -> Result<InspectResponse, MachineError> {
+    let ledger = load(path)?;
+    let total_records = ledger.records().len();
+    let all_effective = ledger
+        .effective_history()
+        .map_err(|error| invalid(format!("invalid Element change history: {error}")))?;
+    let total_changes = all_effective.len();
+    if let Some(id) = change_id
+        && ledger.change(id).is_none()
+    {
+        return Err(MachineError::new(
+            ErrorKind::NotFound,
+            format!("Element change does not exist: {id}"),
+            true,
+        )
+        .with_detail("change_id", id.as_str()));
+    }
+    let selected_ids = all_effective
+        .iter()
+        .filter(|change| {
+            change_id.is_none_or(|id| change.original.change_id() == id)
+                && element_id.is_none_or(|id| {
+                    change.effective.element_ids().contains(id)
+                        || change.effective.prior_element_ids().contains(id)
+                        || change.effective.replacement_element_ids().contains(id)
+                })
+        })
+        .map(|change| change.original.change_id().clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let effective_changes = all_effective
+        .into_iter()
+        .filter(|change| selected_ids.contains(change.original.change_id()))
+        .collect::<Vec<_>>();
+    let records = ledger
+        .records()
+        .iter()
+        .filter(|record| match record {
+            ElementChangeLedgerRecord::Change(change) => selected_ids.contains(change.change_id()),
+            ElementChangeLedgerRecord::Amendment(amendment) => {
+                selected_ids.contains(amendment.target_change_id())
+            }
+        })
+        .cloned()
+        .collect();
+    let tombstoned_element_ids = ledger
+        .tombstoned_element_ids()
+        .map_err(|error| invalid(format!("invalid Element tombstone history: {error}")))?
+        .into_iter()
+        .filter(|id| element_id.is_none_or(|selected| id == selected))
+        .collect();
+    Ok(InspectResponse {
+        records,
+        effective_changes,
+        tombstoned_element_ids,
+        total_records,
+        total_changes,
+    })
+}
+
+fn invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message, false)
+}
+
+fn io_error(operation: &str, path: &Path, error: &std::io::Error) -> MachineError {
+    MachineError::new(
+        ErrorKind::Internal,
+        format!("{operation} {}: {error}", path.display()),
+        true,
+    )
+    .with_detail("path", path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> ElementChangeLedgerRecord {
+        parse_record(json.as_bytes()).unwrap()
+    }
+
+    fn change(id: &str, action_fields: &str) -> ElementChangeLedgerRecord {
+        parse(&format!(
+            r#"{{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"{id}","revision":1,{action_fields},"reason":"fixture","element_ids":["el:api"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{{}},"outcome":"completed"}}"#
+        ))
+    }
+
+    fn amendment(id: &str, target: &str, action: &str) -> ElementChangeLedgerRecord {
+        parse(&format!(
+            r#"{{"schema_version":"elements.change_amendment/1.0","record_type":"change_amendment","amendment_id":"{id}","target_change_id":"{target}","revision":1,"action":{action},"reason":"fixture amendment","producer":"test","recorded_at":"2026-07-20T01:00:00Z"}}"#
+        ))
+    }
+
+    #[test]
+    fn append_correct_invalidate_and_supersede_are_durable_and_ordered() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("nested/elements.changes.jsonl");
+        append_change(&path, change("change:a", r#""action":"modify""#), false).unwrap();
+        append_change(&path, change("change:b", r#""action":"extend""#), false).unwrap();
+        correct(
+            &path,
+            amendment(
+                "amendment:correct",
+                "change:a",
+                r#"{"kind":"correction","fields":{"outcome":"partial"}}"#,
+            ),
+            false,
+        )
+        .unwrap();
+        invalidate(
+            &path,
+            amendment(
+                "amendment:invalid",
+                "change:a",
+                r#"{"kind":"invalidation"}"#,
+            ),
+            false,
+        )
+        .unwrap();
+        supersede(
+            &path,
+            amendment(
+                "amendment:supersede",
+                "change:a",
+                r#"{"kind":"supersession","replacement_change_ids":["change:b"]}"#,
+            ),
+            false,
+        )
+        .unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(disk.lines().count(), 5);
+        let view = inspect(
+            &path,
+            Some(&ElementChangeId::new("change:a").unwrap()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(view.total_records, 5);
+        assert_eq!(view.records.len(), 4);
+        assert_eq!(
+            view.effective_changes[0].superseded_by[0].as_str(),
+            "change:b"
+        );
+        assert!(view.effective_changes[0].invalidated);
+    }
+
+    #[test]
+    fn dry_run_and_invalid_append_leave_bytes_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.changes.jsonl");
+        append_change(&path, change("change:a", r#""action":"modify""#), false).unwrap();
+        let original = fs::read(&path).unwrap();
+        append_change(&path, change("change:b", r#""action":"modify""#), true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let result = invalidate(
+            &path,
+            amendment(
+                "amendment:missing",
+                "change:missing",
+                r#"{"kind":"invalidation"}"#,
+            ),
+            false,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn malformed_existing_history_blocks_append_without_rewrite() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.changes.jsonl");
+        fs::write(&path, b"{broken\n").unwrap();
+        let result = append_change(&path, change("change:a", r#""action":"modify""#), false);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{broken\n");
+    }
+
+    #[test]
+    fn local_append_preserves_unresolved_cross_project_bead_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.changes.jsonl");
+        let record = parse(
+            r#"{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"change:managed","revision":1,"action":"create","reason":"managed fixture","element_ids":["el:api"],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"unknown.issue/with:punctuation","project_id":"remote project/v4"}],"provenance":"managed","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{},"outcome":"completed"}"#,
+        );
+        append_change(&path, record, false).unwrap();
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains("unknown.issue/with:punctuation")
+        );
+    }
+}
