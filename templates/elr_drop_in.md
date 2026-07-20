@@ -10,6 +10,21 @@ This project uses elements-rust to maintain an architecture reference and guard 
 
 `br` handles work state: creating, modifying, and closing beads.
 
+`elr` is the installed command alias for `elements-rust`; both names invoke the same architecture engine. Examples below use `elements-rust` for portability.
+
+### What elements-rust provides
+
+`elements-rust` builds a deterministic model of a repository's files, packages, symbols, dependencies, and intended architecture. Agents can query that model for focused context instead of inferring architecture from filenames alone.
+
+A typical agent workflow is:
+
+1. Orient with `--robot-context "<task>"` or `--robot-rollup`.
+2. Inspect relevant nodes and relationships.
+3. Use `--robot-impact` to assess working-tree changes.
+4. Refresh the scaffold when source files, packages, or dependencies change.
+
+Treat `.elements/elements.scaffold.jsonl` as generated facts, `.elements/elements.registry.jsonl` as persistent identity state, and `.elements/elements.annotations.jsonl` as preserved semantic context. Do not hand-edit generated scaffold or registry files.
+
 ### Agent command quick reference
 
 - Discover the supported machine interface with `elements-rust --robot-help`.
