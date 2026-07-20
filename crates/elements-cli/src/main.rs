@@ -225,7 +225,7 @@ struct EnrichViewCli {
     #[arg(long = "changed-id")]
     changed_ids: Vec<String>,
     #[arg(long)]
-    lineage: Option<PathBuf>,
+    assessments: Option<PathBuf>,
     #[arg(long = "derived-output")]
     derived_outputs: Vec<PathBuf>,
 }
@@ -2523,7 +2523,7 @@ fn run_enrich_view(
             &context,
             &arch_app::freshness::FreshnessOptions {
                 intent,
-                lineage_path: cli.lineage,
+                assessment_path: cli.assessments,
                 derived_outputs: cli.derived_outputs,
             },
         ))

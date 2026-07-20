@@ -1,65 +1,52 @@
-//! Versioned shared-strand contracts spanning architecture, lineage, context,
-//! and client-owned references.
+//! Versioned architecture-local evidence strands.
 
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{ArchitectureElementCatalog, ExecutionLineageStore};
+use crate::{ArchitectureElementCatalog, ArchitectureProvenance};
 
-pub const SHARED_STRAND_CONTRACT_VERSION: &str = "1.0";
+pub const ARCHITECTURE_STRAND_CONTRACT_VERSION: &str = "elements.architecture-strand/1.0";
 
-/// Namespace of a reference carried by a shared strand.
+/// Architecture-local meaning of one evidence strand.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum StrandReferenceKind {
-    ArchitectureElement,
-    Execution,
-    ContextFragment,
-    Client,
+pub enum ArchitectureStrandKind {
+    DependencyEvidence,
+    ReconciliationEvidence,
+    PolicyEvidence,
+    ChangeEvidence,
 }
 
-/// Stable typed identity. The referenced object remains owned by its subsystem.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct StrandReference {
-    pub kind: StrandReferenceKind,
-    pub id: String,
-}
-
-/// How a strand membership became known.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum StrandProvenanceKind {
-    Declared,
-    Derived,
-    Imported,
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct StrandProvenance {
-    pub kind: StrandProvenanceKind,
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+pub enum ArchitectureStrandRole {
+    Subject,
+    Dependency,
+    Evidence,
+    Replacement,
 }
 
 /// One participant in a strand. `position` expresses semantic sequence; it is
 /// not inferred from input array order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct StrandMember {
-    pub reference: StrandReference,
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureStrandMember {
+    pub element_id: String,
     pub position: u64,
-    pub role: String,
-    pub provenance: StrandProvenance,
+    pub role: ArchitectureStrandRole,
+    pub provenance: ArchitectureProvenance,
 }
 
-/// A transport-neutral thread connecting objects owned by multiple subsystems.
+/// A transport-neutral thread connecting architecture Elements only.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SharedStrand {
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureStrand {
+    #[serde(deserialize_with = "deserialize_strand_version")]
     pub contract_version: String,
     pub id: String,
-    pub purpose: String,
-    pub members: Vec<StrandMember>,
+    pub kind: ArchitectureStrandKind,
+    pub members: Vec<ArchitectureStrandMember>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,95 +54,74 @@ pub enum StrandError {
     UnsupportedVersion(String),
     EmptyField(&'static str),
     EmptyMembers,
-    DuplicateReference(StrandReference),
+    DuplicateElement(String),
     DuplicatePosition(u64),
     UnknownArchitectureElement(String),
-    UnknownExecution(String),
 }
 
 impl std::fmt::Display for StrandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported shared-strand version {version:?}")
+                write!(f, "unsupported architecture-strand version {version:?}")
             }
             Self::EmptyField(field) => write!(f, "{field} must not be empty"),
             Self::EmptyMembers => write!(f, "members must not be empty"),
-            Self::DuplicateReference(reference) => write!(
-                f,
-                "duplicate strand reference {:?}:{:?}",
-                reference.kind, reference.id
-            ),
+            Self::DuplicateElement(id) => write!(f, "duplicate strand Element {id:?}"),
             Self::DuplicatePosition(position) => {
                 write!(f, "duplicate strand position {position}")
             }
             Self::UnknownArchitectureElement(id) => {
                 write!(f, "unknown architecture element {id:?}")
             }
-            Self::UnknownExecution(id) => write!(f, "unknown execution {id:?}"),
         }
     }
 }
 
 impl std::error::Error for StrandError {}
 
-impl SharedStrand {
-    /// Validates cross-subsystem references and returns canonical member order.
-    /// Client and context-fragment references are intentionally opaque because
-    /// their lifecycle belongs to their provider or client.
+impl ArchitectureStrand {
+    /// Validates Element references and returns canonical member order.
     ///
     /// # Errors
     ///
     /// Returns an error for an unsupported version, empty required value,
-    /// duplicate reference or position, or an unknown engine-owned reference.
+    /// duplicate Element or position, or an unknown architecture Element.
     pub fn validate_and_canonicalize(
         &mut self,
         elements: &dyn ArchitectureElementCatalog,
-        lineage: &dyn ExecutionLineageStore,
     ) -> Result<(), StrandError> {
-        if self.contract_version != SHARED_STRAND_CONTRACT_VERSION {
+        if self.contract_version != ARCHITECTURE_STRAND_CONTRACT_VERSION {
             return Err(StrandError::UnsupportedVersion(
                 self.contract_version.clone(),
             ));
         }
         nonempty("id", &self.id)?;
-        nonempty("purpose", &self.purpose)?;
         if self.members.is_empty() {
             return Err(StrandError::EmptyMembers);
         }
 
-        let mut references = BTreeSet::new();
+        let mut element_ids = BTreeSet::new();
         let mut positions = BTreeSet::new();
         for member in &self.members {
-            nonempty("member.reference.id", &member.reference.id)?;
-            nonempty("member.role", &member.role)?;
-            nonempty("member.provenance.source", &member.provenance.source)?;
-            if !references.insert(member.reference.clone()) {
-                return Err(StrandError::DuplicateReference(member.reference.clone()));
+            nonempty("member.element_id", &member.element_id)?;
+            nonempty("member.provenance.producer", &member.provenance.producer)?;
+            if !element_ids.insert(member.element_id.clone()) {
+                return Err(StrandError::DuplicateElement(member.element_id.clone()));
             }
             if !positions.insert(member.position) {
                 return Err(StrandError::DuplicatePosition(member.position));
             }
-            match member.reference.kind {
-                StrandReferenceKind::ArchitectureElement => {
-                    if !elements.contains_element(&member.reference.id) {
-                        return Err(StrandError::UnknownArchitectureElement(
-                            member.reference.id.clone(),
-                        ));
-                    }
-                }
-                StrandReferenceKind::Execution => {
-                    if lineage.execution(&member.reference.id).is_none() {
-                        return Err(StrandError::UnknownExecution(member.reference.id.clone()));
-                    }
-                }
-                StrandReferenceKind::ContextFragment | StrandReferenceKind::Client => {}
+            if !elements.contains_element(&member.element_id) {
+                return Err(StrandError::UnknownArchitectureElement(
+                    member.element_id.clone(),
+                ));
             }
         }
         self.members.sort_by(|left, right| {
             left.position
                 .cmp(&right.position)
-                .then(left.reference.cmp(&right.reference))
+                .then(left.element_id.cmp(&right.element_id))
         });
         Ok(())
     }
@@ -169,15 +135,25 @@ fn nonempty(field: &'static str, value: &str) -> Result<(), StrandError> {
     }
 }
 
+fn deserialize_strand_version<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let version = String::deserialize(deserializer)?;
+    if version != ARCHITECTURE_STRAND_CONTRACT_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported architecture-strand version {version:?}"
+        )));
+    }
+    Ok(version)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use super::*;
-    use crate::{
-        ExecutionLineageRecord, ExecutionStatus, InMemoryExecutionLineage,
-        LINEAGE_CONTEXT_CONTRACT_VERSION,
-    };
+    use crate::ArchitectureProvenanceKind;
 
     #[derive(Default)]
     struct Elements(BTreeSet<String>);
@@ -187,115 +163,96 @@ mod tests {
         }
     }
 
-    fn member(kind: StrandReferenceKind, id: &str, position: u64) -> StrandMember {
-        StrandMember {
-            reference: StrandReference {
-                kind,
-                id: id.into(),
-            },
+    fn member(id: &str, position: u64, role: ArchitectureStrandRole) -> ArchitectureStrandMember {
+        ArchitectureStrandMember {
+            element_id: id.into(),
             position,
-            role: "evidence".into(),
-            provenance: StrandProvenance {
-                kind: StrandProvenanceKind::Derived,
-                source: "test".into(),
-                detail: None,
+            role,
+            provenance: ArchitectureProvenance {
+                kind: ArchitectureProvenanceKind::Deterministic,
+                producer: "elements-rust".into(),
             },
         }
     }
 
-    fn dependencies() -> (Elements, InMemoryExecutionLineage) {
-        let elements = Elements(["file:src/lib.rs".into()].into());
-        let mut lineage = InMemoryExecutionLineage::default();
-        lineage
-            .append(
-                ExecutionLineageRecord {
-                    contract_version: LINEAGE_CONTEXT_CONTRACT_VERSION.into(),
-                    execution_id: "exec:1".into(),
-                    parent_execution_id: None,
-                    sequence: 1,
-                    operation: "inspect".into(),
-                    status: ExecutionStatus::Succeeded,
-                    element_ids: vec!["file:src/lib.rs".into()],
-                    inputs: vec![],
-                    outputs: vec![],
-                    attributes: BTreeMap::new(),
-                },
-                &elements,
-            )
-            .unwrap();
-        (elements, lineage)
+    fn elements() -> Elements {
+        Elements(["file:src/lib.rs".into(), "file:src/api.rs".into()].into())
     }
 
     #[test]
     fn fixture_is_compatible_and_canonical() {
-        let (elements, lineage) = dependencies();
+        let elements = elements();
         let fixture = include_str!("../testdata/strands/v1/shared-strand.json");
-        let mut strand: SharedStrand = serde_json::from_str(fixture).unwrap();
-        strand
-            .validate_and_canonicalize(&elements, &lineage)
-            .unwrap();
-        assert_eq!(strand.members[0].reference.id, "file:src/lib.rs");
-        assert_eq!(strand.members[1].reference.id, "exec:1");
-        assert_eq!(strand.members[2].reference.id, "fragment:summary");
-        assert_eq!(strand.members[3].reference.id, "client:viewer");
-        let decoded: SharedStrand =
+        let mut strand: ArchitectureStrand = serde_json::from_str(fixture).unwrap();
+        strand.validate_and_canonicalize(&elements).unwrap();
+        assert_eq!(strand.members[0].element_id, "file:src/lib.rs");
+        assert_eq!(strand.members[1].element_id, "file:src/api.rs");
+        let decoded: ArchitectureStrand =
             serde_json::from_str(&serde_json::to_string(&strand).unwrap()).unwrap();
         assert_eq!(decoded, strand);
     }
 
     #[test]
-    fn rejects_unknown_engine_references_and_duplicates() {
-        let (elements, lineage) = dependencies();
-        let mut strand = SharedStrand {
-            contract_version: "1.0".into(),
+    fn rejects_unknown_elements_and_duplicates() {
+        let elements = elements();
+        let mut strand = ArchitectureStrand {
+            contract_version: ARCHITECTURE_STRAND_CONTRACT_VERSION.into(),
             id: "strand:x".into(),
-            purpose: "agent handoff".into(),
-            members: vec![member(StrandReferenceKind::Execution, "missing", 1)],
+            kind: ArchitectureStrandKind::DependencyEvidence,
+            members: vec![member("missing", 1, ArchitectureStrandRole::Subject)],
         };
         assert!(matches!(
-            strand.validate_and_canonicalize(&elements, &lineage),
-            Err(StrandError::UnknownExecution(_))
+            strand.validate_and_canonicalize(&elements),
+            Err(StrandError::UnknownArchitectureElement(_))
         ));
         strand.members = vec![
-            member(
-                StrandReferenceKind::ArchitectureElement,
-                "file:src/lib.rs",
-                1,
-            ),
-            member(
-                StrandReferenceKind::ArchitectureElement,
-                "file:src/lib.rs",
-                2,
-            ),
+            member("file:src/lib.rs", 1, ArchitectureStrandRole::Subject),
+            member("file:src/lib.rs", 2, ArchitectureStrandRole::Evidence),
         ];
         assert!(matches!(
-            strand.validate_and_canonicalize(&elements, &lineage),
-            Err(StrandError::DuplicateReference(_))
+            strand.validate_and_canonicalize(&elements),
+            Err(StrandError::DuplicateElement(_))
         ));
     }
 
     #[test]
     fn rejects_bad_version_empty_values_and_duplicate_positions() {
-        let (elements, lineage) = dependencies();
-        let mut strand = SharedStrand {
+        let elements = elements();
+        let mut strand = ArchitectureStrand {
             contract_version: "2.0".into(),
             id: "strand:x".into(),
-            purpose: "handoff".into(),
-            members: vec![member(StrandReferenceKind::Client, "client:a", 1)],
+            kind: ArchitectureStrandKind::ReconciliationEvidence,
+            members: vec![member(
+                "file:src/lib.rs",
+                1,
+                ArchitectureStrandRole::Subject,
+            )],
         };
         assert!(matches!(
-            strand.validate_and_canonicalize(&elements, &lineage),
+            strand.validate_and_canonicalize(&elements),
             Err(StrandError::UnsupportedVersion(_))
         ));
-        strand.contract_version = "1.0".into();
+        strand.contract_version = ARCHITECTURE_STRAND_CONTRACT_VERSION.into();
         strand.members.push(member(
-            StrandReferenceKind::ContextFragment,
-            "fragment:a",
+            "file:src/api.rs",
             1,
+            ArchitectureStrandRole::Evidence,
         ));
         assert!(matches!(
-            strand.validate_and_canonicalize(&elements, &lineage),
+            strand.validate_and_canonicalize(&elements),
             Err(StrandError::DuplicatePosition(1))
         ));
+    }
+
+    #[test]
+    fn rejects_legacy_cross_domain_and_authoritative_link_shapes() {
+        for forbidden in [
+            r#"{"contract_version":"elements.architecture-strand/1.0","id":"strand:x","kind":"dependency_evidence","members":[],"goal_refs":[]}"#,
+            r#"{"contract_version":"elements.architecture-strand/1.0","id":"strand:x","kind":"dependency_evidence","members":[],"predicate":"achieves"}"#,
+            r#"{"contract_version":"elements.architecture-strand/1.0","id":"strand:x","kind":"dependency_evidence","members":[],"reverse_links":[]}"#,
+            r#"{"contract_version":"elements.architecture-strand/1.0","id":"strand:x","kind":"dependency_evidence","members":[{"reference":{"kind":"execution","id":"exec:1"},"position":1,"role":"evidence","provenance":{"kind":"deterministic","producer":"test"}}]}"#,
+        ] {
+            assert!(serde_json::from_str::<ArchitectureStrand>(forbidden).is_err());
+        }
     }
 }

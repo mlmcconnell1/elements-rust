@@ -66,8 +66,8 @@ Acceptance gates:
   pending/request/upsert/import/audit/progress, and freshness/applicability. The Go
   implementation is no longer authoritative for these decisions.
 - Architecture intent, observed-versus-intended reconciliation, policy evaluation,
-  violations, execution lineage, context-provider interfaces, and shared strands
-  types have versioned contracts and conformance coverage.
+  violations, architecture-local assessments, bounded context, and Element-only
+  evidence strands have versioned contracts and conformance coverage.
 - Working-tree, staged, and ref-pair impact analysis passes the `impact-diff`
   fixture and explains how changed paths map to architecture nodes.
 - All R0 robot operations call the same Rust application services used by producer

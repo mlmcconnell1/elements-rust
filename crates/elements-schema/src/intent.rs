@@ -364,6 +364,18 @@ impl IntentRecord {
         }
     }
 
+    fn extensions(&self) -> &BTreeMap<String, Value> {
+        match self {
+            Self::IntendedBoundary(value) => &value.extensions,
+            Self::RelationshipRule(value) => &value.extensions,
+            Self::Layer(value) => &value.extensions,
+            Self::Ownership(value) => &value.extensions,
+            Self::Applicability(value) => &value.extensions,
+            Self::PlannedElement(value) => &value.extensions,
+            Self::PlannedRelationship(value) => &value.extensions,
+        }
+    }
+
     #[must_use]
     pub fn validate(&self) -> IntentValidationResult {
         validate_intent_record(self)
@@ -732,7 +744,66 @@ pub fn validate_intent_record(record: &IntentRecord) -> IntentValidationResult {
             validate_nonblank_unique(&mut result, &value.common, "supersedes", &value.supersedes);
         }
     }
+    validate_authority_extensions(
+        &mut result,
+        record.common(),
+        "extensions",
+        record.extensions(),
+    );
     result
+}
+
+fn validate_authority_extensions(
+    result: &mut IntentValidationResult,
+    common: &IntentCommon,
+    path: &str,
+    extensions: &BTreeMap<String, Value>,
+) {
+    const FORBIDDEN: &[&str] = &[
+        "goal_refs",
+        "predicate",
+        "reverse_links",
+        "reverse_dependencies",
+        "bead_closed",
+        "bead_status",
+        "execution_id",
+        "parent_execution_id",
+        "operation",
+    ];
+    for (key, value) in extensions {
+        let field = format!("{path}.{key}");
+        if FORBIDDEN.contains(&key.as_str()) {
+            result.error(
+                common,
+                &field,
+                "cross-domain authority is not valid architecture intent",
+            );
+        }
+        validate_authority_value(result, common, &field, value);
+    }
+}
+
+fn validate_authority_value(
+    result: &mut IntentValidationResult,
+    common: &IntentCommon,
+    path: &str,
+    value: &Value,
+) {
+    match value {
+        Value::Object(object) => {
+            let extensions = object
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            validate_authority_extensions(result, common, path, &extensions);
+        }
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                validate_authority_value(result, common, &format!("{path}[{index}]"), value);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
 }
 
 /// Validate records individually and then validate stream-wide identities and references.
@@ -966,6 +1037,23 @@ mod tests {
             let encoded = serde_json::to_string(&record).unwrap();
             let decoded: IntentRecord = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, record);
+        }
+    }
+
+    #[test]
+    fn intent_extensions_reject_cross_domain_authority_recursively() {
+        for forbidden in [
+            r#""goal_refs":["goal:1"]"#,
+            r#""predicate":"achieves""#,
+            r#""reverse_links":["goal:1"]"#,
+            r#""bead_closed":true"#,
+            r#""execution_id":"exec:1""#,
+            r#""future":{"nested":{"operation":"deploy"}}"#,
+        ] {
+            let record = parse(&format!(
+                r#"{{"schema_version":"1.0","record_type":"layer","id":"layer:boundary","provenance":"declared","name":"boundary","rank":1,"members":{{"path_globs":["src/**"]}},{forbidden}}}"#
+            ));
+            assert!(record.validate().has_errors(), "accepted {forbidden}");
         }
     }
 

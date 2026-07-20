@@ -10,7 +10,7 @@ the sibling Go `elements-viewer` repository owns the interactive terminal UI.
 - deterministic repository extraction
 - architecture intent, reconciliation, policies, and violations
 - graph analysis, impact, freshness, and applicability
-- annotations, provenance, execution lineage, and context providers
+- annotations, architecture-local assessment provenance, and bounded context
 - headless JSON/JSONL interfaces and robot commands
 - a typed long-lived session used by the Go viewer
 

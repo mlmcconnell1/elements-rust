@@ -5,12 +5,18 @@ Gate: `arch-viewer-do4n.7`
 Decision: **PASS**, subject to the repository changes and fixtures reviewed here
 remaining green in the final clean-worktree gate.
 
+System-v4 boundary note (2026-07-20): the original generic execution-lineage,
+context-provider, and cross-subsystem strand conclusions below were too broad.
+They are superseded by architecture-local assessment, bounded context, and
+Element-only strand contracts. Functional execution and cross-domain lifecycle
+remain with their native providers.
+
 ## Decision
 
 Rust is the authoritative writer and semantic engine for scaffold facts,
 normalized identity/model construction, overlays and provenance, enrichment,
 intent, reconciliation, policy, freshness/applicability, merge presentation,
-lineage/context, shared strands, graph analysis, impact, robot output, and the
+architecture assessments/context/strands, graph analysis, impact, robot output, and the
 typed viewer session. The Go TUI consumes Rust projections and owns only process
 supervision, interaction state, navigation, layout, and rendering.
 
@@ -29,12 +35,12 @@ file removal remains separately permission-gated.
 | Enrichment pending/request/upsert/import/audit/progress | Shared `elements-app` selection/request/mutation/view services and CLI routes; `testdata/enrichment-parity` covers incomplete records, aliases, conflicts, imports, progress/dashboard denominator, stale inputs, and mutation diagnostics. PASS. |
 | Intent schema and validation | Versioned `elements-schema::intent` records, cross-record validation, applicability references, unsupported/malformed diagnostics, and `testdata/ccsm/intent-policy.jsonl`. PASS. |
 | Reconciliation and policy | `elements-core::analysis::reconciliation` is the single evaluator used by application, robot, CLI enrichment, and session services. Stable finding IDs, evidence, applicability, changed-ID reevaluation, and intent-policy goldens pass. PASS. |
-| Freshness and applicability | `elements-app::freshness` reports scaffold, intent, annotation, policy, lineage, and derived-artifact state with typed reason/action codes. CLI/session use the shared report; compatibility coarse fields remain projections. PASS. |
-| Lineage and bounded context | Version `1.0` execution records/store and context-provider contracts validate architecture links, parents, deterministic ordering, item/UTF-8 byte bounds, and serde shape. PASS. |
-| Shared strands | Version `1.0` architecture/execution/context/client references, provenance, canonical ordering, engine-owned validation, and compatibility fixture pass. PASS. |
+| Freshness and applicability | `elements-app::freshness` reports scaffold, intent, annotation, policy, architecture-assessment, and derived-artifact state with typed reason/action codes. CLI/session use the shared report; compatibility coarse fields remain projections. PASS. |
+| Architecture assessments and bounded context | Versioned assessment records and typed architecture context validate Element links, deterministic ordering, strict item/UTF-8 byte bounds, and closed serde shapes. Generic execution fields are rejected. PASS (supersedes original R1 lineage scope). |
+| Architecture strands | Versioned Element-only evidence references, typed roles/provenance, canonical ordering, catalog validation, and boundary fixtures pass. Execution/context/client and arbitrary-predicate shapes are rejected. PASS (supersedes original R1 shared scope). |
 | Robot and session service convergence | Robot summary/node/graph/layers/impact/progress/violations and session projections call Rust application services. Robot violations uses the same architecture-intent policy evaluator rather than a hard-coded or Go policy path. PASS. |
 | Go consumer ownership | `cmd/archv` interactive path starts `sessionclient`, then `ui.RunCore`; `pkg/ui/core.go` renders typed hierarchy/node/graph/search/filter/impact/policy/reconciliation/freshness projections. It does not load the legacy graph or recompute semantic results. PASS. |
-| Versioning and compatibility | CCSM, intent, lineage/context, strands, and session protocol are independently versioned. Shared Rust/Go protocol goldens, unknown-additive-field tests, incompatible-major rejection, deterministic fixtures, and structured machine errors pass. PASS. |
+| Versioning and compatibility | CCSM, intent, architecture assessments/context/strands, and session protocol are independently versioned. Shared Rust/Go protocol goldens, incompatible-major rejection, deterministic fixtures, and structured machine errors pass. PASS. |
 
 ## Executed end-to-end workflow
 
@@ -66,9 +72,9 @@ produced 2,299 production nodes, 309 edges, 2,257 components, and 3 cycles.
 Scaffolding took 19.88 seconds at 24,780 KiB maximum RSS; summary took 0.39
 seconds at 41,944 KiB, and compact rollup took 0.50 seconds at 41,828 KiB.
 
-Lineage/context and strands are transport-independent interfaces rather than
-repository-mutating commands; their end-to-end workflow is their conformance
-suite over a normalized architecture catalog and execution store. Those tests
+Architecture assessments, context, and strands are transport-independent
+interfaces rather than repository-mutating commands; their end-to-end workflow
+is their conformance suite over a normalized architecture catalog. Those tests
 were run alongside the CLI workflow.
 
 ## Compatibility decisions

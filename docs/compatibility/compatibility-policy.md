@@ -20,7 +20,7 @@ Compatibility means preserving observable product contracts where they remain us
 - extraction and deterministic facts;
 - annotations, provenance, applicability, and freshness;
 - observed-versus-intended reconciliation;
-- policies, violations, lineage, and context-provider semantics;
+- policies, violations, architecture assessments, and bounded architecture context;
 - canonical graph construction and graph analysis;
 - impact analysis;
 - machine-readable robot, JSON, JSONL, session-protocol, and future MCP output.

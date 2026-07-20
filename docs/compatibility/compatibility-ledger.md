@@ -123,7 +123,7 @@ them as Tier 1; the protocol as a whole is not Tier 1.
 | presentation merge JSONL | Tier 1 where pinned | Rust merge service | `testdata/merge/expected.jsonl` exact test | Proven for the pinned minimal golden; broader diagnostics/discovery remain partial. |
 | architecture intent/policy | Tier 2; intentional replacement of Go layer-policy meaning | Rust intent/reconciliation/policy services | intent-policy fixture and goldens; R1 decision | Proven as a Rust contract, not Go semantic parity. Migration requires users to adopt versioned architecture intent. |
 | freshness/applicability projections | Tier 2 | Rust freshness service | freshness tests and R1 review | Proven as a Rust contract; only compatibility projection fields should be treated as legacy parity. |
-| lineage/context and strands | Tier 2 | Rust versioned contracts | Rust conformance suites and R1 review | Proven as Rust contracts; no equivalent Go command surface. |
+| architecture assessments/context/strands | Tier 2 | Narrow Rust architecture-local contracts | Rust authority-boundary conformance suites and system-v4 review | Proven for architecture-local semantics; generic execution and cross-domain reference authority are explicitly rejected. |
 | session protocol fixture/schema | Tier 2, with exact golden-message tests where named | Rust server plus language-neutral spec | `elements-viewer/protocol/viewer-session-v1.*`, Go/Rust conformance tests | Proven for protocol 1.0; additive capability evolution remains negotiation-gated. |
 | paired release compatibility metadata | Tier 2 | paired packaging metadata | `elements-viewer/release/compatibility.json`; R2 preview evidence | Proven for the reviewed preview pair only; future release pairs require regenerated evidence. |
 

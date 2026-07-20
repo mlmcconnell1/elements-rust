@@ -7,7 +7,7 @@ use std::{
     time::SystemTime,
 };
 
-use elements_core::ExecutionLineageRecord;
+use elements_core::ArchitectureAssessmentRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::{DatasetContext, enrich_views, robot_reconcile::IntentEvaluationOptions};
@@ -19,7 +19,7 @@ pub enum ArtifactKind {
     Intent,
     Annotations,
     PolicyResult,
-    Lineage,
+    Assessments,
     DerivedOutput,
 }
 
@@ -55,7 +55,7 @@ pub enum FreshnessReasonCode {
     IntentMatchedContext,
     IntentExcludedByContext,
     NoApplicableIntent,
-    LineageElementMissing,
+    AssessmentElementMissing,
     DerivedOlderThanInput,
 }
 
@@ -66,7 +66,7 @@ pub enum RefreshActionCode {
     Enrich,
     ReviewIntent,
     ReconcilePolicy,
-    RefreshLineage,
+    RefreshAssessments,
     RegenerateOutput,
 }
 
@@ -100,7 +100,7 @@ pub struct ArtifactAssessment {
 #[derive(Clone, Debug, Default)]
 pub struct FreshnessOptions {
     pub intent: IntentEvaluationOptions,
-    pub lineage_path: Option<PathBuf>,
+    pub assessment_path: Option<PathBuf>,
     pub derived_outputs: Vec<PathBuf>,
 }
 
@@ -120,12 +120,12 @@ pub fn assess(context: &DatasetContext, options: &FreshnessOptions) -> Freshness
     let annotations = annotation_assessment(context, scaffold.freshness);
     let (intent, reconciliation) = intent_assessment(context, &options.intent);
     let policy = policy_assessment(&intent, reconciliation.as_ref());
-    let lineage_path = options
-        .lineage_path
+    let assessment_path = options
+        .assessment_path
         .clone()
-        .unwrap_or_else(|| context.artifact_root.join("elements.lineage.jsonl"));
-    let lineage = lineage_assessment(context, &lineage_path, scaffold.freshness);
-    let mut artifacts = vec![scaffold, intent, annotations, policy, lineage];
+        .unwrap_or_else(|| context.artifact_root.join("elements.assessments.jsonl"));
+    let assessments = assessment_artifact(context, &assessment_path, scaffold.freshness);
+    let mut artifacts = vec![scaffold, intent, annotations, policy, assessments];
     for (index, path) in options.derived_outputs.iter().enumerate() {
         artifacts.push(derived_assessment(index, path, &artifacts));
     }
@@ -437,29 +437,29 @@ fn policy_assessment(
     )
 }
 
-fn lineage_assessment(
+fn assessment_artifact(
     context: &DatasetContext,
     path: &Path,
     scaffold: FreshnessState,
 ) -> ArtifactAssessment {
     if !path.exists() {
         return missing(
-            "lineage",
-            ArtifactKind::Lineage,
+            "assessments",
+            ArtifactKind::Assessments,
             path,
-            RefreshActionCode::RefreshLineage,
-            "regenerate execution lineage",
+            RefreshActionCode::RefreshAssessments,
+            "regenerate architecture assessments",
         );
     }
     let text = match fs::read_to_string(path) {
         Ok(value) => value,
         Err(error) => {
             return invalid_file(
-                "lineage",
-                ArtifactKind::Lineage,
+                "assessments",
+                ArtifactKind::Assessments,
                 path,
                 error.to_string(),
-                RefreshActionCode::RefreshLineage,
+                RefreshActionCode::RefreshAssessments,
             );
         }
     };
@@ -469,7 +469,7 @@ fn lineage_assessment(
         .filter(|line| !line.trim().is_empty())
         .enumerate()
     {
-        match serde_json::from_str::<ExecutionLineageRecord>(line) {
+        match serde_json::from_str::<ArchitectureAssessmentRecord>(line) {
             Ok(record) => {
                 for id in record.element_ids {
                     if context.model.element(&id).is_none() {
@@ -479,31 +479,31 @@ fn lineage_assessment(
             }
             Err(error) => {
                 return invalid_file(
-                    "lineage",
-                    ArtifactKind::Lineage,
+                    "assessments",
+                    ArtifactKind::Assessments,
                     path,
                     format!("line {}: {error}", index + 1),
-                    RefreshActionCode::RefreshLineage,
+                    RefreshActionCode::RefreshAssessments,
                 );
             }
         }
     }
     if !unknown.is_empty() {
         return assessment(
-            "lineage",
-            ArtifactKind::Lineage,
+            "assessments",
+            ArtifactKind::Assessments,
             Some(path.into()),
             FreshnessState::Stale,
             ApplicabilityState::PartiallyApplicable,
             vec![FreshnessReason {
-                code: FreshnessReasonCode::LineageElementMissing,
-                message: "lineage references elements absent from scaffold".into(),
+                code: FreshnessReasonCode::AssessmentElementMissing,
+                message: "assessments reference Elements absent from scaffold".into(),
                 related_ids: unknown.into_iter().collect(),
             }],
             vec![action(
-                RefreshActionCode::RefreshLineage,
-                "regenerate execution lineage",
-                FreshnessReasonCode::LineageElementMissing,
+                RefreshActionCode::RefreshAssessments,
+                "regenerate architecture assessments",
+                FreshnessReasonCode::AssessmentElementMissing,
             )],
         );
     }
@@ -513,8 +513,8 @@ fn lineage_assessment(
         FreshnessState::Current
     };
     assessment(
-        "lineage",
-        ArtifactKind::Lineage,
+        "assessments",
+        ArtifactKind::Assessments,
         Some(path.into()),
         state,
         ApplicabilityState::Applicable,
@@ -524,12 +524,12 @@ fn lineage_assessment(
             } else {
                 FreshnessReasonCode::UpstreamStale
             },
-            "lineage references resolve against the scaffold",
+            "assessment Elements resolve against the scaffold",
         )],
         if state == FreshnessState::Stale {
             vec![action(
-                RefreshActionCode::RefreshLineage,
-                "regenerate execution lineage",
+                RefreshActionCode::RefreshAssessments,
+                "regenerate architecture assessments",
                 FreshnessReasonCode::UpstreamStale,
             )]
         } else {
@@ -712,7 +712,7 @@ mod tests {
                 ArtifactKind::Intent,
                 ArtifactKind::Annotations,
                 ArtifactKind::PolicyResult,
-                ArtifactKind::Lineage
+                ArtifactKind::Assessments
             ]
         );
         let intent = &report.artifacts[1];
@@ -732,7 +732,7 @@ mod tests {
         );
     }
     #[test]
-    fn context_applicability_orphans_lineage_and_derived_staleness_are_explained() {
+    fn context_applicability_orphans_assessments_and_derived_staleness_are_explained() {
         let root = tempfile::tempdir().unwrap();
         let _ = context(root.path());
         fs::write(
@@ -741,8 +741,8 @@ mod tests {
         )
         .unwrap();
         fs::write(root.path().join(".elements/elements.intent.jsonl"), concat!("{\"schema_version\":\"1.0\",\"record_type\":\"ownership\",\"id\":\"own\",\"provenance\":\"declared\",\"subject\":{\"element_ids\":[\"a\"]},\"owners\":[\"team\"]}\n", "{\"schema_version\":\"1.0\",\"record_type\":\"applicability\",\"id\":\"apply\",\"provenance\":\"declared\",\"intent_ids\":[\"own\"],\"branches\":[\"release/*\"]}\n")).unwrap();
-        let lineage = root.path().join(".elements/elements.lineage.jsonl");
-        fs::write(&lineage, "{\"contract_version\":\"1.0\",\"execution_id\":\"e\",\"sequence\":1,\"operation\":\"x\",\"status\":\"succeeded\",\"element_ids\":[\"gone\"],\"inputs\":[],\"outputs\":[],\"attributes\":{}}\n").unwrap();
+        let assessments = root.path().join(".elements/elements.assessments.jsonl");
+        fs::write(&assessments, "{\"contract_version\":\"elements.architecture-assessment/1.0\",\"assessment_id\":\"assessment:e\",\"sequence\":1,\"kind\":\"freshness\",\"status\":\"indeterminate\",\"element_ids\":[\"gone\"],\"summary\":\"fixture\",\"provenance\":{\"kind\":\"deterministic\",\"producer\":\"test\"}}\n").unwrap();
         let derived = root.path().join("out.json");
         fs::write(&derived, "{}\n").unwrap();
         let context = DatasetContext::load(
@@ -757,7 +757,7 @@ mod tests {
                     branch: "main".into(),
                     ..IntentEvaluationOptions::default()
                 },
-                lineage_path: Some(lineage),
+                assessment_path: Some(assessments),
                 derived_outputs: vec![derived],
             },
         );
@@ -771,7 +771,7 @@ mod tests {
         );
         assert_eq!(
             report.artifacts[4].reasons[0].code,
-            FreshnessReasonCode::LineageElementMissing
+            FreshnessReasonCode::AssessmentElementMissing
         );
         assert_eq!(report.artifacts[5].freshness, FreshnessState::Stale);
     }

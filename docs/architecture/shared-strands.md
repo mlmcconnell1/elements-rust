@@ -1,25 +1,23 @@
-# Shared Strands
+# Architecture-local Strands
 
-Shared strands are versioned, transport-neutral threads that connect objects
-owned by architecture, execution-lineage, context-provider, and client
-subsystems. They carry identity and provenance; they do not copy or redefine
-the referenced objects.
+Architecture strands are versioned, transport-neutral evidence groupings that
+connect Elements owned by this architecture engine. They do not connect
+executions, goals, context fragments, clients, Beads, or opaque cross-domain
+objects.
 
-The canonical Rust contract is `elements_core::SharedStrand`. Its current contract
-version is `1.0`, exposed by `SHARED_STRAND_CONTRACT_VERSION`.
+The canonical Rust contract is `elements_core::ArchitectureStrand`. Its current
+version is `elements.architecture-strand/1.0`.
 
 ## References and ownership
 
-Each member has a typed `StrandReference`:
+Each member contains exactly one canonical `element_id`, a typed architecture
+role, an explicit position, and architecture-local provenance. Strand kinds are
+limited to dependency, reconciliation, policy, and change evidence.
 
-- `architecture_element` refers to a normalized model element;
-- `execution` refers to an execution-lineage record;
-- `context_fragment` refers to provider-owned bounded context;
-- `client` refers to an opaque client-owned identity.
-
-The core validates architecture and execution identities because those objects
-are engine-owned. Context and client identities remain opaque so the contract
-does not couple their lifecycle to one provider, protocol, or viewer.
+Every member identity must resolve in the architecture catalog. A strand may
+group evidence but cannot assert an arbitrary predicate or store authoritative
+reverse links; reverse dependencies are computed from canonical directed
+architecture relationships.
 
 ## Ordering and provenance
 
@@ -27,15 +25,16 @@ Every member has an explicit numeric `position`; input array order has no
 semantic meaning. Canonicalization sorts by position and then typed reference.
 Positions and typed references must both be unique within a strand.
 
-Membership provenance is `declared`, `derived`, or `imported` and includes a
-required source plus optional detail. Roles are non-empty, caller-defined labels
-such as `subject`, `inspection`, `context`, or `consumer`.
+Membership provenance is typed as deterministic, declared, inferred, or
+imported and includes a required producer. Roles are the closed set `subject`,
+`dependency`, `evidence`, and `replacement`.
 
 ## Compatibility and validation
 
-Consumers must reject unsupported versions, empty required values, empty
-strands, duplicate positions or references, and unknown engine-owned
-references. The fixture at
-`crates/elements-core/testdata/strands/v1/shared-strand.json` covers all four
-reference namespaces, deliberately uses non-canonical input order, and is
-exercised by serde round-trip and deterministic canonicalization tests.
+Consumers reject unsupported versions, unknown fields, empty required values,
+empty strands, duplicate positions or Elements, and unknown Elements. The
+fixture at
+`crates/elements-core/testdata/strands/v1/shared-strand.json` covers
+architecture-local member semantics, deliberately uses non-canonical input order, and is
+exercised by serde round-trip and deterministic canonicalization tests. Legacy
+execution, client, and context-fragment reference shapes are rejected.
