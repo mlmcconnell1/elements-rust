@@ -116,9 +116,24 @@ pub struct ImplementationArtifact {
 }
 
 /// Context in which an Element change applies.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeApplicabilityStatus {
+    /// The change applies under the recorded conditions.
+    Applicable,
+    /// The change does not apply under the recorded conditions.
+    Inapplicable,
+    /// The producer could not determine applicability.
+    Indeterminate,
+}
+
+/// Context in which an Element change applies, plus any explicit assessment.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeApplicability {
+    /// Explicit provider-owned applicability assessment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<ChangeApplicabilityStatus>,
     /// Stable logical project identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,

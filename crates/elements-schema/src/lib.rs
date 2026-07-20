@@ -3,12 +3,14 @@
 mod annotation;
 mod ccsm;
 mod change_ledger;
+mod change_provider;
 mod intent;
 mod reference;
 
 pub use annotation::*;
 pub use ccsm::*;
 pub use change_ledger::*;
+pub use change_provider::*;
 pub use intent::*;
 pub use reference::*;
 

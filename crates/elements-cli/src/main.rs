@@ -292,6 +292,40 @@ struct ChangeMutationCli {
     dry_run: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum ChangeFreshnessCli {
+    #[default]
+    Current,
+    Stale,
+    Indeterminate,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust change resolve")]
+struct ChangeResolveCli {
+    #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
+    file: PathBuf,
+    #[arg(
+        long = "project-metadata",
+        default_value = arch_app::change_provider::DEFAULT_PROJECT_METADATA
+    )]
+    project_metadata: PathBuf,
+    #[arg(long, value_enum, default_value_t)]
+    freshness: ChangeFreshnessCli,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust capabilities")]
+struct CapabilitiesCli {
+    #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
+    change_ledger: PathBuf,
+    #[arg(
+        long = "project-metadata",
+        default_value = arch_app::change_provider::DEFAULT_PROJECT_METADATA
+    )]
+    project_metadata: PathBuf,
+}
+
 #[derive(Clone, Debug, Parser)]
 #[command(name = "elements-rust intent validate")]
 struct IntentValidateCli {
@@ -1479,6 +1513,12 @@ where
     }
     if arguments
         .get(1)
+        .is_some_and(|argument| argument == "capabilities")
+    {
+        return run_capabilities(arguments, working_directory, stdout, stderr);
+    }
+    if arguments
+        .get(1)
         .is_some_and(|argument| argument == "intent")
     {
         return run_intent(arguments, working_directory, stdout, stderr);
@@ -1594,11 +1634,11 @@ fn run_intent(
 }
 
 const fn top_level_help() -> &'static str {
-    "Architecture engine for agents and automation\n\nUsage: elements-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold  Extract deterministic architecture facts from a repository\n  intent    Validate, inspect, import, and update planned architecture intent\n  change    Append and inspect durable Element implementation changes\n  merge     Export presentation-only JSONL from scaffold and annotations\n  enrich    Inspect and update enrichment, reconciliation, policy, and freshness\n  session   Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'elements-rust change --help', 'elements-rust intent --help',\n'elements-rust scaffold --help', or 'elements-rust enrich <command> --help'\nfor command-specific options.\n"
+    "Architecture engine for agents and automation\n\nUsage: elements-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold      Extract deterministic architecture facts from a repository\n  intent        Validate, inspect, import, and update planned architecture intent\n  change        Append, inspect, and resolve durable Element changes\n  capabilities  Discover read-only provider contracts and commands\n  merge         Export presentation-only JSONL from scaffold and annotations\n  enrich        Inspect and update enrichment, reconciliation, policy, and freshness\n  session       Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'elements-rust change --help', 'elements-rust intent --help',\n'elements-rust scaffold --help', or 'elements-rust enrich <command> --help'\nfor command-specific options.\n"
 }
 
 const fn change_help() -> &'static str {
-    "Manage the append-only Element change ledger\n\nUsage: elements-rust change <COMMAND> [OPTIONS]\n\nCommands:\n  inspect     Inspect immutable and effective change history\n  append      Append one immutable element_change record\n  correct     Append a correction amendment\n  invalidate  Append an invalidation amendment\n  supersede   Append a supersession amendment\n\nMutation input is one canonical JSON object supplied with --input or --stdin.\nLocal writes validate v4 bead_refs without contacting Beads.\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage the append-only Element change ledger\n\nUsage: elements-rust change <COMMAND> [OPTIONS]\n\nCommands:\n  inspect     Inspect immutable and effective change history\n  resolve     Emit a read-only elements.change-resolution/1.0 snapshot\n  append      Append one immutable element_change record\n  correct     Append a correction amendment\n  invalidate  Append an invalidation amendment\n  supersede   Append a supersession amendment\n\nMutation input is one canonical JSON object supplied with --input or --stdin.\nLocal writes validate v4 bead_refs without contacting Beads.\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn run_change(
@@ -1623,10 +1663,56 @@ fn run_change(
     arguments.drain(1..=2);
     match command.as_str() {
         "inspect" => run_change_inspect(arguments, cwd, stdout, stderr),
+        "resolve" => run_change_resolve(arguments, cwd, stdout, stderr),
         "append" | "correct" | "invalidate" | "supersede" => {
             run_change_mutation(&command, arguments, cwd, stdout, stderr)
         }
         _ => mutation_error(stderr, &format!("unknown change command {command:?}")),
+    }
+}
+
+fn run_capabilities(
+    mut arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    arguments.remove(1);
+    let cli = match CapabilitiesCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    match arch_app::change_provider::capabilities(
+        &intent_path(&cli.project_metadata, cwd),
+        &intent_path(&cli.change_ledger, cwd),
+    ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_change_resolve(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match ChangeResolveCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let freshness = match cli.freshness {
+        ChangeFreshnessCli::Current => arch_schema::ChangeResolutionFreshness::Current,
+        ChangeFreshnessCli::Stale => arch_schema::ChangeResolutionFreshness::Stale,
+        ChangeFreshnessCli::Indeterminate => arch_schema::ChangeResolutionFreshness::Indeterminate,
+    };
+    match arch_app::change_provider::resolution_document(
+        &intent_path(&cli.project_metadata, cwd),
+        &intent_path(&cli.file, cwd),
+        freshness,
+    ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
     }
 }
 
@@ -2868,6 +2954,76 @@ mod tests {
                 .join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)
                 .exists()
         );
+    }
+
+    #[test]
+    fn capabilities_discover_the_exact_read_command_and_resolution_is_write_free() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        fs::write(
+            root.path()
+                .join(arch_app::change_provider::DEFAULT_PROJECT_METADATA),
+            r#"{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:cli-fixture"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("change.json"),
+            change_record("element-change:cli:active"),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "change", "append", "--input", "change.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let ledger_path = root
+            .path()
+            .join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER);
+        let original = fs::read(&ledger_path).unwrap();
+
+        stdout.clear();
+        assert_eq!(
+            run_from(["x", "capabilities"], root.path(), &mut stdout, &mut stderr,),
+            ExitStatus::Success
+        );
+        let capabilities: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(capabilities["provider"], "elements");
+        assert_eq!(
+            capabilities["capabilities"][0]["command"],
+            serde_json::json!(["change", "resolve"])
+        );
+        assert_eq!(capabilities["capabilities"][0]["read_only"], true);
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "change", "resolve", "--freshness", "stale"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let document: arch_schema::ElementChangeResolutionDocument =
+            serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(document.project_id().as_str(), "project:cli-fixture");
+        assert_eq!(document.changes().len(), 1);
+        assert_eq!(
+            document.changes()[0].native_id.as_str(),
+            "element-change:cli:active"
+        );
+        assert_eq!(
+            document.freshness(),
+            arch_schema::ChangeResolutionFreshness::Stale
+        );
+        assert_eq!(fs::read(ledger_path).unwrap(), original);
+        assert!(stderr.is_empty());
     }
 
     fn intent_layer(id: &str, rank: i32) -> String {

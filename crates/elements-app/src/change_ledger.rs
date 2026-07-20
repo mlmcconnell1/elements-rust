@@ -66,15 +66,22 @@ pub fn parse_record(input: &[u8]) -> Result<ElementChangeLedgerRecord, MachineEr
 ///
 /// Returns a typed failure for I/O, syntax, schema, or replay invariant errors.
 pub fn load(path: &Path) -> Result<ElementChangeLedger, MachineError> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ElementChangeLedger::new());
         }
         Err(error) => return Err(io_error("read Element change ledger", path, &error)),
     };
+    load_snapshot(path, &bytes)
+}
+
+pub(crate) fn load_snapshot(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<ElementChangeLedger, MachineError> {
     let mut records = Vec::new();
-    for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
+    for (index, line) in BufReader::new(bytes).split(b'\n').enumerate() {
         let bytes = line.map_err(|error| io_error("read Element change ledger", path, &error))?;
         let text = std::str::from_utf8(&bytes).map_err(|error| {
             invalid(format!(

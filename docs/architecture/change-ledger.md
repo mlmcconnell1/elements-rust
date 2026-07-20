@@ -49,11 +49,51 @@ elements-rust change invalidate --input invalidation.json
 elements-rust change supersede --input supersession.json
 elements-rust change inspect --id change:api:v1
 elements-rust change inspect --element-id el:file-api
+elements-rust capabilities
+elements-rust change resolve
 ```
 
 `change inspect` returns raw records in append order and separately returns the
 effective corrected projection. Original completed, partial, contradicted,
 invalidated, reverted, and superseded history therefore remains visible.
+
+## Exact resolution provider
+
+`elements-rust capabilities` advertises the installed, read-only
+`change.resolve` operation, its exact `elements.change-resolution/1.0`
+contract, and the command suffix a client should invoke. Project identity comes
+only from `.elements/elements.project.json`; the provider never guesses it from
+a repository path.
+
+`elements-rust change resolve` reads one immutable ledger snapshot and emits a
+deterministically ordered response for Goals and other system-v4 consumers. It
+does not refresh the ledger, contact Beads, regenerate architecture artifacts,
+or write provider state. The response distinguishes:
+
+- a current applicable change as `resolved` and `applicable`;
+- a retained invalidated, reverted, or superseded identity as `tombstoned`;
+- an explicitly non-applying current record as `resolved` and `inapplicable`;
+- an uncertain applicability assertion as `indeterminate`;
+- a change owned by another project through its explicit `project_id`; and
+- a missing native identity by its absence from `changes`.
+
+Snapshot freshness is explicit. The default is `current`; an operator relaying
+cached or unverifiable bytes must select `--freshness stale` or
+`--freshness indeterminate`. Goals treats either state conservatively rather
+than accepting it as current evidence.
+
+The current Goals CLI accepts an explicitly operator-wired provider snapshot
+through standard input. This is a live handoff from Elements without granting
+either process hidden write authority:
+
+```bash
+elements-rust change resolve \
+  | goals-rust --output json --elements-response /dev/stdin capabilities
+```
+
+Goals consumes exactly the bytes produced for that invocation. A deployment
+can replace the pipe with its own `LiveElementsProvider` callback while keeping
+the same contract and read-only boundary.
 
 ## Preservation and tombstones
 
