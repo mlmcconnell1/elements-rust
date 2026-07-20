@@ -1,0 +1,344 @@
+{
+  "schema_version": "elements.intent-migration-report/1.0",
+  "project_id": "project:elements-rust",
+  "prerequisites": {
+    "system_spec_version": "4.0",
+    "project_metadata_valid": true,
+    "change_ledger_valid": true,
+    "exact_change_contract": "elements.change-resolution/1.0",
+    "authority_boundary": "architecture_local",
+    "scaffold_file": "elements.scaffold.jsonl",
+    "scaffold_content_digest": "sha256:9d974e68b45a83d4a0195b358811546afb5f2da4c0c41296c17ab36d11018ef2"
+  },
+  "source": {
+    "file_name": "elements.intent.v1.jsonl",
+    "schema_versions": [
+      "1.1"
+    ],
+    "record_count": 23,
+    "content_digest": "sha256:ef4b8eb3854001258cb408970c4f34ba6b1a5572315b5dcee7b05f8e125346e6"
+  },
+  "target": {
+    "file_name": "elements.intent.jsonl",
+    "schema_versions": [
+      "elements.intent/2.0"
+    ],
+    "record_count": 23,
+    "content_digest": "sha256:5370a32cbe61362589e3177a7feadde5ae4b7318ef325c472c5bb0247fd0609b"
+  },
+  "inventory": [
+    {
+      "sequence": 1,
+      "id": "plan:elements-rust",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:10c8a316b4c0cbe8be0108bf58d8cce5070c3816ce9350982999beb6bf17296e",
+      "target_record_digest": "sha256:d24888c7aef37a6784c895b7bdef4baac69a6a72fbc8530c7537f15fe9764296",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 2,
+      "id": "plan:schema",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:6746978ec234a63ff20962fd2c5dc8bd03257d858e2cb606ee1e0e3c85bf96ff",
+      "target_record_digest": "sha256:57cd7e9a3d8210a5df73d7b099f3f6f2af798752b6de51f6291794c868a99908",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 3,
+      "id": "plan:v4-reference-contract",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:444e40243f4077cae6f38dc59c0cfc4c904f92adb1e16729c7c4f93679c3740e",
+      "target_record_digest": "sha256:56fdb0e8aaec853a7597f111658818ee68d35ba9618ea301f74e865707706904",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 4,
+      "id": "plan:core",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:cb24a7eda1074643d76186cf00f25566ad182f00ada20191bc7e596e8fe98e30",
+      "target_record_digest": "sha256:9a00cb745b853ba5c76895cc44611b0a687050ca708cc053be82d0c1c72946b7",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 5,
+      "id": "plan:change-ledger",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:2767e4d4843b3f9eebf11162539790b621b15c9b580f6dca87de648b563260eb",
+      "target_record_digest": "sha256:a27d42ba17308b9fcdc748490f2f9a7a8c1f4f5604f035e07fa00726a39301a9",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 6,
+      "id": "plan:application",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:95924f1c4a1c3d0f2acd1177120a5ee07a585e3c3fd2e39692267570dddf9a76",
+      "target_record_digest": "sha256:e6860f55d6b15a760d8bec517f319a44655ed47484cdc3c29937d4affbe35659",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 7,
+      "id": "plan:change-resolution",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:0b6218e34b41ac29b8f3c5d87af8876d3fd25445e18e669d9a4bf8b26dcdeb11",
+      "target_record_digest": "sha256:cbdab04d9d9fb8106da35e0a257c23c63a78b33f1ab8dcc03a141267e697d0f6",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 8,
+      "id": "plan:session-protocol",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:c3364c7121c649e8557fe362c46ca6ed05e0328f0661d980778a94241116f4bb",
+      "target_record_digest": "sha256:75d94adaf6517b1b50b66555350daef77d116c7807d3f7bbf7fa663540ddef89",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 9,
+      "id": "plan:session-server",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:31c5824c1543444f06337791c156598da2a0b2abbabe39b48b9efc90f51f2253",
+      "target_record_digest": "sha256:43e536ca30722798b4d8097050e72a6af1a74bfcd6cdc959ecf90684408c6697",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 10,
+      "id": "plan:cli",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:5d296ed00e583fb53c774463212f6139051553d573a538d1b3a27cce50364535",
+      "target_record_digest": "sha256:9f0064c15f4cd2303093aea11db666fbc4a031949d257e756791461e4485facd",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 11,
+      "id": "plan:tooling",
+      "record_type": "planned_element",
+      "source_record_digest": "sha256:8d1e3c27549b41cf6105258ccde8cb2abab1293550bf1f0d465ee2be5ecc1857",
+      "target_record_digest": "sha256:6efde612a4dfb72c047484a14e406f575fb66f2a071a3c0362da090e24942134",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 12,
+      "id": "plan-rel:core-schema",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:b8562e41d6be88b1530ef8195bbef8aab9af991104c2bafff58f28df4d4efeb2",
+      "target_record_digest": "sha256:878a66d7d1d2cde096560eae5c100de51334f49ceb40223b2b028ee97c84afe1",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 13,
+      "id": "plan-rel:application-core",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:44e892e07c8ed070eec2658726f8746cc102c1e54391d33ae02b9352ca2c6b09",
+      "target_record_digest": "sha256:4046cc663d02a63750a6bec966bee37483a651f58d542ceb062eeda749e3025a",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 14,
+      "id": "plan-rel:application-schema",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:b47dff796647382c4a4f34d71129bc7581b41a37be1fa3bdbf00fd8284ac9172",
+      "target_record_digest": "sha256:fe2f731e3fc4a9da9269c7d58c6683f57f7619fe7c9cbb7597672963221b5bb4",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 15,
+      "id": "plan-rel:change-ledger-reference-contract",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:d92db1c1d3313409f516421ac84ecbe6ba6fa1f7160378479f155f9f38c641cb",
+      "target_record_digest": "sha256:6bc08e71b8208e9e21148a39552b7e5f85e39229637f4e3283b1bf0a996b47a3",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 16,
+      "id": "plan-rel:change-resolution-ledger",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:e99df3572fbb97f3f68c65473f42acb30ce0b2f58be173e4ab20971ed66b14ee",
+      "target_record_digest": "sha256:be9d346a79e56d5a9e99b339141ed1c69d95479b1316f2ded864d65ffa6be369",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 17,
+      "id": "plan-rel:change-resolution-reference-contract",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:8acca20def4c456bd47eaef9adc1342779d0884fa32e43b6f4cec262696deea1",
+      "target_record_digest": "sha256:a806c1e0810075221ab2dbf3aacf9ecbffe64aac2be91237b30d72d43220f998",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 18,
+      "id": "plan-rel:session-server-application",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:33502818e5bd5c80de5e0e21ecda94fe479d3961d435809af672067ae9a37935",
+      "target_record_digest": "sha256:1fefa878d61b8849073e8b95bb0c0e641fa0acde8a6553fe41574e2bb8308d9f",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 19,
+      "id": "plan-rel:session-server-protocol",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:fb4936ef4426f73fc7aed0769ba67d7acc327c3c6cb3bfd0df5fa132aa29fbc9",
+      "target_record_digest": "sha256:fba2172b6988e47b5ab6f5d0d37426c0e7dc24be4e65bbe612744a6ad5e43640",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 20,
+      "id": "plan-rel:session-server-schema",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:a13eaaa619b879900b6c03885b6c3c42c4d4ea5f3753f5db78271f66b6749ddb",
+      "target_record_digest": "sha256:bd9219974bfc8707d011687a892e0b70ff1ab4bee1db29eb86edb9c1dd904f0b",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 21,
+      "id": "plan-rel:cli-application",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:c773f0b4f59b8b100e30ea6bf66fc677d7a6c065ea600fa975a0b19fca1ad8f4",
+      "target_record_digest": "sha256:531d1face2165f3a62cc1c37f2e950e7b4d50a861b77c45b2dbeef4ce554b44e",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 22,
+      "id": "plan-rel:cli-session-server",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:d5856dac8069310f13de292de4a91e614a1e2c46c12cf9ccaa6344640fdcd874",
+      "target_record_digest": "sha256:1cdfeb5fa4167b0b8ed6c3c0cc7f0f359990b74498c13734953ddba84f400e98",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    },
+    {
+      "sequence": 23,
+      "id": "plan-rel:cli-schema",
+      "record_type": "planned_relationship",
+      "source_record_digest": "sha256:046638b4933fe89a8e14cf225b80d4c697d6ff7a2666a77271edde465dd8490b",
+      "target_record_digest": "sha256:9f506ba448fe8b9daca85f0085327e251adb516dd39ab3b11850189f93b4d702",
+      "disposition": "transformed",
+      "transformations": [
+        "namespaced_schema_version",
+        "stable_project_identity",
+        "exact_source_witness"
+      ]
+    }
+  ],
+  "semantic_field_parity": true,
+  "assessment_parity": {
+    "equivalent": true,
+    "source_digest": "sha256:2dca6a7acf4d3064f7669159344ae6005ce8de6ae047ffa2ccf16719f1c41e58",
+    "target_digest": "sha256:2dca6a7acf4d3064f7669159344ae6005ce8de6ae047ffa2ccf16719f1c41e58",
+    "evaluated_identity_count": 23,
+    "finding_count": 23
+  },
+  "recovery": {
+    "retained_source_file": "elements.intent.v1.jsonl",
+    "retained_source_digest": "sha256:ef4b8eb3854001258cb408970c4f34ba6b1a5572315b5dcee7b05f8e125346e6",
+    "rollback_supported": true,
+    "rollback_instruction": "restore elements.intent.v1.jsonl as elements.intent.jsonl after validating the retained stream"
+  }
+}

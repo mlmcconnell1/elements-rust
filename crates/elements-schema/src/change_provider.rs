@@ -221,6 +221,8 @@ impl ElementsCapabilitiesDocument {
             record_schema_versions: vec![
                 text("elements.change/1.0"),
                 text("elements.change_amendment/1.0"),
+                text("elements.intent/2.0"),
+                text("elements.intent-migration-report/1.0"),
                 text("elements.project/1.0"),
             ],
             capabilities: vec![ElementsProviderCapability {

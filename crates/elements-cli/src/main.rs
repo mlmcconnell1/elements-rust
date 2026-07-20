@@ -427,6 +427,67 @@ struct IntentPromoteCli {
     dry_run: bool,
 }
 
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust intent migrate-v4")]
+struct IntentMigrateV4Cli {
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    source: PathBuf,
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    out: PathBuf,
+    #[arg(
+        long,
+        default_value = arch_app::intent_migration::DEFAULT_RETAINED_INTENT
+    )]
+    retained_source: PathBuf,
+    #[arg(
+        long,
+        default_value = arch_app::intent_migration::DEFAULT_MIGRATION_REPORT
+    )]
+    report: PathBuf,
+    #[arg(
+        long = "project-metadata",
+        default_value = arch_app::change_provider::DEFAULT_PROJECT_METADATA
+    )]
+    project_metadata: PathBuf,
+    #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
+    change_ledger: PathBuf,
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust intent migration-check")]
+struct IntentMigrationCheckCli {
+    #[arg(
+        long,
+        default_value = arch_app::intent_migration::DEFAULT_RETAINED_INTENT
+    )]
+    source: PathBuf,
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    target: PathBuf,
+    #[arg(
+        long,
+        default_value = arch_app::intent_migration::DEFAULT_RETAINED_INTENT
+    )]
+    retained_source: PathBuf,
+    #[arg(
+        long,
+        default_value = arch_app::intent_migration::DEFAULT_MIGRATION_REPORT
+    )]
+    report: PathBuf,
+    #[arg(
+        long = "project-metadata",
+        default_value = arch_app::change_provider::DEFAULT_PROJECT_METADATA
+    )]
+    project_metadata: PathBuf,
+    #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
+    change_ledger: PathBuf,
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Scope {
     All,
@@ -1629,6 +1690,8 @@ fn run_intent(
         "mapping" => run_intent_mapping(arguments, cwd, stdout, stderr),
         "promotion" => run_intent_promotion(arguments, cwd, stdout, stderr),
         "promote" => run_intent_promote(arguments, cwd, stdout, stderr),
+        "migrate-v4" => run_intent_migrate_v4(arguments, cwd, stdout, stderr),
+        "migration-check" => run_intent_migration_check(arguments, cwd, stdout, stderr),
         _ => mutation_error(stderr, &format!("unknown intent command {command:?}")),
     }
 }
@@ -1786,7 +1849,7 @@ fn run_change_mutation(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate   Validate an intent file or input stream\n  view       Inspect filtered intent records\n  import     Atomically merge an intent batch\n  upsert     Atomically insert or replace one intent record\n  mapping    Suggest a deterministic mapping from an observed element\n  promotion  Generate a read-only proposed-to-accepted review proposal\n  promote    Apply an explicitly approved, digest-bound proposal\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate         Validate an intent file or input stream\n  view             Inspect filtered intent records\n  import           Atomically merge an intent batch\n  upsert           Atomically insert or replace one intent record\n  mapping          Suggest a deterministic mapping from an observed element\n  promotion        Generate a read-only proposed-to-accepted review proposal\n  promote          Apply an explicitly approved, digest-bound proposal\n  migrate-v4       Validate and migrate legacy intent with retained recovery bytes\n  migration-check  Verify the deterministic v4 migration and report\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn intent_path(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
@@ -1998,6 +2061,72 @@ fn run_intent_promote(
             dry_run: cli.dry_run,
         },
     ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_intent_migrate_v4(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentMigrateV4Cli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let source = intent_path(&cli.source, cwd);
+    let target = intent_path(&cli.out, cwd);
+    let retained_source = intent_path(&cli.retained_source, cwd);
+    let report = intent_path(&cli.report, cwd);
+    let project_metadata = intent_path(&cli.project_metadata, cwd);
+    let change_ledger = intent_path(&cli.change_ledger, cwd);
+    let scaffold = intent_path(&cli.scaffold, cwd);
+    let paths = arch_app::intent_migration::MigrationPaths {
+        source: &source,
+        target: &target,
+        retained_source: &retained_source,
+        report: &report,
+        project_metadata: &project_metadata,
+        change_ledger: &change_ledger,
+        scaffold: &scaffold,
+        repository_root: cwd,
+    };
+    match arch_app::intent_migration::migrate(&paths, cli.dry_run) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_intent_migration_check(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentMigrationCheckCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let source = intent_path(&cli.source, cwd);
+    let target = intent_path(&cli.target, cwd);
+    let retained_source = intent_path(&cli.retained_source, cwd);
+    let report = intent_path(&cli.report, cwd);
+    let project_metadata = intent_path(&cli.project_metadata, cwd);
+    let change_ledger = intent_path(&cli.change_ledger, cwd);
+    let scaffold = intent_path(&cli.scaffold, cwd);
+    let paths = arch_app::intent_migration::MigrationPaths {
+        source: &source,
+        target: &target,
+        retained_source: &retained_source,
+        report: &report,
+        project_metadata: &project_metadata,
+        change_ledger: &change_ledger,
+        scaffold: &scaffold,
+        repository_root: cwd,
+    };
+    match arch_app::intent_migration::check(&paths) {
         Ok(response) => write_json_stdout(stdout, stderr, &response),
         Err(error) => mutation_error(stderr, &error.message),
     }

@@ -57,6 +57,14 @@ read-only proposed-to-accepted review and `elements-rust intent promote` applies
 only with the exact reviewed digest. Agents must obtain explicit human approval
 before invoking the mutating command.
 
+The repository's canonical 23-record intent stream uses the namespaced
+`elements.intent/2.0` representation aligned with system specification v4. The
+lossless cutover retains the exact legacy bytes in
+`.elements/elements.intent.v1.jsonl` and records inventory, content digests,
+semantic parity, reconciliation parity, and recovery guidance in
+`.elements/elements.intent.migration.json`. Use `elements-rust intent
+migration-check` to verify all three artifacts without writing.
+
 The persistent identity registry is updated at `.elements/elements.registry.jsonl` by
 default. Robot commands consume the same typed Rust model and analysis services
 as future session clients. The Go viewer may render Rust artifacts or session

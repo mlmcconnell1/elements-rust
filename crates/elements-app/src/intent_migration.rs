@@ -1,0 +1,638 @@
+//! Deterministic, recoverable migration of legacy architecture intent to v4.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use elements_core::{IntentContext, reconcile};
+use elements_schema::{
+    CHANGE_RESOLUTION_CONTRACT, INTENT_SCHEMA_VERSION, IntentMigrationWitness, IntentRecord,
+    ProjectId, SYSTEM_SPEC_VERSION, V4_INTENT_SCHEMA_VERSION, validate_intent_records,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::{DatasetContext, ErrorKind, MachineError, change_provider};
+
+pub const DEFAULT_RETAINED_INTENT: &str = ".elements/elements.intent.v1.jsonl";
+pub const DEFAULT_MIGRATION_REPORT: &str = ".elements/elements.intent.migration.json";
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub struct MigrationPaths<'a> {
+    pub source: &'a Path,
+    pub target: &'a Path,
+    pub retained_source: &'a Path,
+    pub report: &'a Path,
+    pub project_metadata: &'a Path,
+    pub change_ledger: &'a Path,
+    pub scaffold: &'a Path,
+    pub repository_root: &'a Path,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MigrationArtifact {
+    pub file_name: String,
+    pub schema_versions: Vec<String>,
+    pub record_count: usize,
+    pub content_digest: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MigrationInventoryEntry {
+    pub sequence: usize,
+    pub id: String,
+    pub record_type: String,
+    pub source_record_digest: String,
+    pub target_record_digest: String,
+    pub disposition: &'static str,
+    pub transformations: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AssessmentParity {
+    pub equivalent: bool,
+    pub source_digest: String,
+    pub target_digest: String,
+    pub evaluated_identity_count: usize,
+    pub finding_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MigrationPrerequisites {
+    pub system_spec_version: &'static str,
+    pub project_metadata_valid: bool,
+    pub change_ledger_valid: bool,
+    pub exact_change_contract: &'static str,
+    pub authority_boundary: &'static str,
+    pub scaffold_file: String,
+    pub scaffold_content_digest: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RecoveryPlan {
+    pub retained_source_file: String,
+    pub retained_source_digest: String,
+    pub rollback_supported: bool,
+    pub rollback_instruction: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentMigrationReport {
+    pub schema_version: &'static str,
+    pub project_id: ProjectId,
+    pub prerequisites: MigrationPrerequisites,
+    pub source: MigrationArtifact,
+    pub target: MigrationArtifact,
+    pub inventory: Vec<MigrationInventoryEntry>,
+    pub semantic_field_parity: bool,
+    pub assessment_parity: AssessmentParity,
+    pub recovery: RecoveryPlan,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MigrationResponse {
+    pub dry_run: bool,
+    pub changed: bool,
+    pub report: IntentMigrationReport,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MigrationCheckResponse {
+    pub valid: bool,
+    pub report_digest: String,
+    pub source_record_count: usize,
+    pub target_record_count: usize,
+}
+
+struct PreparedMigration {
+    source_bytes: Vec<u8>,
+    target_bytes: Vec<u8>,
+    report_bytes: Vec<u8>,
+    report: IntentMigrationReport,
+}
+
+struct PreparedRecords {
+    source_bytes: Vec<u8>,
+    source_lines: Vec<Vec<u8>>,
+    source_records: Vec<IntentRecord>,
+    target_records: Vec<IntentRecord>,
+    target_lines: Vec<Vec<u8>>,
+    target_bytes: Vec<u8>,
+}
+
+/// Migrates a validated legacy stream while retaining exact recovery bytes.
+///
+/// The mutation is explicit and local. All parsing, v4 provider checks,
+/// semantic comparisons, and serialization finish before the first write.
+///
+/// # Errors
+///
+/// Returns a typed failure without touching the target when any prerequisite,
+/// inventory, validation, or parity check fails.
+pub fn migrate(
+    paths: &MigrationPaths<'_>,
+    dry_run: bool,
+) -> Result<MigrationResponse, MachineError> {
+    let prepared = prepare(paths)?;
+    let changed = fs::read(paths.target).map_or(true, |bytes| bytes != prepared.target_bytes)
+        || fs::read(paths.report).map_or(true, |bytes| bytes != prepared.report_bytes)
+        || fs::read(paths.retained_source).map_or(true, |bytes| bytes != prepared.source_bytes);
+    if !dry_run && changed {
+        retain_source(paths.retained_source, &prepared.source_bytes)?;
+        write_atomic(paths.target, &prepared.target_bytes)?;
+        write_atomic(paths.report, &prepared.report_bytes)?;
+    }
+    Ok(MigrationResponse {
+        dry_run,
+        changed,
+        report: prepared.report,
+    })
+}
+
+/// Verifies retained source, migrated target, and committed report without writes.
+///
+/// # Errors
+///
+/// Returns a typed failure when any artifact differs from a freshly generated
+/// deterministic migration.
+pub fn check(paths: &MigrationPaths<'_>) -> Result<MigrationCheckResponse, MachineError> {
+    let prepared = prepare(paths)?;
+    require_exact(paths.target, &prepared.target_bytes, "migrated intent")?;
+    require_exact(
+        paths.retained_source,
+        &prepared.source_bytes,
+        "retained source",
+    )?;
+    require_exact(paths.report, &prepared.report_bytes, "migration report")?;
+    Ok(MigrationCheckResponse {
+        valid: true,
+        report_digest: digest(&prepared.report_bytes),
+        source_record_count: prepared.report.source.record_count,
+        target_record_count: prepared.report.target.record_count,
+    })
+}
+
+fn prepare(paths: &MigrationPaths<'_>) -> Result<PreparedMigration, MachineError> {
+    change_provider::capabilities(paths.project_metadata, paths.change_ledger)?;
+    let metadata = change_provider::load_project_metadata(paths.project_metadata)?;
+    let records = prepare_records(paths.source, metadata.project_id())?;
+    let scaffold_bytes =
+        fs::read(paths.scaffold).map_err(|error| read_error(paths.scaffold, &error))?;
+    let assessment_parity = assess_parity(paths, &records.source_records, &records.target_records)?;
+    let report = build_report(
+        paths,
+        metadata.project_id().clone(),
+        &records,
+        assessment_parity,
+        digest(&scaffold_bytes),
+    );
+    let mut report_bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("serialize intent migration report: {error}"),
+            false,
+        )
+    })?;
+    report_bytes.push(b'\n');
+    Ok(PreparedMigration {
+        source_bytes: records.source_bytes,
+        target_bytes: records.target_bytes,
+        report_bytes,
+        report,
+    })
+}
+
+fn prepare_records(
+    source_path: &Path,
+    project_id: &ProjectId,
+) -> Result<PreparedRecords, MachineError> {
+    let source_bytes = fs::read(source_path).map_err(|error| read_error(source_path, &error))?;
+    let source_lines = record_lines(&source_bytes)?;
+    let source_records = source_lines
+        .iter()
+        .map(|line| {
+            serde_json::from_slice::<IntentRecord>(line)
+                .map_err(|error| invalid(format!("invalid legacy intent record: {error}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_records(&source_records, "legacy")?;
+    if source_records.is_empty() {
+        return Err(invalid("legacy intent stream must not be empty"));
+    }
+    if source_records
+        .iter()
+        .any(|record| record.common().schema_version != INTENT_SCHEMA_VERSION)
+    {
+        return Err(invalid(format!(
+            "legacy migration requires every record to use schema {INTENT_SCHEMA_VERSION:?}"
+        )));
+    }
+
+    let mut target_records = Vec::with_capacity(source_records.len());
+    for (index, (source, line)) in source_records.iter().zip(&source_lines).enumerate() {
+        let mut target = source.clone();
+        let common = target.common_mut();
+        V4_INTENT_SCHEMA_VERSION.clone_into(&mut common.schema_version);
+        common.project_id = Some(project_id.clone());
+        common.migration = Some(IntentMigrationWitness {
+            system_spec_version: SYSTEM_SPEC_VERSION.to_owned(),
+            source_schema_version: source.common().schema_version.clone(),
+            source_sequence: index + 1,
+            source_record_digest: digest(line),
+        });
+        target_records.push(target);
+    }
+    validate_records(&target_records, "migrated")?;
+    let semantic_field_parity = source_records
+        .iter()
+        .zip(&target_records)
+        .all(|(source, target)| semantically_equal(source, target));
+    if !semantic_field_parity {
+        return Err(invalid(
+            "migrated intent changed architecture semantic fields",
+        ));
+    }
+
+    let target_lines = target_records
+        .iter()
+        .map(|record| {
+            serde_json::to_vec(record).map_err(|error| {
+                MachineError::new(
+                    ErrorKind::Internal,
+                    format!("serialize migrated intent: {error}"),
+                    false,
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let target_bytes = encode_lines(&target_lines);
+    Ok(PreparedRecords {
+        source_bytes,
+        source_lines,
+        source_records,
+        target_records,
+        target_lines,
+        target_bytes,
+    })
+}
+
+fn assess_parity(
+    paths: &MigrationPaths<'_>,
+    source_records: &[IntentRecord],
+    target_records: &[IntentRecord],
+) -> Result<AssessmentParity, MachineError> {
+    let context = DatasetContext::load(Some(paths.scaffold), paths.repository_root)?;
+    let source_assessment = reconcile(
+        &context.model,
+        source_records,
+        &IntentContext::default(),
+        None,
+    );
+    let target_assessment = reconcile(
+        &context.model,
+        target_records,
+        &IntentContext::default(),
+        None,
+    );
+    if source_assessment != target_assessment {
+        return Err(invalid(
+            "migrated intent changed reconciliation or policy assessment",
+        ));
+    }
+    let assessment_bytes = serde_json::to_vec(&source_assessment).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("serialize migration assessment: {error}"),
+            false,
+        )
+    })?;
+    let assessment_digest = digest(&assessment_bytes);
+    Ok(AssessmentParity {
+        equivalent: true,
+        source_digest: assessment_digest.clone(),
+        target_digest: assessment_digest,
+        evaluated_identity_count: source_assessment.evaluated_intent_ids.len(),
+        finding_count: source_assessment.findings.len(),
+    })
+}
+
+fn build_report(
+    paths: &MigrationPaths<'_>,
+    project_id: ProjectId,
+    records: &PreparedRecords,
+    assessment_parity: AssessmentParity,
+    scaffold_content_digest: String,
+) -> IntentMigrationReport {
+    let inventory = records
+        .source_records
+        .iter()
+        .zip(&records.source_lines)
+        .zip(&records.target_lines)
+        .enumerate()
+        .map(
+            |(index, ((source, source_line), target_line))| MigrationInventoryEntry {
+                sequence: index + 1,
+                id: source.common().id.clone(),
+                record_type: record_type_name(source),
+                source_record_digest: digest(source_line),
+                target_record_digest: digest(target_line),
+                disposition: "transformed",
+                transformations: vec![
+                    "namespaced_schema_version",
+                    "stable_project_identity",
+                    "exact_source_witness",
+                ],
+            },
+        )
+        .collect::<Vec<_>>();
+    let source_versions = records
+        .source_records
+        .iter()
+        .map(|record| record.common().schema_version.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let target_versions = records
+        .target_records
+        .iter()
+        .map(|record| record.common().schema_version.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    IntentMigrationReport {
+        schema_version: "elements.intent-migration-report/1.0",
+        project_id,
+        prerequisites: MigrationPrerequisites {
+            system_spec_version: SYSTEM_SPEC_VERSION,
+            project_metadata_valid: true,
+            change_ledger_valid: true,
+            exact_change_contract: CHANGE_RESOLUTION_CONTRACT,
+            authority_boundary: "architecture_local",
+            scaffold_file: file_name(paths.scaffold),
+            scaffold_content_digest,
+        },
+        source: MigrationArtifact {
+            file_name: file_name(paths.retained_source),
+            schema_versions: source_versions,
+            record_count: records.source_records.len(),
+            content_digest: digest(&records.source_bytes),
+        },
+        target: MigrationArtifact {
+            file_name: file_name(paths.target),
+            schema_versions: target_versions,
+            record_count: records.target_records.len(),
+            content_digest: digest(&records.target_bytes),
+        },
+        inventory,
+        semantic_field_parity: true,
+        assessment_parity,
+        recovery: RecoveryPlan {
+            retained_source_file: file_name(paths.retained_source),
+            retained_source_digest: digest(&records.source_bytes),
+            rollback_supported: true,
+            rollback_instruction: format!(
+                "restore {} as {} after validating the retained stream",
+                file_name(paths.retained_source),
+                file_name(paths.target)
+            ),
+        },
+    }
+}
+
+fn semantically_equal(source: &IntentRecord, target: &IntentRecord) -> bool {
+    let mut normalized = target.clone();
+    let common = normalized.common_mut();
+    common
+        .schema_version
+        .clone_from(&source.common().schema_version);
+    common.project_id.clone_from(&source.common().project_id);
+    common.migration.clone_from(&source.common().migration);
+    &normalized == source
+}
+
+fn validate_records(records: &[IntentRecord], label: &str) -> Result<(), MachineError> {
+    let validation = validate_intent_records(records);
+    if validation.has_errors() {
+        return Err(invalid(format!(
+            "invalid {label} intent: {}",
+            validation
+                .issues
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn record_lines(bytes: &[u8]) -> Result<Vec<Vec<u8>>, MachineError> {
+    let mut lines = Vec::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let trimmed = trim_ascii(line);
+        if trimmed.is_empty() || trimmed.starts_with(b"#") || trimmed.starts_with(b"//") {
+            continue;
+        }
+        std::str::from_utf8(trimmed)
+            .map_err(|error| invalid(format!("legacy intent is not valid UTF-8: {error}")))?;
+        lines.push(line.to_vec());
+    }
+    Ok(lines)
+}
+
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[1..];
+    }
+    while bytes.last().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn encode_lines(lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for line in lines {
+        bytes.extend_from_slice(line);
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+fn retain_source(path: &Path, expected: &[u8]) -> Result<(), MachineError> {
+    match fs::read(path) {
+        Ok(bytes) if bytes == expected => Ok(()),
+        Ok(_) => Err(MachineError::new(
+            ErrorKind::Conflict,
+            format!(
+                "retained intent source {} already exists with different bytes",
+                path.display()
+            ),
+            false,
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => write_atomic(path, expected),
+        Err(error) => Err(read_error(path, &error)),
+    }
+}
+
+fn require_exact(path: &Path, expected: &[u8], label: &str) -> Result<(), MachineError> {
+    let actual = fs::read(path).map_err(|error| read_error(path, &error))?;
+    if actual != expected {
+        return Err(MachineError::new(
+            ErrorKind::StaleState,
+            format!(
+                "{label} {} does not match deterministic migration",
+                path.display()
+            ),
+            false,
+        ));
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MachineError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| write_error(path, &error))?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("intent-migration");
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| write_error(path, &error))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| write_error(path, &error))?;
+    drop(file);
+    fs::rename(&temporary, path).map_err(|error| write_error(path, &error))?;
+    if let Ok(directory) = fs::File::open(parent) {
+        directory
+            .sync_all()
+            .map_err(|error| write_error(path, &error))?;
+    }
+    Ok(())
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+fn record_type_name(record: &IntentRecord) -> String {
+    serde_json::to_value(record.record_type())
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |value| value.to_string_lossy().into_owned(),
+    )
+}
+
+fn invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message, false)
+}
+
+fn read_error(path: &Path, error: &std::io::Error) -> MachineError {
+    MachineError::new(
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::Internal
+        },
+        format!("read intent migration artifact {}: {error}", path.display()),
+        error.kind() != std::io::ErrorKind::InvalidData,
+    )
+}
+
+fn write_error(path: &Path, error: &std::io::Error) -> MachineError {
+    MachineError::new(
+        ErrorKind::Internal,
+        format!(
+            "write intent migration artifact {}: {error}",
+            path.display()
+        ),
+        true,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_is_dry_run_safe_recoverable_and_checkable() {
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir(&elements).unwrap();
+        let source = elements.join("elements.intent.jsonl");
+        let target = source.clone();
+        let retained = elements.join("elements.intent.v1.jsonl");
+        let report = elements.join("elements.intent.migration.json");
+        let metadata = elements.join("elements.project.json");
+        let ledger = elements.join("elements.changes.jsonl");
+        let scaffold = elements.join("elements.scaffold.jsonl");
+        let source_bytes = concat!(
+            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:root\",\"provenance\":\"declared\",\"name\":\"Root\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\",\"realization\":\"unspecified\"}\n",
+            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:file\",\"provenance\":\"declared\",\"name\":\"File\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:root\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file:a\"],\"requirement\":\"required\",\"cardinality\":\"one\"}]}\n"
+        )
+        .as_bytes()
+        .to_vec();
+        fs::write(&source, &source_bytes).unwrap();
+        fs::write(
+            &metadata,
+            r#"{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:test"}"#,
+        )
+        .unwrap();
+        fs::write(&ledger, "").unwrap();
+        fs::write(&scaffold, "{\"record_type\":\"element\",\"id\":\"file:a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n").unwrap();
+        let paths = MigrationPaths {
+            source: &source,
+            target: &target,
+            retained_source: &retained,
+            report: &report,
+            project_metadata: &metadata,
+            change_ledger: &ledger,
+            scaffold: &scaffold,
+            repository_root: root.path(),
+        };
+
+        let preview = migrate(&paths, true).unwrap();
+        assert!(preview.dry_run);
+        assert!(preview.changed);
+        assert_eq!(fs::read(&source).unwrap(), source_bytes);
+        assert!(!retained.exists());
+        assert!(!report.exists());
+
+        let applied = migrate(&paths, false).unwrap();
+        assert!(!applied.dry_run);
+        assert!(applied.report.semantic_field_parity);
+        assert!(applied.report.assessment_parity.equivalent);
+        assert_eq!(applied.report.inventory.len(), 2);
+        assert_eq!(fs::read(&retained).unwrap(), source_bytes);
+        let target_records = record_lines(&fs::read(&target).unwrap()).unwrap();
+        assert!(target_records.iter().all(|line| {
+            let record: IntentRecord = serde_json::from_slice(line).unwrap();
+            record.common().schema_version == V4_INTENT_SCHEMA_VERSION
+                && record.common().project_id.as_ref().unwrap().as_str() == "project:test"
+        }));
+
+        let check_paths = MigrationPaths {
+            source: &retained,
+            ..paths
+        };
+        assert!(check(&check_paths).unwrap().valid);
+        assert!(!migrate(&check_paths, false).unwrap().changed);
+    }
+}

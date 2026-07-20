@@ -4,12 +4,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    DependencyKind, PolicyEnforcement, Provenance, SemanticLocator, Severity, SourceTrace,
+    DependencyKind, PolicyEnforcement, ProjectId, Provenance, SemanticLocator, Severity,
+    SourceTrace,
 };
 
 /// Current version of the language-neutral architecture intent stream.
 pub const INTENT_SCHEMA_VERSION: &str = "1.1";
 pub const LEGACY_INTENT_SCHEMA_VERSION: &str = "1.0";
+/// Namespaced Elements intent representation aligned with system specification v4.
+pub const V4_INTENT_SCHEMA_VERSION: &str = "elements.intent/2.0";
+/// Multi-application system specification witnessed by migrated intent.
+pub const SYSTEM_SPEC_VERSION: &str = "4.0";
+
+/// Exact source witness retained on every migrated architecture-intent record.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentMigrationWitness {
+    pub system_spec_version: String,
+    pub source_schema_version: String,
+    pub source_sequence: usize,
+    pub source_record_digest: String,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +118,12 @@ pub struct IntentCommon {
     pub confidence: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceTrace>,
+    /// Stable logical project identity required by the v4-conformant representation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    /// Recoverable exact source witness required by migrated records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<IntentMigrationWitness>,
 }
 
 /// A deterministic selector over observed architecture elements.
@@ -364,6 +385,20 @@ impl IntentRecord {
         }
     }
 
+    /// Returns the shared fields for an in-process authoritative transformation.
+    #[must_use]
+    pub fn common_mut(&mut self) -> &mut IntentCommon {
+        match self {
+            Self::IntendedBoundary(value) => &mut value.common,
+            Self::RelationshipRule(value) => &mut value.common,
+            Self::Layer(value) => &mut value.common,
+            Self::Ownership(value) => &mut value.common,
+            Self::Applicability(value) => &mut value.common,
+            Self::PlannedElement(value) => &mut value.common,
+            Self::PlannedRelationship(value) => &mut value.common,
+        }
+    }
+
     fn extensions(&self) -> &BTreeMap<String, Value> {
         match self {
             Self::IntendedBoundary(value) => &value.extensions,
@@ -435,12 +470,13 @@ fn validate_common(
     }
     if common.schema_version != INTENT_SCHEMA_VERSION
         && common.schema_version != LEGACY_INTENT_SCHEMA_VERSION
+        && common.schema_version != V4_INTENT_SCHEMA_VERSION
     {
         result.error(
             common,
             "schema_version",
             format!(
-                "unsupported version {:?}; supported versions are {LEGACY_INTENT_SCHEMA_VERSION:?} and {INTENT_SCHEMA_VERSION:?}",
+                "unsupported version {:?}; supported versions are {LEGACY_INTENT_SCHEMA_VERSION:?}, {INTENT_SCHEMA_VERSION:?}, and {V4_INTENT_SCHEMA_VERSION:?}",
                 common.schema_version
             ),
         );
@@ -469,14 +505,67 @@ fn validate_common(
             "must not precede source.line_start",
         );
     }
+    validate_v4_metadata(result, common);
 }
 
 fn validate_planned_common(result: &mut IntentValidationResult, common: &IntentCommon) {
-    if common.schema_version != INTENT_SCHEMA_VERSION {
+    if common.schema_version != INTENT_SCHEMA_VERSION
+        && common.schema_version != V4_INTENT_SCHEMA_VERSION
+    {
         result.error(
             common,
             "schema_version",
-            format!("planned records require version {INTENT_SCHEMA_VERSION:?}"),
+            format!(
+                "planned records require version {INTENT_SCHEMA_VERSION:?} or {V4_INTENT_SCHEMA_VERSION:?}"
+            ),
+        );
+    }
+}
+
+fn validate_v4_metadata(result: &mut IntentValidationResult, common: &IntentCommon) {
+    if common.schema_version == V4_INTENT_SCHEMA_VERSION {
+        if common.project_id.is_none() {
+            result.error(common, "project_id", "is required for v4 intent");
+        }
+        let Some(migration) = &common.migration else {
+            result.error(common, "migration", "is required for migrated v4 intent");
+            return;
+        };
+        if migration.system_spec_version != SYSTEM_SPEC_VERSION {
+            result.error(
+                common,
+                "migration.system_spec_version",
+                format!("must be {SYSTEM_SPEC_VERSION:?}"),
+            );
+        }
+        if migration.source_schema_version != INTENT_SCHEMA_VERSION {
+            result.error(
+                common,
+                "migration.source_schema_version",
+                format!("must be {INTENT_SCHEMA_VERSION:?}"),
+            );
+        }
+        if migration.source_sequence == 0 {
+            result.error(
+                common,
+                "migration.source_sequence",
+                "must be greater than zero",
+            );
+        }
+        if !migration.source_record_digest.starts_with("sha256:")
+            || migration.source_record_digest.len() != 71
+        {
+            result.error(
+                common,
+                "migration.source_record_digest",
+                "must be a sha256 content digest",
+            );
+        }
+    } else if common.project_id.is_some() || common.migration.is_some() {
+        result.error(
+            common,
+            "project_id",
+            "v4 project and migration metadata require the v4 intent schema",
         );
     }
 }
@@ -1137,6 +1226,32 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<IntentRecord>(&encoded).unwrap(),
                 record
+            );
+        }
+    }
+
+    #[test]
+    fn v4_intent_requires_stable_project_and_exact_source_witness() {
+        let valid = parse(
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:v4","provenance":"declared","project_id":"project:test","migration":{"system_spec_version":"4.0","source_schema_version":"1.1","source_sequence":1,"source_record_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"name":"V4 intent","specificity":"capability","lifecycle":"accepted","realization":"unspecified"}"#,
+        );
+        assert!(!valid.validate().has_errors());
+        let encoded = serde_json::to_string(&valid).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IntentRecord>(&encoded).unwrap(),
+            valid
+        );
+
+        for invalid in [
+            encoded.replace(r#""project_id":"project:test","#, ""),
+            encoded.replace(r#","migration":{"#, r#","legacy_migration":{"#),
+            encoded.replace("sha256:0123456789abcdef", "md5:0123456789abcdef"),
+        ] {
+            assert!(
+                serde_json::from_str::<IntentRecord>(&invalid)
+                    .unwrap()
+                    .validate()
+                    .has_errors()
             );
         }
     }

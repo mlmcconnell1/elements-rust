@@ -166,8 +166,13 @@ inspection, import, and upsert are sufficient for the first trial.
 
 ## Version compatibility
 
-Planned records require intent schema `1.1`. Updated readers accept legacy
-records with either `1.0` or `1.1`; legacy fixtures remain unchanged and mixed
-streams are valid. Binaries predating 1.1 cannot read streams containing the
-new record types. This addition does not itself change CCSM or the additive
-session protocol version.
+Planned records use schema `1.1` in legacy and compatibility fixtures. Updated
+readers also accept the provider-native `elements.intent/2.0` representation,
+which requires a stable Elements project identity and exact migration witness.
+The canonical repository stream uses that namespaced representation; its exact
+schema-1.1 source and deterministic migration report are retained alongside it.
+Legacy records with `1.0` or `1.1` remain readable, and legacy fixtures remain
+unchanged. Binaries predating 1.1 cannot read streams containing the planned
+record types, while binaries predating the v4 cutover cannot read the namespaced
+canonical stream. Neither representation changes CCSM or the additive session
+protocol version.

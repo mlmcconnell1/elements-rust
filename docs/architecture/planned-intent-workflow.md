@@ -12,6 +12,45 @@ The canonical files are:
 - `.elements/elements.annotations.jsonl` — semantic enrichment of observed IDs;
 - `.elements/elements.intent.jsonl` — desired elements, relationships, and policies.
 
+## System-v4 canonical migration
+
+The canonical stream in this repository has been migrated from schema `1.1` to
+the provider-native `elements.intent/2.0` representation. Every migrated record
+keeps its native intent ID and semantic fields, adds the stable Elements project
+identity, and carries an exact source-sequence and source-record digest witness.
+It does not gain Goal references, Goal predicates, Bead lifecycle state, or
+generic execution fields; architecture intent remains Elements-owned.
+
+The cutover workflow validates all prerequisites and both representations before
+writing anything:
+
+```bash
+# Read-only preview: inventory and both semantic and assessment parity proofs.
+elements-rust intent migrate-v4 --dry-run
+
+# Apply only after reviewing the preview.
+elements-rust intent migrate-v4
+
+# Read-only deterministic verification of retained source, target, and report.
+elements-rust intent migration-check
+elements-rust intent validate
+```
+
+The apply operation first retains the exact source bytes at
+`.elements/elements.intent.v1.jsonl`, then atomically writes the canonical target
+and `.elements/elements.intent.migration.json`. It refuses to replace a retained
+source file whose bytes differ. The report accounts for every source record and
+pins source and target assessment digests against the same content-addressed
+scaffold. The scaffold filename and SHA-256 digest identify the exact observed
+facts used for the proof even after the working repository evolves.
+
+For recovery, validate the retained stream, restore its exact bytes as
+`.elements/elements.intent.jsonl`, and retain the migration report as audit
+evidence. Because restoration overwrites the canonical target, follow the
+repository's destructive-action approval policy before performing it. A later
+retry must run the dry-run and apply workflow again rather than editing migrated
+records or their witnesses by hand.
+
 ## Greenfield: start broad and refine one branch
 
 Create `.elements/initial-plan.jsonl` before implementation. A conceptual element
@@ -204,7 +243,7 @@ If implementation meaning changes, update enrichment. If the desired design
 changes, submit and review an intent mutation. Often both artifacts change, but
 they remain separate claims with separate provenance.
 
-## Migrating a policy-only intent file
+## Migrating a policy-only intent file to planned schema 1.1
 
 Existing version `1.0` `intended_boundary`, `relationship_rule`, `layer`,
 `ownership`, and `applicability` records remain valid and coexist with version
