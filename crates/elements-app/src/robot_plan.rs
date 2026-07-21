@@ -23,6 +23,14 @@ use crate::{
 
 pub const DEFAULT_PLAN_LIMIT: usize = 200;
 pub const MAX_PLAN_LIMIT: usize = 1_000;
+pub const PRESERVE_BEAD_ADVISORY: &str = "preserve_bead_for_managed_change";
+pub const PRESERVE_BEAD_MESSAGE: &str = "If a Bead is created and this gap is implemented, cite its ID in the resulting managed Element change bead_refs.";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PlanAdvisory {
+    pub code: &'static str,
+    pub message: &'static str,
+}
 
 #[derive(Clone, Debug)]
 pub struct PlanOptions {
@@ -134,6 +142,8 @@ pub struct PlanResponse {
     pub next_offset: Option<usize>,
     pub nodes: Vec<PlannedNodeView>,
     pub relationships: Vec<PlannedRelationshipView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<PlanAdvisory>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -142,6 +152,8 @@ pub struct PlanNodeResponse {
     pub intent_path: PathBuf,
     pub node: PlannedNodeView,
     pub relationships: Vec<PlannedRelationshipView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<PlanAdvisory>,
 }
 
 /// Return the filtered planned hierarchy and planned relationships.
@@ -168,6 +180,7 @@ pub fn plan(
             next_offset: None,
             nodes: Vec::new(),
             relationships: Vec::new(),
+            advisories: Vec::new(),
         });
     }
     let projection = project(context, evaluation, &records)?;
@@ -196,6 +209,9 @@ pub fn plan(
     let start = options.offset.min(total);
     let end = start.saturating_add(limit).min(total);
     let truncated = end < total;
+    let nodes = nodes[start..end].to_vec();
+    let advisories =
+        advisory_if(options.actionable_only && (!nodes.is_empty() || !relationships.is_empty()));
     Ok(PlanResponse {
         status,
         intent_path: path,
@@ -207,8 +223,9 @@ pub fn plan(
         limit,
         truncated,
         next_offset: truncated.then_some(end),
-        nodes: nodes[start..end].to_vec(),
+        nodes,
         relationships,
+        advisories,
     })
 }
 
@@ -241,17 +258,33 @@ pub fn plan_node(
             )
             .with_detail("id", id)
         })?;
-    let relationships = projection
+    let relationships: Vec<PlannedRelationshipView> = projection
         .relationships
         .into_iter()
         .filter(|relationship| relationship.source_id == id || relationship.target_id == id)
         .collect();
+    let actionable = node.actionable
+        || relationships
+            .iter()
+            .any(|relationship: &PlannedRelationshipView| relationship.actionable);
     Ok(PlanNodeResponse {
         status,
         intent_path: path,
         node,
         relationships,
+        advisories: advisory_if(actionable),
     })
+}
+
+fn advisory_if(include: bool) -> Vec<PlanAdvisory> {
+    if include {
+        vec![PlanAdvisory {
+            code: PRESERVE_BEAD_ADVISORY,
+            message: PRESERVE_BEAD_MESSAGE,
+        }]
+    } else {
+        Vec::new()
+    }
 }
 
 struct Projection {
@@ -654,6 +687,7 @@ mod tests {
         assert_eq!(detail.node.mappings[0].status, "matched");
         assert_eq!(detail.node.mappings[0].evidence[0].kind, "element_id");
         assert_eq!(detail.node.provenance, Provenance::Declared);
+        assert!(detail.advisories.is_empty());
     }
 
     #[test]
@@ -697,6 +731,8 @@ mod tests {
         assert_eq!(actionable.nodes[0].id, "plan:future");
         assert_eq!(actionable.nodes[0].conformance, PlanConformance::Gap);
         assert!(actionable.nodes[0].actionable);
+        assert_eq!(actionable.advisories.len(), 1);
+        assert_eq!(actionable.advisories[0].code, PRESERVE_BEAD_ADVISORY);
         assert_eq!(
             mismatches
                 .nodes
@@ -717,6 +753,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(deferred.nodes.len(), 1);
+        assert!(deferred.advisories.is_empty());
         assert_eq!(
             deferred.nodes[0].resolution_status,
             "not_evaluated_lifecycle"
@@ -753,6 +790,71 @@ mod tests {
         .unwrap();
         assert_eq!(children.total, 1);
         assert_eq!(children.nodes[0].id, "plan:file");
+    }
+
+    #[test]
+    fn actionable_relationship_advises_list_and_touching_node_once() {
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path());
+        fs::write(
+            robot_reconcile::intent_path(&context),
+            concat!(
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:file\",\"provenance\":\"declared\",\"name\":\"File\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:pkg\",\"provenance\":\"declared\",\"name\":\"Package\",\"specificity\":\"package\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"pkg\",\"element_ids\":[\"pkg\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_relationship\",\"id\":\"plan-rel:file-pkg\",\"provenance\":\"declared\",\"source_id\":\"plan:file\",\"target_id\":\"plan:pkg\",\"kind\":\"depends_on\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"observed_kinds\":[\"import\"]}\n"
+            ),
+        )
+        .unwrap();
+        let response = plan(
+            &context,
+            &IntentEvaluationOptions::default(),
+            &PlanOptions {
+                actionable_only: true,
+                ..PlanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(response.nodes.is_empty());
+        assert_eq!(response.relationships.len(), 1);
+        assert!(response.relationships[0].actionable);
+        assert_eq!(response.advisories.len(), 1);
+
+        let detail = plan_node(&context, &IntentEvaluationOptions::default(), "plan:file").unwrap();
+        assert!(!detail.node.actionable);
+        assert!(detail.relationships[0].actionable);
+        assert_eq!(detail.advisories.len(), 1);
+    }
+
+    #[test]
+    fn inactive_lifecycles_never_emit_actionable_advisory() {
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path());
+        fs::write(
+            robot_reconcile::intent_path(&context),
+            concat!(
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:proposed\",\"provenance\":\"declared\",\"name\":\"Proposed\",\"specificity\":\"file\",\"lifecycle\":\"proposed\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"missing\",\"element_ids\":[\"missing:proposed\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:deferred\",\"provenance\":\"declared\",\"name\":\"Deferred\",\"specificity\":\"file\",\"lifecycle\":\"deferred\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"missing\",\"element_ids\":[\"missing:deferred\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:superseded\",\"provenance\":\"declared\",\"name\":\"Superseded\",\"specificity\":\"file\",\"lifecycle\":\"superseded\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"missing\",\"element_ids\":[\"missing:superseded\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:replacement\",\"provenance\":\"declared\",\"name\":\"Replacement\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"supersedes\":[\"plan:superseded\"],\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file\"]}]}\n"
+            ),
+        )
+        .unwrap();
+        let response = plan(
+            &context,
+            &IntentEvaluationOptions::default(),
+            &PlanOptions {
+                actionable_only: true,
+                ..PlanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(response.total, 0);
+        assert!(response.advisories.is_empty());
+        for id in ["plan:proposed", "plan:deferred", "plan:superseded"] {
+            let detail = plan_node(&context, &IntentEvaluationOptions::default(), id).unwrap();
+            assert!(!detail.node.actionable, "{id}");
+            assert!(detail.advisories.is_empty(), "{id}");
+        }
     }
 
     #[test]

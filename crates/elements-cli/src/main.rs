@@ -1843,9 +1843,24 @@ fn run_change_mutation(
         _ => unreachable!("change command was validated by dispatcher"),
     };
     match response {
-        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Ok(response) => write_change_mutation_response(stdout, stderr, &response),
         Err(error) => mutation_error(stderr, &error.message),
     }
+}
+
+fn write_change_mutation_response(
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+    response: &arch_app::change_ledger::AppendResponse,
+) -> ExitStatus {
+    let status = write_json_stdout(stdout, stderr, response);
+    if status == ExitStatus::Success && !response.advisories.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "Note: If this change advances a Goal, cite the resulting Element change in Goals evidence."
+        );
+    }
+    status
 }
 
 const fn intent_help() -> &'static str {
@@ -2990,6 +3005,12 @@ mod tests {
         let appended: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(appended["native_id"], "change:a");
         assert_eq!(appended["sequence"], 1);
+        assert_eq!(appended["advisories"][0]["code"], "goals_evidence_review");
+        assert_eq!(appended["advisories"][0]["change_id"], "change:a");
+        assert_eq!(
+            String::from_utf8(stderr.clone()).unwrap(),
+            "Note: If this change advances a Goal, cite the resulting Element change in Goals evidence.\n"
+        );
         fs::write(
             root.path().join("correction.json"),
             r#"{"schema_version":"elements.change_amendment/1.0","record_type":"change_amendment","amendment_id":"amendment:a","target_change_id":"change:a","revision":1,"action":{"kind":"correction","fields":{"outcome":"partial"}},"reason":"Correct scope","producer":"test","recorded_at":"2026-07-20T01:00:00Z"}"#,
@@ -3005,7 +3026,10 @@ mod tests {
             ),
             ExitStatus::Success
         );
+        let corrected: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(corrected["advisories"][0]["change_id"], "change:a");
         stdout.clear();
+        stderr.clear();
         assert_eq!(
             run_from(
                 ["x", "change", "inspect", "--id", "change:a"],
@@ -3016,6 +3040,7 @@ mod tests {
             ExitStatus::Success
         );
         let inspected: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert!(inspected.get("advisories").is_none());
         assert_eq!(inspected["records"].as_array().unwrap().len(), 2);
         assert_eq!(
             inspected["effective_changes"][0]["original"]["outcome"],
@@ -3060,6 +3085,9 @@ mod tests {
             ),
             ExitStatus::Success
         );
+        let dry_run: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert!(dry_run.get("advisories").is_none());
+        assert!(stderr.is_empty());
         assert!(
             !root
                 .path()
@@ -3077,6 +3105,11 @@ mod tests {
             ExitStatus::Failure
         );
         assert!(stdout.is_empty());
+        assert!(
+            !String::from_utf8(stderr)
+                .unwrap()
+                .contains("Goals evidence")
+        );
         assert!(
             !root
                 .path()
@@ -3117,6 +3150,7 @@ mod tests {
         let original = fs::read(&ledger_path).unwrap();
 
         stdout.clear();
+        stderr.clear();
         assert_eq!(
             run_from(["x", "capabilities"], root.path(), &mut stdout, &mut stderr,),
             ExitStatus::Success
@@ -3494,7 +3528,7 @@ mod tests {
         stdout.clear();
         assert_eq!(
             run_from(
-                ["x", "--robot-plan", "--actionable-only"],
+                ["x", "--robot-plan", "--actionable-only", "--compact"],
                 root.path(),
                 &mut stdout,
                 &mut stderr,
@@ -3505,6 +3539,15 @@ mod tests {
         assert_eq!(gaps["nodes"].as_array().unwrap().len(), 1);
         assert_eq!(gaps["nodes"][0]["id"], "plan:future");
         assert_eq!(gaps["nodes"][0]["actionable"], true);
+        assert_eq!(gaps["advisories"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            gaps["advisories"][0]["code"],
+            "preserve_bead_for_managed_change"
+        );
+        assert_eq!(
+            gaps["advisories"][0]["message"],
+            "If a Bead is created and this gap is implemented, cite its ID in the resulting managed Element change bead_refs."
+        );
 
         stdout.clear();
         assert_eq!(
@@ -3545,6 +3588,24 @@ mod tests {
         );
         let node: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(node["node"]["parent_id"], "plan:root");
+        assert!(node.get("advisories").is_none());
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "--robot-plan-node", "plan:future", "--compact"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let actionable_node: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(actionable_node["advisories"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            actionable_node["advisories"][0]["code"],
+            "preserve_bead_for_managed_change"
+        );
 
         stdout.clear();
         stderr.clear();

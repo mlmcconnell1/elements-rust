@@ -197,6 +197,14 @@ underspecification; `--actionable-only` returns implementation gaps without
 that conceptual-design noise. Session clients can pass `actionable_only` to
 `view/planHierarchy` for the same semantics.
 
+When `--actionable-only` returns at least one candidate, the response contains
+one bounded `preserve_bead_for_managed_change` advisory. Actionable
+`--robot-plan-node` detail contains the same advisory. It reminds a caller that,
+if a Bead is created and the gap is implemented, the resulting managed Element
+change should cite that Bead ID in `bead_refs`. Conforming, underspecified,
+proposed, deferred, superseded, empty, and other non-actionable results omit the
+advisory; Elements never creates, queries, or mutates Beads on these read paths.
+
 ## Lifecycle, review, and supersession
 
 Lifecycle is explicit:

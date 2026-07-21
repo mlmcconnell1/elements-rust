@@ -42,6 +42,12 @@ changes must already exist, and supersession cycles are rejected.
 All mutations accept exactly one canonical JSON object via `--input` or
 `--stdin`. Use `--dry-run` to replay and validate without writing.
 
+After a durable mutation succeeds, its JSON response includes one
+`goals_evidence_review` advisory with the exact immutable `change_id`. The CLI
+also writes a human-readable reminder to stderr. This is guidance for callers
+that already know the change advances a Goal; Elements does not inspect or
+mutate Goals, and read-only commands, failures, and dry runs emit no reminder.
+
 ```text
 elements-rust change append --input change.json
 elements-rust change correct --input correction.json

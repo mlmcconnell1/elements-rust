@@ -16,6 +16,17 @@ use crate::{ErrorKind, MachineError};
 
 /// Default authoritative project change ledger.
 pub const DEFAULT_CHANGE_LEDGER: &str = ".elements/elements.changes.jsonl";
+/// Stable advisory code for callers that may need to update Goals evidence.
+pub const GOALS_EVIDENCE_REVIEW_ADVISORY: &str = "goals_evidence_review";
+
+/// Bounded follow-up guidance attached to a successful durable change mutation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ChangeAdvisory {
+    /// Stable machine-readable identity for the advisory meaning.
+    pub code: &'static str,
+    /// Exact immutable Element-change identity that Goals evidence may cite.
+    pub change_id: ElementChangeId,
+}
 
 /// Result of one validated append operation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -28,6 +39,9 @@ pub struct AppendResponse {
     pub dry_run: bool,
     /// Immutable canonical record.
     pub record: ElementChangeLedgerRecord,
+    /// Optional cross-system follow-up guidance; never emitted for dry runs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<ChangeAdvisory>,
 }
 
 /// Original and effective history returned by inspection.
@@ -204,11 +218,23 @@ fn append_validated(
     ledger
         .append_record(record.clone())
         .map_err(|error| invalid(format!("cannot append Element change: {error}")))?;
+    let change_id = match &record {
+        ElementChangeLedgerRecord::Change(change) => change.change_id().clone(),
+        ElementChangeLedgerRecord::Amendment(amendment) => amendment.target_change_id().clone(),
+    };
     let response = AppendResponse {
         native_id: record.native_id().to_owned(),
         sequence: ledger.records().len(),
         dry_run,
         record,
+        advisories: if dry_run {
+            Vec::new()
+        } else {
+            vec![ChangeAdvisory {
+                code: GOALS_EVIDENCE_REVIEW_ADVISORY,
+                change_id,
+            }]
+        },
     };
     if !dry_run {
         append_durable(path, &response.record)?;
@@ -372,9 +398,13 @@ mod tests {
     fn append_correct_invalidate_and_supersede_are_durable_and_ordered() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("nested/elements.changes.jsonl");
-        append_change(&path, change("change:a", r#""action":"modify""#), false).unwrap();
+        let appended =
+            append_change(&path, change("change:a", r#""action":"modify""#), false).unwrap();
+        assert_eq!(appended.advisories.len(), 1);
+        assert_eq!(appended.advisories[0].code, GOALS_EVIDENCE_REVIEW_ADVISORY);
+        assert_eq!(appended.advisories[0].change_id.as_str(), "change:a");
         append_change(&path, change("change:b", r#""action":"extend""#), false).unwrap();
-        correct(
+        let corrected = correct(
             &path,
             amendment(
                 "amendment:correct",
@@ -384,6 +414,7 @@ mod tests {
             false,
         )
         .unwrap();
+        assert_eq!(corrected.advisories[0].change_id.as_str(), "change:a");
         invalidate(
             &path,
             amendment(
@@ -427,7 +458,9 @@ mod tests {
         let path = root.path().join("elements.changes.jsonl");
         append_change(&path, change("change:a", r#""action":"modify""#), false).unwrap();
         let original = fs::read(&path).unwrap();
-        append_change(&path, change("change:b", r#""action":"modify""#), true).unwrap();
+        let dry_run =
+            append_change(&path, change("change:b", r#""action":"modify""#), true).unwrap();
+        assert!(dry_run.advisories.is_empty());
         assert_eq!(fs::read(&path).unwrap(), original);
         let result = invalidate(
             &path,
