@@ -836,6 +836,55 @@ mod tests {
     }
 
     #[test]
+    fn every_change_action_and_outcome_round_trips() {
+        let actions = [
+            ("create", ""),
+            ("extend", ""),
+            ("modify", ""),
+            ("delete", ""),
+            ("revert", r#","reverts_change_ids":["change:old"]"#),
+            (
+                "supersede",
+                r#","prior_element_ids":["el:old"],"replacement_element_ids":["el:new"]"#,
+            ),
+        ];
+        for (action, action_fields) in actions {
+            let json = MANAGED.replace(
+                r#""action":"modify""#,
+                &format!(r#""action":"{action}"{action_fields}"#),
+            );
+            let change: ElementChange = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ElementChange>(&serde_json::to_string(&change).unwrap())
+                    .unwrap(),
+                change
+            );
+        }
+
+        for outcome in [
+            "completed",
+            "partial",
+            "reverted",
+            "superseded",
+            "contradicted",
+            "no_longer_current",
+        ] {
+            let json = MANAGED.replace(
+                r#""outcome":"completed""#,
+                &format!(r#""outcome":"{outcome}""#),
+            );
+            let change: ElementChange = serde_json::from_str(&json).unwrap();
+            assert_eq!(change.change_id().as_str(), "change:api:v1");
+            assert_eq!(change.bead_refs().len(), 1);
+            assert_eq!(
+                serde_json::from_str::<ElementChange>(&serde_json::to_string(&change).unwrap())
+                    .unwrap(),
+                change
+            );
+        }
+    }
+
+    #[test]
     fn unmanaged_change_may_omit_beads_but_managed_change_may_not() {
         let imported = MANAGED
             .replace(r#""bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work.v4/42","project_id":"project:widgets"}],"#, "")

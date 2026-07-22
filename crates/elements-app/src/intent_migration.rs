@@ -740,6 +740,7 @@ mod tests {
     };
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One end-to-end cutover, recovery, and tamper scenario.
     fn migration_is_dry_run_safe_recoverable_and_checkable() {
         let root = tempfile::tempdir().unwrap();
         let elements = root.path().join(".elements");

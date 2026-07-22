@@ -453,6 +453,76 @@ mod tests {
     }
 
     #[test]
+    fn complete_action_matrix_is_durable_stable_and_addressable() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.changes.jsonl");
+        let records = [
+            change("change:create", r#""action":"create""#),
+            change("change:extend", r#""action":"extend""#),
+            change("change:modify", r#""action":"modify""#),
+            change("change:delete", r#""action":"delete""#),
+            change(
+                "change:revert",
+                r#""action":"revert","reverts_change_ids":["change:modify"]"#,
+            ),
+            parse(
+                r#"{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"change:replacement","revision":1,"action":"create","reason":"replacement","element_ids":["el:new"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{},"outcome":"completed"}"#,
+            ),
+            parse(
+                r#"{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"change:supersede","revision":1,"action":"supersede","reason":"replace old API","element_ids":["el:api","el:new"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{},"outcome":"completed","prior_element_ids":["el:api"],"replacement_element_ids":["el:new"]}"#,
+            ),
+            parse(
+                r#"{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"change:managed","revision":1,"action":"modify","reason":"managed change","element_ids":["el:api"],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work/opaque:v4"}],"provenance":"managed","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{},"outcome":"completed"}"#,
+            ),
+        ];
+        for record in records {
+            append_change(&path, record, false).unwrap();
+        }
+
+        let first = inspect(&path, None, None).unwrap();
+        let second = inspect(&path, None, None).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.total_records, 8);
+        assert_eq!(first.total_changes, 8);
+        assert_eq!(first.records.len(), 8);
+        assert_eq!(
+            first
+                .effective_changes
+                .iter()
+                .map(|change| change.original.change_id().as_str())
+                .collect::<Vec<_>>(),
+            [
+                "change:create",
+                "change:extend",
+                "change:modify",
+                "change:delete",
+                "change:revert",
+                "change:replacement",
+                "change:supersede",
+                "change:managed",
+            ]
+        );
+        assert!(
+            first
+                .tombstoned_element_ids
+                .iter()
+                .any(|id| id.as_str() == "el:api")
+        );
+        let managed = first
+            .effective_changes
+            .iter()
+            .find(|change| change.original.change_id().as_str() == "change:managed")
+            .unwrap();
+        assert_eq!(
+            managed.original.bead_refs()[0]
+                .as_external()
+                .native_id()
+                .as_str(),
+            "work/opaque:v4"
+        );
+    }
+
+    #[test]
     fn dry_run_and_invalid_append_leave_bytes_unchanged() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("elements.changes.jsonl");
@@ -497,6 +567,56 @@ mod tests {
             fs::read_to_string(path)
                 .unwrap()
                 .contains("unknown.issue/with:punctuation")
+        );
+    }
+
+    #[test]
+    fn offline_reference_envelopes_survive_append_correction_inspect_and_reload() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.changes.jsonl");
+        let original = parse(
+            r#"{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"change:offline-references","revision":1,"action":"modify","reason":"offline reference fixture","element_ids":["el:api"],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"same/project?opaque=yes#v4"},{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"cross:project/opaque+id","project_id":"project:remote/v4"}],"provenance":"managed","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{},"outcome":"completed"}"#,
+        );
+        append_change(&path, original.clone(), false).unwrap();
+        correct(
+            &path,
+            amendment(
+                "amendment:offline-references",
+                "change:offline-references",
+                r#"{"kind":"correction","fields":{"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"same/project?opaque=updated#v4"},{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"cross:project/opaque+updated","project_id":"project:remote/v4"}]}}"#,
+            ),
+            false,
+        )
+        .unwrap();
+
+        let first = inspect(&path, None, None).unwrap();
+        let second = inspect(&path, None, None).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap()
+        );
+        assert_eq!(first.records[0], original);
+        let effective_refs = first.effective_changes[0].effective.bead_refs();
+        assert_eq!(
+            effective_refs[0].as_external().native_id().as_str(),
+            "same/project?opaque=updated#v4"
+        );
+        assert_eq!(
+            effective_refs[1]
+                .as_external()
+                .project_id()
+                .map(elements_schema::ProjectId::as_str),
+            Some("project:remote/v4")
+        );
+        assert_eq!(
+            effective_refs[1].as_external().native_id().as_str(),
+            "cross:project/opaque+updated"
+        );
+
+        let reloaded = load_snapshot(&path, &fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.effective_history().unwrap(),
+            first.effective_changes
         );
     }
 }
