@@ -33,6 +33,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Test all features
         run: cargo test --locked --workspace --all-features
+      - name: Test robot context performance gates
+        run: cargo test --locked --release -p elements-cli --test robot_read performance_gate -- --ignored --test-threads=1
       - name: Build all features
         run: cargo build --locked --workspace --all-features
 

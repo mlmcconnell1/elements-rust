@@ -1,7 +1,20 @@
-use std::{path::PathBuf, process::Command, time::Instant};
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Instant,
+};
+
+static SELFHOST_CONTEXT_LOCK: Mutex<()> = Mutex::new(());
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn selfhost_context_guard() -> MutexGuard<'static, ()> {
+    SELFHOST_CONTEXT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 fn run(args: &[&str]) -> serde_json::Value {
@@ -28,6 +41,7 @@ fn run_failure(args: &[&str]) -> serde_json::Value {
 
 #[test]
 fn selfhost_context_tasks_are_deterministic_and_grounded() {
+    let _guard = selfhost_context_guard();
     let fixture = root().join(".elements/elements.scaffold.jsonl");
     let fixture = fixture.to_str().unwrap();
     for focus in ["reconciliation", "scaffold", "session"] {
@@ -39,6 +53,7 @@ fn selfhost_context_tasks_are_deterministic_and_grounded() {
             "--direction=both",
             "--depth=2",
             "--byte-budget=12000",
+            "--scaffold-check=off",
         ];
         let first = run(&args);
         let second = run(&args);
@@ -107,6 +122,7 @@ fn context_ambiguity_and_weak_evidence_never_fabricate_graph_context() {
 
 #[test]
 fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
+    let _guard = selfhost_context_guard();
     let repository = root();
     let fixture = repository.join(".elements/elements.scaffold.jsonl");
     let corpus: Vec<serde_json::Value> = serde_json::from_slice(
@@ -121,6 +137,7 @@ fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
             query,
             "--scope=production",
             "--byte-budget=30000",
+            "--scaffold-check=off",
         ]);
         assert_eq!(response["normalization"]["terms"], case["terms"], "{query}");
         assert_eq!(
@@ -181,6 +198,7 @@ fn natural_task_corpus_pins_resolution_semantics_without_opaque_ids() {
 #[test]
 #[allow(clippy::too_many_lines)] // one loop computes all coupled corpus quality metrics
 fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
+    let _guard = selfhost_context_guard();
     let repository = root();
     let fixture = repository.join(".elements/elements.scaffold.jsonl");
     let evaluation: serde_json::Value = serde_json::from_slice(
@@ -188,7 +206,6 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
     )
     .unwrap();
     let thresholds = &evaluation["thresholds"];
-    let started = Instant::now();
     let mut evaluated = 0_u64;
     let mut top_k_relevant = 0_u64;
     let mut strong = 0_u64;
@@ -205,6 +222,7 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
             query,
             "--scope=production",
             "--byte-budget=30000",
+            "--scaffold-check=off",
         ];
         let language_arg;
         if let Some(language) = case["language"].as_str() {
@@ -218,7 +236,14 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
         if let Some(expected_status) = case["error_match_status"].as_str() {
             assert!(!output.status.success(), "{query}");
             assert!(output.stdout.is_empty(), "{query}");
-            let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            let error: serde_json::Value =
+                serde_json::from_slice(&output.stderr).unwrap_or_else(|error| {
+                    panic!(
+                        "{query}: parse structured error: {error}; status={}; stderr={:?}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                });
             assert_eq!(
                 error["error"]["details"]["match_status"], expected_status,
                 "{query}"
@@ -324,14 +349,61 @@ fn resolver_evaluation_corpus_meets_precision_safety_and_resource_gates() {
                 .as_u64()
                 .unwrap()
     );
+}
+
+#[test]
+#[ignore = "performance gate runs explicitly against the release binary"]
+fn resolver_evaluation_corpus_performance_gate() {
+    let _guard = selfhost_context_guard();
+    let repository = root();
+    let fixture = repository.join(".elements/elements.scaffold.jsonl");
+    let evaluation: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(repository.join("testdata/context/resolver-evaluation.json")).unwrap(),
+    )
+    .unwrap();
+    let started = Instant::now();
+
+    for case in evaluation["cases"].as_array().unwrap() {
+        let query = case["query"].as_str().unwrap();
+        let mut args = vec![
+            fixture.to_str().unwrap(),
+            "--robot-context",
+            query,
+            "--scope=production",
+            "--byte-budget=30000",
+            "--scaffold-check=off",
+        ];
+        let language_arg;
+        if let Some(language) = case["language"].as_str() {
+            language_arg = format!("--language={language}");
+            args.push(&language_arg);
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            case["error_match_status"].as_str().is_none(),
+            "{query}: status={}; stderr={:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let elapsed = started.elapsed();
+    let maximum = evaluation["thresholds"]["maximum_elapsed_millis"]
+        .as_u64()
+        .unwrap();
     assert!(
-        started.elapsed().as_millis()
-            <= u128::from(thresholds["maximum_elapsed_millis"].as_u64().unwrap())
+        elapsed.as_millis() <= u128::from(maximum),
+        "resolver evaluation took {elapsed:?}, exceeding {maximum}ms"
     );
 }
 
 #[test]
 fn context_resolution_budget_only_bounds_unselected_responses() {
+    let _guard = selfhost_context_guard();
     let fixture = root().join(".elements/elements.scaffold.jsonl");
     let fixture = fixture.to_str().unwrap();
     let ambiguous = run(&[
@@ -340,6 +412,7 @@ fn context_resolution_budget_only_bounds_unselected_responses() {
         "emit robot json output",
         "--scope=production",
         "--byte-budget=12000",
+        "--scaffold-check=off",
         "--resolution-byte-budget=8000",
     ]);
     assert!(
@@ -356,6 +429,7 @@ fn context_resolution_budget_only_bounds_unselected_responses() {
         "crates/elements-app/src/robot_context.rs",
         "--scope=production",
         "--byte-budget=12000",
+        "--scaffold-check=off",
         "--resolution-byte-budget=1",
     ]);
     assert_eq!(strong["resolution"]["selection_mode"], "single");
@@ -364,6 +438,7 @@ fn context_resolution_budget_only_bounds_unselected_responses() {
 
 #[test]
 fn selfhost_context_scale_is_bounded_fast_and_byte_stable() {
+    let _guard = selfhost_context_guard();
     let fixture = root().join(".elements/elements.scaffold.jsonl");
     let args = [
         fixture.to_str().unwrap(),
@@ -371,24 +446,52 @@ fn selfhost_context_scale_is_bounded_fast_and_byte_stable() {
         "serve viewer session transport",
         "--scope=production",
         "--byte-budget=12000",
+        "--scaffold-check=off",
     ];
-    let started = Instant::now();
     let first = run(&args);
     for _ in 0..10 {
         assert_eq!(run(&args), first);
     }
-    assert!(started.elapsed().as_secs_f64() < 10.0);
     assert!(first["resolution"]["candidates"].as_array().unwrap().len() <= 3);
     assert!(first["matched_nodes"].as_array().unwrap().len() <= 1);
     assert!(serde_json::to_vec_pretty(&first).unwrap().len() < 12_000);
 
-    let absent = run(&[fixture.to_str().unwrap(), "--robot-context", "quuxblorb"]);
+    let absent = run(&[
+        fixture.to_str().unwrap(),
+        "--robot-context",
+        "quuxblorb",
+        "--scaffold-check=off",
+    ]);
     assert_eq!(absent["resolution"]["confidence"], "weak");
     assert!(
         absent["resolution"]["candidates"]
             .as_array()
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+#[ignore = "performance gate runs explicitly against the release binary"]
+fn selfhost_context_scale_performance_gate() {
+    let _guard = selfhost_context_guard();
+    let fixture = root().join(".elements/elements.scaffold.jsonl");
+    let args = [
+        fixture.to_str().unwrap(),
+        "--robot-context",
+        "serve viewer session transport",
+        "--scope=production",
+        "--byte-budget=12000",
+        "--scaffold-check=off",
+    ];
+    let started = Instant::now();
+    for _ in 0..11 {
+        let _ = run(&args);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 10.0,
+        "self-host context scale workload took {elapsed:?}"
     );
 }
 
