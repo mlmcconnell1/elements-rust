@@ -12,7 +12,7 @@ use elements_schema::{
     CHANGE_RESOLUTION_CONTRACT, INTENT_SCHEMA_VERSION, IntentMigrationWitness, IntentRecord,
     ProjectId, SYSTEM_SPEC_VERSION, V4_INTENT_SCHEMA_VERSION, validate_intent_records,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{DatasetContext, ErrorKind, MachineError, change_provider};
@@ -34,7 +34,8 @@ pub struct MigrationPaths<'a> {
     pub repository_root: &'a Path,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MigrationArtifact {
     pub file_name: String,
     pub schema_versions: Vec<String>,
@@ -42,18 +43,20 @@ pub struct MigrationArtifact {
     pub content_digest: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MigrationInventoryEntry {
     pub sequence: usize,
     pub id: String,
     pub record_type: String,
     pub source_record_digest: String,
     pub target_record_digest: String,
-    pub disposition: &'static str,
-    pub transformations: Vec<&'static str>,
+    pub disposition: String,
+    pub transformations: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssessmentParity {
     pub equivalent: bool,
     pub source_digest: String,
@@ -62,18 +65,20 @@ pub struct AssessmentParity {
     pub finding_count: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MigrationPrerequisites {
-    pub system_spec_version: &'static str,
+    pub system_spec_version: String,
     pub project_metadata_valid: bool,
     pub change_ledger_valid: bool,
-    pub exact_change_contract: &'static str,
-    pub authority_boundary: &'static str,
+    pub exact_change_contract: String,
+    pub authority_boundary: String,
     pub scaffold_file: String,
     pub scaffold_content_digest: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveryPlan {
     pub retained_source_file: String,
     pub retained_source_digest: String,
@@ -81,9 +86,10 @@ pub struct RecoveryPlan {
     pub rollback_instruction: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct IntentMigrationReport {
-    pub schema_version: &'static str,
+    pub schema_version: String,
     pub project_id: ProjectId,
     pub prerequisites: MigrationPrerequisites,
     pub source: MigrationArtifact,
@@ -106,7 +112,13 @@ pub struct MigrationCheckResponse {
     pub valid: bool,
     pub report_digest: String,
     pub source_record_count: usize,
+    pub cutover_target_record_count: usize,
     pub target_record_count: usize,
+    pub unchanged_migrated_record_count: usize,
+    pub updated_native_record_count: usize,
+    pub appended_native_record_count: usize,
+    pub appended_compatibility_record_count: usize,
+    pub current_target_digest: String,
 }
 
 struct PreparedMigration {
@@ -154,27 +166,170 @@ pub fn migrate(
     })
 }
 
-/// Verifies retained source, migrated target, and committed report without writes.
+/// Verifies the immutable cutover audit and the evolved canonical stream.
 ///
 /// # Errors
 ///
-/// Returns a typed failure when any artifact differs from a freshly generated
-/// deterministic migration.
+/// Returns a typed failure when the retained source or report no longer proves
+/// the deterministic cutover, or when a current record still claiming a
+/// migration witness differs from its frozen cutover representation. Native v4
+/// updates and additions are validated separately and do not rewrite history.
 pub fn check(paths: &MigrationPaths<'_>) -> Result<MigrationCheckResponse, MachineError> {
-    let prepared = prepare(paths)?;
-    require_exact(paths.target, &prepared.target_bytes, "migrated intent")?;
+    change_provider::capabilities(paths.project_metadata, paths.change_ledger)?;
+    let metadata = change_provider::load_project_metadata(paths.project_metadata)?;
+    let records = prepare_records(paths.source, metadata.project_id())?;
     require_exact(
         paths.retained_source,
-        &prepared.source_bytes,
+        &records.source_bytes,
         "retained source",
     )?;
-    require_exact(paths.report, &prepared.report_bytes, "migration report")?;
+    let report_bytes = fs::read(paths.report).map_err(|error| read_error(paths.report, &error))?;
+    let report = serde_json::from_slice::<IntentMigrationReport>(&report_bytes)
+        .map_err(|error| invalid(format!("invalid intent migration report: {error}")))?;
+    validate_report(paths, metadata.project_id(), &records, &report)?;
+    let current_bytes = fs::read(paths.target).map_err(|error| read_error(paths.target, &error))?;
+    let current_records = parse_current_records(&current_bytes)?;
+    let evolution = validate_evolved_target(
+        &records.target_records,
+        &current_records,
+        metadata.project_id(),
+    )?;
     Ok(MigrationCheckResponse {
         valid: true,
-        report_digest: digest(&prepared.report_bytes),
-        source_record_count: prepared.report.source.record_count,
-        target_record_count: prepared.report.target.record_count,
+        report_digest: digest(&report_bytes),
+        source_record_count: report.source.record_count,
+        cutover_target_record_count: report.target.record_count,
+        target_record_count: current_records.len(),
+        unchanged_migrated_record_count: evolution.unchanged_migrated,
+        updated_native_record_count: evolution.updated_native,
+        appended_native_record_count: evolution.appended_native,
+        appended_compatibility_record_count: evolution.appended_compatibility,
+        current_target_digest: digest(&current_bytes),
     })
+}
+
+struct EvolutionCounts {
+    unchanged_migrated: usize,
+    updated_native: usize,
+    appended_native: usize,
+    appended_compatibility: usize,
+}
+
+fn validate_report(
+    paths: &MigrationPaths<'_>,
+    project_id: &ProjectId,
+    records: &PreparedRecords,
+    report: &IntentMigrationReport,
+) -> Result<(), MachineError> {
+    if !report.assessment_parity.equivalent
+        || report.assessment_parity.source_digest != report.assessment_parity.target_digest
+        || !valid_digest(&report.assessment_parity.source_digest)
+    {
+        return Err(stale(
+            "migration report assessment parity is not self-consistent",
+        ));
+    }
+    if !valid_digest(&report.prerequisites.scaffold_content_digest) {
+        return Err(stale("migration report scaffold digest is invalid"));
+    }
+    let expected = build_report(
+        paths,
+        project_id.clone(),
+        records,
+        report.assessment_parity.clone(),
+        report.prerequisites.scaffold_content_digest.clone(),
+    );
+    if report != &expected {
+        return Err(stale(format!(
+            "migration report {} does not match the deterministic cutover audit",
+            paths.report.display()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_current_records(bytes: &[u8]) -> Result<Vec<IntentRecord>, MachineError> {
+    let records = record_lines(bytes)?
+        .into_iter()
+        .map(|line| {
+            serde_json::from_slice::<IntentRecord>(&line)
+                .map_err(|error| invalid(format!("invalid current intent record: {error}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_records(&records, "current")?;
+    Ok(records)
+}
+
+fn validate_evolved_target(
+    cutover: &[IntentRecord],
+    current: &[IntentRecord],
+    project_id: &ProjectId,
+) -> Result<EvolutionCounts, MachineError> {
+    let cutover_by_id = cutover
+        .iter()
+        .map(|record| (record.common().id.as_str(), record))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let current_by_id = current
+        .iter()
+        .map(|record| (record.common().id.as_str(), record))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut counts = EvolutionCounts {
+        unchanged_migrated: 0,
+        updated_native: 0,
+        appended_native: 0,
+        appended_compatibility: 0,
+    };
+    for (id, expected) in &cutover_by_id {
+        let Some(actual) = current_by_id.get(id) else {
+            return Err(stale(format!(
+                "current intent is missing cutover record {id:?}"
+            )));
+        };
+        if actual.common().migration.is_some() {
+            if *actual != *expected {
+                return Err(stale(format!(
+                    "migrated intent record {id:?} differs from its cutover witness"
+                )));
+            }
+            counts.unchanged_migrated += 1;
+        } else {
+            validate_native_project(actual, project_id)?;
+            counts.updated_native += 1;
+        }
+    }
+    for (id, record) in current_by_id {
+        if cutover_by_id.contains_key(id) {
+            continue;
+        }
+        if record.common().migration.is_some() {
+            return Err(stale(format!(
+                "post-cutover intent record {id:?} fabricates a migration witness"
+            )));
+        }
+        if record.common().schema_version == V4_INTENT_SCHEMA_VERSION {
+            validate_native_project(record, project_id)?;
+            counts.appended_native += 1;
+        } else {
+            counts.appended_compatibility += 1;
+        }
+    }
+    Ok(counts)
+}
+
+fn validate_native_project(
+    record: &IntentRecord,
+    project_id: &ProjectId,
+) -> Result<(), MachineError> {
+    if record.common().schema_version != V4_INTENT_SCHEMA_VERSION
+        || record.common().project_id.as_ref() != Some(project_id)
+    {
+        return Err(stale(format!(
+            "updated cutover record {:?} must be native v4 intent for project {:?}",
+            record.common().id,
+            project_id.as_str()
+        )));
+    }
+    Ok(())
 }
 
 fn prepare(paths: &MigrationPaths<'_>) -> Result<PreparedMigration, MachineError> {
@@ -341,11 +496,11 @@ fn build_report(
                 record_type: record_type_name(source),
                 source_record_digest: digest(source_line),
                 target_record_digest: digest(target_line),
-                disposition: "transformed",
+                disposition: "transformed".into(),
                 transformations: vec![
-                    "namespaced_schema_version",
-                    "stable_project_identity",
-                    "exact_source_witness",
+                    "namespaced_schema_version".into(),
+                    "stable_project_identity".into(),
+                    "exact_source_witness".into(),
                 ],
             },
         )
@@ -365,14 +520,14 @@ fn build_report(
         .into_iter()
         .collect();
     IntentMigrationReport {
-        schema_version: "elements.intent-migration-report/1.0",
+        schema_version: "elements.intent-migration-report/1.0".into(),
         project_id,
         prerequisites: MigrationPrerequisites {
-            system_spec_version: SYSTEM_SPEC_VERSION,
+            system_spec_version: SYSTEM_SPEC_VERSION.into(),
             project_metadata_valid: true,
             change_ledger_valid: true,
-            exact_change_contract: CHANGE_RESOLUTION_CONTRACT,
-            authority_boundary: "architecture_local",
+            exact_change_contract: CHANGE_RESOLUTION_CONTRACT.into(),
+            authority_boundary: "architecture_local".into(),
             scaffold_file: file_name(paths.scaffold),
             scaffold_content_digest,
         },
@@ -526,6 +681,12 @@ fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.len() == 71
+        && value.starts_with("sha256:")
+        && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn record_type_name(record: &IntentRecord) -> String {
     serde_json::to_value(record.record_type())
         .ok()
@@ -542,6 +703,10 @@ fn file_name(path: &Path) -> String {
 
 fn invalid(message: impl Into<String>) -> MachineError {
     MachineError::new(ErrorKind::InvalidInput, message, false)
+}
+
+fn stale(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::StaleState, message, false)
 }
 
 fn read_error(path: &Path, error: &std::io::Error) -> MachineError {
@@ -570,6 +735,9 @@ fn write_error(path: &Path, error: &std::io::Error) -> MachineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intent_mutation::{
+        MutationOptions, PromotionOptions, import_intent, propose_promotion,
+    };
 
     #[test]
     fn migration_is_dry_run_safe_recoverable_and_checkable() {
@@ -632,7 +800,95 @@ mod tests {
             source: &retained,
             ..paths
         };
-        assert!(check(&check_paths).unwrap().valid);
+        let checked = check(&check_paths).unwrap();
+        assert!(checked.valid);
+        assert_eq!(checked.cutover_target_record_count, 2);
+        assert_eq!(checked.target_record_count, 2);
+        assert_eq!(checked.unchanged_migrated_record_count, 2);
+        assert_eq!(checked.updated_native_record_count, 0);
+        assert_eq!(checked.appended_native_record_count, 0);
+        assert_eq!(checked.appended_compatibility_record_count, 0);
         assert!(!migrate(&check_paths, false).unwrap().changed);
+
+        let native: IntentRecord = serde_json::from_str(
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:native","provenance":"declared","project_id":"project:test","name":"Native addition","specificity":"capability","lifecycle":"proposed","realization":"unspecified","parent_id":"plan:root"}"#,
+        )
+        .unwrap();
+        let append =
+            import_intent(&target, vec![native], &MutationOptions { dry_run: false }).unwrap();
+        assert_eq!(append.summary.created, 1);
+        let evolved = check(&check_paths).unwrap();
+        assert_eq!(evolved.target_record_count, 3);
+        assert_eq!(evolved.unchanged_migrated_record_count, 2);
+        assert_eq!(evolved.appended_native_record_count, 1);
+        let current = parse_current_records(&fs::read(&target).unwrap()).unwrap();
+        let context = DatasetContext::load(Some(&scaffold), root.path()).unwrap();
+        let reconciliation = reconcile(&context.model, &current, &IntentContext::default(), None);
+        assert!(
+            reconciliation
+                .evaluated_intent_ids
+                .contains(&"plan:root".to_owned())
+        );
+
+        let proposal = propose_promotion(
+            &target,
+            &PromotionOptions {
+                ids: ["plan:native".to_owned()].into_iter().collect(),
+                ..PromotionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(proposal.items.len(), 1);
+        assert_eq!(proposal.items[0].id, "plan:native");
+
+        let mut updated_root = append
+            .records
+            .iter()
+            .find(|record| record.common().id == "plan:root")
+            .unwrap()
+            .clone();
+        updated_root.common_mut().migration = None;
+        let IntentRecord::PlannedElement(root) = &mut updated_root else {
+            panic!("plan:root must be a planned element");
+        };
+        root.description = "Updated after the cutover".into();
+        let update = import_intent(
+            &target,
+            vec![updated_root],
+            &MutationOptions { dry_run: false },
+        )
+        .unwrap();
+        assert_eq!(update.summary.updated, 1);
+        let evolved = check(&check_paths).unwrap();
+        assert_eq!(evolved.unchanged_migrated_record_count, 1);
+        assert_eq!(evolved.updated_native_record_count, 1);
+        assert_eq!(evolved.appended_native_record_count, 1);
+
+        let report_bytes = fs::read(&report).unwrap();
+        let mut tampered_report: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
+        tampered_report["inventory"][0]["source_record_digest"] =
+            serde_json::Value::String(format!("sha256:{}", "0".repeat(64)));
+        fs::write(
+            &report,
+            serde_json::to_vec_pretty(&tampered_report).unwrap(),
+        )
+        .unwrap();
+        let error = check(&check_paths).unwrap_err();
+        assert!(error.message.contains("deterministic cutover audit"));
+        fs::write(&report, report_bytes).unwrap();
+
+        let mut tampered = update
+            .records
+            .iter()
+            .find(|record| record.common().id == "plan:file")
+            .unwrap()
+            .clone();
+        let IntentRecord::PlannedElement(file) = &mut tampered else {
+            panic!("plan:file must be a planned element");
+        };
+        file.description = "Tampered while retaining the witness".into();
+        import_intent(&target, vec![tampered], &MutationOptions { dry_run: false }).unwrap();
+        let error = check(&check_paths).unwrap_err();
+        assert!(error.message.contains("differs from its cutover witness"));
     }
 }

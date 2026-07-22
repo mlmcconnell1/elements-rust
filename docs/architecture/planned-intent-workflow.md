@@ -15,11 +15,13 @@ The canonical files are:
 ## System-v4 canonical migration
 
 The canonical stream in this repository has been migrated from schema `1.1` to
-the provider-native `elements.intent/2.0` representation. Every migrated record
+the provider-native `elements.intent/2.0` representation. Every cutover record
 keeps its native intent ID and semantic fields, adds the stable Elements project
 identity, and carries an exact source-sequence and source-record digest witness.
-It does not gain Goal references, Goal predicates, Bead lifecycle state, or
-generic execution fields; architecture intent remains Elements-owned.
+New native v4 records use the same stable project identity without fabricating a
+migration witness. Neither form gains Goal references, Goal predicates, Bead
+lifecycle state, or generic execution fields; architecture intent remains
+Elements-owned.
 
 The cutover workflow validates all prerequisites and both representations before
 writing anything:
@@ -31,7 +33,7 @@ elements-rust intent migrate-v4 --dry-run
 # Apply only after reviewing the preview.
 elements-rust intent migrate-v4
 
-# Read-only deterministic verification of retained source, target, and report.
+# Read-only deterministic verification of the frozen cutover and evolved target.
 elements-rust intent migration-check
 elements-rust intent validate
 ```
@@ -43,6 +45,17 @@ source file whose bytes differ. The report accounts for every source record and
 pins source and target assessment digests against the same content-addressed
 scaffold. The scaffold filename and SHA-256 digest identify the exact observed
 facts used for the proof even after the working repository evolves.
+
+After cutover, `intent import`, `intent upsert`, and reviewed promotion may evolve
+the canonical stream. Author native records with schema `elements.intent/2.0` and
+the repository's `project_id`, omitting `migration`. Updating a cutover ID likewise
+replaces its witnessed representation with a native v4 record. `migration-check`
+continues to verify the retained source and immutable report, requires every
+cutover ID to remain represented, rejects changes to records that still claim a
+migration witness, and reports unchanged, updated-native, appended-native, and
+compatibility-addition counts separately. Schema `1.1` remains accepted for
+compatibility additions, but native v4 is the canonical post-migration authoring
+form.
 
 For recovery, validate the retained stream, restore its exact bytes as
 `.elements/elements.intent.jsonl`, and retain the migration report as audit

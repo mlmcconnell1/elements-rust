@@ -63,7 +63,9 @@ lossless cutover retains the exact legacy bytes in
 `.elements/elements.intent.v1.jsonl` and records inventory, content digests,
 semantic parity, reconciliation parity, and recovery guidance in
 `.elements/elements.intent.migration.json`. Use `elements-rust intent
-migration-check` to verify all three artifacts without writing.
+migration-check` to verify the frozen source/report audit plus the evolved
+canonical stream without writing. Native post-cutover records use the same
+project-qualified v4 schema without a fabricated migration witness.
 
 The persistent identity registry is updated at `.elements/elements.registry.jsonl` by
 default. Robot commands consume the same typed Rust model and analysis services

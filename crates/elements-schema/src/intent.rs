@@ -527,39 +527,37 @@ fn validate_v4_metadata(result: &mut IntentValidationResult, common: &IntentComm
         if common.project_id.is_none() {
             result.error(common, "project_id", "is required for v4 intent");
         }
-        let Some(migration) = &common.migration else {
-            result.error(common, "migration", "is required for migrated v4 intent");
-            return;
-        };
-        if migration.system_spec_version != SYSTEM_SPEC_VERSION {
-            result.error(
-                common,
-                "migration.system_spec_version",
-                format!("must be {SYSTEM_SPEC_VERSION:?}"),
-            );
-        }
-        if migration.source_schema_version != INTENT_SCHEMA_VERSION {
-            result.error(
-                common,
-                "migration.source_schema_version",
-                format!("must be {INTENT_SCHEMA_VERSION:?}"),
-            );
-        }
-        if migration.source_sequence == 0 {
-            result.error(
-                common,
-                "migration.source_sequence",
-                "must be greater than zero",
-            );
-        }
-        if !migration.source_record_digest.starts_with("sha256:")
-            || migration.source_record_digest.len() != 71
-        {
-            result.error(
-                common,
-                "migration.source_record_digest",
-                "must be a sha256 content digest",
-            );
+        if let Some(migration) = &common.migration {
+            if migration.system_spec_version != SYSTEM_SPEC_VERSION {
+                result.error(
+                    common,
+                    "migration.system_spec_version",
+                    format!("must be {SYSTEM_SPEC_VERSION:?}"),
+                );
+            }
+            if migration.source_schema_version != INTENT_SCHEMA_VERSION {
+                result.error(
+                    common,
+                    "migration.source_schema_version",
+                    format!("must be {INTENT_SCHEMA_VERSION:?}"),
+                );
+            }
+            if migration.source_sequence == 0 {
+                result.error(
+                    common,
+                    "migration.source_sequence",
+                    "must be greater than zero",
+                );
+            }
+            if !migration.source_record_digest.starts_with("sha256:")
+                || migration.source_record_digest.len() != 71
+            {
+                result.error(
+                    common,
+                    "migration.source_record_digest",
+                    "must be a sha256 content digest",
+                );
+            }
         }
     } else if common.project_id.is_some() || common.migration.is_some() {
         result.error(
@@ -1231,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_intent_requires_stable_project_and_exact_source_witness() {
+    fn v4_intent_supports_native_authoring_and_exact_migration_witnesses() {
         let valid = parse(
             r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:v4","provenance":"declared","project_id":"project:test","migration":{"system_spec_version":"4.0","source_schema_version":"1.1","source_sequence":1,"source_record_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"name":"V4 intent","specificity":"capability","lifecycle":"accepted","realization":"unspecified"}"#,
         );
@@ -1242,9 +1240,14 @@ mod tests {
             valid
         );
 
+        let native = parse(
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:native","provenance":"declared","project_id":"project:test","name":"Native v4 intent","specificity":"capability","lifecycle":"proposed","realization":"unspecified"}"#,
+        );
+        assert!(!native.validate().has_errors());
+        assert!(native.common().migration.is_none());
+
         for invalid in [
             encoded.replace(r#""project_id":"project:test","#, ""),
-            encoded.replace(r#","migration":{"#, r#","legacy_migration":{"#),
             encoded.replace("sha256:0123456789abcdef", "md5:0123456789abcdef"),
         ] {
             assert!(

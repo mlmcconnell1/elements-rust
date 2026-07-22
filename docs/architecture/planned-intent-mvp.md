@@ -168,9 +168,11 @@ inspection, import, and upsert are sufficient for the first trial.
 
 Planned records use schema `1.1` in legacy and compatibility fixtures. Updated
 readers also accept the provider-native `elements.intent/2.0` representation,
-which requires a stable Elements project identity and exact migration witness.
-The canonical repository stream uses that namespaced representation; its exact
-schema-1.1 source and deterministic migration report are retained alongside it.
+which requires a stable Elements project identity. Cutover records additionally
+carry an exact migration witness; records authored natively after migration omit
+that witness. The canonical repository stream uses the namespaced representation
+for migrated and new native v4 records; its exact schema-1.1 cutover source and
+deterministic migration report are retained alongside it.
 Legacy records with `1.0` or `1.1` remain readable, and legacy fixtures remain
 unchanged. Binaries predating 1.1 cannot read streams containing the planned
 record types, while binaries predating the v4 cutover cannot read the namespaced
