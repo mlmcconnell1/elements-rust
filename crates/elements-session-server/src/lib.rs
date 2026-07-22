@@ -493,7 +493,8 @@ impl<W: Write> Server<W> {
                             .evidence
                             .first()
                             .map_or_else(|| "none".to_owned(), |evidence| evidence.kind.to_owned());
-                        json!({"id":mapping.id,"mechanism":mechanism,"requirement":mapping.requirement,"cardinality":mapping.cardinality,"observed_ids":mapping.observed_ids,"unresolved_ids":[],"ambiguous":mapping.status=="ambiguous","evidence":mapping.evidence})
+                        let ambiguous = mapping.status == "ambiguous";
+                        json!({"id":mapping.id,"mechanism":mechanism,"requirement":mapping.requirement,"cardinality":mapping.cardinality,"status":mapping.status,"observed_ids":mapping.observed_ids,"unresolved_ids":[],"ambiguous":ambiguous,"evidence":mapping.evidence})
                     })
                     .collect::<Vec<_>>();
                 let relationships =
@@ -1915,7 +1916,8 @@ mod tests {
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\"}\n",
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:b\",\"provenance\":\"declared\",\"name\":\"B\",\"specificity\":\"capability\",\"lifecycle\":\"accepted\"}\n",
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a/file\",\"provenance\":\"declared\",\"name\":\"A file\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:a\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file:pkg/loader/loader.go\"]}]}\n",
-                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:future\",\"provenance\":\"declared\",\"name\":\"Future\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"future\",\"element_ids\":[\"missing\"]}]}\n"
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:future\",\"provenance\":\"declared\",\"name\":\"Future\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"future\",\"element_ids\":[\"missing\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:package\",\"provenance\":\"declared\",\"name\":\"Loader package\",\"specificity\":\"package\",\"lifecycle\":\"proposed\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"loader-package\",\"selector\":{\"kinds\":[\"package\"],\"path_globs\":[\"pkg/loader\"]},\"cardinality\":\"one\"}]}\n"
             ),
         )
         .unwrap();
@@ -1955,6 +1957,11 @@ mod tests {
                 8,
                 method::PLAN_HIERARCHY,
                 json!({"session_id":"session-1","revision":1,"page_size":10,"actionable_only":true}),
+            ),
+            request(
+                9,
+                method::PLAN_NODE,
+                json!({"session_id":"session-1","revision":1,"id":"plan:package"}),
             ),
         ];
         let mut output = Vec::new();
@@ -2006,6 +2013,15 @@ mod tests {
         assert_eq!(actionable["items"][0]["id"], "plan:future");
         assert_eq!(actionable["items"][0]["conformance"], "gap");
         assert_eq!(actionable["items"][0]["actionable"], true);
+        let proposed_package = reply(9).result.as_ref().unwrap();
+        assert_eq!(
+            proposed_package["data"]["mappings"][0]["status"],
+            "not_evaluated"
+        );
+        assert_eq!(
+            proposed_package["data"]["mappings"][0]["observed_ids"],
+            json!([])
+        );
     }
 
     #[test]

@@ -58,7 +58,7 @@
     "PlanHierarchyItem": ["id", "name", "specificity", "lifecycle", "realization", "parent_id?", "applicable", "conformance?", "actionable?", "children", "total_children", "children_truncated"],
     "PlanNodeResult": ["revision", "data:PlanNodeProjection", "next_page_token?"],
     "PlanNodeProjection": ["id", "name", "specificity", "lifecycle", "realization", "parent_id?", "description", "provenance", "confidence?", "source?", "applicable", "conformance?", "actionable?", "applicability?", "mappings", "relationships", "child_ids", "findings", "truncated"],
-    "PlanMappingProjection": ["id", "mechanism", "requirement", "cardinality", "observed_ids", "unresolved_ids", "ambiguous", "evidence"],
+    "PlanMappingProjection": ["id", "mechanism", "requirement", "cardinality", "status", "observed_ids", "unresolved_ids", "ambiguous", "evidence"],
     "PlanRelationshipProjection": ["id", "source_id", "target_id", "kind", "lifecycle", "realization", "observed_ids", "conformance?", "actionable?"],
     "NodeResult": ["revision", "data:NodeProjection"],
     "NodeProjection": ["id", "kind", "path", "display_name", "language", "module", "package", "summary", "responsibilities", "tags", "ai", "annotation_provenance", "facts", "dependencies", "reverse_dependencies", "parents", "children", "primary_parent_id", "fan_in", "fan_out", "rolled_up_fan_in", "rolled_up_fan_out", "total_dependencies", "total_reverse_dependencies", "total_parents", "total_children", "source_file?", "truncated?"],

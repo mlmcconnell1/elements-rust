@@ -898,7 +898,7 @@ mod tests {
             &PlanOptions::default(),
         )
         .unwrap();
-        assert_eq!(response.nodes.len(), 3);
+        assert_eq!(response.nodes.len(), 4);
         assert_eq!(response.relationships.len(), 1);
         assert_eq!(
             response.relationships[0].state,
@@ -909,11 +909,18 @@ mod tests {
                 node.id == "plan:application" && node.resolution_status == "unmapped"
             })
         );
+        let package = response
+            .nodes
+            .iter()
+            .find(|node| node.id == "plan:package")
+            .unwrap();
+        assert_eq!(package.mappings[0].status, "not_evaluated");
+        assert!(package.mappings[0].observed_ids.is_empty());
         assert!(
             response
                 .nodes
                 .iter()
-                .filter(|node| node.id != "plan:application")
+                .filter(|node| matches!(node.id.as_str(), "plan:api" | "plan:storage"))
                 .all(|node| node.resolution_status == "matched")
         );
     }

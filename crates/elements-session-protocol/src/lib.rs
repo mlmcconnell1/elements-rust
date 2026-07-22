@@ -532,6 +532,8 @@ pub struct PlanMappingProjection {
     pub requirement: String,
     pub cardinality: String,
     #[serde(default)]
+    pub status: String,
+    #[serde(default)]
     pub observed_ids: Vec<String>,
     #[serde(default)]
     pub unresolved_ids: Vec<String>,
@@ -940,6 +942,12 @@ mod tests {
         assert_eq!(
             contract["methods"][method::PLAN_NODE]["result"],
             "PlanNodeResult"
+        );
+        assert!(
+            contract["schemas"]["PlanMappingProjection"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("status"))
         );
         assert_eq!(contract["methods"][method::GRAPH]["result"], "GraphResult");
     }
