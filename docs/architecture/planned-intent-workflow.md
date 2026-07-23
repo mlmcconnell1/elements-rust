@@ -72,7 +72,7 @@ will satisfy it:
 
 ```jsonl
 {"schema_version":"1.1","record_type":"planned_element","id":"plan:service","provenance":"declared","name":"Application service","specificity":"conceptual","lifecycle":"accepted"}
-{"schema_version":"1.1","record_type":"planned_element","id":"plan:api","provenance":"declared","name":"HTTP API","specificity":"capability","lifecycle":"accepted","parent_id":"plan:service"}
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:api","provenance":"declared","name":"HTTP API","specificity":"capability","lifecycle":"accepted","realization":"composed","parent_id":"plan:service"}
 {"schema_version":"1.1","record_type":"planned_element","id":"plan:api-handler","provenance":"declared","name":"Request handler","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:api","mappings":[{"id":"handler-file","selector":{"path_globs":["src/api/handler.rs"]},"requirement":"required","cardinality":"one"}]}
 ```
 
@@ -93,6 +93,12 @@ elements-rust .elements/elements.scaffold.jsonl --robot-plan
 elements-rust .elements/elements.scaffold.jsonl --robot-plan-node plan:api-handler
 elements-rust .elements/elements.scaffold.jsonl --robot-reconcile
 ```
+
+Here `plan:api` becomes conforming only after all of its required direct
+children are satisfied. `plan:service` remains intentionally underspecified
+because it did not opt into `realization:"composed"`. Robot plan output reports
+the composed parent's required, satisfied, missing, and indeterminate child IDs
+separately from direct mapping evidence.
 
 Generate canonical mapping clauses from an observed ID or path instead of
 copying identity fields by hand:

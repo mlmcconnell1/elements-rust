@@ -1913,9 +1913,9 @@ mod tests {
         std::fs::write(
             root.path().join("elements.intent.jsonl"),
             concat!(
-                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\"}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\",\"realization\":\"composed\"}\n",
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:b\",\"provenance\":\"declared\",\"name\":\"B\",\"specificity\":\"capability\",\"lifecycle\":\"accepted\"}\n",
-                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a/file\",\"provenance\":\"declared\",\"name\":\"A file\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:a\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file:pkg/loader/loader.go\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a/file\",\"provenance\":\"declared\",\"name\":\"A file\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:a\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file:pkg/loader/ccsm.go\"]}]}\n",
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:future\",\"provenance\":\"declared\",\"name\":\"Future\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"future\",\"element_ids\":[\"missing\"]}]}\n",
                 "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:package\",\"provenance\":\"declared\",\"name\":\"Loader package\",\"specificity\":\"package\",\"lifecycle\":\"proposed\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"loader-package\",\"selector\":{\"kinds\":[\"package\"],\"path_globs\":[\"pkg/loader\"]},\"cardinality\":\"one\"}]}\n"
             ),
@@ -1963,6 +1963,11 @@ mod tests {
                 method::PLAN_NODE,
                 json!({"session_id":"session-1","revision":1,"id":"plan:package"}),
             ),
+            request(
+                10,
+                method::PLAN_NODE,
+                json!({"session_id":"session-1","revision":1,"id":"plan:a"}),
+            ),
         ];
         let mut output = Vec::new();
         Server::new(&mut output, root.path().to_path_buf())
@@ -1985,6 +1990,8 @@ mod tests {
         );
         let roots = reply(3).result.as_ref().unwrap();
         assert_eq!(roots["items"].as_array().unwrap().len(), 1);
+        assert_eq!(roots["items"][0]["realization"], "composed");
+        assert_eq!(roots["items"][0]["conformance"], "conforming");
         assert_eq!(roots["truncated"], true);
         assert_eq!(roots["next_page_token"], "plan-hierarchy-v1:1");
         let children = reply(4).result.as_ref().unwrap();
@@ -2021,6 +2028,15 @@ mod tests {
         assert_eq!(
             proposed_package["data"]["mappings"][0]["observed_ids"],
             json!([])
+        );
+        let composed_parent = reply(10).result.as_ref().unwrap();
+        assert_eq!(composed_parent["data"]["realization"], "composed");
+        assert_eq!(composed_parent["data"]["conformance"], "conforming");
+        assert!(
+            composed_parent["data"]["mappings"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
     }
 

@@ -48,6 +48,8 @@ pub enum PlannedResolutionState {
     Unmapped,
     Missing,
     Matched,
+    Composed,
+    Indeterminate,
     Ambiguous,
     Partial,
     Conflict,
@@ -63,12 +65,22 @@ pub struct MappingResolution {
     pub ambiguous: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CompositionResolution {
+    pub required_child_ids: Vec<String>,
+    pub satisfied_child_ids: Vec<String>,
+    pub missing_child_ids: Vec<String>,
+    pub indeterminate_child_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PlannedResolution {
     pub plan_id: String,
     pub state: PlannedResolutionState,
     pub observed_ids: Vec<String>,
     pub mappings: Vec<MappingResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composition: Option<CompositionResolution>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -211,7 +223,13 @@ pub fn reconcile(
             }
             IntentRecord::PlannedElement(plan) if plan.lifecycle == IntentLifecycle::Accepted => {
                 let resolution = &planned_resolutions[&plan.common.id];
-                findings.push(evaluate_planned_element(plan, resolution, model));
+                findings.push(evaluate_planned_element(
+                    plan,
+                    resolution,
+                    model,
+                    &planned_elements,
+                    &planned_resolutions,
+                ));
                 if let Some(parent_id) = &plan.parent_id
                     && let (Some(parent), Some(parent_resolution)) = (
                         planned_elements.get(parent_id),
@@ -459,31 +477,57 @@ fn evaluate_planned_element(
     plan: &PlannedElement,
     resolution: &PlannedResolution,
     model: &ArchitectureModel,
+    planned_elements: &BTreeMap<String, &PlannedElement>,
+    planned_resolutions: &BTreeMap<String, PlannedResolution>,
 ) -> ReconciliationFinding {
     let (state, message) = match resolution.state {
         PlannedResolutionState::Unmapped => (
             ReconciliationState::Indeterminate,
-            "planned element is deliberately underspecified",
+            "planned element is deliberately underspecified".into(),
         ),
         PlannedResolutionState::Missing => (
             ReconciliationState::Missing,
-            "required planned-element mapping matched no observed implementation",
+            resolution.composition.as_ref().map_or_else(
+                || "required planned-element mapping matched no observed implementation".into(),
+                |composition| {
+                    format!(
+                        "composed planned element has missing required children: {}",
+                        composition.missing_child_ids.join(", ")
+                    )
+                },
+            ),
         ),
         PlannedResolutionState::Matched => (
             ReconciliationState::Satisfied,
-            "planned element has a determinate observed implementation",
+            "planned element has a determinate observed implementation".into(),
+        ),
+        PlannedResolutionState::Composed => (
+            ReconciliationState::Satisfied,
+            "planned element is satisfied by all required child Elements".into(),
+        ),
+        PlannedResolutionState::Indeterminate => (
+            ReconciliationState::Indeterminate,
+            resolution.composition.as_ref().map_or_else(
+                || "planned-element realization is indeterminate".into(),
+                |composition| {
+                    format!(
+                        "composed planned element has indeterminate required children: {}",
+                        composition.indeterminate_child_ids.join(", ")
+                    )
+                },
+            ),
         ),
         PlannedResolutionState::Ambiguous => (
             ReconciliationState::Indeterminate,
-            "planned-element mapping violates its cardinality",
+            "planned-element mapping violates its cardinality".into(),
         ),
         PlannedResolutionState::Partial => (
             ReconciliationState::Indeterminate,
-            "some required planned-element mappings are not satisfied",
+            "some required planned-element mappings are not satisfied".into(),
         ),
         PlannedResolutionState::Conflict => (
             ReconciliationState::Indeterminate,
-            "planned-element mapping declarations resolve incompatibly",
+            "planned-element mapping declarations resolve incompatibly".into(),
         ),
     };
     let mut evidence = vec![intent_evidence(&plan.common)];
@@ -493,11 +537,26 @@ fn evaluate_planned_element(
             .iter()
             .filter_map(|id| model.element(id).map(element_evidence)),
     );
+    if let Some(composition) = &resolution.composition {
+        for child_id in &composition.required_child_ids {
+            if let Some(child) = planned_elements.get(child_id) {
+                evidence.push(composed_child_evidence(&child.common));
+            }
+            if let Some(child_resolution) = planned_resolutions.get(child_id) {
+                evidence.extend(
+                    child_resolution
+                        .observed_ids
+                        .iter()
+                        .filter_map(|id| model.element(id).map(element_evidence)),
+                );
+            }
+        }
+    }
     finding(
         state,
         ReconciliationCategory::PlannedElement,
         &plan.common.id,
-        message,
+        &message,
         None,
         evidence,
     )
@@ -566,7 +625,10 @@ fn evaluate_planned_relationship(
     let target = resolutions.get(&relationship.target_id);
     let determinate = |resolution: Option<&PlannedResolution>| {
         resolution.is_some_and(|value| {
-            value.state == PlannedResolutionState::Matched && !value.observed_ids.is_empty()
+            matches!(
+                value.state,
+                PlannedResolutionState::Matched | PlannedResolutionState::Composed
+            ) && !value.observed_ids.is_empty()
         })
     };
     let matches = if determinate(source) && determinate(target) {
@@ -678,12 +740,22 @@ pub fn resolve_planned_element(
     plan: &PlannedElement,
     layers: &BTreeMap<String, BTreeSet<String>>,
 ) -> PlannedResolution {
+    if plan.realization == RealizationExpectation::Composed {
+        return PlannedResolution {
+            plan_id: plan.common.id.clone(),
+            state: PlannedResolutionState::Indeterminate,
+            observed_ids: Vec::new(),
+            mappings: Vec::new(),
+            composition: Some(CompositionResolution::default()),
+        };
+    }
     if plan.realization != RealizationExpectation::Expected || plan.mappings.is_empty() {
         return PlannedResolution {
             plan_id: plan.common.id.clone(),
             state: PlannedResolutionState::Unmapped,
             observed_ids: Vec::new(),
             mappings: Vec::new(),
+            composition: None,
         };
     }
 
@@ -737,6 +809,7 @@ pub fn resolve_planned_element(
         state,
         observed_ids,
         mappings: resolutions,
+        composition: None,
     }
 }
 
@@ -757,21 +830,147 @@ pub fn resolve_planned_elements(
         })
         .collect::<Vec<_>>();
     let layers = element_layers(model, &layer_intents);
-    records
+    let planned_elements = records
         .iter()
         .filter_map(|record| match record {
-            IntentRecord::PlannedElement(value)
-                if value.lifecycle == IntentLifecycle::Accepted
-                    && applicability.applies(&value.common.id) =>
-            {
-                Some((
-                    value.common.id.clone(),
-                    resolve_planned_element(model, value, &layers),
-                ))
-            }
+            IntentRecord::PlannedElement(value) => Some((value.common.id.clone(), value)),
             _ => None,
         })
-        .collect()
+        .collect::<BTreeMap<_, _>>();
+    let mut children_by_parent = BTreeMap::<String, Vec<&PlannedElement>>::new();
+    for plan in planned_elements.values() {
+        if let Some(parent_id) = &plan.parent_id {
+            children_by_parent
+                .entry(parent_id.clone())
+                .or_default()
+                .push(plan);
+        }
+    }
+    for children in children_by_parent.values_mut() {
+        children.sort_by(|left, right| left.common.id.cmp(&right.common.id));
+    }
+    let mut resolved = BTreeMap::new();
+    let mut visiting = BTreeSet::new();
+    let evaluated_ids = planned_elements
+        .values()
+        .filter(|value| {
+            value.lifecycle == IntentLifecycle::Accepted && applicability.applies(&value.common.id)
+        })
+        .map(|value| value.common.id.clone())
+        .collect::<Vec<_>>();
+    for id in evaluated_ids {
+        resolve_planned_element_tree(
+            &id,
+            model,
+            &layers,
+            &planned_elements,
+            &children_by_parent,
+            &applicability,
+            &mut resolved,
+            &mut visiting,
+        );
+    }
+    resolved
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_planned_element_tree(
+    id: &str,
+    model: &ArchitectureModel,
+    layers: &BTreeMap<String, BTreeSet<String>>,
+    planned_elements: &BTreeMap<String, &PlannedElement>,
+    children_by_parent: &BTreeMap<String, Vec<&PlannedElement>>,
+    applicability: &Applicability,
+    resolved: &mut BTreeMap<String, PlannedResolution>,
+    visiting: &mut BTreeSet<String>,
+) -> PlannedResolution {
+    if let Some(resolution) = resolved.get(id) {
+        return resolution.clone();
+    }
+    let plan = planned_elements[id];
+    if plan.realization != RealizationExpectation::Composed {
+        let resolution = resolve_planned_element(model, plan, layers);
+        resolved.insert(id.into(), resolution.clone());
+        return resolution;
+    }
+    if !visiting.insert(id.into()) {
+        return PlannedResolution {
+            plan_id: id.into(),
+            state: PlannedResolutionState::Indeterminate,
+            observed_ids: Vec::new(),
+            mappings: Vec::new(),
+            composition: Some(CompositionResolution::default()),
+        };
+    }
+
+    let children = children_by_parent
+        .get(id)
+        .into_iter()
+        .flatten()
+        .filter(|child| {
+            child.lifecycle != IntentLifecycle::Superseded
+                && child.realization != RealizationExpectation::NotApplicable
+                && applicability.applies(&child.common.id)
+        })
+        .copied()
+        .collect::<Vec<_>>();
+    let mut composition = CompositionResolution::default();
+    let mut observed_ids = BTreeSet::new();
+    for child in children {
+        composition.required_child_ids.push(child.common.id.clone());
+        if child.lifecycle != IntentLifecycle::Accepted {
+            composition
+                .indeterminate_child_ids
+                .push(child.common.id.clone());
+            continue;
+        }
+        let child_resolution = resolve_planned_element_tree(
+            &child.common.id,
+            model,
+            layers,
+            planned_elements,
+            children_by_parent,
+            applicability,
+            resolved,
+            visiting,
+        );
+        observed_ids.extend(child_resolution.observed_ids.iter().cloned());
+        match child_resolution.state {
+            PlannedResolutionState::Matched | PlannedResolutionState::Composed => composition
+                .satisfied_child_ids
+                .push(child.common.id.clone()),
+            PlannedResolutionState::Missing => {
+                composition.missing_child_ids.push(child.common.id.clone());
+            }
+            PlannedResolutionState::Unmapped
+            | PlannedResolutionState::Indeterminate
+            | PlannedResolutionState::Ambiguous
+            | PlannedResolutionState::Partial
+            | PlannedResolutionState::Conflict => composition
+                .indeterminate_child_ids
+                .push(child.common.id.clone()),
+        }
+    }
+    if composition.required_child_ids.is_empty() {
+        composition.indeterminate_child_ids.push(id.into());
+    }
+    let state = if !composition.missing_child_ids.is_empty() {
+        PlannedResolutionState::Missing
+    } else if !composition.indeterminate_child_ids.is_empty() {
+        PlannedResolutionState::Indeterminate
+    } else {
+        PlannedResolutionState::Composed
+    };
+    visiting.remove(id);
+    let resolution = PlannedResolution {
+        plan_id: id.into(),
+        state,
+        observed_ids: observed_ids.into_iter().collect(),
+        mappings: Vec::new(),
+        composition: Some(composition),
+    };
+    resolved.insert(id.into(), resolution.clone());
+    resolution
 }
 
 fn resolve_mapping(
@@ -971,6 +1170,17 @@ fn intent_evidence(common: &elements_schema::IntentCommon) -> ReconciliationEvid
     }
 }
 
+fn composed_child_evidence(common: &elements_schema::IntentCommon) -> ReconciliationEvidence {
+    ReconciliationEvidence {
+        kind: "composed_child".into(),
+        id: common.id.clone(),
+        source_id: String::new(),
+        target_id: String::new(),
+        provenance: provenance(common.provenance),
+        source: common.source.clone(),
+    }
+}
+
 fn element_evidence(element: &Element) -> ReconciliationEvidence {
     ReconciliationEvidence {
         kind: "element".into(),
@@ -1043,7 +1253,7 @@ fn summarize(findings: &[ReconciliationFinding]) -> ReconciliationSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elements_schema::Record;
+    use elements_schema::{Record, validate_intent_records};
 
     fn observed() -> ArchitectureModel {
         let records = [
@@ -1244,6 +1454,111 @@ mod tests {
         let resolution = resolve_planned_element(&model, &plan, &BTreeMap::new());
         assert_eq!(resolution.state, PlannedResolutionState::Ambiguous);
         assert_eq!(resolution.observed_ids, ["a", "z"]);
+    }
+
+    #[test]
+    fn composed_resolution_rolls_up_required_children_without_rewriting_concepts() {
+        let records = [
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:satisfied","provenance":"declared","name":"Satisfied composition","specificity":"capability","lifecycle":"accepted","realization":"composed"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:satisfied-child","provenance":"declared","name":"Satisfied child","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:satisfied","mappings":[{"id":"file","element_ids":["file:core"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:missing-parent","provenance":"declared","name":"Missing composition","specificity":"capability","lifecycle":"accepted","realization":"composed"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:missing-child","provenance":"declared","name":"Missing child","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:missing-parent","mappings":[{"id":"file","element_ids":["file:missing"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:indeterminate-parent","provenance":"declared","name":"Indeterminate composition","specificity":"capability","lifecycle":"accepted","realization":"composed"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:indeterminate-child","provenance":"declared","name":"Indeterminate child","specificity":"file","lifecycle":"accepted","parent_id":"plan:indeterminate-parent"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:concept","provenance":"declared","name":"Concept remains open","specificity":"conceptual","lifecycle":"accepted","realization":"unspecified"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:concept-child","provenance":"declared","name":"Concept child","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:concept","mappings":[{"id":"file","element_ids":["file:core"]}]}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:nested","provenance":"declared","name":"Nested composition","specificity":"conceptual","lifecycle":"accepted","realization":"composed"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:nested-child","provenance":"declared","name":"Nested child","specificity":"capability","lifecycle":"accepted","realization":"composed","parent_id":"plan:nested"}"#,
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:nested-leaf","provenance":"declared","name":"Nested leaf","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:nested-child","mappings":[{"id":"file","element_ids":["file:core"]}]}"#,
+        ]
+        .into_iter()
+        .map(planned)
+        .collect::<Vec<_>>();
+        assert!(!validate_intent_records(&records).has_errors());
+
+        let resolutions =
+            resolve_planned_elements(&observed(), &records, &IntentContext::default());
+        assert_eq!(
+            resolutions["plan:satisfied"].state,
+            PlannedResolutionState::Composed
+        );
+        assert_eq!(resolutions["plan:satisfied"].observed_ids, ["file:core"]);
+        assert_eq!(
+            resolutions["plan:satisfied"]
+                .composition
+                .as_ref()
+                .unwrap()
+                .satisfied_child_ids,
+            ["plan:satisfied-child"]
+        );
+        assert_eq!(
+            resolutions["plan:missing-parent"].state,
+            PlannedResolutionState::Missing
+        );
+        assert_eq!(
+            resolutions["plan:missing-parent"]
+                .composition
+                .as_ref()
+                .unwrap()
+                .missing_child_ids,
+            ["plan:missing-child"]
+        );
+        assert_eq!(
+            resolutions["plan:indeterminate-parent"].state,
+            PlannedResolutionState::Indeterminate
+        );
+        assert_eq!(
+            resolutions["plan:indeterminate-parent"]
+                .composition
+                .as_ref()
+                .unwrap()
+                .indeterminate_child_ids,
+            ["plan:indeterminate-child"]
+        );
+        assert_eq!(
+            resolutions["plan:concept"].state,
+            PlannedResolutionState::Unmapped
+        );
+        assert_eq!(
+            resolutions["plan:nested"].state,
+            PlannedResolutionState::Composed
+        );
+
+        let reconciled = reconcile(&observed(), &records, &IntentContext::default(), None);
+        let finding = |id: &str| {
+            reconciled
+                .findings
+                .iter()
+                .find(|finding| finding.intent_id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            finding("plan:satisfied").state,
+            ReconciliationState::Satisfied
+        );
+        assert!(finding("plan:satisfied").message.contains("required child"));
+        assert_eq!(
+            finding("plan:missing-parent").state,
+            ReconciliationState::Missing
+        );
+        assert!(
+            finding("plan:missing-parent")
+                .message
+                .contains("plan:missing-child")
+        );
+        assert_eq!(
+            finding("plan:indeterminate-parent").state,
+            ReconciliationState::Indeterminate
+        );
+        assert!(
+            finding("plan:indeterminate-parent")
+                .message
+                .contains("plan:indeterminate-child")
+        );
+        assert_eq!(
+            finding("plan:concept").state,
+            ReconciliationState::Indeterminate
+        );
     }
 
     #[test]

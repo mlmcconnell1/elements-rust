@@ -6,9 +6,9 @@ use std::{
 };
 
 use elements_core::{
-    IntentContext, MappingResolution, PlannedResolution, PlannedResolutionState,
-    ReconciliationCategory, ReconciliationFinding, ReconciliationState, intent,
-    resolve_planned_elements,
+    CompositionResolution, IntentContext, MappingResolution, PlannedResolution,
+    PlannedResolutionState, ReconciliationCategory, ReconciliationFinding, ReconciliationState,
+    intent, resolve_planned_elements,
 };
 use elements_schema::{
     IntentLifecycle, IntentRecord, MappingCardinality, MappingRequirement, PlannedSpecificity,
@@ -101,6 +101,8 @@ pub struct PlannedNodeView {
     pub confidence: Option<f64>,
     pub resolution_status: String,
     pub observed_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composition: Option<CompositionResolution>,
     pub mappings: Vec<MappingView>,
     pub mismatch_reasons: Vec<String>,
     pub conformance: PlanConformance,
@@ -367,6 +369,7 @@ fn project(
                     resolution_status: node_status(element.lifecycle, resolution),
                     observed_ids: resolution
                         .map_or_else(Vec::new, |value| value.observed_ids.clone()),
+                    composition: resolution.and_then(|value| value.composition.clone()),
                     mappings: mapping_views(element, resolution),
                     mismatch_reasons: mismatch_reasons(
                         &reconciliation.findings,
@@ -508,6 +511,8 @@ fn node_status(lifecycle: IntentLifecycle, resolution: Option<&PlannedResolution
                 PlannedResolutionState::Unmapped => "unmapped",
                 PlannedResolutionState::Missing => "missing",
                 PlannedResolutionState::Matched => "matched",
+                PlannedResolutionState::Composed => "composed",
+                PlannedResolutionState::Indeterminate => "indeterminate",
                 PlannedResolutionState::Ambiguous => "ambiguous",
                 PlannedResolutionState::Partial => "partial",
                 PlannedResolutionState::Conflict => "conflict",
@@ -562,8 +567,12 @@ fn node_conformance(
             | PlannedResolutionState::Partial
             | PlannedResolutionState::Conflict,
         ) => PlanConformance::Gap,
-        Some(PlannedResolutionState::Matched) => PlanConformance::Conforming,
-        Some(PlannedResolutionState::Unmapped) | None => PlanConformance::Underspecified,
+        Some(PlannedResolutionState::Matched | PlannedResolutionState::Composed) => {
+            PlanConformance::Conforming
+        }
+        Some(PlannedResolutionState::Unmapped | PlannedResolutionState::Indeterminate) | None => {
+            PlanConformance::Underspecified
+        }
     }
 }
 
@@ -884,6 +893,51 @@ mod tests {
                 .status,
             "not_evaluated"
         );
+    }
+
+    #[test]
+    fn composed_parent_reports_child_derived_conformance() {
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path());
+        fs::write(
+            robot_reconcile::intent_path(&context),
+            concat!(
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:composed\",\"provenance\":\"declared\",\"name\":\"Composed\",\"specificity\":\"capability\",\"lifecycle\":\"accepted\",\"realization\":\"composed\"}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:child\",\"provenance\":\"declared\",\"name\":\"Child\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:composed\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file\"]}]}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:concept\",\"provenance\":\"declared\",\"name\":\"Concept\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\",\"realization\":\"unspecified\"}\n",
+                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:concept-child\",\"provenance\":\"declared\",\"name\":\"Concept child\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:concept\",\"mappings\":[{\"id\":\"file\",\"element_ids\":[\"file\"]}]}\n"
+            ),
+        )
+        .unwrap();
+
+        let response = plan(
+            &context,
+            &IntentEvaluationOptions::default(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let composed = response
+            .nodes
+            .iter()
+            .find(|node| node.id == "plan:composed")
+            .unwrap();
+        assert_eq!(composed.resolution_status, "composed");
+        assert_eq!(composed.conformance, PlanConformance::Conforming);
+        assert_eq!(composed.observed_ids, ["file"]);
+        assert_eq!(
+            composed.composition.as_ref().unwrap().satisfied_child_ids,
+            ["plan:child"]
+        );
+        assert!(composed.mappings.is_empty());
+
+        let concept = response
+            .nodes
+            .iter()
+            .find(|node| node.id == "plan:concept")
+            .unwrap();
+        assert_eq!(concept.resolution_status, "unmapped");
+        assert_eq!(concept.conformance, PlanConformance::Underspecified);
+        assert!(concept.composition.is_none());
     }
 
     #[test]

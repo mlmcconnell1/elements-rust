@@ -65,6 +65,7 @@ pub enum RealizationExpectation {
     #[default]
     Unspecified,
     Expected,
+    Composed,
     NotApplicable,
 }
 
@@ -780,6 +781,13 @@ pub fn validate_intent_record(record: &IntentRecord) -> IntentValidationResult {
             for (index, mapping) in value.mappings.iter().enumerate() {
                 validate_mapping(&mut result, &value.common, index, mapping);
             }
+            if value.realization == RealizationExpectation::Composed && !value.mappings.is_empty() {
+                result.error(
+                    &value.common,
+                    "mappings",
+                    "composed realization is derived from child Elements and must not declare direct mappings",
+                );
+            }
             validate_nonblank_unique(&mut result, &value.common, "supersedes", &value.supersedes);
             if value.realization != RealizationExpectation::Expected
                 && value
@@ -826,6 +834,13 @@ pub fn validate_intent_record(record: &IntentRecord) -> IntentValidationResult {
                     &value.common,
                     "observed_kinds",
                     "is required when realization is expected",
+                );
+            }
+            if value.realization == RealizationExpectation::Composed {
+                result.error(
+                    &value.common,
+                    "realization",
+                    "composed realization is valid only for planned elements",
                 );
             }
             validate_nonblank_unique(&mut result, &value.common, "supersedes", &value.supersedes);
@@ -959,10 +974,23 @@ fn validate_planned_references(records: &[&IntentRecord], result: &mut IntentVal
         })
         .collect::<BTreeMap<_, _>>();
     let mut accepted_replacements = BTreeMap::<&str, usize>::new();
+    let parents_with_children = elements
+        .values()
+        .filter_map(|element| element.parent_id.as_deref())
+        .collect::<BTreeSet<_>>();
 
     for record in records {
         match record {
             IntentRecord::PlannedElement(value) => {
+                if value.realization == RealizationExpectation::Composed
+                    && !parents_with_children.contains(value.common.id.as_str())
+                {
+                    result.error(
+                        &value.common,
+                        "realization",
+                        "composed realization requires at least one direct child Element",
+                    );
+                }
                 if let Some(parent_id) = value.parent_id.as_deref() {
                     if parent_id == value.common.id {
                         result.error(&value.common, "parent_id", "must not reference itself");
@@ -1255,6 +1283,12 @@ mod tests {
             parse(
                 r#"{"schema_version":"1.1","record_type":"planned_relationship","id":"plan-rel:auth-token","provenance":"declared","source_id":"plan:auth","target_id":"plan:token","kind":"depends_on","lifecycle":"accepted","realization":"expected","observed_kinds":["call"]}"#,
             ),
+            parse(
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:composed","provenance":"declared","name":"Composed capability","specificity":"capability","lifecycle":"accepted","realization":"composed"}"#,
+            ),
+            parse(
+                r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:composed-child","provenance":"declared","name":"Composed child","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:composed","mappings":[{"id":"child-file","element_ids":["file:child"]}]}"#,
+            ),
         ];
         assert!(!validate_intent_records(&records).has_errors());
         for record in records {
@@ -1264,6 +1298,40 @@ mod tests {
                 record
             );
         }
+    }
+
+    #[test]
+    fn composed_realization_requires_children_and_rejects_direct_evidence() {
+        let childless = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:childless","provenance":"declared","name":"Childless","specificity":"capability","lifecycle":"accepted","realization":"composed"}"#,
+        );
+        let mapped = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:mapped","provenance":"declared","name":"Mapped","specificity":"capability","lifecycle":"accepted","realization":"composed","mappings":[{"id":"file","element_ids":["file:a"],"requirement":"supporting"}]}"#,
+        );
+        let relationship = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_relationship","id":"plan-rel:composed","provenance":"declared","source_id":"plan:source","target_id":"plan:target","kind":"depends_on","lifecycle":"accepted","realization":"composed"}"#,
+        );
+        let source = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:source","provenance":"declared","name":"Source","specificity":"file","lifecycle":"accepted"}"#,
+        );
+        let target = parse(
+            r#"{"schema_version":"1.1","record_type":"planned_element","id":"plan:target","provenance":"declared","name":"Target","specificity":"file","lifecycle":"accepted"}"#,
+        );
+
+        let validation =
+            validate_intent_records([&childless, &mapped, &relationship, &source, &target]);
+        assert!(validation.has_errors());
+        assert!(validation.issues.iter().any(|issue| {
+            issue.record_id == "plan:childless"
+                && issue.message.contains("at least one direct child")
+        }));
+        assert!(validation.issues.iter().any(|issue| {
+            issue.record_id == "plan:mapped" && issue.message.contains("must not declare")
+        }));
+        assert!(validation.issues.iter().any(|issue| {
+            issue.record_id == "plan-rel:composed"
+                && issue.message.contains("only for planned elements")
+        }));
     }
 
     #[test]

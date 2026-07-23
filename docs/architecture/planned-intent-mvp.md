@@ -32,13 +32,23 @@ siblings may have different specificity.
 `parent_id` forms the planned hierarchy. Parent references must resolve to
 another planned element and must be acyclic.
 
-`realization` is `unspecified`, `expected`, or `not_applicable`. An unspecified
-element makes no code-level conformance claim. An expected element carries one
-or more named `mappings`; each mapping uses exactly one deterministic mechanism:
-explicit observed element IDs, exact semantic locators, or an
-`IntentSelector`. Mapping cardinality is `one`, `one_or_more`, `zero_or_one`,
-or `any`. Mappings are evaluated independently so partial and conflicting
-declarations remain explainable.
+`realization` is `unspecified`, `expected`, `composed`, or `not_applicable`. An
+unspecified element makes no code-level conformance claim. An expected element
+carries one or more named `mappings`; each mapping uses exactly one
+deterministic mechanism: explicit observed element IDs, exact semantic locators,
+or an `IntentSelector`. Mapping cardinality is `one`, `one_or_more`,
+`zero_or_one`, or `any`. Mappings are evaluated independently so partial and
+conflicting declarations remain explainable.
+
+A composed element has at least one direct child and no direct mappings. Its
+realization is derived bottom-up from its required children. Accepted,
+applicable direct children participate unless they are superseded or explicitly
+`not_applicable`; proposed or deferred children keep the composition
+indeterminate. All required children must be satisfied for the parent to be
+composed and conforming. A missing child makes the parent missing, while any
+other unresolved child makes it indeterminate. Nested compositions use the same
+single bottom-up pass. This is opt-in: an `unspecified` conceptual parent stays
+underspecified even when every child happens to conform.
 
 ### `planned_relationship`
 
@@ -86,6 +96,9 @@ Resolution states are:
 - `unmapped`: realization is unspecified; this is deliberate underspecification.
 - `missing`: an expected required mapping matched no observed element.
 - `matched`: all required mappings satisfy their cardinality.
+- `composed`: all required direct children are satisfied.
+- `indeterminate`: one or more required children cannot yet make a conformance
+  claim.
 - `ambiguous`: a locator or mapping exceeds its permitted cardinality.
 - `partial`: some required mappings match and others do not.
 - `conflict`: explicit mapping declarations resolve incompatibly.
@@ -102,6 +115,9 @@ Accepted, applicable planned elements reconcile as follows:
 | Required mapping has no matches | `missing` | Planned implementation not observed |
 | Cardinality exceeded | `indeterminate` | Mapping is ambiguous and needs an explicit refinement |
 | Mapping satisfies cardinality | `satisfied` | Planned element has observed implementation |
+| Every required child of a composed element is satisfied | `satisfied` | Parent is satisfied by child composition, not a direct scaffold mapping |
+| A required composed child is missing | `missing` | Parent reports the missing child IDs |
+| A required composed child is otherwise unresolved | `indeterminate` | Parent reports the indeterminate child IDs |
 | Explicit descendant lies outside an explicitly mapped parent | `violated` | Planned containment disagrees with observed containment |
 | Planned relationship is not observed | `missing` | Required dependency is absent |
 | Planned relationship is observed | `satisfied` | Required dependency exists between the mapped endpoints or their contained descendants |
@@ -155,6 +171,19 @@ a relationship between them. Later interactions add package, file, or function
 children without changing the parent IDs. Superseding a decision adds a new
 accepted record whose `supersedes` list references the old record; history is
 not overwritten.
+
+When the parent itself should become conforming from that refinement, opt into
+composition explicitly:
+
+```jsonl
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:audit","provenance":"declared","name":"Audit trail","specificity":"capability","lifecycle":"accepted","realization":"composed"}
+{"schema_version":"1.1","record_type":"planned_element","id":"plan:audit-writer","provenance":"declared","name":"Audit writer","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:audit","mappings":[{"id":"writer-file","selector":{"kinds":["file"],"path_globs":["src/audit/writer.rs"]},"requirement":"required","cardinality":"one"}]}
+```
+
+The parent reports `resolution_status:"composed"`, a structured `composition`
+breakdown of satisfied, missing, and indeterminate child IDs, and the observed
+IDs contributed by its children. It never consults Goal fulfillment, Bead
+closure, or other cross-domain state as architecture evidence.
 
 ## Explicit non-goals
 
