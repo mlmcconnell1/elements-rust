@@ -12,6 +12,50 @@ relationship-rule, layer, ownership, and applicability records continue to
 describe policies over observed elements. Planned records add desired elements
 and desired relationships; they do not replace those policy records.
 
+## Specification 5.0 retained revisions
+
+Specification 5.0 planned Elements use schema `elements.intent/3.0`. Each
+`planned_element` carries two identities:
+
+- `planned_element_id` is the stable living identity used by Goals, parent
+  relationships, and other current-plan references.
+- `id` identifies one immutable retained revision of that planned Element.
+
+Revisions start at `1`, are contiguous within the stream, and carry a
+SHA-256 `content_witness` plus `recorded_at`. A new decision appends a new
+revision instead of replacing prior evidence. The stable identity and
+`project_id` cannot change across revisions.
+
+A v5 planned Element declares `plan_kind:"concrete"` or
+`plan_kind:"composed"`. A live concrete plan with
+`realization:"expected"` declares exactly one primary realization mechanism:
+one observed Element ID, one exact semantic locator, or one selector. The
+`realization_binding_revision_id` identifies the retained binding decision.
+Legacy `mappings`, including `one_or_more`, are rejected on v5 records so a
+many-node implementation cannot be silently treated as several primary
+counterparts.
+
+Supporting observed artifacts belong in `supporting_observed_evidence`. They
+may overlap and may be numerous, but they never become primary counterparts.
+Beads commissioned to realize, revise, verify, or investigate a planned
+Element belong in `realization_work_refs`; each entry contains a typed
+Beads-owned `bead_ref`, role, rationale, provenance, and timestamp. These are
+cross-domain breadcrumbs, not architecture-conformance evidence.
+
+A composed plan has children and no direct primary realization. Its
+architecture status is derived from its current children. Terminal
+`withdrawn` and `not_applicable` revisions require an explicit
+`lifecycle_decision`; replacement and supersession decisions also name the
+replacement stable identity. Absence of an observed counterpart remains a
+visible plan-to-reality gap unless such an explicit no-realization decision
+applies.
+
+The provider schema and stream validator enforce these retained-revision
+contracts. Reconciliation, robot, change-ledger, and session-protocol
+projections are being migrated separately; until those projections advertise
+their v5 capabilities, consumers must not infer v5 support from their legacy
+plan output.
+
 ## Records
 
 ### `planned_element`
@@ -195,15 +239,15 @@ inspection, import, and upsert are sufficient for the first trial.
 
 ## Version compatibility
 
-Planned records use schema `1.1` in legacy and compatibility fixtures. Updated
-readers also accept the provider-native `elements.intent/2.0` representation,
-which requires a stable Elements project identity. Cutover records additionally
-carry an exact migration witness; records authored natively after migration omit
-that witness. The canonical repository stream uses the namespaced representation
-for migrated and new native v4 records; its exact schema-1.1 cutover source and
-deterministic migration report are retained alongside it.
-Legacy records with `1.0` or `1.1` remain readable, and legacy fixtures remain
-unchanged. Binaries predating 1.1 cannot read streams containing the planned
-record types, while binaries predating the v4 cutover cannot read the namespaced
-canonical stream. Neither representation changes CCSM or the additive session
-protocol version.
+Specification 5.0 planned records use `elements.intent/3.0`. Schema `1.1` and
+provider-native `elements.intent/2.0` remain readable migration inputs. The
+`elements.intent/2.0` representation requires a stable Elements project
+identity; v4 cutover records may additionally carry an exact migration witness.
+The retained v4 source and deterministic migration report remain audit
+evidence.
+
+Migration into v5 must create retained revision identities and content
+witnesses explicitly. It must not reinterpret legacy `one_or_more` mappings as
+several primary realizations, discard prior lifecycle decisions, or infer
+architecture conformance from Goal fulfillment or Bead status. Binaries
+predating the v5 schema cannot read `elements.intent/3.0` planned records.

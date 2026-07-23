@@ -12,6 +12,28 @@ The canonical files are:
 - `.elements/elements.annotations.jsonl` — semantic enrichment of observed IDs;
 - `.elements/elements.intent.jsonl` — desired elements, relationships, and policies.
 
+## Specification 5.0 authoring boundary
+
+New v5 planned Elements use `elements.intent/3.0` retained revisions. Author a
+stable `planned_element_id`, an exact revision `id`, a contiguous positive
+`revision`, a SHA-256 `content_witness`, `recorded_at`, and either
+`plan_kind:"concrete"` or `plan_kind:"composed"`.
+
+Concrete plans declare one `primary_realization` and its
+`realization_binding_revision_id`. Additional artifacts are supporting
+evidence, not additional counterparts. Composed plans declare no direct
+counterpart and derive their architecture status from children. Work
+commissioning is recorded only through typed `realization_work_refs` to Beads;
+Bead status and Goal fulfillment never satisfy architecture conformance.
+Withdrawal, non-applicability, replacement, and supersession are explicit
+retained lifecycle decisions.
+
+The examples below describe the existing v4 migration and legacy operational
+commands. They remain useful as migration inputs while the reconciliation,
+robot, change-ledger, and session projections adopt the v5 contracts. A
+consumer must rely on advertised capabilities rather than assume that accepting
+the v5 record schema means every downstream projection is already v5-aware.
+
 ## System-v4 canonical migration
 
 The canonical stream in this repository has been migrated from schema `1.1` to

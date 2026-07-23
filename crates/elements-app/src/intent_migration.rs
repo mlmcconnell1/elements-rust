@@ -10,7 +10,7 @@ use std::{
 use elements_core::{IntentContext, reconcile};
 use elements_schema::{
     CHANGE_RESOLUTION_CONTRACT, INTENT_SCHEMA_VERSION, IntentMigrationWitness, IntentRecord,
-    ProjectId, SYSTEM_SPEC_VERSION, V4_INTENT_SCHEMA_VERSION, validate_intent_records,
+    ProjectId, V4_INTENT_SCHEMA_VERSION, V4_SYSTEM_SPEC_VERSION, validate_intent_records,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -395,7 +395,7 @@ fn prepare_records(
         V4_INTENT_SCHEMA_VERSION.clone_into(&mut common.schema_version);
         common.project_id = Some(project_id.clone());
         common.migration = Some(IntentMigrationWitness {
-            system_spec_version: SYSTEM_SPEC_VERSION.to_owned(),
+            system_spec_version: V4_SYSTEM_SPEC_VERSION.to_owned(),
             source_schema_version: source.common().schema_version.clone(),
             source_sequence: index + 1,
             source_record_digest: digest(line),
@@ -523,7 +523,7 @@ fn build_report(
         schema_version: "elements.intent-migration-report/1.0".into(),
         project_id,
         prerequisites: MigrationPrerequisites {
-            system_spec_version: SYSTEM_SPEC_VERSION.into(),
+            system_spec_version: V4_SYSTEM_SPEC_VERSION.into(),
             project_metadata_valid: true,
             change_ledger_valid: true,
             exact_change_contract: CHANGE_RESOLUTION_CONTRACT.into(),
