@@ -132,8 +132,10 @@ the canonical stream. Author native records with schema `elements.intent/2.0` an
 the repository's `project_id`, omitting `migration`. Updating a cutover ID likewise
 replaces its witnessed representation with a native v4 record. `migration-check`
 continues to verify the retained source and immutable report, requires every
-cutover ID to remain represented, rejects changes to records that still claim a
-migration witness, and reports unchanged, updated-native, appended-native, and
+cutover ID to remain represented, and accepts an exact-witnessed native v5
+planned-revision history as the continuing representation of a cutover planned
+identity. It rejects changes to records that still claim an unverified migration
+witness and reports unchanged, updated-native, appended-native, and
 compatibility-addition counts separately. Schema `1.1` remains accepted for
 compatibility additions, but native v4 is the canonical post-migration authoring
 form.

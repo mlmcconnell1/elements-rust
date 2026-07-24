@@ -532,6 +532,17 @@ fn validate_evolved_target(
         .iter()
         .map(|record| (record.common().id.as_str(), record))
         .collect::<std::collections::BTreeMap<_, _>>();
+    let mut current_v5_by_stable_id = BTreeMap::<&str, Vec<&IntentRecord>>::new();
+    for record in current {
+        if let IntentRecord::PlannedElement(plan) = record
+            && plan.is_v5()
+        {
+            current_v5_by_stable_id
+                .entry(plan.stable_id())
+                .or_default()
+                .push(record);
+        }
+    }
     let mut counts = EvolutionCounts {
         unchanged_migrated: 0,
         updated_native: 0,
@@ -539,25 +550,39 @@ fn validate_evolved_target(
         appended_compatibility: 0,
     };
     for (id, expected) in &cutover_by_id {
-        let Some(actual) = current_by_id.get(id) else {
+        if let Some(actual) = current_by_id.get(id) {
+            if actual.common().migration.is_some() {
+                if *actual != *expected {
+                    return Err(stale(format!(
+                        "migrated intent record {id:?} differs from its cutover witness"
+                    )));
+                }
+                counts.unchanged_migrated += 1;
+            } else {
+                validate_native_project(actual, project_id)?;
+                counts.updated_native += 1;
+            }
+        } else if let Some(revisions) = current_v5_by_stable_id.get(id) {
+            validate_v5_cutover_replacement(expected, revisions, project_id)?;
+            counts.updated_native += 1;
+        } else {
             return Err(stale(format!(
                 "current intent is missing cutover record {id:?}"
             )));
-        };
-        if actual.common().migration.is_some() {
-            if *actual != *expected {
-                return Err(stale(format!(
-                    "migrated intent record {id:?} differs from its cutover witness"
-                )));
-            }
-            counts.unchanged_migrated += 1;
-        } else {
-            validate_native_project(actual, project_id)?;
-            counts.updated_native += 1;
         }
     }
     for (id, record) in current_by_id {
         if cutover_by_id.contains_key(id) {
+            continue;
+        }
+        if let IntentRecord::PlannedElement(plan) = record
+            && plan.is_v5()
+        {
+            if cutover_by_id.contains_key(plan.stable_id()) {
+                continue;
+            }
+            validate_current_project(record, project_id)?;
+            counts.appended_compatibility += 1;
             continue;
         }
         if record.common().migration.is_some() {
@@ -573,6 +598,78 @@ fn validate_evolved_target(
         }
     }
     Ok(counts)
+}
+
+fn validate_v5_cutover_replacement(
+    expected: &IntentRecord,
+    revisions: &[&IntentRecord],
+    project_id: &ProjectId,
+) -> Result<(), MachineError> {
+    let IntentRecord::PlannedElement(expected_plan) = expected else {
+        return Err(stale(format!(
+            "non-element cutover record {:?} cannot be replaced by v5 planned revisions",
+            expected.common().id
+        )));
+    };
+    let Some(IntentRecord::PlannedElement(first)) = revisions.first().copied() else {
+        return Err(stale(format!(
+            "v5 replacement history for {:?} is empty",
+            expected_plan.stable_id()
+        )));
+    };
+    for revision in revisions {
+        validate_current_project(revision, project_id)?;
+    }
+
+    let mut expected_bytes = serde_json::to_vec(expected).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!(
+                "serialize cutover record {:?} for v5 witness verification: {error}",
+                expected.common().id
+            ),
+            false,
+        )
+    })?;
+    expected_bytes.push(b'\n');
+    let expected_digest = digest(&expected_bytes);
+    let expected_sequence = expected
+        .common()
+        .migration
+        .as_ref()
+        .map(|migration| migration.source_sequence);
+    let Some(witness) = first.common.migration.as_ref() else {
+        return Err(stale(format!(
+            "first v5 revision for cutover identity {:?} lacks a migration witness",
+            expected_plan.stable_id()
+        )));
+    };
+    if witness.system_spec_version != SYSTEM_SPEC_VERSION
+        || witness.source_schema_version != V4_INTENT_SCHEMA_VERSION
+        || witness.source_record_digest != expected_digest
+        || Some(witness.source_sequence) != expected_sequence
+        || first.content_witness != expected_digest
+    {
+        return Err(stale(format!(
+            "first v5 revision for cutover identity {:?} does not witness its exact v4 representation",
+            expected_plan.stable_id()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_current_project(
+    record: &IntentRecord,
+    project_id: &ProjectId,
+) -> Result<(), MachineError> {
+    if record.common().project_id.as_ref() != Some(project_id) {
+        return Err(stale(format!(
+            "current intent record {:?} must belong to project {:?}",
+            record.common().id,
+            project_id.as_str()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_native_project(
@@ -1159,6 +1256,75 @@ mod tests {
                 .contains("requires at least one legacy planned element")
         );
         assert!(!error.recoverable);
+    }
+
+    #[test]
+    fn migration_check_accepts_exact_v5_replacement_of_cutover_identity() {
+        let cutover = serde_json::from_str::<IntentRecord>(
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:cli","provenance":"declared","project_id":"project:test","migration":{"system_spec_version":"4.0","source_schema_version":"1.1","source_sequence":10,"source_record_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"name":"CLI","specificity":"package","lifecycle":"accepted","realization":"expected","mappings":[{"id":"cli","element_ids":["el:package-cli"],"requirement":"required","cardinality":"one"}]}"#,
+        )
+        .unwrap();
+        let mut cutover_bytes = serde_json::to_vec(&cutover).unwrap();
+        cutover_bytes.push(b'\n');
+        let source_digest = digest(&cutover_bytes);
+        let current = serde_json::from_value::<IntentRecord>(serde_json::json!({
+            "schema_version": "elements.intent/3.0",
+            "record_type": "planned_element",
+            "id": "plan-revision:cli:1",
+            "planned_element_id": "plan:cli",
+            "revision": 1,
+            "content_witness": source_digest,
+            "recorded_at": "2026-07-24T17:54:54Z",
+            "provenance": "declared",
+            "project_id": "project:test",
+            "migration": {
+                "system_spec_version": "5.0",
+                "source_schema_version": "elements.intent/2.0",
+                "source_sequence": 10,
+                "source_record_digest": source_digest
+            },
+            "name": "CLI",
+            "specificity": "package",
+            "lifecycle": "proposed",
+            "plan_kind": "concrete",
+            "realization": "expected",
+            "primary_realization": {
+                "mechanism": "element_id",
+                "element_id": "el:package-cli"
+            },
+            "realization_binding_revision_id": "realization-binding:cli:1"
+        }))
+        .unwrap();
+        let project_id = ProjectId::new("project:test").unwrap();
+
+        let counts = validate_evolved_target(
+            std::slice::from_ref(&cutover),
+            std::slice::from_ref(&current),
+            &project_id,
+        )
+        .unwrap();
+
+        assert_eq!(counts.unchanged_migrated, 0);
+        assert_eq!(counts.updated_native, 1);
+        assert_eq!(counts.appended_native, 0);
+        assert_eq!(counts.appended_compatibility, 0);
+
+        let mut tampered = current;
+        tampered
+            .common_mut()
+            .migration
+            .as_mut()
+            .unwrap()
+            .source_record_digest =
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222".into();
+        let Err(error) = validate_evolved_target(&[cutover], &[tampered], &project_id) else {
+            panic!("tampered v5 source witness must be rejected");
+        };
+        assert!(
+            error
+                .message
+                .contains("does not witness its exact v4 representation")
+        );
     }
 
     #[test]
