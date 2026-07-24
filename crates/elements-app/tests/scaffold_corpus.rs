@@ -105,6 +105,120 @@ fn mixed_language_corpus_is_valid_stable_and_conservative() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn fixture_artifacts_are_stable_structural_and_conservative() {
+    let repo = tempfile::tempdir().unwrap();
+    write(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname='fixture-corpus'\nversion='0.1.0'\n",
+    );
+    write(repo.path(), "src/lib.rs", "pub fn load() {}\n");
+    write(repo.path(), "testdata/cases/input.json", "{\"value\":1}\n");
+    write(
+        repo.path(),
+        "testdata/golden/output.golden",
+        "expected output\n",
+    );
+    write(repo.path(), "fixtures/config.yaml", "enabled: true\n");
+    write(repo.path(), "config/unrelated.json", "{}\n");
+    write(repo.path(), "testdata/readme.md", "documentation\n");
+    write(repo.path(), "testdata/generated/result.json", "{}\n");
+    write(repo.path(), "testdata/case_generated.json", "{}\n");
+    write(repo.path(), "target/testdata/build.json", "{}\n");
+    write(repo.path(), ".elements/testdata/provider.json", "{}\n");
+
+    let mut identities = Registry::new();
+    let first = generate(
+        repo.path(),
+        &ScaffoldOptions {
+            languages: BTreeSet::from(["rust".into()]),
+        },
+        &default_extractors(),
+        &mut identities,
+    )
+    .expect("fixture scaffold");
+    let first_bytes = first.to_jsonl().expect("serialize fixture scaffold");
+    let second = generate(
+        repo.path(),
+        &ScaffoldOptions {
+            languages: BTreeSet::from(["rust".into()]),
+        },
+        &default_extractors(),
+        &mut identities,
+    )
+    .expect("regenerate fixture scaffold");
+    assert_eq!(
+        first_bytes,
+        second.to_jsonl().expect("serialize fixture scaffold"),
+        "fixture identity and output must be byte stable"
+    );
+
+    let records = first.records;
+    let fixture_files = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Element(element)
+                if element.kind == elements_schema::ElementKind::File
+                    && element.language == "fixture" =>
+            {
+                Some(element.as_ref())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let fixture_paths = fixture_files
+        .iter()
+        .filter_map(|element| {
+            element
+                .semantic_locator
+                .as_ref()
+                .map(|locator| locator.repo_relative_path.as_str())
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        fixture_paths,
+        BTreeSet::from([
+            "fixtures/config.yaml",
+            "testdata/cases/input.json",
+            "testdata/golden/output.golden",
+        ])
+    );
+    assert!(fixture_files.iter().all(|element| {
+        element.tags == ["test", "fixture"]
+            && element.top_level_symbols.is_empty()
+            && element.functions.is_empty()
+            && element.classes.is_empty()
+            && element.child_count == 0
+    }));
+    let fixture_ids = fixture_files
+        .iter()
+        .map(|element| element.common.id.as_str())
+        .collect::<BTreeSet<_>>();
+    assert!(fixture_ids.iter().all(|fixture_id| {
+        records.iter().any(|record| {
+            matches!(
+                record,
+                Record::Containment(containment)
+                    if containment.child == *fixture_id && containment.is_primary
+            )
+        })
+    }));
+    assert!(
+        records.iter().any(|record| matches!(
+            record,
+            Record::Element(element)
+                if element.kind == elements_schema::ElementKind::File
+                    && element.language == "rust"
+                    && element.name == "lib.rs"
+        )),
+        "fixture discovery must not displace source extraction"
+    );
+    ArchitectureModel::from_records(records)
+        .expect("fixture scaffold has valid CCSM and no dangling containment");
+}
+
+#[test]
 fn normalized_differential_documents_only_identity_and_provenance_deviations() {
     let repo = tempfile::tempdir().unwrap();
     write(repo.path(), "go.mod", "module example.test/diff\n");

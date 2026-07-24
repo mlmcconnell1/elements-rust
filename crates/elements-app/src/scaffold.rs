@@ -10,7 +10,7 @@ use std::{
 
 use elements_core::{
     datasource::Walker,
-    extraction::{ExtractionResult, ExtractorRegistry, SymbolKind},
+    extraction::{Confidence, ExtractionResult, ExtractorRegistry, FileFacts, SymbolKind},
     goextract::GoExtractor,
     pyextract::PythonExtractor,
     registry::{Kind, Locator, Registry, RegistryError},
@@ -59,6 +59,17 @@ struct CargoTarget {
 
 pub const DEFAULT_OUTPUT: &str = ".elements/elements.scaffold.jsonl";
 pub const DEFAULT_REGISTRY: &str = ".elements/elements.registry.jsonl";
+const FIXTURE_DIRECTORIES: &[&str] = &[
+    "fixture",
+    "fixtures",
+    "golden",
+    "goldens",
+    "snapshots",
+    "testdata",
+];
+const FIXTURE_EXTENSIONS: &[&str] = &[
+    "csv", "expected", "golden", "json", "jsonl", "snap", "snapshot", "toml", "txt", "yaml", "yml",
+];
 
 /// Detect the Git repository owning an artifact or source path.
 ///
@@ -189,6 +200,14 @@ pub fn generate(
     for file in files {
         let candidates = extractors.candidates(&file.relative_path);
         if candidates.is_empty() {
+            if !is_fixture_artifact(&file.relative_path) {
+                continue;
+            }
+            let content = fs::read(&file.absolute_path).map_err(|source| ScaffoldError::Io {
+                path: file.absolute_path.clone(),
+                source,
+            })?;
+            extracted.push(fixture_artifact_result(&file.relative_path, &content));
             continue;
         }
         if !options.languages.is_empty()
@@ -225,6 +244,57 @@ pub fn generate(
     }
     extracted.sort_by(|left, right| left.facts.path.cmp(&right.facts.path));
     records_from_facts(repo_root, &extracted, warnings, identities)
+}
+
+fn is_fixture_artifact(path: &Path) -> bool {
+    let in_fixture_directory = path.components().any(|component| {
+        component.as_os_str().to_str().is_some_and(|value| {
+            FIXTURE_DIRECTORIES
+                .iter()
+                .any(|directory| value.eq_ignore_ascii_case(directory))
+        })
+    });
+    let supported_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            FIXTURE_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        });
+    let generated = path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case("generated"))
+    }) || path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.contains(".generated.") || name.contains("_generated.")
+        });
+    in_fixture_directory && supported_extension && !generated
+}
+
+fn fixture_artifact_result(path: &Path, content: &[u8]) -> ExtractionResult {
+    ExtractionResult {
+        facts: FileFacts {
+            path: path.to_string_lossy().replace('\\', "/"),
+            language: "fixture".into(),
+            package_name: None,
+            module_name: None,
+            imports: vec![],
+            symbols: vec![],
+            relations: vec![],
+            has_main: false,
+            is_test: true,
+            is_generated: false,
+            lines_of_code: String::from_utf8_lossy(content).lines().count(),
+            parse_confidence: Confidence::CERTAIN,
+        },
+        warnings: vec![],
+    }
 }
 
 fn workspace_allows_rust_file(repo_root: &Path, file: &Path) -> bool {
@@ -456,7 +526,9 @@ fn records_from_facts(
             }),
             stability: None,
             structural_level: Some(StructuralLevel::File),
-            tags: if facts.is_test {
+            tags: if facts.language == "fixture" {
+                vec!["test".into(), "fixture".into()]
+            } else if facts.is_test {
                 vec!["test".into()]
             } else {
                 vec![]
@@ -1391,6 +1463,28 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn fixture_artifact_classification_is_conservative() {
+        let cases = [
+            ("testdata/cases/input.json", true),
+            ("fixtures/output.golden", true),
+            ("GOLDENS/result.JSONL", true),
+            ("snapshots/parser.snap", true),
+            ("config/input.json", false),
+            ("testdata/readme.md", false),
+            ("testdata/generated/output.json", false),
+            ("fixtures/output.generated.json", false),
+            ("fixtures/output_generated.json", false),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                is_fixture_artifact(Path::new(path)),
+                expected,
+                "classification for {path}"
+            );
+        }
+    }
 
     #[test]
     fn generation_is_byte_stable_filtered_and_registry_stable() {

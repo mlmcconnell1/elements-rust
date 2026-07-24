@@ -80,6 +80,14 @@ responses, but must not silently regenerate them or fall back to independent Go
 architecture semantics. Go-produced fixtures remain only as pinned differential
 compatibility evidence during the cutover.
 
+Scaffolding also represents repository-owned, textual test artifacts under
+conventional `fixture`, `fixtures`, `golden`, `goldens`, `snapshots`, and
+`testdata` directories. Supported formats are CSV, expected/golden text, JSON,
+JSONL, snapshots, TOML, TXT, YAML, and YML. These files receive structural
+`fixture` file Elements and deterministic directory-package containment without
+fabricated code symbols. Unrelated files and artifacts in generated, build, VCS,
+hidden provider-state, or ignored paths remain excluded.
+
 Implementation work is tracked in this repository's `.beads` database.
 Cross-repository compatibility contracts live in
 [`docs/compatibility`](docs/compatibility), and paired changes must keep the
