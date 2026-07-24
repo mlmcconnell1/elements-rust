@@ -50,7 +50,7 @@ a composed-plan decomposition.
 
 The dogfood repository retains the reviewed specification-4 source slice at
 `.elements/elements.intent.v4-v5-source.jsonl`. Its unambiguous Specification
-5.0 plans have native proposed revisions in `.elements/elements.intent.jsonl`.
+5.0 plans have native retained revisions in `.elements/elements.intent.jsonl`.
 The reviewed disposition for conceptual `plan:v5-system-conformance` is
 **retention on the legacy compatibility path**: it remains one conceptual
 conformance-evidence grouping, is not decomposed into synthetic architectural
@@ -65,9 +65,10 @@ Specification 5.0 proposal. A read-only v5 migration audit classifies eight
 file plans as `concrete_one_to_one_candidate` and the other six as
 `unmapped_conceptual_record`, with zero missing, multi-match, overlap,
 lifecycle-decision, or already-composed cases. The canonical stream retains all
-12 stable plan identities: 11 as native `elements.intent/3.0` revision-1
-records with exact source-sequence and source-record-digest witnesses, and
-`plan:v5-system-conformance` under the reviewed legacy disposition above.
+12 stable plan identities: 11 as native `elements.intent/3.0` histories whose
+proposed revision 1 and accepted revision 2 preserve exact source-sequence and
+source-record-digest witnesses, and `plan:v5-system-conformance` under the
+reviewed legacy disposition above.
 
 The source slice intentionally contains only planned Elements. The 13
 pre-migration v5 relationship identities remain canonical, unmodified
@@ -84,8 +85,13 @@ pre-migration v5 relationship identities remain canonical, unmodified
 
 This accounting preserves every pre-migration identity without treating
 relationship retention as a plan migration or changing the
-`reference_version:"4.0"` external-reference envelope. Proposed records still
-require an explicit reviewed promotion digest before they become accepted.
+`reference_version:"4.0"` external-reference envelope. The 11 current native
+revisions, the retained legacy conformance record, and all 13 relationships
+were promoted only after explicit human approval of the complete 25-record
+proposal bound to
+`sha256:0328b77b0386c904bd762bcfedc0f57ee8a7b2044967e3d4e72d222bb9b9d5da`.
+Future proposed records still require a new complete, reviewed promotion digest
+before they become accepted.
 
 ## System-v4 canonical migration
 
