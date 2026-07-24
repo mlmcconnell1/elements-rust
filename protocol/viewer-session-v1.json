@@ -28,6 +28,23 @@
     "shutdown": {"params": "empty", "result": "empty"},
     "exit": {"params": "empty", "notification": true}
   },
+  "capability_contracts": {
+    "planned_architecture_v5": {
+      "since_version": {"major": 1, "minor": 1},
+      "methods": ["view/planHierarchy", "view/planNode"],
+      "when_unavailable": "legacy_result"
+    },
+    "element_change_history": {
+      "since_version": {"major": 1, "minor": 1},
+      "methods": ["view/elementChange"],
+      "when_unavailable": "method_not_found:unsupported_protocol_method"
+    },
+    "plan_migration_audit": {
+      "since_version": {"major": 1, "minor": 1},
+      "methods": ["analysis/planMigrationAudit"],
+      "when_unavailable": "method_not_found:unsupported_protocol_method"
+    }
+  },
   "events": {
     "session/initializationProgress": "ProgressEvent",
     "$/progress": "ProgressEvent",
@@ -99,6 +116,7 @@
   },
   "error_codes": {
     "parse_error": -32700, "invalid_request": -32600, "method_not_found": -32601,
+    "unsupported_protocol_method": -32601,
     "invalid_params": -32602, "internal_error": -32603, "not_initialized": -32002,
     "revision_conflict": -32001, "request_cancelled": -32800, "incompatible_protocol": -32003
   }

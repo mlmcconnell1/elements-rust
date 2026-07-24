@@ -48,9 +48,15 @@ an immutable, exact Element change; `change correct`, `change invalidate`, and
 `change supersede` append amendments without rewriting earlier evidence; and
 `change inspect` returns both original and effective history. See
 [`docs/architecture/change-ledger.md`](docs/architecture/change-ledger.md).
-`elements-rust capabilities` discovers the exact read-only provider operation,
-and `elements-rust change resolve` emits a deterministic
-`elements.change-resolution/1.0` snapshot that can be piped directly to Goals.
+`elements-rust capabilities` discovers both exact read-only provider
+operations. `elements-rust change resolve` emits a deterministic
+`elements.change-resolution/1.0` snapshot that can be piped directly to Goals;
+`elements-rust intent resolve --id <PLANNED_ID>` emits the current retained v5
+revision through `elements.planned-element-resolution/1.0`, including its
+content witness, lifecycle, applicability, freshness, availability, and one
+typed realization state. Optional `--project-id` and context flags preserve the
+Elements project/applicability boundary, and degraded results remain explicit
+for missing, unavailable, stale, malformed, or incompatible inputs.
 
 For human-reviewed lifecycle changes, `elements-rust intent promotion` generates a
 read-only proposed-to-accepted review and `elements-rust intent promote` applies it

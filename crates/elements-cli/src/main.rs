@@ -338,6 +338,32 @@ struct IntentValidateCli {
 }
 
 #[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust intent resolve")]
+struct IntentResolveCli {
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+    #[arg(
+        long = "project-metadata",
+        default_value = arch_app::change_provider::DEFAULT_PROJECT_METADATA
+    )]
+    project_metadata: PathBuf,
+    #[arg(long)]
+    id: String,
+    #[arg(long = "project-id")]
+    project_id: Option<String>,
+    #[arg(long, value_enum, default_value_t)]
+    freshness: ChangeFreshnessCli,
+    #[arg(long, default_value = "")]
+    repository: String,
+    #[arg(long, default_value = "")]
+    branch: String,
+    #[arg(long, default_value = "")]
+    profile: String,
+    #[arg(long, default_value = "")]
+    environment: String,
+}
+
+#[derive(Clone, Debug, Parser)]
 #[command(name = "elements-rust intent view")]
 struct IntentViewCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
@@ -1733,6 +1759,7 @@ fn run_intent(
     arguments.drain(1..=2);
     match command.as_str() {
         "validate" => run_intent_validate(arguments, cwd, stdout, stderr),
+        "resolve" => run_intent_resolve(arguments, cwd, stdout, stderr),
         "view" => run_intent_view(arguments, cwd, stdout, stderr),
         "import" => run_intent_import(arguments, cwd, stdout, stderr),
         "upsert" => run_intent_upsert(arguments, cwd, stdout, stderr),
@@ -1914,7 +1941,53 @@ fn write_change_mutation_response(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate            Validate an intent file or input stream\n  view                Inspect filtered intent records\n  import              Atomically merge an intent batch\n  upsert              Atomically insert or replace one intent record\n  mapping             Suggest a deterministic mapping from an observed element\n  promotion           Generate a read-only proposed-to-accepted review proposal\n  promote             Apply an explicitly approved, digest-bound proposal\n  migrate-v4          Validate and migrate legacy intent with retained recovery bytes\n  migration-check     Verify the deterministic v4 migration and report\n  migration-audit-v5  Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate            Validate an intent file or input stream\n  resolve             Resolve one stable planned Element through the read-only provider contract\n  view                Inspect filtered intent records\n  import              Atomically merge an intent batch\n  upsert              Atomically insert or replace one intent record\n  mapping             Suggest a deterministic mapping from an observed element\n  promotion           Generate a read-only proposed-to-accepted review proposal\n  promote             Apply an explicitly approved, digest-bound proposal\n  migrate-v4          Validate and migrate legacy intent with retained recovery bytes\n  migration-check     Verify the deterministic v4 migration and report\n  migration-audit-v5  Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn run_intent_resolve(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentResolveCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let requested_project_id = match cli.project_id.map(arch_schema::ProjectId::new).transpose() {
+        Ok(project_id) => project_id,
+        Err(error) => {
+            return mutation_error(stderr, &format!("invalid requested project id: {error}"));
+        }
+    };
+    let scaffold = intent_path(&cli.scaffold, cwd);
+    let context = match DatasetContext::load(Some(&scaffold), cwd) {
+        Ok(context) => context,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    let evaluation = IntentEvaluationOptions {
+        repository: cli.repository,
+        branch: cli.branch,
+        profile: cli.profile,
+        environment: cli.environment,
+        changed_ids: BTreeSet::new(),
+    };
+    let freshness = match cli.freshness {
+        ChangeFreshnessCli::Current => arch_schema::PlannedElementFreshness::Current,
+        ChangeFreshnessCli::Stale => arch_schema::PlannedElementFreshness::Stale,
+        ChangeFreshnessCli::Indeterminate => arch_schema::PlannedElementFreshness::Indeterminate,
+    };
+    match arch_app::change_provider::planned_element_resolution_document(
+        &context,
+        &intent_path(&cli.project_metadata, cwd),
+        &cli.id,
+        requested_project_id.as_ref(),
+        &evaluation,
+        freshness,
+    ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
 }
 
 fn intent_path(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
@@ -3325,10 +3398,37 @@ mod tests {
         let capabilities: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(capabilities["provider"], "elements");
         assert_eq!(
+            capabilities["reference_versions"],
+            serde_json::json!(["4.0"])
+        );
+        assert_eq!(
             capabilities["capabilities"][0]["command"],
             serde_json::json!(["change", "resolve"])
         );
         assert_eq!(capabilities["capabilities"][0]["read_only"], true);
+        assert_eq!(
+            capabilities["capabilities"][1]["command"],
+            serde_json::json!(["intent", "resolve"])
+        );
+        assert_eq!(
+            capabilities["capabilities"][1]["operation"],
+            "planned_element.resolve"
+        );
+        assert_eq!(
+            capabilities["capabilities"][1]["contract_version"],
+            "elements.planned-element-resolution/1.0"
+        );
+        assert_eq!(capabilities["capabilities"][1]["read_only"], true);
+        for schema in ["elements.change/2.0", "elements.intent/3.0"] {
+            assert!(
+                capabilities["record_schema_versions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value == schema),
+                "missing live schema {schema}"
+            );
+        }
 
         stdout.clear();
         assert_eq!(
@@ -3353,6 +3453,148 @@ mod tests {
             arch_schema::ChangeResolutionFreshness::Stale
         );
         assert_eq!(fs::read(ledger_path).unwrap(), original);
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one matrix proves the complete public degradation contract
+    fn planned_element_provider_cli_resolves_exactly_and_never_mutates_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir(&elements).unwrap();
+        let metadata = elements.join("elements.project.json");
+        let scaffold = elements.join("elements.scaffold.jsonl");
+        let intent = elements.join("elements.intent.jsonl");
+        let ledger = elements.join("elements.changes.jsonl");
+        fs::write(
+            &metadata,
+            r#"{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:cli-fixture"}"#,
+        )
+        .unwrap();
+        fs::write(
+            &scaffold,
+            "{\"record_type\":\"element\",\"id\":\"el:api\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/api.rs\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            &intent,
+            concat!(
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:api:1\",\"planned_element_id\":\"plan:api\",\"revision\":1,\"content_witness\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:cli-fixture\",\"name\":\"API\",\"specificity\":\"file\",\"lifecycle\":\"proposed\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"el:api\"},\"realization_binding_revision_id\":\"binding:api:1\"}\n",
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:api:2\",\"planned_element_id\":\"plan:api\",\"revision\":2,\"content_witness\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"recorded_at\":\"2026-07-23T01:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:cli-fixture\",\"name\":\"API\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"el:api\"},\"realization_binding_revision_id\":\"binding:api:2\"}\n",
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:legacy\",\"provenance\":\"declared\",\"project_id\":\"project:cli-fixture\",\"name\":\"Legacy\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"legacy\",\"element_ids\":[\"el:api\"]}]}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(&ledger, "").unwrap();
+        let original_scaffold = fs::read(&scaffold).unwrap();
+        let original_intent = fs::read(&intent).unwrap();
+        let original_ledger = fs::read(&ledger).unwrap();
+        let resolve = |arguments: &[&str]| {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut command = vec!["x", "intent", "resolve"];
+            command.extend_from_slice(arguments);
+            assert_eq!(
+                run_from(command, root.path(), &mut stdout, &mut stderr),
+                ExitStatus::Success,
+                "{}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert!(stderr.is_empty());
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()
+        };
+
+        let current = resolve(&["--id", "plan:api", "--project-id", "project:cli-fixture"]);
+        assert_eq!(
+            current["contract_version"],
+            "elements.planned-element-resolution/1.0"
+        );
+        assert_eq!(current["provider"], "elements");
+        assert_eq!(current["availability"], "available");
+        assert_eq!(current["freshness"], "current");
+        assert_eq!(current["resolution"], "resolved");
+        assert_eq!(
+            current["planned_element"]["current_revision"]["id"],
+            "plan-revision:api:2"
+        );
+        assert_eq!(
+            current["planned_element"]["current_revision"]["revision"],
+            2
+        );
+        assert_eq!(
+            current["planned_element"]["current_revision"]["content_witness"],
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(current["planned_element"]["lifecycle"], "accepted");
+        assert_eq!(current["planned_element"]["applicability"], "applicable");
+        assert_eq!(current["planned_element"]["realization_state"], "realized");
+        assert_eq!(current["planned_element"]["observed_element_id"], "el:api");
+
+        let stale = resolve(&["--id", "plan:api", "--freshness", "stale"]);
+        assert_eq!(stale["freshness"], "stale");
+        assert_eq!(stale["planned_element"]["realization_state"], "stale");
+        assert!(
+            stale["planned_element"]
+                .get("observed_element_id")
+                .is_none()
+        );
+
+        for (arguments, expected) in [
+            (
+                vec!["--id", "plan:missing"],
+                arch_schema::PlannedElementResolutionStatus::Missing,
+            ),
+            (
+                vec!["--id", ""],
+                arch_schema::PlannedElementResolutionStatus::Malformed,
+            ),
+            (
+                vec!["--id", "plan:legacy"],
+                arch_schema::PlannedElementResolutionStatus::Incompatible,
+            ),
+            (
+                vec!["--id", "plan:api", "--project-id", "project:other"],
+                arch_schema::PlannedElementResolutionStatus::Incompatible,
+            ),
+        ] {
+            let value = resolve(&arguments);
+            let document: arch_schema::PlannedElementResolutionDocument =
+                serde_json::from_value(value).unwrap();
+            assert_eq!(document.resolution(), expected, "{arguments:?}");
+            assert!(document.planned_element().is_none());
+        }
+
+        assert_eq!(fs::read(&scaffold).unwrap(), original_scaffold);
+        assert_eq!(fs::read(&intent).unwrap(), original_intent);
+        assert_eq!(fs::read(&ledger).unwrap(), original_ledger);
+
+        let unavailable_root = tempfile::tempdir().unwrap();
+        let unavailable_elements = unavailable_root.path().join(".elements");
+        fs::create_dir(&unavailable_elements).unwrap();
+        fs::write(
+            unavailable_elements.join("elements.project.json"),
+            r#"{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:cli-fixture"}"#,
+        )
+        .unwrap();
+        let unavailable_scaffold = unavailable_elements.join("elements.scaffold.jsonl");
+        fs::write(&unavailable_scaffold, "").unwrap();
+        let before = fs::read(&unavailable_scaffold).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "resolve", "--id", "plan:api"],
+                unavailable_root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let unavailable: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(unavailable["availability"], "unavailable");
+        assert_eq!(unavailable["freshness"], "indeterminate");
+        assert_eq!(unavailable["resolution"], "unavailable");
+        assert_eq!(fs::read(unavailable_scaffold).unwrap(), before);
         assert!(stderr.is_empty());
     }
 

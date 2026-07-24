@@ -12,8 +12,7 @@ use elements_core::{ArchitectureModel, IntentContext, reconcile, resolve_planned
 use elements_schema::{
     CHANGE_RESOLUTION_CONTRACT, INTENT_SCHEMA_VERSION, IntentLifecycle, IntentMigrationWitness,
     IntentRecord, MappingRequirement, PlannedSpecificity, ProjectId, RealizationExpectation,
-    SYSTEM_SPEC_VERSION, V4_INTENT_SCHEMA_VERSION, V4_SYSTEM_SPEC_VERSION,
-    V5_INTENT_SCHEMA_VERSION, validate_intent_records,
+    SYSTEM_SPEC_VERSION, V4_INTENT_SCHEMA_VERSION, V4_SYSTEM_SPEC_VERSION, validate_intent_records,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -236,8 +235,9 @@ struct PreparedRecords {
 ///
 /// # Errors
 ///
-/// Returns a typed invalid-input error when the stream is invalid, contains a
-/// Specification 5.0 planned record, or contains no legacy planned records.
+/// Returns a typed invalid-input error when the stream is invalid or contains
+/// no legacy planned records. Native Specification 5.0 revisions are validated
+/// with the rest of the stream, but are not migration-audit inputs.
 pub fn audit_v5(
     model: &ArchitectureModel,
     records: &[IntentRecord],
@@ -246,7 +246,7 @@ pub fn audit_v5(
     let plans = records
         .iter()
         .filter_map(|record| match record {
-            IntentRecord::PlannedElement(plan) => Some(plan),
+            IntentRecord::PlannedElement(plan) if !plan.is_v5() => Some(plan),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -254,12 +254,6 @@ pub fn audit_v5(
         return Err(invalid(
             "v5 migration audit requires at least one legacy planned element",
         ));
-    }
-    if let Some(plan) = plans.iter().find(|plan| plan.is_v5()) {
-        return Err(invalid(format!(
-            "v5 migration audit accepts only legacy planned elements; {:?} already uses schema {V5_INTENT_SCHEMA_VERSION:?}",
-            plan.common.id
-        )));
     }
 
     // Resolve all legacy plans in one context-free inventory. Clones are used
@@ -301,12 +295,12 @@ fn v5_audit_resolution_records(records: &[IntentRecord]) -> Vec<IntentRecord> {
     records
         .iter()
         .filter_map(|record| match record {
-            IntentRecord::Applicability(_) => None,
-            IntentRecord::PlannedElement(plan) => {
+            IntentRecord::PlannedElement(plan) if !plan.is_v5() => {
                 let mut auditable = plan.clone();
                 auditable.lifecycle = IntentLifecycle::Accepted;
                 Some(IntentRecord::PlannedElement(auditable))
             }
+            IntentRecord::Applicability(_) | IntentRecord::PlannedElement(_) => None,
             _ => Some(record.clone()),
         })
         .collect()
@@ -1116,14 +1110,55 @@ mod tests {
     }
 
     #[test]
-    fn v5_audit_rejects_already_revisioned_plans() {
+    fn v5_audit_ignores_native_revisions_in_a_valid_mixed_stream() {
+        let legacy = serde_json::from_str::<IntentRecord>(
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:legacy-api","provenance":"declared","project_id":"project:test","migration":{"system_spec_version":"4.0","source_schema_version":"1.1","source_sequence":7,"source_record_digest":"sha256:7777777777777777777777777777777777777777777777777777777777777777"},"name":"Legacy API","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"primary","element_ids":["file:a"]}]}"#,
+        )
+        .unwrap();
+        let native = serde_json::from_str::<IntentRecord>(
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:api:1","planned_element_id":"plan:api","revision":1,"content_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"API","specificity":"file","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"file:a"},"realization_binding_revision_id":"binding:api:1"}"#,
+        )
+        .unwrap();
+        let records = vec![native.clone(), legacy.clone()];
+
+        let audit = audit_v5(&observed_for_v5_audit(), &records).unwrap();
+
+        assert_eq!(records, [native, legacy]);
+        assert_eq!(audit.source_schema_versions, ["elements.intent/2.0"]);
+        assert_eq!(audit.planned_record_count, 1);
+        assert_eq!(audit.items.len(), 1);
+        assert_eq!(audit.items[0].plan_id, "plan:legacy-api");
+        assert_eq!(
+            audit.items[0].category,
+            V5MigrationAuditCategory::ConcreteOneToOneCandidate
+        );
+        assert_eq!(audit.items[0].observed_ids, ["file:a"]);
+        assert_eq!(
+            audit.items[0]
+                .migration
+                .as_ref()
+                .unwrap()
+                .source_record_digest,
+            "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+        );
+    }
+
+    #[test]
+    fn v5_audit_reports_typed_no_legacy_for_native_only_stream() {
         let record = serde_json::from_str::<IntentRecord>(
             r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:api:1","planned_element_id":"plan:api","revision":1,"content_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"API","specificity":"file","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"file:a"},"realization_binding_revision_id":"binding:api:1"}"#,
         )
         .unwrap();
+
         let error = audit_v5(&observed_for_v5_audit(), &[record]).unwrap_err();
+
         assert_eq!(error.kind, ErrorKind::InvalidInput);
-        assert!(error.message.contains("already uses schema"));
+        assert!(
+            error
+                .message
+                .contains("requires at least one legacy planned element")
+        );
+        assert!(!error.recoverable);
     }
 
     #[test]

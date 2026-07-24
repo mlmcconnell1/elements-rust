@@ -30,8 +30,8 @@ use elements_schema::{
 use elements_session_protocol::{
     self as protocol, AnalysisParams, CancelParams, HierarchyParams, InitializeParams,
     InitializeResult, Message, NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent,
-    RefreshCompleteEvent, RequestId, ResponseError, SearchParams, ServerCapabilities, VersionRange,
-    ViewParams, error_code, event, method,
+    RefreshCompleteEvent, RequestId, ResponseError, SearchParams, ServerCapabilities, Version,
+    VersionRange, ViewParams, error_code, event, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -39,6 +39,14 @@ use sha2::{Digest, Sha256};
 
 const JSON_RPC: &str = "2.0";
 const REQUEST_QUEUE_CAPACITY: usize = 64;
+
+fn v11_only_method_capability(name: &str) -> Option<&'static str> {
+    match name {
+        method::ELEMENT_CHANGE => Some("element_change_history"),
+        method::PLAN_MIGRATION_AUDIT => Some("plan_migration_audit"),
+        _ => None,
+    }
+}
 
 /// Reads one bounded Content-Length frame, returning `None` at clean EOF.
 ///
@@ -111,6 +119,7 @@ pub struct Server<W> {
     writer: W,
     working_directory: PathBuf,
     initialized: bool,
+    negotiated_version: Option<Version>,
     shutdown: bool,
     session_id: Option<String>,
     revision: u64,
@@ -128,6 +137,7 @@ impl<W: Write> Server<W> {
             writer,
             working_directory,
             initialized: false,
+            negotiated_version: None,
             shutdown: false,
             session_id: None,
             revision: 0,
@@ -326,6 +336,24 @@ impl<W: Write> Server<W> {
             )?;
             return Ok(false);
         }
+        if let Some(capability) = v11_only_method_capability(name)
+            && !self.supports_v11()
+        {
+            self.error(
+                message.id,
+                error_code::METHOD_NOT_FOUND,
+                "session method is unavailable for the negotiated protocol version",
+                "unsupported_protocol_method",
+                false,
+                Some(json!({
+                    "method": name,
+                    "capability": capability,
+                    "required_version": {"major": 1, "minor": 1},
+                    "negotiated_version": self.negotiated_version,
+                })),
+            )?;
+            return Ok(false);
+        }
         if message
             .id
             .as_ref()
@@ -389,6 +417,7 @@ impl<W: Write> Server<W> {
                 )?;
             }
             method::PLAN_HIERARCHY => {
+                let v11 = self.supports_v11();
                 let p: protocol::PlanHierarchyParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
@@ -430,19 +459,12 @@ impl<W: Write> Server<W> {
                     .nodes
                     .into_iter()
                     .map(|node| {
-                        json!({
+                        let mut item = json!({
                             "id": node.id,
                             "name": node.name,
-                            "plan_kind": node.plan_kind,
                             "specificity": node.specificity,
                             "lifecycle": node.lifecycle,
                             "realization": node.realization,
-                            "current_revision_id": node.current_revision.as_ref().map_or("", |revision| revision.id.as_str()),
-                            "content_witness": node.current_revision.as_ref().map_or("", |revision| revision.content_witness.as_str()),
-                            "availability": node.availability,
-                            "applicability_state": node.applicability_state,
-                            "primary_status": node.primary_realization.as_ref().map_or("", |primary| primary.status.as_str()),
-                            "primary_observed_id": node.primary_realization.as_ref().map_or("", |primary| primary.observed_id.as_str()),
                             "parent_id": node.parent_id,
                             "applicable": node.applicable,
                             "conformance": node.conformance,
@@ -450,7 +472,51 @@ impl<W: Write> Server<W> {
                             "children": [],
                             "total_children": node.child_ids.len(),
                             "children_truncated": false
-                        })
+                        });
+                        if v11 {
+                            let object = item
+                                .as_object_mut()
+                                .expect("planned hierarchy item serializes as an object");
+                            object.insert("plan_kind".into(), json!(node.plan_kind));
+                            object.insert(
+                                "current_revision_id".into(),
+                                json!(
+                                    node.current_revision
+                                        .as_ref()
+                                        .map_or("", |revision| revision.id.as_str())
+                                ),
+                            );
+                            object.insert(
+                                "content_witness".into(),
+                                json!(
+                                    node.current_revision
+                                        .as_ref()
+                                        .map_or("", |revision| revision.content_witness.as_str())
+                                ),
+                            );
+                            object.insert("availability".into(), json!(node.availability));
+                            object.insert(
+                                "applicability_state".into(),
+                                json!(node.applicability_state),
+                            );
+                            object.insert(
+                                "primary_status".into(),
+                                json!(
+                                    node.primary_realization
+                                        .as_ref()
+                                        .map_or("", |primary| primary.status.as_str())
+                                ),
+                            );
+                            object.insert(
+                                "primary_observed_id".into(),
+                                json!(
+                                    node.primary_realization
+                                        .as_ref()
+                                        .map_or("", |primary| primary.observed_id.as_str())
+                                ),
+                            );
+                        }
+                        item
                     })
                     .collect::<Vec<_>>();
                 self.cancel_checkpoint(request_id.as_ref())?;
@@ -460,6 +526,7 @@ impl<W: Write> Server<W> {
                 )?;
             }
             method::PLAN_NODE => {
+                let v11 = self.supports_v11();
                 let p: protocol::PlanNodeParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
@@ -478,15 +545,20 @@ impl<W: Write> Server<W> {
                     &p.id,
                 )
                 .map_err(machine_io)?;
-                let total = value
+                let legacy_total = value
                     .node
                     .mappings
                     .len()
                     .max(value.node.child_ids.len())
-                    .max(value.relationships.len())
-                    .max(value.node.supporting_evidence.len())
-                    .max(value.node.realization_work_refs.len())
-                    .max(value.node.lifecycle_decisions.len());
+                    .max(value.relationships.len());
+                let total = if v11 {
+                    legacy_total
+                        .max(value.node.supporting_evidence.len())
+                        .max(value.node.realization_work_refs.len())
+                        .max(value.node.lifecycle_decisions.len())
+                } else {
+                    legacy_total
+                };
                 if offset > total {
                     return Err(machine_io(
                         MachineError::new(
@@ -500,12 +572,14 @@ impl<W: Write> Server<W> {
                 let end = offset.saturating_add(page_size);
                 value.node.mappings = page_slice(value.node.mappings, offset, end);
                 value.node.child_ids = page_slice(value.node.child_ids, offset, end);
-                value.node.supporting_evidence =
-                    page_slice(value.node.supporting_evidence, offset, end);
-                value.node.realization_work_refs =
-                    page_slice(value.node.realization_work_refs, offset, end);
-                value.node.lifecycle_decisions =
-                    page_slice(value.node.lifecycle_decisions, offset, end);
+                if v11 {
+                    value.node.supporting_evidence =
+                        page_slice(value.node.supporting_evidence, offset, end);
+                    value.node.realization_work_refs =
+                        page_slice(value.node.realization_work_refs, offset, end);
+                    value.node.lifecycle_decisions =
+                        page_slice(value.node.lifecycle_decisions, offset, end);
+                }
                 value.relationships = page_slice(value.relationships, offset, end);
                 let mut node = value.node;
                 let mappings = std::mem::take(&mut node.mappings)
@@ -522,19 +596,44 @@ impl<W: Write> Server<W> {
                 let relationships =
                     serde_json::to_value(value.relationships).map_err(io::Error::other)?;
                 let truncated = end < total;
-                let mut data = serde_json::to_value(&node).map_err(io::Error::other)?;
-                let object = data
-                    .as_object_mut()
-                    .expect("planned node projection serializes as an object");
-                object.insert("source".into(), Value::Null);
-                object.insert(
-                    "applicability".into(),
-                    json!({"state": node.applicability_state}),
-                );
-                object.insert("mappings".into(), Value::Array(mappings));
-                object.insert("relationships".into(), relationships);
-                object.insert("findings".into(), Value::Array(Vec::new()));
-                object.insert("truncated".into(), Value::Bool(truncated));
+                let data = if v11 {
+                    let mut data = serde_json::to_value(&node).map_err(io::Error::other)?;
+                    let object = data
+                        .as_object_mut()
+                        .expect("planned node projection serializes as an object");
+                    object.insert("source".into(), Value::Null);
+                    object.insert(
+                        "applicability".into(),
+                        json!({"state": node.applicability_state}),
+                    );
+                    object.insert("mappings".into(), Value::Array(mappings));
+                    object.insert("relationships".into(), relationships);
+                    object.insert("findings".into(), Value::Array(Vec::new()));
+                    object.insert("truncated".into(), Value::Bool(truncated));
+                    data
+                } else {
+                    json!({
+                        "id": node.id,
+                        "name": node.name,
+                        "specificity": node.specificity,
+                        "lifecycle": node.lifecycle,
+                        "realization": node.realization,
+                        "parent_id": node.parent_id,
+                        "description": node.description,
+                        "provenance": node.provenance,
+                        "confidence": node.confidence,
+                        "source": null,
+                        "applicable": node.applicable,
+                        "conformance": node.conformance,
+                        "actionable": node.actionable,
+                        "applicability": null,
+                        "mappings": mappings,
+                        "relationships": relationships,
+                        "child_ids": node.child_ids,
+                        "findings": [],
+                        "truncated": truncated,
+                    })
+                };
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
@@ -1010,10 +1109,10 @@ impl<W: Write> Server<W> {
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
                 let context = self.context()?;
-                let source_path = p.intent_path.as_deref().map_or_else(
-                    || elements_app::robot_reconcile::intent_path(context),
-                    |path| authoritative_path(context, Some(path), ""),
-                );
+                let source_path = match p.intent_path.as_deref() {
+                    Some(path) => bounded_authoritative_path(context, path).map_err(machine_io)?,
+                    None => elements_app::robot_reconcile::intent_path(context),
+                };
                 let records = read_intent_records(&source_path).map_err(machine_io)?;
                 let audit =
                     intent_migration::audit_v5(&context.model, &records).map_err(machine_io)?;
@@ -1109,6 +1208,7 @@ impl<W: Write> Server<W> {
             return self.incompatible(message.id, params.supported_versions);
         };
         self.initialized = true;
+        self.negotiated_version = Some(version);
         self.progress_enabled = params.capabilities.progress_events;
         self.invalidation_enabled = params.capabilities.invalidation_events;
         self.progressive_hierarchy_enabled = params.capabilities.progressive_hierarchy;
@@ -1123,6 +1223,7 @@ impl<W: Write> Server<W> {
                 },
             )?;
         }
+        let v11 = self.supports_v11();
         self.result(
             message.id,
             serde_json::to_value(InitializeResult {
@@ -1142,9 +1243,9 @@ impl<W: Write> Server<W> {
                     reconciliation: true,
                     progressive_hierarchy: true,
                     planned_architecture: true,
-                    planned_architecture_v5: true,
-                    element_change_history: true,
-                    plan_migration_audit: true,
+                    planned_architecture_v5: v11,
+                    element_change_history: v11,
+                    plan_migration_audit: v11,
                 },
             })
             .map_err(io::Error::other)?,
@@ -1160,6 +1261,11 @@ impl<W: Write> Server<W> {
             false,
             Some(json!({"offered": offered, "supported": protocol::SUPPORTED_VERSIONS})),
         )
+    }
+
+    fn supports_v11(&self) -> bool {
+        self.negotiated_version
+            .is_some_and(|version| version.major == 1 && version.minor >= 1)
     }
 
     fn open(&mut self, message: Message) -> io::Result<()> {
@@ -1361,6 +1467,64 @@ fn authoritative_path(context: &DatasetContext, explicit: Option<&str>, default:
             }
         },
     )
+}
+
+fn bounded_authoritative_path(
+    context: &DatasetContext,
+    explicit: &str,
+) -> Result<PathBuf, MachineError> {
+    let root = context
+        .repository_root
+        .as_ref()
+        .unwrap_or(&context.artifact_root);
+    let canonical_root = root.canonicalize().map_err(|error| {
+        MachineError::new(
+            elements_app::ErrorKind::Internal,
+            format!(
+                "resolve session repository authority {}: {error}",
+                root.display()
+            ),
+            true,
+        )
+        .with_detail("authority_root", root.display().to_string())
+    })?;
+    let path = Path::new(explicit);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let canonical_candidate = candidate.canonicalize().map_err(|error| {
+        let kind = if error.kind() == io::ErrorKind::NotFound {
+            elements_app::ErrorKind::NotFound
+        } else {
+            elements_app::ErrorKind::Internal
+        };
+        MachineError::new(
+            kind,
+            format!(
+                "resolve plan migration audit source {}: {error}",
+                candidate.display()
+            ),
+            error.kind() != io::ErrorKind::InvalidData,
+        )
+        .with_detail("path", candidate.display().to_string())
+        .with_detail("authority_root", canonical_root.display().to_string())
+    })?;
+    if !canonical_candidate.starts_with(&canonical_root) {
+        return Err(MachineError::new(
+            elements_app::ErrorKind::InvalidInput,
+            format!(
+                "plan migration audit source {} is outside session repository authority {}",
+                candidate.display(),
+                canonical_root.display()
+            ),
+            false,
+        )
+        .with_detail("path", candidate.display().to_string())
+        .with_detail("authority_root", canonical_root.display().to_string()));
+    }
+    Ok(canonical_candidate)
 }
 
 fn read_intent_records(path: &Path) -> Result<Vec<IntentRecord>, MachineError> {
@@ -2292,6 +2456,138 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One legacy session proves every 1.1-gated surface.
+    fn protocol_10_keeps_legacy_plan_views_and_rejects_v11_only_methods() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = root.path().join("scaffold.jsonl");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("elements.intent.jsonl"),
+            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:legacy\",\"provenance\":\"declared\",\"name\":\"Legacy\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"element_ids\":[\"file:pkg/loader/ccsm.go\"]}]}\n",
+        )
+        .unwrap();
+        let version_10 = json!({
+            "min": {"major": 1, "minor": 0},
+            "max": {"major": 1, "minor": 0},
+        });
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":version_10,"client":{"name":"legacy-viewer","version":"1"},"capabilities":{}}),
+            ),
+            request(2, method::OPEN, json!({"input":dataset})),
+            request(
+                3,
+                method::PLAN_HIERARCHY,
+                json!({"session_id":"session-1","revision":1}),
+            ),
+            request(
+                4,
+                method::PLAN_NODE,
+                json!({"session_id":"session-1","revision":1,"id":"plan:legacy"}),
+            ),
+            request(
+                5,
+                method::ELEMENT_CHANGE,
+                json!({"session_id":"session-1","revision":1,"id":"change:legacy"}),
+            ),
+            request(
+                6,
+                method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1}),
+            ),
+        ];
+        let mut output = Vec::new();
+        Server::new(&mut output, root.path().to_path_buf())
+            .run(&mut BufReader::new(Cursor::new(input(&messages))))
+            .unwrap();
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        let reply = |id| {
+            replies
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+
+        let initialized = reply(1).result.as_ref().unwrap();
+        assert_eq!(initialized["negotiated_version"], version_10["max"]);
+        assert_eq!(initialized["capabilities"]["planned_architecture"], true);
+        for capability in [
+            "planned_architecture_v5",
+            "element_change_history",
+            "plan_migration_audit",
+        ] {
+            assert_eq!(initialized["capabilities"][capability], false);
+        }
+
+        let hierarchy_item = &reply(3).result.as_ref().unwrap()["items"][0];
+        assert_eq!(hierarchy_item["id"], "plan:legacy");
+        for v11_field in [
+            "plan_kind",
+            "current_revision_id",
+            "content_witness",
+            "availability",
+            "applicability_state",
+            "primary_status",
+            "primary_observed_id",
+        ] {
+            assert!(
+                hierarchy_item.get(v11_field).is_none(),
+                "protocol 1.0 hierarchy exposed {v11_field}"
+            );
+        }
+
+        let plan_node = &reply(4).result.as_ref().unwrap()["data"];
+        assert_eq!(plan_node["id"], "plan:legacy");
+        for v11_field in [
+            "plan_kind",
+            "schema_version",
+            "current_revision",
+            "revision_count",
+            "availability",
+            "primary_realization",
+            "authoritative_inputs",
+            "supporting_evidence",
+            "realization_work_refs",
+            "lifecycle_decisions",
+            "supersedes",
+            "superseded_by",
+        ] {
+            assert!(
+                plan_node.get(v11_field).is_none(),
+                "protocol 1.0 plan node exposed {v11_field}"
+            );
+        }
+
+        for (id, capability, method_name) in [
+            (5, "element_change_history", method::ELEMENT_CHANGE),
+            (6, "plan_migration_audit", method::PLAN_MIGRATION_AUDIT),
+        ] {
+            let error = reply(id).error.as_ref().unwrap();
+            assert_eq!(error.code, error_code::METHOD_NOT_FOUND);
+            let data = error.data.as_ref().unwrap();
+            assert_eq!(data.kind, "unsupported_protocol_method");
+            let details = data.details.as_ref().unwrap();
+            assert_eq!(details["method"], method_name);
+            assert_eq!(details["capability"], capability);
+            assert_eq!(details["required_version"], json!({"major": 1, "minor": 1}));
+            assert_eq!(
+                details["negotiated_version"],
+                json!({"major": 1, "minor": 0})
+            );
+        }
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)] // one framed session proves pagination and plan filtering together
     fn planned_views_are_revisioned_bounded_and_capability_advertised() {
         let root = tempfile::tempdir().unwrap();
@@ -2379,8 +2675,19 @@ mod tests {
             reply(1).result.as_ref().unwrap()["capabilities"]["planned_architecture"],
             true
         );
+        for capability in [
+            "planned_architecture_v5",
+            "element_change_history",
+            "plan_migration_audit",
+        ] {
+            assert_eq!(
+                reply(1).result.as_ref().unwrap()["capabilities"][capability],
+                true
+            );
+        }
         let roots = reply(3).result.as_ref().unwrap();
         assert_eq!(roots["items"].as_array().unwrap().len(), 1);
+        assert!(roots["items"][0].get("plan_kind").is_some());
         assert_eq!(roots["items"][0]["realization"], "composed");
         assert_eq!(roots["items"][0]["conformance"], "conforming");
         assert_eq!(roots["truncated"], true);
@@ -2545,8 +2852,27 @@ mod tests {
                 "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:overlap-a\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Overlap A\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"element_ids\":[\"file:shared\"]}]}\n",
                 "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:overlap-b\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Overlap B\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"semantic_locators\":[{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/shared.rs\"}]}]}\n",
                 "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:concept\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Functional aspiration\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\",\"realization\":\"unspecified\"}\n",
-                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:abandoned\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Abandoned\",\"specificity\":\"file\",\"lifecycle\":\"not_applicable\",\"realization\":\"not_applicable\"}\n"
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:abandoned\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Abandoned\",\"specificity\":\"file\",\"lifecycle\":\"not_applicable\",\"realization\":\"not_applicable\"}\n",
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:native:1\",\"planned_element_id\":\"plan:native\",\"revision\":1,\"content_witness\":\"sha256:9999999999999999999999999999999999999999999999999999999999999999\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Native v5\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"file:a\"},\"realization_binding_revision_id\":\"binding:native:1\"}\n"
             ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("retained.intent.jsonl"),
+            "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:retained\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"migration\":{\"system_spec_version\":\"4.0\",\"source_schema_version\":\"1.1\",\"source_sequence\":9,\"source_record_digest\":\"sha256:9999999999999999999999999999999999999999999999999999999999999999\"},\"name\":\"Retained\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"element_ids\":[\"file:a\"]}]}\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("malformed.intent.jsonl"), "{broken\n").unwrap();
+        std::fs::write(
+            root.path().join("native-only.intent.jsonl"),
+            "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:native-only:1\",\"planned_element_id\":\"plan:native-only\",\"revision\":1,\"content_witness\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Native only\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"file:a\"},\"realization_binding_revision_id\":\"binding:native-only:1\"}\n",
+        )
+        .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_intent = outside.path().join("outside.intent.jsonl");
+        std::fs::write(
+            &outside_intent,
+            "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:outside\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Outside\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"element_ids\":[\"file:a\"]}]}\n",
         )
         .unwrap();
         let messages = [
@@ -2585,6 +2911,26 @@ mod tests {
                 8,
                 method::ELEMENT_CHANGE,
                 json!({"session_id":"session-1","revision":1,"id":"change:api","project_id":"project:other"}),
+            ),
+            request(
+                9,
+                method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1,"intent_path":"retained.intent.jsonl"}),
+            ),
+            request(
+                10,
+                method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1,"intent_path":outside_intent}),
+            ),
+            request(
+                11,
+                method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1,"intent_path":"malformed.intent.jsonl"}),
+            ),
+            request(
+                12,
+                method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1,"intent_path":"native-only.intent.jsonl"}),
             ),
         ];
         let mut output = Vec::new();
@@ -2641,8 +2987,19 @@ mod tests {
         );
         let first = reply(4).result.as_ref().unwrap();
         assert_eq!(first["read_only"], true);
+        assert_eq!(
+            first["source_schema_versions"],
+            json!(["elements.intent/2.0"])
+        );
         assert_eq!(first["planned_record_count"], 8);
         assert_eq!(first["items"].as_array().unwrap().len(), 6);
+        assert!(
+            first["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["plan_id"] != "plan:native")
+        );
         assert_eq!(first["next_page_token"], "plan-migration-audit-v1:6");
         assert_eq!(first["counts"]["concrete_one_to_one_candidate"], 1);
         assert_eq!(first["counts"]["missing_candidate"], 1);
@@ -2698,6 +3055,53 @@ mod tests {
         assert_eq!(
             mismatch.data.as_ref().unwrap().details.as_ref().unwrap()["project_id"],
             "project:other"
+        );
+        let explicit = reply(9).result.as_ref().unwrap();
+        assert_eq!(explicit["planned_record_count"], 1);
+        assert_eq!(explicit["items"][0]["plan_id"], "plan:retained");
+        assert_eq!(
+            explicit["source_path"],
+            root.path()
+                .join("retained.intent.jsonl")
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+        );
+        let outside_error = reply(10).error.as_ref().unwrap();
+        assert_eq!(outside_error.data.as_ref().unwrap().kind, "invalid_input");
+        assert!(
+            outside_error
+                .message
+                .contains("outside session repository authority")
+        );
+        assert_eq!(
+            outside_error
+                .data
+                .as_ref()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap()["path"],
+            outside_intent.display().to_string()
+        );
+        let malformed = reply(11).error.as_ref().unwrap();
+        assert_eq!(malformed.data.as_ref().unwrap().kind, "invalid_input");
+        assert!(
+            malformed
+                .message
+                .contains("invalid plan migration audit record")
+        );
+        assert_eq!(
+            malformed.data.as_ref().unwrap().details.as_ref().unwrap()["line"],
+            "1"
+        );
+        let no_legacy = reply(12).error.as_ref().unwrap();
+        assert_eq!(no_legacy.data.as_ref().unwrap().kind, "invalid_input");
+        assert!(
+            no_legacy
+                .message
+                .contains("requires at least one legacy planned element")
         );
     }
 

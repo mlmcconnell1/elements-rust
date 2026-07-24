@@ -50,12 +50,42 @@ a composed-plan decomposition.
 
 The dogfood repository retains the reviewed specification-4 source slice at
 `.elements/elements.intent.v4-v5-source.jsonl`. Its unambiguous Specification
-5.0 plans have native proposed revisions in `.elements/elements.intent.jsonl`;
-the conceptual `plan:v5-system-conformance` record remains on the legacy
-compatibility path until a human chooses a decomposition or an explicit
-withdrawal, not-applicable, replacement, or supersession decision. Proposed
-native revisions likewise require an explicit reviewed promotion digest before
-they become accepted.
+5.0 plans have native proposed revisions in `.elements/elements.intent.jsonl`.
+The reviewed disposition for conceptual `plan:v5-system-conformance` is
+**retention on the legacy compatibility path**: it remains one conceptual
+conformance-evidence grouping, is not decomposed into synthetic architectural
+children, and keeps its two stable relationships to
+`plan:v5-system-compliance` and `plan:v4-change-provenance-conformance`. A later
+withdrawal, not-applicable, replacement, supersession, or genuine architectural
+decomposition would require a new explicit review.
+
+The retained slice has 14 planned Elements: the two pre-existing contextual
+parents (`plan:elements-rust` and `plan:conformance`) plus the complete 12-plan
+Specification 5.0 proposal. A read-only v5 migration audit classifies eight
+file plans as `concrete_one_to_one_candidate` and the other six as
+`unmapped_conceptual_record`, with zero missing, multi-match, overlap,
+lifecycle-decision, or already-composed cases. The canonical stream retains all
+12 stable plan identities: 11 as native `elements.intent/3.0` revision-1
+records with exact source-sequence and source-record-digest witnesses, and
+`plan:v5-system-conformance` under the reviewed legacy disposition above.
+
+The source slice intentionally contains only planned Elements. The 13
+pre-migration v5 relationship identities remain canonical, unmodified
+`elements.intent/2.0` records in `.elements/elements.intent.jsonl`:
+
+- `plan-rel:v5-service-schema`, `plan-rel:v5-realization-schema`,
+  `plan-rel:v5-projection-realization`, and `plan-rel:v5-projection-schema`;
+- `plan-rel:v5-viewer-projection` and `plan-rel:v5-viewer-protocol`;
+- `plan-rel:v5-anchor-engine-schema`, `plan-rel:v5-anchor-service-engine`, and
+  `plan-rel:v5-anchor-service-schema`;
+- `plan-rel:v5-planning-v4-migration` and
+  `plan-rel:v5-planning-v4-reference`;
+- `plan-rel:v5-conformance-system` and `plan-rel:v5-conformance-v4`.
+
+This accounting preserves every pre-migration identity without treating
+relationship retention as a plan migration or changing the
+`reference_version:"4.0"` external-reference envelope. Proposed records still
+require an explicit reviewed promotion digest before they become accepted.
 
 ## System-v4 canonical migration
 

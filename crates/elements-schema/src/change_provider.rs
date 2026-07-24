@@ -2,10 +2,14 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{ElementChangeId, NonBlankText, ProjectId};
+use crate::{
+    ElementChangeId, ElementId, IntentLifecycle, NonBlankText, PlannedElementKind, ProjectId,
+};
 
 /// Exact capability document version consumed by Goals v0.1.
 pub const CHANGE_RESOLUTION_CONTRACT: &str = "elements.change-resolution/1.0";
+/// Exact planned-Element resolution contract consumed by cross-provider clients.
+pub const PLANNED_ELEMENT_RESOLUTION_CONTRACT: &str = "elements.planned-element-resolution/1.0";
 /// Elements provider discovery document version.
 pub const ELEMENTS_CAPABILITIES_SCHEMA_VERSION: &str = "elements.capabilities/1.0";
 
@@ -52,6 +56,236 @@ pub enum ChangeResolutionFreshness {
     Stale,
     /// The provider cannot establish whether the response is current.
     Indeterminate,
+}
+
+/// Acquisition availability of an exact planned-Element resolution.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedElementAvailability {
+    /// The authoritative intent and observed-architecture inputs were readable.
+    Available,
+    /// One or more authoritative provider inputs could not be acquired.
+    Unavailable,
+}
+
+/// Provider-assessed freshness of planned-Element realization inputs.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedElementFreshness {
+    /// The resolver used current provider inputs.
+    #[default]
+    Current,
+    /// The provider knows one or more realization inputs are stale.
+    Stale,
+    /// The provider cannot establish whether all realization inputs are current.
+    Indeterminate,
+}
+
+/// Stable outcome of resolving one planned-Element identity.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedElementResolutionStatus {
+    /// The exact stable identity resolved to its current retained v5 revision.
+    Resolved,
+    /// No retained planned Element has the requested stable identity.
+    Missing,
+    /// Authoritative provider inputs could not be acquired.
+    Unavailable,
+    /// The request or authoritative input was malformed.
+    Malformed,
+    /// The identity or requested project is outside this operation's contract.
+    Incompatible,
+}
+
+/// Elements-owned applicability conclusion for one current planned revision.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedElementApplicability {
+    /// The current revision applies in the requested Elements context.
+    Applicable,
+    /// The current revision explicitly does not apply in that context.
+    NotApplicable,
+    /// Elements cannot determine applicability from the supplied context.
+    Indeterminate,
+}
+
+/// Singular realization state of one current planned revision.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedElementRealizationState {
+    /// The plan deliberately has no evaluated primary declaration.
+    Unspecified,
+    /// A concrete primary declaration matched no observed Element.
+    Missing,
+    /// A concrete primary declaration matched exactly one observed Element.
+    Realized,
+    /// A concrete primary declaration matched multiple observed Elements.
+    Ambiguous,
+    /// Another concrete plan claims the same primary observed Element.
+    Overlap,
+    /// A composed plan is realized through its planned children.
+    Composed,
+    /// A prior singular match is retained but its observed input is stale.
+    Stale,
+    /// Current inputs do not support a determinate singular conclusion.
+    Indeterminate,
+    /// Lifecycle or applicability explicitly prevents a current realization.
+    NotApplicable,
+    /// A non-accepted current revision is intentionally not evaluated.
+    NotEvaluated,
+}
+
+/// Exact identity and content witness of the current retained revision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedPlannedElementRevision {
+    /// Provider-issued immutable revision identity.
+    pub id: NonBlankText,
+    /// Monotonic revision number under the stable planned identity.
+    pub revision: u64,
+    /// Exact content witness retained on the revision.
+    pub content_witness: NonBlankText,
+}
+
+/// Provider-owned current fact for one stable planned-Element identity.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedPlannedElement {
+    /// Stable living planned-Element identity.
+    pub native_id: NonBlankText,
+    /// Current retained revision and exact content witness.
+    pub current_revision: ResolvedPlannedElementRevision,
+    /// Provider-owned lifecycle of the current revision.
+    pub lifecycle: IntentLifecycle,
+    /// Applicability in the explicit resolver context.
+    pub applicability: PlannedElementApplicability,
+    /// Concrete or composed v5 plan kind.
+    pub plan_kind: PlannedElementKind,
+    /// One typed realization conclusion, never a copied Goal or Bead status.
+    pub realization_state: PlannedElementRealizationState,
+    /// Exact observed counterpart only for a singular realized conclusion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_element_id: Option<ElementId>,
+    /// Exact realization-binding revision when the plan declares one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realization_binding_revision_id: Option<NonBlankText>,
+}
+
+/// Versioned read-only exact planned-Element provider response.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PlannedElementResolutionDocument {
+    contract_version: &'static str,
+    provider: &'static str,
+    provider_version: NonBlankText,
+    project_id: ProjectId,
+    requested_native_id: String,
+    availability: PlannedElementAvailability,
+    freshness: PlannedElementFreshness,
+    resolution: PlannedElementResolutionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planned_element: Option<ResolvedPlannedElement>,
+}
+
+impl PlannedElementResolutionDocument {
+    /// Constructs one exact provider result or typed degradation.
+    #[must_use]
+    pub const fn new(
+        provider_version: NonBlankText,
+        project_id: ProjectId,
+        requested_native_id: String,
+        availability: PlannedElementAvailability,
+        freshness: PlannedElementFreshness,
+        resolution: PlannedElementResolutionStatus,
+        planned_element: Option<ResolvedPlannedElement>,
+    ) -> Self {
+        Self {
+            contract_version: PLANNED_ELEMENT_RESOLUTION_CONTRACT,
+            provider: "elements",
+            provider_version,
+            project_id,
+            requested_native_id,
+            availability,
+            freshness,
+            resolution,
+            planned_element,
+        }
+    }
+
+    /// Returns the stable resolution status.
+    #[must_use]
+    pub const fn resolution(&self) -> PlannedElementResolutionStatus {
+        self.resolution
+    }
+
+    /// Returns the acquisition availability of authoritative inputs.
+    #[must_use]
+    pub const fn availability(&self) -> PlannedElementAvailability {
+        self.availability
+    }
+
+    /// Returns the current resolved provider fact when resolution succeeded.
+    #[must_use]
+    pub const fn planned_element(&self) -> Option<&ResolvedPlannedElement> {
+        self.planned_element.as_ref()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlannedElementResolutionDocumentWire {
+    contract_version: String,
+    provider: String,
+    provider_version: NonBlankText,
+    project_id: ProjectId,
+    requested_native_id: String,
+    availability: PlannedElementAvailability,
+    freshness: PlannedElementFreshness,
+    resolution: PlannedElementResolutionStatus,
+    planned_element: Option<ResolvedPlannedElement>,
+}
+
+impl<'de> Deserialize<'de> for PlannedElementResolutionDocument {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = PlannedElementResolutionDocumentWire::deserialize(deserializer)?;
+        if wire.contract_version != PLANNED_ELEMENT_RESOLUTION_CONTRACT {
+            return Err(serde::de::Error::custom(format!(
+                "unsupported planned-element resolution contract {:?}",
+                wire.contract_version
+            )));
+        }
+        if wire.provider != "elements" {
+            return Err(serde::de::Error::custom(format!(
+                "wrong planned-element provider {:?}",
+                wire.provider
+            )));
+        }
+        if (wire.resolution == PlannedElementResolutionStatus::Resolved)
+            != wire.planned_element.is_some()
+        {
+            return Err(serde::de::Error::custom(
+                "resolved status requires exactly one planned_element fact",
+            ));
+        }
+        if wire.availability == PlannedElementAvailability::Unavailable
+            && wire.resolution != PlannedElementResolutionStatus::Unavailable
+        {
+            return Err(serde::de::Error::custom(
+                "unavailable acquisition requires unavailable resolution",
+            ));
+        }
+        Ok(Self::new(
+            wire.provider_version,
+            wire.project_id,
+            wire.requested_native_id,
+            wire.availability,
+            wire.freshness,
+            wire.resolution,
+            wire.planned_element,
+        ))
+    }
 }
 
 /// Exact provider fact understood by the Goals change resolver.
@@ -203,7 +437,7 @@ pub struct ElementsCapabilitiesDocument {
 }
 
 impl ElementsCapabilitiesDocument {
-    /// Builds the baseline system-v4 Elements provider advertisement.
+    /// Builds the current Elements provider advertisement.
     ///
     /// # Panics
     ///
@@ -220,18 +454,29 @@ impl ElementsCapabilitiesDocument {
             reference_versions: vec![text("4.0")],
             record_schema_versions: vec![
                 text("elements.change/1.0"),
+                text("elements.change/2.0"),
                 text("elements.change_amendment/1.0"),
                 text("elements.intent/2.0"),
+                text("elements.intent/3.0"),
                 text("elements.intent-migration-report/1.0"),
                 text("elements.project/1.0"),
             ],
-            capabilities: vec![ElementsProviderCapability {
-                operation: text("change.resolve"),
-                contract_version: text(CHANGE_RESOLUTION_CONTRACT),
-                availability: ProviderOperationAvailability::Available,
-                read_only: true,
-                command: vec![text("change"), text("resolve")],
-            }],
+            capabilities: vec![
+                ElementsProviderCapability {
+                    operation: text("change.resolve"),
+                    contract_version: text(CHANGE_RESOLUTION_CONTRACT),
+                    availability: ProviderOperationAvailability::Available,
+                    read_only: true,
+                    command: vec![text("change"), text("resolve")],
+                },
+                ElementsProviderCapability {
+                    operation: text("planned_element.resolve"),
+                    contract_version: text(PLANNED_ELEMENT_RESOLUTION_CONTRACT),
+                    availability: ProviderOperationAvailability::Available,
+                    read_only: true,
+                    command: vec![text("intent"), text("resolve")],
+                },
+            ],
         }
     }
 
@@ -308,14 +553,112 @@ mod tests {
         let value = serde_json::to_value(&document).unwrap();
         assert_eq!(value["provider"], "elements");
         assert_eq!(value["capabilities"][0]["read_only"], true);
+        assert_eq!(value["capabilities"][1]["read_only"], true);
         assert_eq!(
             value["capabilities"][0]["contract_version"],
             CHANGE_RESOLUTION_CONTRACT
         );
         assert_eq!(
+            value["capabilities"][1]["operation"],
+            "planned_element.resolve"
+        );
+        assert_eq!(
+            value["capabilities"][1]["contract_version"],
+            PLANNED_ELEMENT_RESOLUTION_CONTRACT
+        );
+        assert!(
+            value["record_schema_versions"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("elements.intent/3.0"))
+        );
+        assert!(
+            value["record_schema_versions"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("elements.change/2.0"))
+        );
+        assert_eq!(
             serde_json::from_value::<ElementsCapabilitiesDocument>(value).unwrap(),
             document
         );
+    }
+
+    #[test]
+    fn planned_element_resolution_round_trips_exact_current_fact() {
+        let document = PlannedElementResolutionDocument::new(
+            NonBlankText::new("elements-rust/0.1.3").unwrap(),
+            ProjectId::new("project:elements-rust").unwrap(),
+            "plan:api".into(),
+            PlannedElementAvailability::Available,
+            PlannedElementFreshness::Current,
+            PlannedElementResolutionStatus::Resolved,
+            Some(ResolvedPlannedElement {
+                native_id: NonBlankText::new("plan:api").unwrap(),
+                current_revision: ResolvedPlannedElementRevision {
+                    id: NonBlankText::new("plan-revision:api:2").unwrap(),
+                    revision: 2,
+                    content_witness: NonBlankText::new(
+                        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    )
+                    .unwrap(),
+                },
+                lifecycle: IntentLifecycle::Accepted,
+                applicability: PlannedElementApplicability::Applicable,
+                plan_kind: PlannedElementKind::Concrete,
+                realization_state: PlannedElementRealizationState::Realized,
+                observed_element_id: Some(ElementId::new("el:api").unwrap()),
+                realization_binding_revision_id: Some(NonBlankText::new("binding:api:2").unwrap()),
+            }),
+        );
+        let bytes = serde_json::to_vec(&document).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PlannedElementResolutionDocument>(&bytes).unwrap(),
+            document
+        );
+    }
+
+    #[test]
+    fn planned_element_resolution_rejects_incompatible_wire_shapes() {
+        let resolved_without_fact = r#"{"contract_version":"elements.planned-element-resolution/1.0","provider":"elements","provider_version":"elements-rust/0.1.3","project_id":"project:test","requested_native_id":"plan:missing","availability":"available","freshness":"current","resolution":"resolved"}"#;
+        assert!(
+            serde_json::from_str::<PlannedElementResolutionDocument>(resolved_without_fact)
+                .is_err()
+        );
+        let unavailable_but_missing = resolved_without_fact
+            .replace(
+                r#""availability":"available""#,
+                r#""availability":"unavailable""#,
+            )
+            .replace(r#""resolution":"resolved""#, r#""resolution":"missing""#);
+        assert!(
+            serde_json::from_str::<PlannedElementResolutionDocument>(&unavailable_but_missing)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<PlannedElementResolutionDocument>(
+                &resolved_without_fact.replace(
+                    PLANNED_ELEMENT_RESOLUTION_CONTRACT,
+                    "elements.planned-element-resolution/9.0"
+                )
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn planned_element_cross_provider_reference_remains_version_4() {
+        let fixture = r#"{"reference_version":"4.0","provider":"elements","record_kind":"planned_element","native_id":"plan:api","project_id":"project:elements-rust"}"#;
+        let reference: crate::ExternalReference = serde_json::from_str(fixture).unwrap();
+        assert_eq!(reference.reference_version(), "4.0");
+        assert_eq!(reference.provider().as_str(), "elements");
+        assert_eq!(reference.record_kind().as_str(), "planned_element");
+        assert_eq!(reference.native_id().as_str(), "plan:api");
+        assert_eq!(
+            reference.project_id().unwrap().as_str(),
+            "project:elements-rust"
+        );
+        assert_eq!(serde_json::to_string(&reference).unwrap(), fixture);
     }
 
     #[test]

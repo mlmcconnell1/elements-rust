@@ -333,8 +333,8 @@ pub struct PlanMigrationAuditParams {
     pub session_id: String,
     #[serde(default)]
     pub revision: u64,
-    /// Optional legacy intent path. The session's adjacent intent artifact is
-    /// authoritative when this field is absent.
+    /// Optional repository-bounded intent path. The session's adjacent
+    /// canonical intent artifact is authoritative when this field is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_path: Option<String>,
     #[serde(flatten)]
@@ -1208,6 +1208,31 @@ mod tests {
             contract["methods"][method::PLAN_NODE]["result"],
             "PlanNodeResult"
         );
+        assert_eq!(
+            contract["capability_contracts"]["planned_architecture_v5"]["since_version"],
+            serde_json::json!({"major": 1, "minor": 1})
+        );
+        assert_eq!(
+            contract["capability_contracts"]["planned_architecture_v5"]["when_unavailable"],
+            "legacy_result"
+        );
+        for (capability, gated_method) in [
+            ("element_change_history", method::ELEMENT_CHANGE),
+            ("plan_migration_audit", method::PLAN_MIGRATION_AUDIT),
+        ] {
+            assert_eq!(
+                contract["capability_contracts"][capability]["since_version"],
+                serde_json::json!({"major": 1, "minor": 1})
+            );
+            assert_eq!(
+                contract["capability_contracts"][capability]["methods"],
+                serde_json::json!([gated_method])
+            );
+            assert_eq!(
+                contract["capability_contracts"][capability]["when_unavailable"],
+                "method_not_found:unsupported_protocol_method"
+            );
+        }
         assert!(
             contract["schemas"]["PlanMappingProjection"]
                 .as_array()
@@ -1243,7 +1268,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(messages.len(), 12);
+        assert_eq!(messages.len(), 16);
         let init: InitializeParams =
             serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
         assert_eq!(
@@ -1254,6 +1279,12 @@ mod tests {
             messages[2].error.as_ref().unwrap().code,
             error_code::INCOMPATIBLE_PROTOCOL
         );
+        let v11: InitializeResult =
+            serde_json::from_value(messages[1].result.clone().unwrap()).unwrap();
+        assert_eq!(v11.negotiated_version, Version { major: 1, minor: 1 });
+        assert!(v11.capabilities.planned_architecture_v5);
+        assert!(v11.capabilities.element_change_history);
+        assert!(v11.capabilities.plan_migration_audit);
         let event: RefreshCompleteEvent =
             serde_json::from_value(messages[3].params.clone().unwrap()).unwrap();
         assert!(event.fresh);
@@ -1279,6 +1310,28 @@ mod tests {
         assert_eq!(plan.items[0].id, "plan:auth");
         assert_eq!(plan.items[0].conformance, "underspecified");
         assert!(!plan.items[0].actionable);
+
+        let legacy_init: InitializeParams =
+            serde_json::from_value(messages[12].params.clone().unwrap()).unwrap();
+        assert_eq!(
+            negotiate(legacy_init.supported_versions, SUPPORTED_VERSIONS),
+            Some(Version { major: 1, minor: 0 })
+        );
+        let legacy: InitializeResult =
+            serde_json::from_value(messages[13].result.clone().unwrap()).unwrap();
+        assert_eq!(legacy.negotiated_version, Version { major: 1, minor: 0 });
+        assert!(legacy.capabilities.planned_architecture);
+        assert!(!legacy.capabilities.planned_architecture_v5);
+        assert!(!legacy.capabilities.element_change_history);
+        assert!(!legacy.capabilities.plan_migration_audit);
+        for message in &messages[14..] {
+            let error = message.error.as_ref().unwrap();
+            assert_eq!(error.code, error_code::METHOD_NOT_FOUND);
+            assert_eq!(
+                error.data.as_ref().unwrap().kind,
+                "unsupported_protocol_method"
+            );
+        }
     }
 
     #[test]

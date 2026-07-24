@@ -29,9 +29,9 @@ three independent server capabilities:
 
 | Capability | Contract when advertised | Current server state |
 |---|---|---|
-| `planned_architecture_v5` | `view/planHierarchy` and `view/planNode` expose the current retained `elements.intent/3.0` revision, the singular primary-realization assessment, and the witnessed authoritative inputs used for that assessment. | Advertised. |
-| `element_change_history` | `view/elementChange` resolves an immutable Element change with exact observed-state and applicable planned-revision and realization-binding anchors. | Advertised. The result includes a SHA-256 witness, causal Bead references, lifecycle state, and the original and effective records. |
-| `plan_migration_audit` | `analysis/planMigrationAudit` classifies legacy plans without writing records or inventing a decomposition. | Advertised. The bounded result retains source identity and migration witnesses across all seven closed dispositions. |
+| `planned_architecture_v5` | `view/planHierarchy` and `view/planNode` expose the current retained `elements.intent/3.0` revision, the singular primary-realization assessment, and the witnessed authoritative inputs used for that assessment. | Advertised after a 1.1 negotiation; false after a 1.0 negotiation. |
+| `element_change_history` | `view/elementChange` resolves an immutable Element change with exact observed-state and applicable planned-revision and realization-binding anchors. | Advertised after a 1.1 negotiation; false after a 1.0 negotiation. The result includes a SHA-256 witness, causal Bead references, lifecycle state, and the original and effective records. |
+| `plan_migration_audit` | `analysis/planMigrationAudit` classifies legacy plans without writing records or inventing a decomposition. | Advertised after a 1.1 negotiation; false after a 1.0 negotiation. The bounded result retains source identity and migration witnesses across all seven closed dispositions. |
 
 These capabilities are not a bundle. `planned_architecture_v5` does not imply
 immutable change history or migration auditing, and neither of those
@@ -39,6 +39,16 @@ capabilities implies another. A 1.1 client must require the capability for the
 operation it intends to call. Schema entries for optional methods in the
 language-neutral manifest reserve and type the wire surface; they are not an
 availability assertion.
+
+After a 1.0 negotiation, `view/planHierarchy` and `view/planNode` remain
+available but return only their legacy 1.0 fields. They do not expose current
+plan revisions, content witnesses, primary-realization state, authoritative
+inputs, or the other v5-only fields. `view/elementChange` and
+`analysis/planMigrationAudit` are unavailable at 1.0 and return JSON-RPC
+`-32601` with `data.kind=unsupported_protocol_method`. The error details name
+the method, its required capability and version, and the negotiated version.
+This rejection happens before request parameters or repository state are
+evaluated.
 
 The server may advertise `planned_architecture_v5` only when both plan methods
 resolve a living planned identity to its current retained revision and project
@@ -85,11 +95,11 @@ architecture and reconciliation, provenance, and refresh requests. Events cover
 initialization/progress, model and freshness changes, diagnostics,
 reconciliation and policy changes, and refresh completion.
 
-Version 1.1 retains that surface and adds the capability-gated v5 projections
-described above. Planned architecture reconciliation remains Elements-owned and
-reports architecture realization, conformance, applicability, and freshness
-only. It never imports Goal fulfillment or Bead status as an authoritative
-realization input.
+Version 1.1 retains that surface and, when each capability is advertised, adds
+the v5 projections described above. Planned architecture reconciliation remains
+Elements-owned and reports architecture realization, conformance, applicability,
+and freshness only. It never imports Goal fulfillment or Bead status as an
+authoritative realization input.
 
 Every failure is a JSON-RPC error with stable numeric `code`, a human-readable
 `message`, and optional structured `data` containing a stable `kind`,

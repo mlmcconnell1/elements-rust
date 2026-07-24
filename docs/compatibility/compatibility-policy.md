@@ -115,6 +115,14 @@ version without the relevant capability remains unsupported for that optional
 operation, while a peer that negotiates 1.0 continues to use the legacy
 contract.
 
+The current server advertises all three capabilities after negotiating 1.1 and
+advertises each as false after negotiating 1.0. At 1.0, the two planned-view
+methods remain available with only their legacy result fields.
+`view/elementChange` and `analysis/planMigrationAudit` return JSON-RPC
+`method_not_found` (`-32601`) with
+`data.kind=unsupported_protocol_method`; structured details identify the
+method, capability, required 1.1 version, and actual negotiated version.
+
 ## Artifact and Schema Versioning
 
 Canonical artifacts and derived viewer projections declare a schema version. Their versions are independent of the session protocol.
