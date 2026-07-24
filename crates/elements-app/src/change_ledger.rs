@@ -8,7 +8,8 @@ use std::{
 
 use elements_core::change_ledger::{EffectiveElementChange, ElementChangeLedger};
 use elements_schema::{
-    ChangeAmendmentAction, ElementChangeId, ElementChangeLedgerRecord, ElementId,
+    ChangeAmendmentAction, ElementChangeAnchor, ElementChangeId, ElementChangeLedgerRecord,
+    ElementId,
 };
 use serde::Serialize;
 
@@ -53,6 +54,9 @@ pub struct InspectResponse {
     pub effective_changes: Vec<EffectiveElementChange>,
     /// Stable Element identities retained as tombstones.
     pub tombstoned_element_ids: Vec<ElementId>,
+    /// Exact witnessed Specification 5.0 observed states retained as tombstones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tombstoned_observed_anchors: Vec<ElementChangeAnchor>,
     /// Total record count before filters.
     pub total_records: usize,
     /// Total original change count before filters.
@@ -352,10 +356,21 @@ pub fn inspect(
         .into_iter()
         .filter(|id| element_id.is_none_or(|selected| id == selected))
         .collect();
+    let tombstoned_observed_anchors = ledger
+        .tombstoned_observed_anchors()
+        .map_err(|error| {
+            invalid(format!(
+                "invalid witnessed Element tombstone history: {error}"
+            ))
+        })?
+        .into_iter()
+        .filter(|anchor| element_id.is_none_or(|selected| anchor.observed_element_id() == selected))
+        .collect();
     Ok(InspectResponse {
         records,
         effective_changes,
         tombstoned_element_ids,
+        tombstoned_observed_anchors,
         total_records,
         total_changes,
     })
@@ -385,6 +400,12 @@ mod tests {
     fn change(id: &str, action_fields: &str) -> ElementChangeLedgerRecord {
         parse(&format!(
             r#"{{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"{id}","revision":1,{action_fields},"reason":"fixture","element_ids":["el:api"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{{}},"outcome":"completed"}}"#
+        ))
+    }
+
+    fn v2_change(id: &str, action_fields: &str) -> ElementChangeLedgerRecord {
+        parse(&format!(
+            r#"{{"schema_version":"elements.change/2.0","record_type":"element_change","change_id":"{id}","revision":1,{action_fields},"reason":"v2 fixture","element_ids":["el:api"],"anchors":[{{"observed_element_id":"el:api","observed_state_witness":"scaffold:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","planned_element_id":"plan:api","planned_element_revision_id":"plan-revision:api:4","realization_binding_revision_id":"binding:api:2"}}],"provenance":"imported","producer":"test","recorded_at":"2026-07-23T00:00:00Z","applicability":{{"project_id":"project:test","commit":"abc123"}},"outcome":"completed"}}"#
         ))
     }
 
@@ -618,5 +639,64 @@ mod tests {
             reloaded.effective_history().unwrap(),
             first.effective_changes
         );
+    }
+
+    #[test]
+    fn v2_anchors_are_durable_filterable_and_tombstone_addressable() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.changes.jsonl");
+        append_change(
+            &path,
+            v2_change("change:v2-delete", r#""action":"delete""#),
+            false,
+        )
+        .unwrap();
+        correct(
+            &path,
+            amendment(
+                "amendment:v2-outcome",
+                "change:v2-delete",
+                r#"{"kind":"correction","fields":{"outcome":"no_longer_current"}}"#,
+            ),
+            false,
+        )
+        .unwrap();
+
+        let bytes = fs::read_to_string(&path).unwrap();
+        assert!(bytes.contains(r#""schema_version":"elements.change/2.0""#));
+        assert!(bytes.contains(r#""planned_element_revision_id":"plan-revision:api:4""#));
+        assert!(bytes.contains(r#""realization_binding_revision_id":"binding:api:2""#));
+
+        let selected = inspect(&path, None, Some(&ElementId::new("el:api").unwrap())).unwrap();
+        assert_eq!(selected.records.len(), 2);
+        assert_eq!(selected.tombstoned_observed_anchors.len(), 1);
+        let anchor = &selected.tombstoned_observed_anchors[0];
+        assert_eq!(anchor.observed_element_id().as_str(), "el:api");
+        assert_eq!(
+            anchor.observed_state_witness().as_str(),
+            "scaffold:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            selected.effective_changes[0].original.anchors(),
+            selected.effective_changes[0].effective.anchors()
+        );
+
+        let reloaded = load(&path).unwrap();
+        assert_eq!(
+            reloaded
+                .change(&ElementChangeId::new("change:v2-delete").unwrap())
+                .unwrap()
+                .anchors(),
+            selected.effective_changes[0].original.anchors()
+        );
+    }
+
+    #[test]
+    fn invalid_v2_anchor_input_fails_before_any_durable_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.changes.jsonl");
+        let partial = br#"{"schema_version":"elements.change/2.0","record_type":"element_change","change_id":"change:partial","revision":1,"action":"modify","reason":"partial anchor","element_ids":["el:api"],"anchors":[{"observed_element_id":"el:api","observed_state_witness":"sha256:abc","planned_element_id":"plan:api"}],"provenance":"imported","producer":"test","recorded_at":"2026-07-23T00:00:00Z","applicability":{},"outcome":"completed"}"#;
+        assert!(parse_record(partial).is_err());
+        assert!(!path.exists());
     }
 }

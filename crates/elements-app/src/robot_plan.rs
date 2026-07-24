@@ -2,19 +2,23 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::PathBuf,
 };
 
 use elements_core::{
     CompositionResolution, IntentContext, MappingResolution, PlannedResolution,
-    PlannedResolutionState, ReconciliationCategory, ReconciliationFinding, ReconciliationState,
-    intent, resolve_planned_elements,
+    PlannedResolutionState, RealizationFreshness, ReconciliationCategory, ReconciliationFinding,
+    ReconciliationState, current_planned_elements, intent, planned_revision_counts,
+    resolve_planned_elements,
 };
 use elements_schema::{
-    IntentLifecycle, IntentRecord, MappingCardinality, MappingRequirement, PlannedSpecificity,
-    Provenance, RealizationExpectation,
+    IntentLifecycle, IntentRecord, MappingCardinality, MappingRequirement, PlannedElementKind,
+    PlannedLifecycleDecision, PlannedSpecificity, PrimaryRealizationDeclaration, Provenance,
+    RealizationExpectation, RealizationWorkReference,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     DatasetContext, ErrorKind, MachineError,
@@ -84,9 +88,72 @@ pub struct MappingView {
     pub rationale: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PlanRevisionView {
+    pub id: String,
+    pub revision: u64,
+    pub content_witness: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub recorded_at: String,
+    pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PrimaryRealizationView {
+    pub declaration: PrimaryRealizationDeclaration,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub binding_revision_id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub observed_id: String,
+    pub candidate_ids: Vec<String>,
+    pub overlap_plan_ids: Vec<String>,
+    pub freshness: String,
+    pub applicability: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SupportingEvidenceView {
+    pub observed_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub observed_state_witness: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RealizationInputsView {
+    pub planned_element_id: String,
+    pub planned_revision_id: String,
+    pub planned_content_witness: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub realization_binding_revision_id: String,
+    pub scaffold_path: PathBuf,
+    pub scaffold_content_witness: String,
+    pub freshness: String,
+    pub repository: String,
+    pub branch: String,
+    pub profile: String,
+    pub environment: String,
+    pub policy_intent_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PlannedNodeView {
     pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub schema_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_kind: Option<PlannedElementKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<PlanRevisionView>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub revision_count: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub availability: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub child_ids: Vec<String>,
@@ -101,12 +168,34 @@ pub struct PlannedNodeView {
     pub confidence: Option<f64>,
     pub resolution_status: String,
     pub observed_ids: Vec<String>,
+    pub applicable: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub applicability_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_realization: Option<PrimaryRealizationView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authoritative_inputs: Option<RealizationInputsView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supporting_evidence: Vec<SupportingEvidenceView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub realization_work_refs: Vec<RealizationWorkReference>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_decisions: Vec<PlannedLifecycleDecision>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub superseded_by: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub composition: Option<CompositionResolution>,
     pub mappings: Vec<MappingView>,
     pub mismatch_reasons: Vec<String>,
     pub conformance: PlanConformance,
     pub actionable: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde callback receives fields by reference
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -294,6 +383,17 @@ struct Projection {
     relationships: Vec<PlannedRelationshipView>,
 }
 
+struct PlanProjectionContext<'a> {
+    dataset_path: &'a std::path::Path,
+    intent_context: &'a IntentContext,
+    records: &'a [IntentRecord],
+    resolutions: &'a BTreeMap<String, PlannedResolution>,
+    reconciliation: &'a elements_core::ReconciliationResult,
+    revision_counts: &'a BTreeMap<String, u64>,
+    scaffold_content_witness: &'a str,
+    not_applicable: &'a BTreeSet<&'a str>,
+}
+
 fn projection_status(
     nodes: &[PlannedNodeView],
     relationships: &[PlannedRelationshipView],
@@ -321,6 +421,7 @@ fn project(
         branch: evaluation.branch.clone(),
         profile: evaluation.profile.clone(),
         environment: evaluation.environment.clone(),
+        scaffold_freshness: robot_reconcile::realization_freshness(context),
     };
     let resolutions = resolve_planned_elements(&context.model, records, &intent_context);
     let reconciliation = robot_reconcile::reconciliation(context, evaluation)?.result;
@@ -329,60 +430,203 @@ fn project(
         .iter()
         .map(|finding| (finding.intent_id.as_str(), finding))
         .collect::<BTreeMap<_, _>>();
-    let mut children = BTreeMap::<String, Vec<String>>::new();
-    for record in records {
+    let current_plans = current_planned_elements(records);
+    let revision_counts = planned_revision_counts(records);
+    let scaffold_content_witness = content_witness(&context.dataset_path)?;
+    let not_applicable = reconciliation
+        .not_applicable_intent_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let projection = PlanProjectionContext {
+        dataset_path: &context.dataset_path,
+        intent_context: &intent_context,
+        records,
+        resolutions: &resolutions,
+        reconciliation: &reconciliation,
+        revision_counts: &revision_counts,
+        scaffold_content_witness: &scaffold_content_witness,
+        not_applicable: &not_applicable,
+    };
+    let nodes = project_nodes(&current_plans, &projection);
+    let relationships = project_relationships(records, &findings);
+    Ok(Projection {
+        nodes,
+        relationships,
+    })
+}
+
+fn project_nodes(
+    current_plans: &BTreeMap<String, &elements_schema::PlannedElement>,
+    projection: &PlanProjectionContext<'_>,
+) -> Vec<PlannedNodeView> {
+    let mut lifecycle_decisions = BTreeMap::<String, Vec<PlannedLifecycleDecision>>::new();
+    for record in projection.records {
         if let IntentRecord::PlannedElement(element) = record
-            && let Some(parent) = &element.parent_id
+            && let Some(decision) = &element.lifecycle_decision
         {
+            lifecycle_decisions
+                .entry(element.stable_id().to_owned())
+                .or_default()
+                .push(decision.clone());
+        }
+    }
+    let mut children = BTreeMap::<String, Vec<String>>::new();
+    for element in current_plans.values() {
+        if let Some(parent) = &element.parent_id {
             children
                 .entry(parent.clone())
                 .or_default()
-                .push(element.common.id.clone());
+                .push(element.stable_id().to_owned());
         }
     }
     for ids in children.values_mut() {
         ids.sort();
     }
-    let mut nodes = records
-        .iter()
-        .filter_map(|record| match record {
-            IntentRecord::PlannedElement(element) => {
-                let resolution = resolutions.get(&element.common.id);
-                let conformance = node_conformance(
-                    element.lifecycle,
-                    element.realization,
-                    resolution,
-                    &reconciliation.findings,
-                    &element.common.id,
-                );
-                Some(PlannedNodeView {
-                    id: element.common.id.clone(),
-                    parent_id: element.parent_id.clone(),
-                    child_ids: children.remove(&element.common.id).unwrap_or_default(),
-                    name: element.name.clone(),
-                    description: element.description.clone(),
-                    specificity: element.specificity,
-                    lifecycle: element.lifecycle,
-                    realization: element.realization,
-                    provenance: element.common.provenance,
-                    confidence: element.common.confidence,
-                    resolution_status: node_status(element.lifecycle, resolution),
-                    observed_ids: resolution
-                        .map_or_else(Vec::new, |value| value.observed_ids.clone()),
-                    composition: resolution.and_then(|value| value.composition.clone()),
-                    mappings: mapping_views(element, resolution),
-                    mismatch_reasons: mismatch_reasons(
-                        &reconciliation.findings,
-                        &element.common.id,
-                    ),
-                    conformance,
-                    actionable: conformance == PlanConformance::Gap,
-                })
-            }
-            _ => None,
+    let mut nodes = current_plans
+        .values()
+        .map(|element| {
+            let stable_id = element.stable_id();
+            project_node(
+                element,
+                projection,
+                children.remove(stable_id).unwrap_or_default(),
+                lifecycle_decisions.remove(stable_id).unwrap_or_default(),
+            )
         })
         .collect::<Vec<_>>();
     nodes.sort_by(|left, right| left.id.cmp(&right.id));
+    nodes
+}
+
+fn project_node(
+    element: &elements_schema::PlannedElement,
+    projection: &PlanProjectionContext<'_>,
+    child_ids: Vec<String>,
+    lifecycle_decisions: Vec<PlannedLifecycleDecision>,
+) -> PlannedNodeView {
+    let stable_id = element.stable_id();
+    let resolution = projection.resolutions.get(stable_id);
+    let applicable = !projection.not_applicable.contains(stable_id);
+    let reasons = mismatch_reasons(&projection.reconciliation.findings, stable_id);
+    let conformance = node_conformance(
+        element.lifecycle,
+        element.realization,
+        resolution,
+        &projection.reconciliation.findings,
+        stable_id,
+    );
+    let is_v5 = element.is_v5();
+    PlannedNodeView {
+        id: stable_id.to_owned(),
+        schema_version: if is_v5 {
+            element.common.schema_version.clone()
+        } else {
+            String::new()
+        },
+        plan_kind: is_v5.then_some(element.plan_kind).flatten(),
+        current_revision: is_v5.then(|| PlanRevisionView {
+            id: element.common.id.clone(),
+            revision: element.revision,
+            content_witness: element.content_witness.clone(),
+            recorded_at: element.recorded_at.clone(),
+            provenance: element.common.provenance,
+        }),
+        revision_count: if is_v5 {
+            projection
+                .revision_counts
+                .get(stable_id)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            0
+        },
+        availability: if is_v5 {
+            "available".into()
+        } else {
+            String::new()
+        },
+        parent_id: element.parent_id.clone(),
+        child_ids,
+        name: element.name.clone(),
+        description: element.description.clone(),
+        specificity: element.specificity,
+        lifecycle: element.lifecycle,
+        realization: element.realization,
+        provenance: element.common.provenance,
+        confidence: element.common.confidence,
+        resolution_status: node_status(element.lifecycle, resolution),
+        observed_ids: resolution.map_or_else(Vec::new, |value| value.observed_ids.clone()),
+        applicable,
+        applicability_state: if is_v5 {
+            if applicable {
+                "applicable".into()
+            } else {
+                "not_applicable".into()
+            }
+        } else {
+            String::new()
+        },
+        primary_realization: is_v5
+            .then(|| primary_realization_view(element, resolution, applicable, &reasons))
+            .flatten(),
+        authoritative_inputs: is_v5.then(|| RealizationInputsView {
+            planned_element_id: stable_id.to_owned(),
+            planned_revision_id: element.common.id.clone(),
+            planned_content_witness: element.content_witness.clone(),
+            realization_binding_revision_id: element.realization_binding_revision_id.clone(),
+            scaffold_path: projection.dataset_path.to_path_buf(),
+            scaffold_content_witness: projection.scaffold_content_witness.to_owned(),
+            freshness: freshness_name(projection.intent_context.scaffold_freshness).into(),
+            repository: projection.intent_context.repository.clone(),
+            branch: projection.intent_context.branch.clone(),
+            profile: projection.intent_context.profile.clone(),
+            environment: projection.intent_context.environment.clone(),
+            policy_intent_ids: realization_policy_ids(projection.records, element),
+        }),
+        supporting_evidence: supporting_evidence_view(is_v5, resolution),
+        realization_work_refs: element.realization_work_refs.clone(),
+        lifecycle_decisions,
+        supersedes: element.supersedes.clone(),
+        superseded_by: element
+            .lifecycle_decision
+            .as_ref()
+            .and_then(|decision| decision.replacement_id.clone())
+            .into_iter()
+            .collect(),
+        composition: resolution.and_then(|value| value.composition.clone()),
+        mappings: mapping_views(element, resolution),
+        mismatch_reasons: reasons,
+        conformance,
+        actionable: conformance == PlanConformance::Gap,
+    }
+}
+
+fn supporting_evidence_view(
+    is_v5: bool,
+    resolution: Option<&PlannedResolution>,
+) -> Vec<SupportingEvidenceView> {
+    if !is_v5 {
+        return Vec::new();
+    }
+    resolution.map_or_else(Vec::new, |value| {
+        value
+            .supporting_observed_ids
+            .iter()
+            .map(|id| SupportingEvidenceView {
+                observed_id: id.clone(),
+                observed_state_witness: String::new(),
+                role: String::new(),
+                rationale: String::new(),
+            })
+            .collect()
+    })
+}
+
+fn project_relationships(
+    records: &[IntentRecord],
+    findings: &BTreeMap<&str, &elements_core::ReconciliationFinding>,
+) -> Vec<PlannedRelationshipView> {
     let mut relationships = records
         .iter()
         .filter_map(|record| match record {
@@ -411,10 +655,117 @@ fn project(
         })
         .collect::<Vec<_>>();
     relationships.sort_by(|left, right| left.id.cmp(&right.id));
-    Ok(Projection {
-        nodes,
-        relationships,
+    relationships
+}
+
+fn content_witness(path: &std::path::Path) -> Result<String, MachineError> {
+    let bytes = fs::read(path).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("read scaffold witness {}: {error}", path.display()),
+            true,
+        )
+        .with_detail("path", path.display().to_string())
+    })?;
+    Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+}
+
+fn realization_policy_ids(
+    records: &[IntentRecord],
+    element: &elements_schema::PlannedElement,
+) -> Vec<String> {
+    let selected_layers = match &element.primary_realization {
+        Some(PrimaryRealizationDeclaration::Selector { selector }) => selector
+            .layers
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        _ => BTreeSet::new(),
+    };
+    records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::Layer(layer) if selected_layers.contains(layer.name.as_str()) => {
+                Some(layer.common.id.clone())
+            }
+            IntentRecord::Applicability(applicability)
+                if applicability
+                    .intent_ids
+                    .iter()
+                    .any(|id| id == element.stable_id()) =>
+            {
+                Some(applicability.common.id.clone())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn primary_realization_view(
+    element: &elements_schema::PlannedElement,
+    resolution: Option<&PlannedResolution>,
+    applicable: bool,
+    reasons: &[String],
+) -> Option<PrimaryRealizationView> {
+    let declaration = element.primary_realization.clone()?;
+    let status = if !applicable
+        || matches!(
+            element.lifecycle,
+            IntentLifecycle::Withdrawn
+                | IntentLifecycle::NotApplicable
+                | IntentLifecycle::Superseded
+        ) {
+        "not_applicable"
+    } else if element.lifecycle != IntentLifecycle::Accepted {
+        "not_evaluated"
+    } else {
+        match resolution.map(|value| value.state) {
+            Some(PlannedResolutionState::Missing) => "missing",
+            Some(PlannedResolutionState::Matched) => "realized",
+            Some(PlannedResolutionState::Ambiguous) => "ambiguous",
+            Some(PlannedResolutionState::Overlap) => "overlap",
+            Some(PlannedResolutionState::Stale) => "stale",
+            Some(
+                PlannedResolutionState::Unmapped
+                | PlannedResolutionState::Composed
+                | PlannedResolutionState::Indeterminate
+                | PlannedResolutionState::Partial
+                | PlannedResolutionState::Conflict,
+            )
+            | None => "indeterminate",
+        }
+    };
+    Some(PrimaryRealizationView {
+        declaration,
+        binding_revision_id: element.realization_binding_revision_id.clone(),
+        status: status.into(),
+        observed_id: resolution
+            .filter(|value| value.state == PlannedResolutionState::Matched)
+            .and_then(|value| value.observed_ids.first())
+            .cloned()
+            .unwrap_or_default(),
+        candidate_ids: resolution.map_or_else(Vec::new, |value| value.observed_ids.clone()),
+        overlap_plan_ids: resolution.map_or_else(Vec::new, |value| value.overlap_plan_ids.clone()),
+        freshness: resolution
+            .map_or("indeterminate", |value| freshness_name(value.freshness))
+            .into(),
+        applicability: if applicable {
+            "applicable".into()
+        } else {
+            "not_applicable".into()
+        },
+        reasons: reasons.to_vec(),
     })
+}
+
+const fn freshness_name(freshness: RealizationFreshness) -> &'static str {
+    match freshness {
+        RealizationFreshness::Current => "current",
+        RealizationFreshness::Stale => "stale",
+        RealizationFreshness::Indeterminate => "indeterminate",
+    }
 }
 
 fn mapping_views(
@@ -513,7 +864,9 @@ fn node_status(lifecycle: IntentLifecycle, resolution: Option<&PlannedResolution
                 PlannedResolutionState::Matched => "matched",
                 PlannedResolutionState::Composed => "composed",
                 PlannedResolutionState::Indeterminate => "indeterminate",
+                PlannedResolutionState::Stale => "stale",
                 PlannedResolutionState::Ambiguous => "ambiguous",
+                PlannedResolutionState::Overlap => "overlap",
                 PlannedResolutionState::Partial => "partial",
                 PlannedResolutionState::Conflict => "conflict",
             }
@@ -564,15 +917,19 @@ fn node_conformance(
         Some(
             PlannedResolutionState::Missing
             | PlannedResolutionState::Ambiguous
+            | PlannedResolutionState::Overlap
             | PlannedResolutionState::Partial
             | PlannedResolutionState::Conflict,
         ) => PlanConformance::Gap,
         Some(PlannedResolutionState::Matched | PlannedResolutionState::Composed) => {
             PlanConformance::Conforming
         }
-        Some(PlannedResolutionState::Unmapped | PlannedResolutionState::Indeterminate) | None => {
-            PlanConformance::Underspecified
-        }
+        Some(
+            PlannedResolutionState::Unmapped
+            | PlannedResolutionState::Indeterminate
+            | PlannedResolutionState::Stale,
+        )
+        | None => PlanConformance::Underspecified,
     }
 }
 
@@ -697,6 +1054,75 @@ mod tests {
         assert_eq!(detail.node.mappings[0].evidence[0].kind, "element_id");
         assert_eq!(detail.node.provenance, Provenance::Declared);
         assert!(detail.advisories.is_empty());
+    }
+
+    #[test]
+    fn v5_plan_projection_is_current_revisioned_singular_and_overlap_explicit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut context = context(root.path());
+        context.repository_root = Some(root.path().to_path_buf());
+        fs::write(
+            robot_reconcile::intent_path(&context),
+            concat!(
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:api:1\",\"planned_element_id\":\"plan:api\",\"revision\":1,\"content_witness\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Old API\",\"specificity\":\"file\",\"lifecycle\":\"proposed\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"future\"},\"realization_binding_revision_id\":\"binding:api:1\"}\n",
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:api:2\",\"planned_element_id\":\"plan:api\",\"revision\":2,\"content_witness\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"recorded_at\":\"2026-07-23T01:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"API\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"file\"},\"realization_binding_revision_id\":\"binding:api:2\",\"supporting_observed_evidence\":[{\"id\":\"package\",\"element_ids\":[\"pkg\"],\"rationale\":\"container\"}],\"realization_work_refs\":[{\"bead_ref\":{\"reference_version\":\"4.0\",\"provider\":\"beads\",\"record_kind\":\"issue\",\"native_id\":\"work:api\"},\"role\":\"realize\",\"rationale\":\"implement API\",\"provenance\":\"declared\",\"recorded_at\":\"2026-07-23T00:30:00Z\"}]}\n",
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:duplicate:1\",\"planned_element_id\":\"plan:duplicate\",\"revision\":1,\"content_witness\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Duplicate\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"file\"},\"realization_binding_revision_id\":\"binding:duplicate:1\"}\n",
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:retired:1\",\"planned_element_id\":\"plan:retired\",\"revision\":1,\"content_witness\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Retired\",\"specificity\":\"file\",\"lifecycle\":\"withdrawn\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"lifecycle_decision\":{\"kind\":\"withdrawal\",\"rationale\":\"no implementation desired\",\"provenance\":\"declared\",\"recorded_at\":\"2026-07-23T00:00:00Z\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let response = plan(
+            &context,
+            &IntentEvaluationOptions::default(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(response.total, 3);
+        let api = response
+            .nodes
+            .iter()
+            .find(|node| node.id == "plan:api")
+            .unwrap();
+        assert_eq!(api.schema_version, "elements.intent/3.0");
+        assert_eq!(api.plan_kind, Some(PlannedElementKind::Concrete));
+        assert_eq!(api.current_revision.as_ref().unwrap().revision, 2);
+        assert_eq!(api.revision_count, 2);
+        assert_eq!(api.resolution_status, "overlap");
+        let primary = api.primary_realization.as_ref().unwrap();
+        assert_eq!(primary.status, "overlap");
+        assert!(primary.observed_id.is_empty());
+        assert_eq!(primary.candidate_ids, ["file"]);
+        assert_eq!(primary.overlap_plan_ids, ["plan:duplicate"]);
+        assert_eq!(primary.freshness, "current");
+        let inputs = api.authoritative_inputs.as_ref().unwrap();
+        assert_eq!(inputs.planned_revision_id, "plan-revision:api:2");
+        assert_eq!(inputs.realization_binding_revision_id, "binding:api:2");
+        assert!(inputs.scaffold_content_witness.starts_with("sha256:"));
+        assert_eq!(api.supporting_evidence[0].observed_id, "pkg");
+        assert_eq!(
+            api.realization_work_refs[0]
+                .bead_ref
+                .as_external()
+                .native_id()
+                .as_str(),
+            "work:api"
+        );
+        assert_eq!(api.conformance, PlanConformance::Gap);
+
+        let retired = response
+            .nodes
+            .iter()
+            .find(|node| node.id == "plan:retired")
+            .unwrap();
+        assert!(retired.primary_realization.is_none());
+        assert_eq!(retired.lifecycle_decisions.len(), 1);
+        assert_eq!(retired.conformance, PlanConformance::NotEvaluated);
+
+        let encoded = serde_json::to_value(api).unwrap();
+        assert_eq!(encoded["id"], "plan:api");
+        assert_eq!(encoded["current_revision"]["id"], "plan-revision:api:2");
+        assert_eq!(encoded["primary_realization"]["status"], "overlap");
     }
 
     #[test]

@@ -1,16 +1,19 @@
 //! Deterministic, recoverable migration of legacy architecture intent to v4.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use elements_core::{IntentContext, reconcile};
+use elements_core::{ArchitectureModel, IntentContext, reconcile, resolve_planned_elements};
 use elements_schema::{
-    CHANGE_RESOLUTION_CONTRACT, INTENT_SCHEMA_VERSION, IntentMigrationWitness, IntentRecord,
-    ProjectId, V4_INTENT_SCHEMA_VERSION, V4_SYSTEM_SPEC_VERSION, validate_intent_records,
+    CHANGE_RESOLUTION_CONTRACT, INTENT_SCHEMA_VERSION, IntentLifecycle, IntentMigrationWitness,
+    IntentRecord, MappingRequirement, PlannedSpecificity, ProjectId, RealizationExpectation,
+    SYSTEM_SPEC_VERSION, V4_INTENT_SCHEMA_VERSION, V4_SYSTEM_SPEC_VERSION,
+    V5_INTENT_SCHEMA_VERSION, validate_intent_records,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -121,6 +124,92 @@ pub struct MigrationCheckResponse {
     pub current_target_digest: String,
 }
 
+/// Closed Specification 5.0 migration-audit dispositions.
+///
+/// Every legacy planned Element appears in exactly one category. The audit is
+/// advisory: no category authorizes rewriting the source record or inventing a
+/// composed-plan decomposition.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V5MigrationAuditCategory {
+    ConcreteOneToOneCandidate,
+    MissingCandidate,
+    MultiMatchNeedingDecomposition,
+    OverlapNeedingResolution,
+    UnmappedConceptualRecord,
+    ExplicitLifecycleDecisionNeeded,
+    ComposedCompatible,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct V5MigrationAuditItem {
+    pub plan_id: String,
+    pub source_schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<IntentMigrationWitness>,
+    pub name: String,
+    pub lifecycle: IntentLifecycle,
+    pub specificity: PlannedSpecificity,
+    pub category: V5MigrationAuditCategory,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_mapping_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlap_plan_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct V5MigrationAuditCounts {
+    pub concrete_one_to_one_candidate: usize,
+    pub missing_candidate: usize,
+    pub multi_match_needing_decomposition: usize,
+    pub overlap_needing_resolution: usize,
+    pub unmapped_conceptual_record: usize,
+    pub explicit_lifecycle_decision_needed: usize,
+    pub composed_compatible: usize,
+}
+
+impl V5MigrationAuditCounts {
+    fn record(&mut self, category: V5MigrationAuditCategory) {
+        match category {
+            V5MigrationAuditCategory::ConcreteOneToOneCandidate => {
+                self.concrete_one_to_one_candidate += 1;
+            }
+            V5MigrationAuditCategory::MissingCandidate => self.missing_candidate += 1,
+            V5MigrationAuditCategory::MultiMatchNeedingDecomposition => {
+                self.multi_match_needing_decomposition += 1;
+            }
+            V5MigrationAuditCategory::OverlapNeedingResolution => {
+                self.overlap_needing_resolution += 1;
+            }
+            V5MigrationAuditCategory::UnmappedConceptualRecord => {
+                self.unmapped_conceptual_record += 1;
+            }
+            V5MigrationAuditCategory::ExplicitLifecycleDecisionNeeded => {
+                self.explicit_lifecycle_decision_needed += 1;
+            }
+            V5MigrationAuditCategory::ComposedCompatible => self.composed_compatible += 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct V5MigrationAudit {
+    pub schema_version: String,
+    pub system_spec_version: String,
+    pub read_only: bool,
+    pub source_schema_versions: Vec<String>,
+    pub planned_record_count: usize,
+    pub counts: V5MigrationAuditCounts,
+    pub items: Vec<V5MigrationAuditItem>,
+}
+
 struct PreparedMigration {
     source_bytes: Vec<u8>,
     target_bytes: Vec<u8>,
@@ -135,6 +224,182 @@ struct PreparedRecords {
     target_records: Vec<IntentRecord>,
     target_lines: Vec<Vec<u8>>,
     target_bytes: Vec<u8>,
+}
+
+/// Classifies legacy planned architecture for a reviewed Specification 5.0
+/// migration without changing records or inventing decompositions.
+///
+/// Applicability records are intentionally ignored for this inventory: every
+/// retained legacy planned Element must receive one migration disposition, not
+/// only the plans active in one runtime context. Layer selectors still resolve
+/// through the same deterministic Elements reconciliation implementation.
+///
+/// # Errors
+///
+/// Returns a typed invalid-input error when the stream is invalid, contains a
+/// Specification 5.0 planned record, or contains no legacy planned records.
+pub fn audit_v5(
+    model: &ArchitectureModel,
+    records: &[IntentRecord],
+) -> Result<V5MigrationAudit, MachineError> {
+    validate_records(records, "v5 migration audit source")?;
+    let plans = records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::PlannedElement(plan) => Some(plan),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if plans.is_empty() {
+        return Err(invalid(
+            "v5 migration audit requires at least one legacy planned element",
+        ));
+    }
+    if let Some(plan) = plans.iter().find(|plan| plan.is_v5()) {
+        return Err(invalid(format!(
+            "v5 migration audit accepts only legacy planned elements; {:?} already uses schema {V5_INTENT_SCHEMA_VERSION:?}",
+            plan.common.id
+        )));
+    }
+
+    // Resolve all legacy plans in one context-free inventory. Clones are used
+    // solely to make proposed/deferred/terminal records visible to the
+    // accepted-plan resolver; the caller's retained source remains untouched.
+    let resolution_records = v5_audit_resolution_records(records);
+    let resolutions =
+        resolve_planned_elements(model, &resolution_records, &IntentContext::default());
+
+    let mut items = plans
+        .iter()
+        .map(|plan| v5_audit_item(plan, resolutions.get(&plan.common.id)))
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| left.plan_id.cmp(&right.plan_id));
+    mark_v5_audit_overlaps(&mut items);
+
+    let mut counts = V5MigrationAuditCounts::default();
+    for item in &items {
+        counts.record(item.category);
+    }
+    let source_schema_versions = items
+        .iter()
+        .map(|item| item.source_schema_version.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(V5MigrationAudit {
+        schema_version: "elements.intent-migration-audit/2.0".into(),
+        system_spec_version: SYSTEM_SPEC_VERSION.into(),
+        read_only: true,
+        source_schema_versions,
+        planned_record_count: items.len(),
+        counts,
+        items,
+    })
+}
+
+fn v5_audit_resolution_records(records: &[IntentRecord]) -> Vec<IntentRecord> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            IntentRecord::Applicability(_) => None,
+            IntentRecord::PlannedElement(plan) => {
+                let mut auditable = plan.clone();
+                auditable.lifecycle = IntentLifecycle::Accepted;
+                Some(IntentRecord::PlannedElement(auditable))
+            }
+            _ => Some(record.clone()),
+        })
+        .collect()
+}
+
+fn v5_audit_item(
+    plan: &elements_schema::PlannedElement,
+    resolution: Option<&elements_core::PlannedResolution>,
+) -> V5MigrationAuditItem {
+    let required_mapping_ids = plan
+        .mappings
+        .iter()
+        .filter(|mapping| mapping.requirement == MappingRequirement::Required)
+        .map(|mapping| mapping.id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let observed_ids = resolution
+        .into_iter()
+        .flat_map(|resolution| &resolution.mappings)
+        .filter(|mapping| mapping.requirement == MappingRequirement::Required)
+        .flat_map(|mapping| mapping.observed_ids.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    V5MigrationAuditItem {
+        plan_id: plan.common.id.clone(),
+        source_schema_version: plan.common.schema_version.clone(),
+        project_id: plan.common.project_id.clone(),
+        migration: plan.common.migration.clone(),
+        name: plan.name.clone(),
+        lifecycle: plan.lifecycle,
+        specificity: plan.specificity,
+        category: initial_v5_audit_category(plan, observed_ids.len()),
+        required_mapping_ids,
+        observed_ids,
+        overlap_plan_ids: Vec::new(),
+    }
+}
+
+fn mark_v5_audit_overlaps(items: &mut [V5MigrationAuditItem]) {
+    let mut claimants = BTreeMap::<String, Vec<usize>>::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.category == V5MigrationAuditCategory::ConcreteOneToOneCandidate {
+            claimants
+                .entry(item.observed_ids[0].clone())
+                .or_default()
+                .push(index);
+        }
+    }
+    for claimant_indexes in claimants.values().filter(|indexes| indexes.len() > 1) {
+        let plan_ids = claimant_indexes
+            .iter()
+            .map(|index| items[*index].plan_id.clone())
+            .collect::<Vec<_>>();
+        for index in claimant_indexes {
+            items[*index].category = V5MigrationAuditCategory::OverlapNeedingResolution;
+            items[*index].overlap_plan_ids = plan_ids
+                .iter()
+                .filter(|plan_id| *plan_id != &items[*index].plan_id)
+                .cloned()
+                .collect();
+        }
+    }
+}
+
+fn initial_v5_audit_category(
+    plan: &elements_schema::PlannedElement,
+    observed_count: usize,
+) -> V5MigrationAuditCategory {
+    if matches!(
+        plan.lifecycle,
+        IntentLifecycle::Withdrawn | IntentLifecycle::NotApplicable | IntentLifecycle::Superseded
+    ) || plan.realization == RealizationExpectation::NotApplicable
+    {
+        return V5MigrationAuditCategory::ExplicitLifecycleDecisionNeeded;
+    }
+    if plan.realization == RealizationExpectation::Composed {
+        return V5MigrationAuditCategory::ComposedCompatible;
+    }
+    match observed_count {
+        0 if plan.realization == RealizationExpectation::Unspecified
+            && matches!(
+                plan.specificity,
+                PlannedSpecificity::Conceptual | PlannedSpecificity::Capability
+            ) =>
+        {
+            V5MigrationAuditCategory::UnmappedConceptualRecord
+        }
+        0 => V5MigrationAuditCategory::MissingCandidate,
+        1 => V5MigrationAuditCategory::ConcreteOneToOneCandidate,
+        _ => V5MigrationAuditCategory::MultiMatchNeedingDecomposition,
+    }
 }
 
 /// Migrates a validated legacy stream while retaining exact recovery bytes.
@@ -738,6 +1003,128 @@ mod tests {
     use crate::intent_mutation::{
         MutationOptions, PromotionOptions, import_intent, propose_promotion,
     };
+    use elements_schema::Record;
+
+    fn observed_for_v5_audit() -> ArchitectureModel {
+        ArchitectureModel::from_records(
+            [
+                r#"{"record_type":"element","id":"file:a","kind":"file","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"src/a.rs"}}"#,
+                r#"{"record_type":"element","id":"file:b","kind":"file","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"src/b.rs"}}"#,
+                r#"{"record_type":"element","id":"file:shared","kind":"file","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"src/shared.rs"}}"#,
+            ]
+            .into_iter()
+            .map(|json| serde_json::from_str::<Record>(json).unwrap()),
+        )
+        .unwrap()
+    }
+
+    fn v5_audit_item<'a>(audit: &'a V5MigrationAudit, id: &str) -> &'a V5MigrationAuditItem {
+        audit.items.iter().find(|item| item.plan_id == id).unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One fixture intentionally covers every closed disposition.
+    fn v5_audit_classifies_every_legacy_plan_once_without_mutation() {
+        let records = [
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:composed","provenance":"declared","project_id":"project:test","name":"Composed","specificity":"capability","lifecycle":"accepted","realization":"composed"}"#,
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:candidate","provenance":"declared","project_id":"project:test","migration":{"system_spec_version":"4.0","source_schema_version":"1.1","source_sequence":1,"source_record_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"name":"Candidate","specificity":"file","lifecycle":"accepted","realization":"expected","parent_id":"plan:composed","mappings":[{"id":"primary","element_ids":["file:a"],"cardinality":"one_or_more"}]}"#,
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:missing","provenance":"declared","project_id":"project:test","name":"Missing","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"primary","element_ids":["file:missing"]}]}"#,
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:multi","provenance":"declared","project_id":"project:test","name":"Multi","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"primary","selector":{"kinds":["file"]},"cardinality":"one_or_more"}]}"#,
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:overlap-a","provenance":"declared","project_id":"project:test","name":"Overlap A","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"primary","element_ids":["file:shared"]}]}"#,
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:overlap-b","provenance":"declared","project_id":"project:test","name":"Overlap B","specificity":"file","lifecycle":"accepted","realization":"expected","mappings":[{"id":"primary","semantic_locators":[{"kind":"file","language":"rust","repo_relative_path":"src/shared.rs"}]}]}"#,
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:concept","provenance":"declared","project_id":"project:test","name":"Functional aspiration","specificity":"conceptual","lifecycle":"accepted","realization":"unspecified"}"#,
+            r#"{"schema_version":"elements.intent/2.0","record_type":"planned_element","id":"plan:abandoned","provenance":"declared","project_id":"project:test","name":"Abandoned","specificity":"file","lifecycle":"not_applicable","realization":"not_applicable"}"#,
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_str::<IntentRecord>(json).unwrap())
+        .collect::<Vec<_>>();
+        assert!(!validate_intent_records(&records).has_errors());
+        let retained = records.clone();
+
+        let audit = audit_v5(&observed_for_v5_audit(), &records).unwrap();
+
+        assert_eq!(records, retained);
+        assert!(audit.read_only);
+        assert_eq!(audit.system_spec_version, "5.0");
+        assert_eq!(audit.source_schema_versions, ["elements.intent/2.0"]);
+        assert_eq!(audit.planned_record_count, 8);
+        assert_eq!(audit.items.len(), 8);
+        assert_eq!(
+            audit.counts,
+            V5MigrationAuditCounts {
+                concrete_one_to_one_candidate: 1,
+                missing_candidate: 1,
+                multi_match_needing_decomposition: 1,
+                overlap_needing_resolution: 2,
+                unmapped_conceptual_record: 1,
+                explicit_lifecycle_decision_needed: 1,
+                composed_compatible: 1,
+            }
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:candidate").category,
+            V5MigrationAuditCategory::ConcreteOneToOneCandidate
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:candidate").observed_ids,
+            ["file:a"]
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:candidate")
+                .migration
+                .as_ref()
+                .unwrap()
+                .source_record_digest,
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:missing").category,
+            V5MigrationAuditCategory::MissingCandidate
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:multi").category,
+            V5MigrationAuditCategory::MultiMatchNeedingDecomposition
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:multi").observed_ids,
+            ["file:a", "file:b", "file:shared"]
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:overlap-a").category,
+            V5MigrationAuditCategory::OverlapNeedingResolution
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:overlap-a").overlap_plan_ids,
+            ["plan:overlap-b"]
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:overlap-b").overlap_plan_ids,
+            ["plan:overlap-a"]
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:concept").category,
+            V5MigrationAuditCategory::UnmappedConceptualRecord
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:abandoned").category,
+            V5MigrationAuditCategory::ExplicitLifecycleDecisionNeeded
+        );
+        assert_eq!(
+            v5_audit_item(&audit, "plan:composed").category,
+            V5MigrationAuditCategory::ComposedCompatible
+        );
+    }
+
+    #[test]
+    fn v5_audit_rejects_already_revisioned_plans() {
+        let record = serde_json::from_str::<IntentRecord>(
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:api:1","planned_element_id":"plan:api","revision":1,"content_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"API","specificity":"file","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"file:a"},"realization_binding_revision_id":"binding:api:1"}"#,
+        )
+        .unwrap();
+        let error = audit_v5(&observed_for_v5_audit(), &[record]).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(error.message.contains("already uses schema"));
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)] // One end-to-end cutover, recovery, and tamper scenario.

@@ -7,10 +7,16 @@ records are never updated in place or removed.
 
 ## Record model
 
-An `element_change` is an immutable, addressable record with schema version
-`elements.change/1.0` and revision `1`. It records:
+An `element_change` is an immutable, addressable record with revision `1`.
+Legacy `elements.change/1.0` remains readable. Specification 5.0 writes
+`elements.change/2.0`, which records:
 
 - a stable `change_id`, action, reason, affected `element_ids`, and outcome;
+- one exact immutable anchor per affected observed Element, pairing the required
+  `observed_element_id` and `observed_state_witness` with
+  `planned_element_id`, `planned_element_revision_id`, and
+  `realization_binding_revision_id` when an applicable accepted primary binding
+  existed;
 - implementation artifacts or revisions;
 - zero or more exact system-v4 `bead_refs`;
 - provenance class, producer, timestamp, and applicability;
@@ -26,6 +32,12 @@ external automation, manual intervention, and unknown drift may omit Beads and
 must identify the corresponding provenance instead of inventing a work item.
 Local writes validate each Bead envelope but never require the Beads provider to
 be available.
+
+The three planned fields in an anchor are all present or all absent. An
+observed-only tuple is valid for imported brownfield state, unmanaged drift, or
+another implementation change with no applicable plan/binding. Amendments
+cannot rewrite anchors. Deletes and Element supersessions retain witnessed
+observed-state tombstones alongside the stable Element identities.
 
 A `change_amendment` has its own stable ID and appends one of three
 non-destructive interpretations:
@@ -62,6 +74,9 @@ elements-rust change resolve
 `change inspect` returns raw records in append order and separately returns the
 effective corrected projection. Original completed, partial, contradicted,
 invalidated, reverted, and superseded history therefore remains visible.
+Protocol 1.1 clients may use capability-gated `view/elementChange` to resolve a
+v2 record with its exact anchors, causal Bead references, lifecycle state,
+original/effective records, and SHA-256 content witness.
 
 ## Exact resolution provider
 

@@ -29,10 +29,33 @@ Withdrawal, non-applicability, replacement, and supersession are explicit
 retained lifecycle decisions.
 
 The examples below describe the existing v4 migration and legacy operational
-commands. They remain useful as migration inputs while the reconciliation,
-robot, change-ledger, and session projections adopt the v5 contracts. A
-consumer must rely on advertised capabilities rather than assume that accepting
-the v5 record schema means every downstream projection is already v5-aware.
+commands. They remain useful as migration inputs. Reconciliation, robot,
+change-ledger, and protocol 1.1 session projections now expose their independent
+v5 capabilities; consumers still rely on advertised capabilities rather than
+inferring support from an accepted record schema.
+
+Before authoring v5 replacement revisions, classify every retained legacy plan
+without changing the source:
+
+```bash
+elements-rust intent migration-audit-v5 \
+  --source .elements/elements.intent.jsonl \
+  --scaffold .elements/elements.scaffold.jsonl
+```
+
+The audit preserves legacy plan/project identities and migration witnesses and
+returns exactly one of seven closed dispositions per plan. Multi-match and
+overlap cases require human review. The command never writes records or invents
+a composed-plan decomposition.
+
+The dogfood repository retains the reviewed specification-4 source slice at
+`.elements/elements.intent.v4-v5-source.jsonl`. Its unambiguous Specification
+5.0 plans have native proposed revisions in `.elements/elements.intent.jsonl`;
+the conceptual `plan:v5-system-conformance` record remains on the legacy
+compatibility path until a human chooses a decomposition or an explicit
+withdrawal, not-applicable, replacement, or supersession decision. Proposed
+native revisions likewise require an explicit reviewed promotion digest before
+they become accepted.
 
 ## System-v4 canonical migration
 

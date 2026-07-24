@@ -3,8 +3,8 @@
 use std::{collections::BTreeSet, path::PathBuf};
 
 use elements_core::{
-    IntentContext, ReconciliationFinding, ReconciliationResult, ReconciliationState, intent,
-    reconcile,
+    IntentContext, RealizationFreshness, ReconciliationFinding, ReconciliationResult,
+    ReconciliationState, current_planned_elements, intent, reconcile,
 };
 use elements_schema::{IntentLifecycle, IntentRecord};
 use serde::Serialize;
@@ -141,6 +141,7 @@ pub fn reconciliation(
             branch: options.branch.clone(),
             profile: options.profile.clone(),
             environment: options.environment.clone(),
+            scaffold_freshness: realization_freshness(context),
         },
         changed,
     );
@@ -161,6 +162,17 @@ pub fn reconciliation(
     })
 }
 
+pub(crate) fn realization_freshness(context: &DatasetContext) -> RealizationFreshness {
+    match crate::scaffold::artifact_freshness_status(
+        context.repository_root.as_deref(),
+        &context.dataset_path,
+    ) {
+        "fresh" => RealizationFreshness::Current,
+        "stale" => RealizationFreshness::Stale,
+        _ => RealizationFreshness::Indeterminate,
+    }
+}
+
 pub(crate) fn evaluation_guidance(
     records: &[IntentRecord],
     evaluated: bool,
@@ -168,16 +180,20 @@ pub(crate) fn evaluation_guidance(
     if evaluated {
         return (0, Vec::new(), Vec::new());
     }
-    let awaiting_review_count = records
-        .iter()
-        .filter(|record| match record {
-            IntentRecord::PlannedElement(value) => value.lifecycle == IntentLifecycle::Proposed,
-            IntentRecord::PlannedRelationship(value) => {
-                value.lifecycle == IntentLifecycle::Proposed
-            }
-            _ => false,
-        })
-        .count();
+    let awaiting_review_count = current_planned_elements(records)
+        .values()
+        .filter(|value| value.lifecycle == IntentLifecycle::Proposed)
+        .count()
+        + records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    IntentRecord::PlannedRelationship(value)
+                        if value.lifecycle == IntentLifecycle::Proposed
+                )
+            })
+            .count();
     if awaiting_review_count == 0 {
         return (0, Vec::new(), Vec::new());
     }

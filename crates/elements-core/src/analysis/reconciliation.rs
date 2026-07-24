@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use elements_schema::{
     Dependency, Element, IntentLifecycle, IntentRecord, IntentSelector, LayerIntent,
-    MappingCardinality, MappingRequirement, ObservedMapping, PlannedElement, PlannedRelationship,
-    PolicyEnforcement, Provenance, RealizationExpectation, RelationshipDisposition,
-    RelationshipRule, SourceTrace,
+    MappingCardinality, MappingRequirement, ObservedMapping, PlannedElement, PlannedElementKind,
+    PlannedRelationship, PolicyEnforcement, PrimaryRealizationDeclaration, Provenance,
+    RealizationExpectation, RelationshipDisposition, RelationshipRule, SourceTrace,
+    SupportingObservedEvidence,
 };
 use serde::Serialize;
 
@@ -18,6 +19,16 @@ pub struct IntentContext {
     pub branch: String,
     pub profile: String,
     pub environment: String,
+    pub scaffold_freshness: RealizationFreshness,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealizationFreshness {
+    #[default]
+    Current,
+    Stale,
+    Indeterminate,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -50,7 +61,9 @@ pub enum PlannedResolutionState {
     Matched,
     Composed,
     Indeterminate,
+    Stale,
     Ambiguous,
+    Overlap,
     Partial,
     Conflict,
 }
@@ -76,8 +89,15 @@ pub struct CompositionResolution {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PlannedResolution {
     pub plan_id: String,
+    pub revision_id: String,
+    pub revision: u64,
+    pub content_witness: String,
+    pub realization_binding_revision_id: String,
     pub state: PlannedResolutionState,
+    pub freshness: RealizationFreshness,
     pub observed_ids: Vec<String>,
+    pub overlap_plan_ids: Vec<String>,
+    pub supporting_observed_ids: Vec<String>,
     pub mappings: Vec<MappingResolution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub composition: Option<CompositionResolution>,
@@ -132,6 +152,62 @@ pub struct ReconciliationResult {
     pub not_applicable_intent_ids: Vec<String>,
 }
 
+/// Return one current planned record per stable living planned identity.
+///
+/// Legacy records have one effective revision. Specification 5.0 histories
+/// select the greatest retained revision without discarding earlier records
+/// from the canonical stream.
+#[must_use]
+pub fn current_planned_elements(records: &[IntentRecord]) -> BTreeMap<String, &PlannedElement> {
+    let mut current = BTreeMap::<String, &PlannedElement>::new();
+    for record in records {
+        let IntentRecord::PlannedElement(plan) = record else {
+            continue;
+        };
+        current
+            .entry(plan.stable_id().to_owned())
+            .and_modify(|prior| {
+                if plan.revision > prior.revision {
+                    *prior = plan;
+                }
+            })
+            .or_insert(plan);
+    }
+    current
+}
+
+/// Count retained planned revisions by stable living identity.
+#[must_use]
+pub fn planned_revision_counts(records: &[IntentRecord]) -> BTreeMap<String, u64> {
+    let mut counts = BTreeMap::new();
+    for record in records {
+        if let IntentRecord::PlannedElement(plan) = record {
+            *counts.entry(plan.stable_id().to_owned()).or_default() += 1;
+        }
+    }
+    counts
+}
+
+fn current_intent_records(records: &[IntentRecord]) -> Vec<&IntentRecord> {
+    let current = current_planned_elements(records);
+    records
+        .iter()
+        .filter(|record| match record {
+            IntentRecord::PlannedElement(plan) => current
+                .get(plan.stable_id())
+                .is_some_and(|selected| selected.common.id == plan.common.id),
+            _ => true,
+        })
+        .collect()
+}
+
+fn intent_identity(record: &IntentRecord) -> &str {
+    match record {
+        IntentRecord::PlannedElement(plan) => plan.stable_id(),
+        _ => &record.common().id,
+    }
+}
+
 /// Reconcile observed elements and dependency edges against applicable intent.
 ///
 /// `changed_ids` provides an incremental result view. Evaluation remains global
@@ -145,12 +221,13 @@ pub fn reconcile(
     context: &IntentContext,
     changed_ids: Option<&BTreeSet<String>>,
 ) -> ReconciliationResult {
-    let mut applicability = applicability(records, context);
-    let inactive_planned = records
+    let current_records = current_intent_records(records);
+    let mut applicability = applicability(&current_records, context);
+    let inactive_planned = current_records
         .iter()
-        .filter_map(|record| match record {
+        .filter_map(|record| match *record {
             IntentRecord::PlannedElement(value) if value.lifecycle != IntentLifecycle::Accepted => {
-                Some(value.common.id.as_str())
+                Some(value.stable_id())
             }
             IntentRecord::PlannedRelationship(value)
                 if value.lifecycle != IntentLifecycle::Accepted =>
@@ -163,9 +240,9 @@ pub fn reconcile(
     applicability
         .evaluated
         .retain(|id| !inactive_planned.contains(id.as_str()));
-    let layer_intents = records
+    let layer_intents = current_records
         .iter()
-        .filter_map(|record| match record {
+        .filter_map(|record| match *record {
             IntentRecord::Layer(value) if applicability.applies(&value.common.id) => Some(value),
             _ => None,
         })
@@ -173,22 +250,22 @@ pub fn reconcile(
     let layers = element_layers(model, &layer_intents);
     let mut findings = Vec::new();
     let mut relationship_rules = Vec::new();
-    let planned_elements = records
+    let planned_elements = current_records
         .iter()
-        .filter_map(|record| match record {
+        .filter_map(|record| match *record {
             IntentRecord::PlannedElement(value)
-                if applicability.applies(&value.common.id)
+                if applicability.applies(value.stable_id())
                     && value.lifecycle == IntentLifecycle::Accepted =>
             {
-                Some((value.common.id.clone(), value))
+                Some((value.stable_id().to_owned(), value))
             }
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
     let planned_resolutions = resolve_planned_elements(model, records, context);
 
-    for record in records {
-        let id = &record.common().id;
+    for record in current_records {
+        let id = intent_identity(record);
         if !applicability.applies(id) {
             continue;
         }
@@ -222,7 +299,7 @@ pub fn reconcile(
                 ));
             }
             IntentRecord::PlannedElement(plan) if plan.lifecycle == IntentLifecycle::Accepted => {
-                let resolution = &planned_resolutions[&plan.common.id];
+                let resolution = &planned_resolutions[plan.stable_id()];
                 findings.push(evaluate_planned_element(
                     plan,
                     resolution,
@@ -317,7 +394,7 @@ impl Applicability {
     }
 }
 
-fn applicability(records: &[IntentRecord], context: &IntentContext) -> Applicability {
+fn applicability(records: &[&IntentRecord], context: &IntentContext) -> Applicability {
     let mut controlled = BTreeSet::new();
     let mut active = BTreeSet::new();
     for record in records {
@@ -338,7 +415,7 @@ fn applicability(records: &[IntentRecord], context: &IntentContext) -> Applicabi
         if matches!(record, IntentRecord::Applicability(_)) {
             continue;
         }
-        let id = record.common().id.clone();
+        let id = intent_identity(record).to_owned();
         if !controlled.contains(&id) || active.contains(&id) {
             evaluated.push(id);
         } else {
@@ -517,9 +594,21 @@ fn evaluate_planned_element(
                 },
             ),
         ),
+        PlannedResolutionState::Stale => (
+            ReconciliationState::Indeterminate,
+            "planned element retained a prior primary candidate, but scaffold freshness is stale"
+                .into(),
+        ),
         PlannedResolutionState::Ambiguous => (
             ReconciliationState::Indeterminate,
-            "planned-element mapping violates its cardinality".into(),
+            "primary realization declaration matched more than one observed Element".into(),
+        ),
+        PlannedResolutionState::Overlap => (
+            ReconciliationState::Indeterminate,
+            format!(
+                "observed Element is also claimed as primary realization by: {}",
+                resolution.overlap_plan_ids.join(", ")
+            ),
         ),
         PlannedResolutionState::Partial => (
             ReconciliationState::Indeterminate,
@@ -555,7 +644,7 @@ fn evaluate_planned_element(
     finding(
         state,
         ReconciliationCategory::PlannedElement,
-        &plan.common.id,
+        plan.stable_id(),
         &message,
         None,
         evidence,
@@ -604,7 +693,7 @@ fn evaluate_planned_hierarchy(
     finding(
         state,
         ReconciliationCategory::PlannedHierarchy,
-        &child.common.id,
+        child.stable_id(),
         if outside.is_empty() {
             "mapped planned child is contained by its mapped planned parent"
         } else {
@@ -740,25 +829,69 @@ pub fn resolve_planned_element(
     plan: &PlannedElement,
     layers: &BTreeMap<String, BTreeSet<String>>,
 ) -> PlannedResolution {
+    resolve_planned_element_with_freshness(model, plan, layers, RealizationFreshness::Current)
+}
+
+fn resolve_planned_element_with_freshness(
+    model: &ArchitectureModel,
+    plan: &PlannedElement,
+    layers: &BTreeMap<String, BTreeSet<String>>,
+    freshness: RealizationFreshness,
+) -> PlannedResolution {
     if plan.realization == RealizationExpectation::Composed {
-        return PlannedResolution {
-            plan_id: plan.common.id.clone(),
-            state: PlannedResolutionState::Indeterminate,
-            observed_ids: Vec::new(),
-            mappings: Vec::new(),
-            composition: Some(CompositionResolution::default()),
-        };
+        let mut resolution =
+            empty_planned_resolution(plan, PlannedResolutionState::Indeterminate, freshness);
+        resolution.composition = Some(CompositionResolution::default());
+        return resolution;
     }
-    if plan.realization != RealizationExpectation::Expected || plan.mappings.is_empty() {
+    if plan.is_v5() {
+        let supporting_observed_ids = plan
+            .supporting_observed_evidence
+            .iter()
+            .flat_map(|evidence| resolve_supporting_evidence(model, evidence, layers))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let observed_ids = plan
+            .primary_realization
+            .as_ref()
+            .map_or_else(Vec::new, |declaration| {
+                resolve_primary_declaration(model, declaration, layers)
+            });
+        let state = match observed_ids.len() {
+            0 => PlannedResolutionState::Missing,
+            1 if freshness == RealizationFreshness::Current => PlannedResolutionState::Matched,
+            1 if freshness == RealizationFreshness::Stale => PlannedResolutionState::Stale,
+            1 => PlannedResolutionState::Indeterminate,
+            _ => PlannedResolutionState::Ambiguous,
+        };
         return PlannedResolution {
-            plan_id: plan.common.id.clone(),
-            state: PlannedResolutionState::Unmapped,
-            observed_ids: Vec::new(),
+            plan_id: plan.stable_id().to_owned(),
+            revision_id: plan.common.id.clone(),
+            revision: plan.revision,
+            content_witness: plan.content_witness.clone(),
+            realization_binding_revision_id: plan.realization_binding_revision_id.clone(),
+            state,
+            freshness,
+            observed_ids,
+            overlap_plan_ids: Vec::new(),
+            supporting_observed_ids,
             mappings: Vec::new(),
             composition: None,
         };
     }
+    if plan.realization != RealizationExpectation::Expected || plan.mappings.is_empty() {
+        return empty_planned_resolution(plan, PlannedResolutionState::Unmapped, freshness);
+    }
+    resolve_legacy_planned_element(model, plan, layers, freshness)
+}
 
+fn resolve_legacy_planned_element(
+    model: &ArchitectureModel,
+    plan: &PlannedElement,
+    layers: &BTreeMap<String, BTreeSet<String>>,
+    freshness: RealizationFreshness,
+) -> PlannedResolution {
     let mut resolutions = plan
         .mappings
         .iter()
@@ -805,12 +938,100 @@ pub fn resolve_planned_element(
         .into_iter()
         .collect();
     PlannedResolution {
-        plan_id: plan.common.id.clone(),
+        plan_id: plan.stable_id().to_owned(),
+        revision_id: plan.common.id.clone(),
+        revision: plan.revision,
+        content_witness: plan.content_witness.clone(),
+        realization_binding_revision_id: plan.realization_binding_revision_id.clone(),
         state,
+        freshness,
         observed_ids,
+        overlap_plan_ids: Vec::new(),
+        supporting_observed_ids: Vec::new(),
         mappings: resolutions,
         composition: None,
     }
+}
+
+fn empty_planned_resolution(
+    plan: &PlannedElement,
+    state: PlannedResolutionState,
+    freshness: RealizationFreshness,
+) -> PlannedResolution {
+    PlannedResolution {
+        plan_id: plan.stable_id().to_owned(),
+        revision_id: plan.common.id.clone(),
+        revision: plan.revision,
+        content_witness: plan.content_witness.clone(),
+        realization_binding_revision_id: plan.realization_binding_revision_id.clone(),
+        state,
+        freshness,
+        observed_ids: Vec::new(),
+        overlap_plan_ids: Vec::new(),
+        supporting_observed_ids: Vec::new(),
+        mappings: Vec::new(),
+        composition: None,
+    }
+}
+
+fn resolve_primary_declaration(
+    model: &ArchitectureModel,
+    declaration: &PrimaryRealizationDeclaration,
+    layers: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let observed = match declaration {
+        PrimaryRealizationDeclaration::ElementId { element_id } => model
+            .element(element_id)
+            .map(|element| vec![element.common.id.clone()])
+            .unwrap_or_default(),
+        PrimaryRealizationDeclaration::SemanticLocator { semantic_locator } => model
+            .elements_by_locator(semantic_locator)
+            .into_iter()
+            .map(|element| element.common.id.clone())
+            .collect(),
+        PrimaryRealizationDeclaration::Selector { selector } => {
+            matching_elements(model, selector, layers)
+                .into_iter()
+                .map(|element| element.common.id.clone())
+                .collect()
+        }
+    };
+    observed
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn resolve_supporting_evidence(
+    model: &ArchitectureModel,
+    evidence: &SupportingObservedEvidence,
+    layers: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let mut observed = BTreeSet::new();
+    observed.extend(
+        evidence
+            .element_ids
+            .iter()
+            .filter(|id| model.element(id).is_some())
+            .cloned(),
+    );
+    for locator in &evidence.semantic_locators {
+        observed.extend(
+            model
+                .elements_by_locator(locator)
+                .into_iter()
+                .map(|element| element.common.id.clone()),
+        );
+    }
+    if let Some(selector) = &evidence.selector {
+        observed.extend(
+            matching_elements(model, selector, layers)
+                .into_iter()
+                .map(|element| element.common.id.clone()),
+        );
+    }
+    observed.into_iter().collect()
 }
 
 /// Resolve every accepted, applicable planned element with the same layer and
@@ -821,22 +1042,17 @@ pub fn resolve_planned_elements(
     records: &[IntentRecord],
     context: &IntentContext,
 ) -> BTreeMap<String, PlannedResolution> {
-    let applicability = applicability(records, context);
-    let layer_intents = records
+    let current_records = current_intent_records(records);
+    let applicability = applicability(&current_records, context);
+    let layer_intents = current_records
         .iter()
-        .filter_map(|record| match record {
+        .filter_map(|record| match *record {
             IntentRecord::Layer(value) if applicability.applies(&value.common.id) => Some(value),
             _ => None,
         })
         .collect::<Vec<_>>();
     let layers = element_layers(model, &layer_intents);
-    let planned_elements = records
-        .iter()
-        .filter_map(|record| match record {
-            IntentRecord::PlannedElement(value) => Some((value.common.id.clone(), value)),
-            _ => None,
-        })
-        .collect::<BTreeMap<_, _>>();
+    let planned_elements = current_planned_elements(records);
     let mut children_by_parent = BTreeMap::<String, Vec<&PlannedElement>>::new();
     for plan in planned_elements.values() {
         if let Some(parent_id) = &plan.parent_id {
@@ -847,25 +1063,46 @@ pub fn resolve_planned_elements(
         }
     }
     for children in children_by_parent.values_mut() {
-        children.sort_by(|left, right| left.common.id.cmp(&right.common.id));
+        children.sort_by(|left, right| left.stable_id().cmp(right.stable_id()));
     }
     let mut resolved = BTreeMap::new();
     let mut visiting = BTreeSet::new();
     let evaluated_ids = planned_elements
         .values()
         .filter(|value| {
-            value.lifecycle == IntentLifecycle::Accepted && applicability.applies(&value.common.id)
+            value.lifecycle == IntentLifecycle::Accepted && applicability.applies(value.stable_id())
         })
-        .map(|value| value.common.id.clone())
+        .map(|value| value.stable_id().to_owned())
         .collect::<Vec<_>>();
-    for id in evaluated_ids {
+    for id in evaluated_ids
+        .iter()
+        .filter(|id| planned_elements[*id].realization != RealizationExpectation::Composed)
+    {
         resolve_planned_element_tree(
-            &id,
+            id,
             model,
             &layers,
             &planned_elements,
             &children_by_parent,
             &applicability,
+            context.scaffold_freshness,
+            &mut resolved,
+            &mut visiting,
+        );
+    }
+    apply_primary_overlap(&planned_elements, &mut resolved);
+    for id in evaluated_ids
+        .iter()
+        .filter(|id| planned_elements[*id].realization == RealizationExpectation::Composed)
+    {
+        resolve_planned_element_tree(
+            id,
+            model,
+            &layers,
+            &planned_elements,
+            &children_by_parent,
+            &applicability,
+            context.scaffold_freshness,
             &mut resolved,
             &mut visiting,
         );
@@ -881,6 +1118,7 @@ fn resolve_planned_element_tree(
     planned_elements: &BTreeMap<String, &PlannedElement>,
     children_by_parent: &BTreeMap<String, Vec<&PlannedElement>>,
     applicability: &Applicability,
+    freshness: RealizationFreshness,
     resolved: &mut BTreeMap<String, PlannedResolution>,
     visiting: &mut BTreeSet<String>,
 ) -> PlannedResolution {
@@ -889,18 +1127,15 @@ fn resolve_planned_element_tree(
     }
     let plan = planned_elements[id];
     if plan.realization != RealizationExpectation::Composed {
-        let resolution = resolve_planned_element(model, plan, layers);
+        let resolution = resolve_planned_element_with_freshness(model, plan, layers, freshness);
         resolved.insert(id.into(), resolution.clone());
         return resolution;
     }
     if !visiting.insert(id.into()) {
-        return PlannedResolution {
-            plan_id: id.into(),
-            state: PlannedResolutionState::Indeterminate,
-            observed_ids: Vec::new(),
-            mappings: Vec::new(),
-            composition: Some(CompositionResolution::default()),
-        };
+        let mut resolution =
+            empty_planned_resolution(plan, PlannedResolutionState::Indeterminate, freshness);
+        resolution.composition = Some(CompositionResolution::default());
+        return resolution;
     }
 
     let children = children_by_parent
@@ -910,27 +1145,30 @@ fn resolve_planned_element_tree(
         .filter(|child| {
             child.lifecycle != IntentLifecycle::Superseded
                 && child.realization != RealizationExpectation::NotApplicable
-                && applicability.applies(&child.common.id)
+                && applicability.applies(child.stable_id())
         })
         .copied()
         .collect::<Vec<_>>();
     let mut composition = CompositionResolution::default();
     let mut observed_ids = BTreeSet::new();
     for child in children {
-        composition.required_child_ids.push(child.common.id.clone());
+        composition
+            .required_child_ids
+            .push(child.stable_id().to_owned());
         if child.lifecycle != IntentLifecycle::Accepted {
             composition
                 .indeterminate_child_ids
-                .push(child.common.id.clone());
+                .push(child.stable_id().to_owned());
             continue;
         }
         let child_resolution = resolve_planned_element_tree(
-            &child.common.id,
+            child.stable_id(),
             model,
             layers,
             planned_elements,
             children_by_parent,
             applicability,
+            freshness,
             resolved,
             visiting,
         );
@@ -938,17 +1176,21 @@ fn resolve_planned_element_tree(
         match child_resolution.state {
             PlannedResolutionState::Matched | PlannedResolutionState::Composed => composition
                 .satisfied_child_ids
-                .push(child.common.id.clone()),
+                .push(child.stable_id().to_owned()),
             PlannedResolutionState::Missing => {
-                composition.missing_child_ids.push(child.common.id.clone());
+                composition
+                    .missing_child_ids
+                    .push(child.stable_id().to_owned());
             }
             PlannedResolutionState::Unmapped
             | PlannedResolutionState::Indeterminate
+            | PlannedResolutionState::Stale
             | PlannedResolutionState::Ambiguous
+            | PlannedResolutionState::Overlap
             | PlannedResolutionState::Partial
             | PlannedResolutionState::Conflict => composition
                 .indeterminate_child_ids
-                .push(child.common.id.clone()),
+                .push(child.stable_id().to_owned()),
         }
     }
     if composition.required_child_ids.is_empty() {
@@ -962,15 +1204,48 @@ fn resolve_planned_element_tree(
         PlannedResolutionState::Composed
     };
     visiting.remove(id);
-    let resolution = PlannedResolution {
-        plan_id: id.into(),
-        state,
-        observed_ids: observed_ids.into_iter().collect(),
-        mappings: Vec::new(),
-        composition: Some(composition),
-    };
+    let mut resolution = empty_planned_resolution(plan, state, freshness);
+    resolution.observed_ids = observed_ids.into_iter().collect();
+    resolution.composition = Some(composition);
     resolved.insert(id.into(), resolution.clone());
     resolution
+}
+
+fn apply_primary_overlap(
+    plans: &BTreeMap<String, &PlannedElement>,
+    resolutions: &mut BTreeMap<String, PlannedResolution>,
+) {
+    let mut claimants = BTreeMap::<String, Vec<String>>::new();
+    for (plan_id, plan) in plans {
+        if !plan.is_v5()
+            || plan.plan_kind != Some(PlannedElementKind::Concrete)
+            || plan.lifecycle != IntentLifecycle::Accepted
+        {
+            continue;
+        }
+        let Some(resolution) = resolutions.get(plan_id) else {
+            continue;
+        };
+        if resolution.observed_ids.len() == 1 {
+            claimants
+                .entry(resolution.observed_ids[0].clone())
+                .or_default()
+                .push(plan_id.clone());
+        }
+    }
+    for plan_ids in claimants.values_mut().filter(|ids| ids.len() > 1) {
+        plan_ids.sort();
+        for plan_id in plan_ids.iter() {
+            if let Some(resolution) = resolutions.get_mut(plan_id) {
+                resolution.state = PlannedResolutionState::Overlap;
+                resolution.overlap_plan_ids = plan_ids
+                    .iter()
+                    .filter(|other| *other != plan_id)
+                    .cloned()
+                    .collect();
+            }
+        }
+    }
 }
 
 fn resolve_mapping(
@@ -1586,6 +1861,96 @@ mod tests {
             .find(|finding| finding.intent_id == "plan:core")
             .unwrap();
         assert_eq!(finding.observed_ids, resolutions["plan:core"].observed_ids);
+    }
+
+    #[test]
+    fn v5_resolution_uses_current_revisions_and_enforces_singular_primary_claims() {
+        let records = [
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:api:1","planned_element_id":"plan:api","revision":1,"content_witness":"sha256:0000000000000000000000000000000000000000000000000000000000000000","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"Old API","specificity":"file","lifecycle":"proposed","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"file:app"},"realization_binding_revision_id":"binding:api:1"}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:api:2","planned_element_id":"plan:api","revision":2,"content_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","recorded_at":"2026-07-23T01:00:00Z","provenance":"declared","project_id":"project:test","name":"Current API","specificity":"file","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"file:core"},"realization_binding_revision_id":"binding:api:2"}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:root:1","planned_element_id":"plan:root","revision":1,"content_witness":"sha256:2222222222222222222222222222222222222222222222222222222222222222","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"System","specificity":"capability","lifecycle":"accepted","plan_kind":"composed","realization":"composed"}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:other:1","planned_element_id":"plan:other","revision":1,"content_witness":"sha256:3333333333333333333333333333333333333333333333333333333333333333","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"Other","specificity":"file","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","parent_id":"plan:root","primary_realization":{"mechanism":"element_id","element_id":"file:core"},"realization_binding_revision_id":"binding:other:1"}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:ambiguous:1","planned_element_id":"plan:ambiguous","revision":1,"content_witness":"sha256:4444444444444444444444444444444444444444444444444444444444444444","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"Any file","specificity":"file","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"selector","selector":{"kinds":["file"]}},"realization_binding_revision_id":"binding:ambiguous:1"}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:support:1","planned_element_id":"plan:support","revision":1,"content_witness":"sha256:5555555555555555555555555555555555555555555555555555555555555555","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"Supporting evidence","specificity":"package","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"pkg:app"},"realization_binding_revision_id":"binding:support:1","supporting_observed_evidence":[{"id":"verification","element_ids":["file:core"],"rationale":"test support"}]}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:retired:1","planned_element_id":"plan:retired","revision":1,"content_witness":"sha256:6666666666666666666666666666666666666666666666666666666666666666","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"Retired","specificity":"file","lifecycle":"withdrawn","plan_kind":"concrete","realization":"expected","lifecycle_decision":{"kind":"withdrawal","rationale":"no longer required","provenance":"declared","recorded_at":"2026-07-23T00:00:00Z"}}"#,
+        ]
+        .into_iter()
+        .map(planned)
+        .collect::<Vec<_>>();
+        let validation = validate_intent_records(&records);
+        assert!(!validation.has_errors(), "{:?}", validation.issues);
+
+        let current = current_planned_elements(&records);
+        assert_eq!(current.len(), 6);
+        assert_eq!(current["plan:api"].common.id, "plan-revision:api:2");
+        assert_eq!(planned_revision_counts(&records)["plan:api"], 2);
+
+        let resolutions =
+            resolve_planned_elements(&observed(), &records, &IntentContext::default());
+        assert_eq!(
+            resolutions["plan:api"].state,
+            PlannedResolutionState::Overlap
+        );
+        assert_eq!(resolutions["plan:api"].overlap_plan_ids, ["plan:other"]);
+        assert_eq!(resolutions["plan:other"].overlap_plan_ids, ["plan:api"]);
+        assert_eq!(
+            resolutions["plan:ambiguous"].state,
+            PlannedResolutionState::Ambiguous
+        );
+        assert_eq!(
+            resolutions["plan:support"].state,
+            PlannedResolutionState::Matched
+        );
+        assert_eq!(
+            resolutions["plan:support"].supporting_observed_ids,
+            ["file:core"]
+        );
+        assert!(resolutions["plan:support"].overlap_plan_ids.is_empty());
+        assert_eq!(
+            resolutions["plan:root"].state,
+            PlannedResolutionState::Indeterminate
+        );
+        assert!(!resolutions.contains_key("plan:retired"));
+
+        let reconciled = reconcile(&observed(), &records, &IntentContext::default(), None);
+        assert!(reconciled.evaluated_intent_ids.contains(&"plan:api".into()));
+        assert!(
+            !reconciled
+                .evaluated_intent_ids
+                .contains(&"plan-revision:api:1".into())
+        );
+        let overlap = reconciled
+            .findings
+            .iter()
+            .find(|finding| finding.intent_id == "plan:api")
+            .unwrap();
+        assert_eq!(overlap.state, ReconciliationState::Indeterminate);
+        assert!(overlap.message.contains("plan:other"));
+    }
+
+    #[test]
+    fn v5_stale_scaffold_never_reports_a_confident_realization() {
+        let records = [planned(
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:core:1","planned_element_id":"plan:core","revision":1,"content_witness":"sha256:7777777777777777777777777777777777777777777777777777777777777777","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"Core","specificity":"file","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"file:core"},"realization_binding_revision_id":"binding:core:1"}"#,
+        )];
+        let context = IntentContext {
+            scaffold_freshness: RealizationFreshness::Stale,
+            ..IntentContext::default()
+        };
+        let resolutions = resolve_planned_elements(&observed(), &records, &context);
+        assert_eq!(
+            resolutions["plan:core"].state,
+            PlannedResolutionState::Stale
+        );
+        assert_eq!(resolutions["plan:core"].observed_ids, ["file:core"]);
+        let reconciled = reconcile(&observed(), &records, &context, None);
+        let finding = reconciled
+            .findings
+            .iter()
+            .find(|finding| finding.intent_id == "plan:core")
+            .unwrap();
+        assert_eq!(finding.state, ReconciliationState::Indeterminate);
+        assert!(finding.message.contains("freshness is stale"));
     }
 
     #[test]

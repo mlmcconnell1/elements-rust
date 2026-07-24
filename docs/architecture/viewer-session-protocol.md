@@ -1,12 +1,56 @@
-# Viewer session protocol 1.0
+# Viewer session protocol 1.x
 
 The Go viewer and Rust engine communicate over stdin/stdout using JSON-RPC 2.0 messages. Each UTF-8 JSON message is framed as `Content-Length: N\r\n\r\n` followed by exactly `N` bytes. Frames larger than 16 MiB are rejected. Stdout is reserved for frames; diagnostics use stderr.
 
-The language-neutral manifest is [`protocol/viewer-session-v1.json`](../../protocol/viewer-session-v1.json). Rust bindings live in `elements-session-protocol`; the Go viewer validates its bindings against the same manifest.
+The supported range is protocol 1.0 through 1.1. The language-neutral manifest
+is [`protocol/viewer-session-v1.json`](../../protocol/viewer-session-v1.json).
+Rust bindings live in `elements-session-protocol`; the Go viewer validates its
+bindings against the same manifest.
 
 ## Lifecycle and compatibility
 
-The client sends `initialize` first with protocol name, its inclusive `major.minor` supported range, client identity, and capabilities. The server selects the highest mutually supported version and returns it as `negotiated_version`. With no intersection it returns error `-32003` and `data.kind=incompatible_protocol`, including its supported range in `details`. Unknown object fields and unknown advertised capabilities are ignored, so optional fields, methods, events, and error data may be added compatibly. Removing or changing existing fields, meanings, method names, framing, or error codes requires a new major protocol version.
+The client sends `initialize` first with protocol name, its inclusive
+`major.minor` supported range, client identity, and capabilities. The server
+selects the highest mutually supported version and returns it as
+`negotiated_version`. With no intersection it returns error `-32003` and
+`data.kind=incompatible_protocol`, including its supported range in `details`.
+Unknown object fields and unknown advertised capabilities are ignored, so
+optional fields, methods, events, and error data may be added compatibly.
+Removing or changing existing fields, meanings, method names, framing, or
+error codes requires a new major protocol version.
+
+Protocol 1.0 remains a supported compatibility surface. A 1.1 peer may
+negotiate down to 1.0 and continue using the 1.0 methods and legacy planned
+architecture projection. It must not infer any 1.1 behavior from the
+application version or from a method name appearing in the manifest.
+
+Protocol 1.1 adds optional Specification 5.0 projection fields, methods, and
+three independent server capabilities:
+
+| Capability | Contract when advertised | Current server state |
+|---|---|---|
+| `planned_architecture_v5` | `view/planHierarchy` and `view/planNode` expose the current retained `elements.intent/3.0` revision, the singular primary-realization assessment, and the witnessed authoritative inputs used for that assessment. | Advertised. |
+| `element_change_history` | `view/elementChange` resolves an immutable Element change with exact observed-state and applicable planned-revision and realization-binding anchors. | Advertised. The result includes a SHA-256 witness, causal Bead references, lifecycle state, and the original and effective records. |
+| `plan_migration_audit` | `analysis/planMigrationAudit` classifies legacy plans without writing records or inventing a decomposition. | Advertised. The bounded result retains source identity and migration witnesses across all seven closed dispositions. |
+
+These capabilities are not a bundle. `planned_architecture_v5` does not imply
+immutable change history or migration auditing, and neither of those
+capabilities implies another. A 1.1 client must require the capability for the
+operation it intends to call. Schema entries for optional methods in the
+language-neutral manifest reserve and type the wire surface; they are not an
+availability assertion.
+
+The server may advertise `planned_architecture_v5` only when both plan methods
+resolve a living planned identity to its current retained revision and project
+one singular primary correspondence result. The result distinguishes
+`missing`, `realized`, `ambiguous`, and `overlap`; only `realized` carries the
+ordinary primary observed counterpart. Composed plans have no direct primary
+counterpart. The authoritative input projection identifies the exact planned
+revision and binding, scaffold content, applicability context, policy inputs,
+and freshness used by Elements. It never treats Goal assessment, Bead status,
+planning/work references, or agent completion claims as realization inputs.
+Legacy `planned_architecture` remains separate and does not gain v5 semantics
+merely because the peer negotiated protocol 1.1.
 
 After initialization, `session/open` loads an input and returns an opaque session ID and monotonically increasing revision. Read responses include the revision that produced them. Refresh and other mutations publish `session/revision`; `session/invalidated` tells the viewer to discard cached data. A request that requires a current view may carry a revision and receives `revision_conflict` when stale.
 
@@ -35,4 +79,19 @@ Shutdown is two phase: the client requests `shutdown`, waits for its response, t
 
 ## Typed surface
 
-Version 1.0 defines hierarchy, node, graph neighborhood/path, search, available filters, cycles, hotspots, layers, impact, policy violations, reconciliation, provenance, and refresh requests. Events cover initialization/progress, model and freshness changes, diagnostics, reconciliation and policy changes, and refresh completion. Every failure is a JSON-RPC error with stable numeric `code`, a human-readable `message`, and optional structured `data` containing a stable `kind`, `retryable`, and optional `details`.
+Version 1.0 defines hierarchy, node, graph neighborhood/path, search, available
+filters, cycles, hotspots, layers, impact, policy violations, legacy planned
+architecture and reconciliation, provenance, and refresh requests. Events cover
+initialization/progress, model and freshness changes, diagnostics,
+reconciliation and policy changes, and refresh completion.
+
+Version 1.1 retains that surface and adds the capability-gated v5 projections
+described above. Planned architecture reconciliation remains Elements-owned and
+reports architecture realization, conformance, applicability, and freshness
+only. It never imports Goal fulfillment or Bead status as an authoritative
+realization input.
+
+Every failure is a JSON-RPC error with stable numeric `code`, a human-readable
+`message`, and optional structured `data` containing a stable `kind`,
+`retryable`, and optional `details`. Clients must branch on the negotiated
+version, capability values, and structured error data rather than human prose.

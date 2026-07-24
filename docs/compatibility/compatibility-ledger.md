@@ -1,6 +1,6 @@
 # Split-product compatibility ledger
 
-Status: audit ledger, 2026-07-13.
+Status: audit ledger, 2026-07-23.
 
 This ledger maps every surface in [the Go command inventory](command-inventory.md),
 the cross-process session contract, and the persisted artifact families to a
@@ -98,12 +98,16 @@ them as Tier 1; the protocol as a whole is not Tier 1.
 
 | Family | Rust authority | Go consumer | Evidence | Status |
 |---|---|---|---|---|
-| framing, `initialize`, negotiation | session server/protocol crates | `pkg/sessionprotocol`, `pkg/sessionclient` | shared JSONL fixture, Go protocol tests, raw integration matrix, Rust server tests | Proven Tier 2 for 1.0, including incompatible major and malformed frame. |
+| framing, `initialize`, negotiation | session server/protocol crates | `pkg/sessionprotocol`, `pkg/sessionclient` | shared JSONL fixture, Go protocol tests, raw integration matrix, Rust server tests | Proven Tier 2 for 1.0, including incompatible major and malformed frame, and for the additive 1.1 capability negotiation exercised by the three Specification 5.0 endpoint families below. |
 | `session/open`, `shutdown`, `exit` | session server | process/client supervisor | Rust session command tests; Go process/integration tests | Proven Tier 2 for normal lifecycle and reviewed crash/shutdown paths. |
 | `view/hierarchy` | Rust hierarchy projection | typed client and `CoreModel` | Rust pagination/revision tests; Go progressive hierarchy and cross-process tests | Proven Tier 2 for the negotiated progressive capability. |
 | `view/node`, `view/graph` | Rust projection services | typed client and `CoreModel` | shared fixture, Rust tests, Go integration/UI tests | Proven Tier 2. |
 | `view/search`, `view/filters` | Rust projection services | typed client and `CoreModel` | Rust paging tests; Go search/filter UI and process tests | Proven Tier 2. |
 | `analysis/impact`, `analysis/policyViolations`, `analysis/reconcile` | Rust application services | typed client and `CoreModel` | Rust service/server tests; Go UI/integration tests | Proven Tier 2 for exercised viewer flows. |
+| legacy `planned_architecture`, `view/planHierarchy`, `view/planNode` | Rust planned-intent and reconciliation services | typed client and planned-tree presentation | Rust plan/session tests; Go protocol and projection tests | Partial Tier 2 for protocol 1.0. The legacy mapping projection remains readable and must not be reinterpreted as Specification 5.0 singular realization. |
+| `planned_architecture_v5`, `view/planHierarchy`, `view/planNode` | Rust current-plan and singular-reconciliation projections | typed client and paired planned/observed presentation | Rust retained-revision, reconciliation, robot, and session tests; shared 1.1 fixture; Go real-process integration test | Proven Tier 2 for protocol 1.1. The server advertises the capability and projects the current retained revision, authoritative realization inputs, and `missing`, `realized`, `ambiguous`, or `overlap` primary status through the typed Go client and paired-tree presentation. |
+| `element_change_history`, `view/elementChange` | Rust immutable change ledger and resolution service | typed immutable-change viewer projection | Rust schema/ledger/server tests, shared 1.1 fixture, Go validator and cross-process endpoint test | Proven Tier 2 for `elements.change/2.0`: exact observed-state and applicable planned-revision and binding anchors, causal Bead references, SHA-256 content witness, and structured project mismatch/not-found errors. Legacy v1 records remain readable through the one-shot compatibility path but are not misrepresented as v5 anchored history. |
+| `plan_migration_audit`, `analysis/planMigrationAudit` | Rust read-only intent migration analysis | typed migration-audit viewer projection | Rust audit/server tests, shared 1.1 fixture, Go validator and cross-process endpoint test | Proven Tier 2 for the bounded read-only audit. All retained legacy plans receive one of seven closed dispositions; identity and migration witnesses are preserved and no decomposition is invented. |
 | `session/refresh` and freshness report | Rust reload/freshness services | typed client, supervisor, and `CoreModel` | Rust refresh/revision tests; Go restart/refresh/event tests | Proven Tier 2 for reviewed flows. |
 | `view/graphPath` | Rust session server | typed Go client wrapper; no UI route | Rust server coverage; real-process Go typed-client test | Partial Tier 2. The server currently returns `ViewResult` while the 1.0 specification declares `Page<ViewItem>`; that wire-contract mismatch must be resolved or versioned. |
 | `analysis/cycles` | Rust session server | typed Go client wrapper; no active UI route | Rust server tests; Go integration matrix and typed real-process calls | Partial Tier 2. The server `ViewResult` shape does not match the declared `Page<ViewItem>` result. |
@@ -124,7 +128,7 @@ them as Tier 1; the protocol as a whole is not Tier 1.
 | architecture intent/policy | Tier 2; intentional replacement of Go layer-policy meaning | Rust intent/reconciliation/policy services | intent-policy fixture and goldens; R1 decision | Proven as a Rust contract, not Go semantic parity. Migration requires users to adopt versioned architecture intent. |
 | freshness/applicability projections | Tier 2 | Rust freshness service | freshness tests and R1 review | Proven as a Rust contract; only compatibility projection fields should be treated as legacy parity. |
 | architecture assessments/context/strands | Tier 2 | Narrow Rust architecture-local contracts | Rust authority-boundary conformance suites and system-v4 review | Proven for architecture-local semantics; generic execution and cross-domain reference authority are explicitly rejected. |
-| session protocol fixture/schema | Tier 2, with exact golden-message tests where named | Rust server plus language-neutral spec | `elements-viewer/protocol/viewer-session-v1.*`, Go/Rust conformance tests | Proven for protocol 1.0; additive capability evolution remains negotiation-gated. |
+| session protocol fixture/schema | Tier 2, with exact golden-message tests where named | Rust server plus language-neutral spec | identical `protocol/viewer-session-v1.*` artifacts in both repositories, Go/Rust conformance tests | Proven for protocol 1.0 and the three independently advertised protocol 1.1 Specification 5.0 capabilities. |
 | paired release compatibility metadata | Tier 2 | paired packaging metadata | `elements-viewer/release/compatibility.json`; R2 preview evidence | Proven for the reviewed preview pair only; future release pairs require regenerated evidence. |
 
 ## Deferred decisions that block a clean compatibility gate
@@ -142,7 +146,6 @@ The following are not approved deviations yet:
 5. Reconcile the declared `Page<ViewItem>` results with the Rust server's
    `ViewResult` responses for graph path, cycles, hotspots, and layers through a
    compatible implementation fix or a versioned protocol decision.
-
 Until these decisions and evidence are complete, this ledger demonstrates the
 scope of the audit but does not by itself satisfy the policy’s “all in-scope
 surfaces pass at their assigned tier” release gate.

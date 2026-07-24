@@ -5,7 +5,7 @@ use serde_json::Value;
 
 pub const PROTOCOL_NAME: &str = "elements-viewer-session";
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 0;
+pub const PROTOCOL_MINOR: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub mod error_code {
@@ -27,6 +27,7 @@ pub mod method {
     pub const NODE: &str = "view/node";
     pub const PLAN_HIERARCHY: &str = "view/planHierarchy";
     pub const PLAN_NODE: &str = "view/planNode";
+    pub const ELEMENT_CHANGE: &str = "view/elementChange";
     pub const GRAPH: &str = "view/graph";
     pub const GRAPH_PATH: &str = "view/graphPath";
     pub const SEARCH: &str = "view/search";
@@ -38,6 +39,7 @@ pub mod method {
     pub const IMPACT: &str = "analysis/impact";
     pub const POLICY: &str = "analysis/policyViolations";
     pub const RECONCILE: &str = "analysis/reconcile";
+    pub const PLAN_MIGRATION_AUDIT: &str = "analysis/planMigrationAudit";
     pub const PROVENANCE: &str = "view/provenance";
     pub const CANCEL: &str = "$/cancelRequest";
     pub const SHUTDOWN: &str = "shutdown";
@@ -69,7 +71,7 @@ pub struct VersionRange {
 
 pub const SUPPORTED_VERSIONS: VersionRange = VersionRange {
     min: Version { major: 1, minor: 0 },
-    max: Version { major: 1, minor: 0 },
+    max: Version { major: 1, minor: 1 },
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,6 +166,12 @@ pub struct ServerCapabilities {
     pub progressive_hierarchy: bool,
     #[serde(default)]
     pub planned_architecture: bool,
+    #[serde(default)]
+    pub planned_architecture_v5: bool,
+    #[serde(default)]
+    pub element_change_history: bool,
+    #[serde(default)]
+    pub plan_migration_audit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +308,35 @@ pub struct PlanNodeParams {
     pub profile: String,
     #[serde(default)]
     pub environment: String,
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
+/// Parameters for inspecting one immutable Specification 5.0 Element change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementChangeParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
+    /// Optional authoritative ledger path. Relative paths resolve from the
+    /// session repository/artifact root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_ledger: Option<String>,
+}
+
+/// Parameters for a bounded, read-only Specification 5.0 migration audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanMigrationAuditParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    /// Optional legacy intent path. The session's adjacent intent artifact is
+    /// authoritative when this field is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_path: Option<String>,
     #[serde(flatten)]
     pub page: PageParams,
 }
@@ -508,9 +545,23 @@ pub struct HierarchyItem {
 pub struct PlanHierarchyItem {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub plan_kind: String,
     pub specificity: String,
     pub lifecycle: String,
     pub realization: String,
+    #[serde(default)]
+    pub current_revision_id: String,
+    #[serde(default)]
+    pub content_witness: String,
+    #[serde(default)]
+    pub availability: String,
+    #[serde(default)]
+    pub applicability_state: String,
+    #[serde(default)]
+    pub primary_status: String,
+    #[serde(default)]
+    pub primary_observed_id: String,
     pub parent_id: Option<String>,
     #[serde(default)]
     pub applicable: bool,
@@ -523,6 +574,194 @@ pub struct PlanHierarchyItem {
     pub total_children: usize,
     #[serde(default)]
     pub children_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalReference {
+    pub reference_version: String,
+    pub provider: String,
+    pub record_kind: String,
+    pub native_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
+}
+
+/// Exact immutable planned-to-observed correspondence retained by one change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementChangeAnchorProjection {
+    pub observed_element_id: String,
+    pub observed_state_witness: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub planned_element_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub planned_element_revision_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub realization_binding_revision_id: String,
+}
+
+/// Read-only projection of an original immutable Element change and its
+/// non-destructively amended lifecycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementChangeProjection {
+    pub schema_version: String,
+    pub id: String,
+    pub revision: u64,
+    pub action: String,
+    pub reason: String,
+    pub provenance: String,
+    pub producer: String,
+    pub recorded_at: String,
+    pub outcome: String,
+    pub content_witness: String,
+    pub availability: String,
+    pub applicability: String,
+    pub original_record: Value,
+    pub effective_record: Value,
+    #[serde(default)]
+    pub anchors: Vec<ElementChangeAnchorProjection>,
+    #[serde(default)]
+    pub bead_refs: Vec<ExternalReference>,
+    #[serde(default)]
+    pub amendment_ids: Vec<String>,
+    #[serde(default)]
+    pub superseded_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementChangeResult {
+    pub revision: u64,
+    pub source_path: String,
+    pub data: ElementChangeProjection,
+}
+
+/// One legacy plan's closed Specification 5.0 migration disposition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanMigrationAuditItem {
+    pub plan_id: String,
+    pub source_schema_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<Value>,
+    pub name: String,
+    pub lifecycle: String,
+    pub specificity: String,
+    pub category: String,
+    /// Compatibility alias for clients that name the closed category a disposition.
+    pub disposition: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub requires_human_review: bool,
+    #[serde(default)]
+    pub required_mapping_ids: Vec<String>,
+    #[serde(default)]
+    pub observed_ids: Vec<String>,
+    #[serde(default)]
+    pub overlap_plan_ids: Vec<String>,
+    /// Compatibility alias preserving the same stable overlap identities.
+    #[serde(default)]
+    pub conflicting_plan_ids: Vec<String>,
+}
+
+/// Exact closed-category totals for the full, unpaged audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanMigrationAuditCounts {
+    pub concrete_one_to_one_candidate: usize,
+    pub missing_candidate: usize,
+    pub multi_match_needing_decomposition: usize,
+    pub overlap_needing_resolution: usize,
+    pub unmapped_conceptual_record: usize,
+    pub explicit_lifecycle_decision_needed: usize,
+    pub composed_compatible: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanMigrationAuditResult {
+    pub revision: u64,
+    pub schema_version: String,
+    pub system_spec_version: String,
+    pub read_only: bool,
+    pub source_path: String,
+    pub source_schema_versions: Vec<String>,
+    pub planned_record_count: usize,
+    pub counts: PlanMigrationAuditCounts,
+    pub items: Vec<PlanMigrationAuditItem>,
+    pub next_page_token: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRevisionProjection {
+    pub id: String,
+    pub revision: u64,
+    pub content_witness: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provenance: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealizationDeclarationProjection {
+    pub mechanism: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub element_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_locator: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrimaryRealizationProjection {
+    pub declaration: RealizationDeclarationProjection,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub binding_revision_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub observed_id: String,
+    #[serde(default)]
+    pub candidate_ids: Vec<String>,
+    #[serde(default)]
+    pub overlap_plan_ids: Vec<String>,
+    pub freshness: String,
+    pub applicability: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupportingObservedEvidenceProjection {
+    pub observed_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub observed_state_witness: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealizationWorkReferenceProjection {
+    pub bead_ref: ExternalReference,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+    pub provenance: String,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanLifecycleDecisionProjection {
+    pub kind: String,
+    pub rationale: String,
+    pub provenance: String,
+    pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub replacement_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -563,9 +802,19 @@ pub struct PlanRelationshipProjection {
 pub struct PlanNodeProjection {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub plan_kind: String,
     pub specificity: String,
     pub lifecycle: String,
     pub realization: String,
+    #[serde(default)]
+    pub schema_version: String,
+    #[serde(default)]
+    pub current_revision: Option<PlanRevisionProjection>,
+    #[serde(default)]
+    pub revision_count: u64,
+    #[serde(default)]
+    pub availability: String,
     pub parent_id: Option<String>,
     #[serde(default)]
     pub description: String,
@@ -580,6 +829,20 @@ pub struct PlanNodeProjection {
     pub actionable: bool,
     #[serde(default)]
     pub applicability: Option<Value>,
+    #[serde(default)]
+    pub primary_realization: Option<PrimaryRealizationProjection>,
+    #[serde(default)]
+    pub authoritative_inputs: Option<Value>,
+    #[serde(default)]
+    pub supporting_evidence: Vec<SupportingObservedEvidenceProjection>,
+    #[serde(default)]
+    pub realization_work_refs: Vec<RealizationWorkReferenceProjection>,
+    #[serde(default)]
+    pub lifecycle_decisions: Vec<PlanLifecycleDecisionProjection>,
+    #[serde(default)]
+    pub supersedes: Vec<String>,
+    #[serde(default)]
+    pub superseded_by: Vec<String>,
     #[serde(default)]
     pub mappings: Vec<PlanMappingProjection>,
     #[serde(default)]
@@ -908,6 +1171,7 @@ mod tests {
             method::NODE,
             method::PLAN_HIERARCHY,
             method::PLAN_NODE,
+            method::ELEMENT_CHANGE,
             method::GRAPH,
             method::GRAPH_PATH,
             method::SEARCH,
@@ -919,6 +1183,7 @@ mod tests {
             method::IMPACT,
             method::POLICY,
             method::RECONCILE,
+            method::PLAN_MIGRATION_AUDIT,
             method::PROVENANCE,
             method::CANCEL,
             method::SHUTDOWN,
@@ -978,12 +1243,12 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(messages.len(), 9);
+        assert_eq!(messages.len(), 12);
         let init: InitializeParams =
             serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
         assert_eq!(
             negotiate(init.supported_versions, SUPPORTED_VERSIONS),
-            Some(Version { major: 1, minor: 0 })
+            Some(Version { major: 1, minor: 1 })
         );
         assert_eq!(
             messages[2].error.as_ref().unwrap().code,
@@ -1025,6 +1290,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One typed fixture covers legacy and v5 additive fields.
     fn planned_architecture_contract_is_additive_and_typed() {
         let capabilities: ServerCapabilities = serde_json::from_value(serde_json::json!({
             "pagination": true,
@@ -1074,5 +1340,182 @@ mod tests {
         let wire = serde_json::to_value(detailed).unwrap();
         assert_eq!(wire["reason"], "partial_match");
         assert_eq!(wire["planned_ids"][0], "plan:auth");
+
+        let v5: PlanNodeResult = serde_json::from_value(serde_json::json!({
+            "revision": 9,
+            "data": {
+                "schema_version": "elements.intent/3.0",
+                "id": "plan:api",
+                "name": "API",
+                "plan_kind": "concrete",
+                "specificity": "package",
+                "lifecycle": "accepted",
+                "realization": "expected",
+                "current_revision": {
+                    "id": "plan-revision:api:2",
+                    "revision": 2,
+                    "content_witness": "sha256:plan"
+                },
+                "revision_count": 2,
+                "availability": "available",
+                "parent_id": null,
+                "description": "",
+                "provenance": "declared",
+                "confidence": null,
+                "source": null,
+                "applicable": true,
+                "conformance": "gap",
+                "actionable": true,
+                "applicability": {"state": "applicable"},
+                "primary_realization": {
+                    "declaration": {"mechanism": "element_id", "element_id": "el:api"},
+                    "binding_revision_id": "binding:api:2",
+                    "status": "overlap",
+                    "candidate_ids": ["el:api"],
+                    "overlap_plan_ids": ["plan:legacy-api"],
+                    "freshness": "current",
+                    "applicability": "applicable",
+                    "reasons": ["primary overlap"]
+                },
+                "supporting_evidence": [],
+                "realization_work_refs": [{
+                    "bead_ref": {
+                        "reference_version": "4.0",
+                        "provider": "beads",
+                        "record_kind": "issue",
+                        "native_id": "work:api"
+                    },
+                    "role": "realize",
+                    "provenance": "declared",
+                    "recorded_at": "2026-07-23T00:00:00Z"
+                }],
+                "lifecycle_decisions": [],
+                "supersedes": [],
+                "superseded_by": [],
+                "mappings": [],
+                "relationships": [],
+                "child_ids": [],
+                "findings": [],
+                "truncated": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(v5.data.schema_version, "elements.intent/3.0");
+        assert_eq!(v5.data.current_revision.unwrap().revision, 2);
+        let primary = v5.data.primary_realization.unwrap();
+        assert_eq!(primary.status, "overlap");
+        assert_eq!(primary.overlap_plan_ids, ["plan:legacy-api"]);
+        assert_eq!(
+            v5.data.realization_work_refs[0].bead_ref.reference_version,
+            "4.0"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One fixture covers both additive 1.1 result contracts.
+    fn v11_change_history_and_migration_audit_bindings_preserve_exact_identity() {
+        let change_params: ElementChangeParams = serde_json::from_value(serde_json::json!({
+                "session_id": "session-1",
+                "revision": 4,
+                "id": "change:api",
+                "project_id": "project:test",
+                "change_ledger": ".elements/custom.changes.jsonl"
+        }))
+        .unwrap();
+        assert_eq!(change_params.id, "change:api");
+        assert_eq!(change_params.project_id, "project:test");
+        assert_eq!(
+            change_params.change_ledger.as_deref(),
+            Some(".elements/custom.changes.jsonl")
+        );
+
+        let change: ElementChangeResult = serde_json::from_value(serde_json::json!({
+            "revision": 4,
+            "source_path": "/repo/.elements/elements.changes.jsonl",
+            "data": {
+                "schema_version": "elements.change/2.0",
+                "id": "change:api",
+                "revision": 1,
+                "action": "modify",
+                "reason": "Implement API plan",
+                "provenance": "managed",
+                "producer": "agent:test",
+                "recorded_at": "2026-07-23T00:00:00Z",
+                "outcome": "completed",
+                "content_witness": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "availability": "available",
+                "applicability": "applicable",
+                "original_record": {"change_id": "change:api"},
+                "effective_record": {"change_id": "change:api"},
+                "anchors": [{
+                    "observed_element_id": "file:api",
+                    "observed_state_witness": "sha256:observed",
+                    "planned_element_id": "plan:api",
+                    "planned_element_revision_id": "plan-revision:api:2",
+                    "realization_binding_revision_id": "binding:api:2"
+                }],
+                "bead_refs": [{
+                    "reference_version": "4.0",
+                    "provider": "beads",
+                    "record_kind": "issue",
+                    "native_id": "work:api"
+                }],
+                "amendment_ids": [],
+                "superseded_by": []
+            }
+        }))
+        .unwrap();
+        assert_eq!(change.data.anchors[0].planned_element_id, "plan:api");
+        assert_eq!(change.data.bead_refs[0].reference_version, "4.0");
+
+        let audit: PlanMigrationAuditResult = serde_json::from_value(serde_json::json!({
+            "revision": 4,
+            "schema_version": "elements.intent-migration-audit/2.0",
+            "system_spec_version": "5.0",
+            "read_only": true,
+            "source_path": "/repo/.elements/elements.intent.jsonl",
+            "source_schema_versions": ["elements.intent/2.0"],
+            "planned_record_count": 1,
+            "counts": {
+                "concrete_one_to_one_candidate": 1,
+                "missing_candidate": 0,
+                "multi_match_needing_decomposition": 0,
+                "overlap_needing_resolution": 0,
+                "unmapped_conceptual_record": 0,
+                "explicit_lifecycle_decision_needed": 0,
+                "composed_compatible": 0
+            },
+            "items": [{
+                "plan_id": "plan:api",
+                "source_schema_version": "elements.intent/2.0",
+                "project_id": "project:test",
+                "migration": {
+                    "source_record_digest": "sha256:source"
+                },
+                "name": "API",
+                "lifecycle": "accepted",
+                "specificity": "file",
+                "category": "concrete_one_to_one_candidate",
+                "disposition": "concrete_one_to_one_candidate",
+                "reasons": ["exactly one observed candidate resolves from required legacy mappings"],
+                "requires_human_review": false,
+                "required_mapping_ids": ["primary"],
+                "observed_ids": ["file:api"],
+                "overlap_plan_ids": [],
+                "conflicting_plan_ids": []
+            }],
+            "next_page_token": null,
+            "truncated": false
+        }))
+        .unwrap();
+        assert!(audit.read_only);
+        assert_eq!(audit.items[0].plan_id, "plan:api");
+        assert_eq!(
+            audit.items[0].migration.as_ref().unwrap()["source_record_digest"],
+            "sha256:source"
+        );
+        assert_eq!(audit.items[0].disposition, "concrete_one_to_one_candidate");
+        assert!(!audit.items[0].requires_human_review);
+        assert_eq!(audit.items[0].reasons.len(), 1);
     }
 }

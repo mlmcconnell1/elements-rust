@@ -9,6 +9,8 @@ use crate::{BeadReference, ChangeAmendmentId, ElementChangeId, ElementId, Projec
 
 /// Wire version for immutable Element changes.
 pub const ELEMENT_CHANGE_SCHEMA_VERSION: &str = "elements.change/1.0";
+/// Wire version for Specification 5.0 immutable Element changes with exact anchors.
+pub const ELEMENT_CHANGE_V2_SCHEMA_VERSION: &str = "elements.change/2.0";
 /// Wire version for amendments to Element changes.
 pub const CHANGE_AMENDMENT_SCHEMA_VERSION: &str = "elements.change_amendment/1.0";
 
@@ -160,6 +162,118 @@ pub struct ChangeApplicability {
     pub valid_until: Option<NonBlankText>,
 }
 
+/// One exact, immutable planned-to-observed correspondence retained by a change.
+///
+/// The observed identity and state witness are always required. The three
+/// planned fields are either all present, when an applicable primary binding
+/// existed for that observed state, or all absent when no plan or accepted
+/// binding applied.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct ElementChangeAnchor {
+    observed_element_id: ElementId,
+    observed_state_witness: NonBlankText,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planned_element_id: Option<NonBlankText>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planned_element_revision_id: Option<NonBlankText>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    realization_binding_revision_id: Option<NonBlankText>,
+}
+
+impl ElementChangeAnchor {
+    /// Constructs an exact immutable change anchor.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a partial planned anchor. Planned identity, exact retained
+    /// planned revision, and exact realization-binding revision are inseparable.
+    pub fn new(
+        observed_element_id: ElementId,
+        observed_state_witness: NonBlankText,
+        planned_element_id: Option<NonBlankText>,
+        planned_element_revision_id: Option<NonBlankText>,
+        realization_binding_revision_id: Option<NonBlankText>,
+    ) -> Result<Self, ChangeValidationError> {
+        let planned_fields = [
+            planned_element_id.is_some(),
+            planned_element_revision_id.is_some(),
+            realization_binding_revision_id.is_some(),
+        ];
+        if planned_fields.iter().any(|present| *present)
+            && planned_fields.iter().any(|present| !*present)
+        {
+            return Err(ChangeValidationError::PartialPlannedAnchor);
+        }
+        Ok(Self {
+            observed_element_id,
+            observed_state_witness,
+            planned_element_id,
+            planned_element_revision_id,
+            realization_binding_revision_id,
+        })
+    }
+
+    /// Returns the persistent observed Element identity.
+    #[must_use]
+    pub const fn observed_element_id(&self) -> &ElementId {
+        &self.observed_element_id
+    }
+
+    /// Returns the exact observed revision, snapshot, digest, or equivalent witness.
+    #[must_use]
+    pub const fn observed_state_witness(&self) -> &NonBlankText {
+        &self.observed_state_witness
+    }
+
+    /// Returns the stable planned Element identity, when a plan applied.
+    #[must_use]
+    pub const fn planned_element_id(&self) -> Option<&NonBlankText> {
+        self.planned_element_id.as_ref()
+    }
+
+    /// Returns the exact retained planned Element revision, when a plan applied.
+    #[must_use]
+    pub const fn planned_element_revision_id(&self) -> Option<&NonBlankText> {
+        self.planned_element_revision_id.as_ref()
+    }
+
+    /// Returns the exact primary realization-binding revision, when one applied.
+    #[must_use]
+    pub const fn realization_binding_revision_id(&self) -> Option<&NonBlankText> {
+        self.realization_binding_revision_id.as_ref()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ElementChangeAnchorWire {
+    observed_element_id: ElementId,
+    observed_state_witness: NonBlankText,
+    #[serde(default)]
+    planned_element_id: Option<NonBlankText>,
+    #[serde(default)]
+    planned_element_revision_id: Option<NonBlankText>,
+    #[serde(default)]
+    realization_binding_revision_id: Option<NonBlankText>,
+}
+
+impl<'de> Deserialize<'de> for ElementChangeAnchor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ElementChangeAnchorWire::deserialize(deserializer)?;
+        Self::new(
+            wire.observed_element_id,
+            wire.observed_state_witness,
+            wire.planned_element_id,
+            wire.planned_element_revision_id,
+            wire.realization_binding_revision_id,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 /// Validated fields used to construct an immutable [`ElementChange`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ElementChangeParts {
@@ -173,6 +287,8 @@ pub struct ElementChangeParts {
     pub reason: NonBlankText,
     /// Stable affected Element identities.
     pub element_ids: Vec<ElementId>,
+    /// Exact immutable observed-state and applicable planned-revision anchors.
+    pub anchors: Vec<ElementChangeAnchor>,
     /// Implementation artifacts or revisions affected by the action.
     pub artifacts: Vec<ImplementationArtifact>,
     /// Causal or materially contributing Beads.
@@ -206,6 +322,8 @@ pub struct ElementChange {
     reason: NonBlankText,
     element_ids: Vec<ElementId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    anchors: Vec<ElementChangeAnchor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     artifacts: Vec<ImplementationArtifact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     bead_refs: Vec<BeadReference>,
@@ -230,6 +348,23 @@ impl ElementChange {
     /// Rejects zero revisions, duplicate identities, managed changes without a
     /// causal Bead, and invalid revert or Element-supersession shapes.
     pub fn new(parts: ElementChangeParts) -> Result<Self, ChangeValidationError> {
+        Self::new_for_version(parts, ELEMENT_CHANGE_SCHEMA_VERSION)
+    }
+
+    /// Constructs and validates a Specification 5.0 immutable Element change.
+    ///
+    /// # Errors
+    ///
+    /// Requires one exact anchor for every affected observed Element and rejects
+    /// duplicate or partial planned-revision tuples.
+    pub fn new_v2(parts: ElementChangeParts) -> Result<Self, ChangeValidationError> {
+        Self::new_for_version(parts, ELEMENT_CHANGE_V2_SCHEMA_VERSION)
+    }
+
+    fn new_for_version(
+        parts: ElementChangeParts,
+        schema_version: &'static str,
+    ) -> Result<Self, ChangeValidationError> {
         if parts.revision == 0 {
             return Err(ChangeValidationError::ZeroRevision);
         }
@@ -243,6 +378,29 @@ impl ElementChange {
             || has_duplicate_bead_refs(&parts.bead_refs)
         {
             return Err(ChangeValidationError::DuplicateIdentity);
+        }
+        if schema_version == ELEMENT_CHANGE_SCHEMA_VERSION {
+            if !parts.anchors.is_empty() {
+                return Err(ChangeValidationError::UnexpectedAnchors);
+            }
+        } else {
+            if parts.anchors.is_empty() {
+                return Err(ChangeValidationError::EmptyAnchors);
+            }
+            if has_duplicates(&parts.anchors) {
+                return Err(ChangeValidationError::DuplicateAnchor);
+            }
+            let anchored_element_ids = parts
+                .anchors
+                .iter()
+                .map(ElementChangeAnchor::observed_element_id)
+                .collect::<BTreeSet<_>>();
+            let affected_element_ids = parts.element_ids.iter().collect::<BTreeSet<_>>();
+            if anchored_element_ids.len() != parts.anchors.len()
+                || anchored_element_ids != affected_element_ids
+            {
+                return Err(ChangeValidationError::AnchorElementMismatch);
+            }
         }
         if parts.provenance == ChangeProvenance::Managed && parts.bead_refs.is_empty() {
             return Err(ChangeValidationError::ManagedChangeWithoutBead);
@@ -273,13 +431,14 @@ impl ElementChange {
             _ => {}
         }
         Ok(Self {
-            schema_version: ELEMENT_CHANGE_SCHEMA_VERSION,
+            schema_version,
             record_type: "element_change",
             change_id: parts.change_id,
             revision: parts.revision,
             action: parts.action,
             reason: parts.reason,
             element_ids: parts.element_ids,
+            anchors: parts.anchors,
             artifacts: parts.artifacts,
             bead_refs: parts.bead_refs,
             provenance: parts.provenance,
@@ -291,6 +450,12 @@ impl ElementChange {
             prior_element_ids: parts.prior_element_ids,
             replacement_element_ids: parts.replacement_element_ids,
         })
+    }
+
+    /// Returns the exact immutable wire contract version.
+    #[must_use]
+    pub const fn schema_version(&self) -> &str {
+        self.schema_version
     }
 
     /// Returns the stable addressable change identity.
@@ -321,6 +486,12 @@ impl ElementChange {
     #[must_use]
     pub fn element_ids(&self) -> &[ElementId] {
         &self.element_ids
+    }
+
+    /// Returns exact immutable observed-state and applicable planned-revision anchors.
+    #[must_use]
+    pub fn anchors(&self) -> &[ElementChangeAnchor] {
+        &self.anchors
     }
 
     /// Returns exact causal Bead references. An empty slice is valid for non-managed provenance.
@@ -392,6 +563,7 @@ impl ElementChange {
             action: self.action,
             reason: self.reason.clone(),
             element_ids: self.element_ids.clone(),
+            anchors: self.anchors.clone(),
             artifacts: self.artifacts.clone(),
             bead_refs: self.bead_refs.clone(),
             provenance: self.provenance,
@@ -403,6 +575,17 @@ impl ElementChange {
             prior_element_ids: self.prior_element_ids.clone(),
             replacement_element_ids: self.replacement_element_ids.clone(),
         }
+    }
+
+    /// Revalidates corrected assertions while preserving this record's immutable
+    /// contract version and anchor tuples.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a corrected projection that conflicts with the original anchors
+    /// or any other native invariant.
+    pub fn rebuild(&self, parts: ElementChangeParts) -> Result<Self, ChangeValidationError> {
+        Self::new_for_version(parts, self.schema_version)
     }
 }
 
@@ -416,6 +599,8 @@ struct ElementChangeWire {
     action: ElementChangeAction,
     reason: NonBlankText,
     element_ids: Vec<ElementId>,
+    #[serde(default)]
+    anchors: Vec<ElementChangeAnchor>,
     #[serde(default)]
     artifacts: Vec<ImplementationArtifact>,
     #[serde(default)]
@@ -439,7 +624,9 @@ impl<'de> Deserialize<'de> for ElementChange {
         D: Deserializer<'de>,
     {
         let wire = ElementChangeWire::deserialize(deserializer)?;
-        if wire.schema_version != ELEMENT_CHANGE_SCHEMA_VERSION {
+        if wire.schema_version != ELEMENT_CHANGE_SCHEMA_VERSION
+            && wire.schema_version != ELEMENT_CHANGE_V2_SCHEMA_VERSION
+        {
             return Err(serde::de::Error::custom(
                 ChangeValidationError::UnsupportedVersion(wire.schema_version),
             ));
@@ -449,12 +636,13 @@ impl<'de> Deserialize<'de> for ElementChange {
                 ChangeValidationError::WrongRecordType(wire.record_type),
             ));
         }
-        Self::new(ElementChangeParts {
+        let parts = ElementChangeParts {
             change_id: wire.change_id,
             revision: wire.revision,
             action: wire.action,
             reason: wire.reason,
             element_ids: wire.element_ids,
+            anchors: wire.anchors,
             artifacts: wire.artifacts,
             bead_refs: wire.bead_refs,
             provenance: wire.provenance,
@@ -465,7 +653,12 @@ impl<'de> Deserialize<'de> for ElementChange {
             reverts_change_ids: wire.reverts_change_ids,
             prior_element_ids: wire.prior_element_ids,
             replacement_element_ids: wire.replacement_element_ids,
-        })
+        };
+        if wire.schema_version == ELEMENT_CHANGE_V2_SCHEMA_VERSION {
+            Self::new_v2(parts)
+        } else {
+            Self::new(parts)
+        }
         .map_err(serde::de::Error::custom)
     }
 }
@@ -757,6 +950,16 @@ pub enum ChangeValidationError {
     ZeroRevision,
     /// A change must affect at least one Element.
     EmptyElements,
+    /// Specification 5.0 changes require at least one exact anchor tuple.
+    EmptyAnchors,
+    /// Legacy change records cannot carry Specification 5.0 anchor tuples.
+    UnexpectedAnchors,
+    /// Planned identity, revision, and binding fields must appear together.
+    PartialPlannedAnchor,
+    /// An exact anchor tuple was repeated.
+    DuplicateAnchor,
+    /// Anchor observed identities must exactly cover the affected Element set.
+    AnchorElementMismatch,
     /// A repeated Element, change, replacement, or Bead identity was supplied.
     DuplicateIdentity,
     /// Managed changes must cite at least one causal Bead.
@@ -790,6 +993,21 @@ impl fmt::Display for ChangeValidationError {
             }
             Self::ZeroRevision => formatter.write_str("revision must be positive"),
             Self::EmptyElements => formatter.write_str("element_ids must not be empty"),
+            Self::EmptyAnchors => {
+                formatter.write_str("elements.change/2.0 records require non-empty anchors")
+            }
+            Self::UnexpectedAnchors => {
+                formatter.write_str("anchors require schema version elements.change/2.0")
+            }
+            Self::PartialPlannedAnchor => formatter.write_str(
+                "planned_element_id, planned_element_revision_id, and realization_binding_revision_id must be all present or all absent",
+            ),
+            Self::DuplicateAnchor => {
+                formatter.write_str("anchors must not contain duplicate tuples")
+            }
+            Self::AnchorElementMismatch => formatter.write_str(
+                "anchor observed_element_id values must uniquely and exactly match element_ids",
+            ),
             Self::DuplicateIdentity => {
                 formatter.write_str("identity lists must not contain duplicates")
             }
@@ -821,6 +1039,7 @@ mod tests {
     use super::*;
 
     const MANAGED: &str = r#"{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"change:api:v1","revision":1,"action":"modify","reason":"Add exact references","element_ids":["el:file-api"],"artifacts":[{"kind":"source","identity":"src/api.rs","revision":"abc123"}],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work.v4/42","project_id":"project:widgets"}],"provenance":"managed","producer":"agent:codex","recorded_at":"2026-07-20T12:00:00Z","applicability":{"project_id":"project:widgets","environment":"production","version":"1.2.0","commit":"abc123"},"outcome":"completed"}"#;
+    const V2_ANCHORED: &str = r#"{"schema_version":"elements.change/2.0","record_type":"element_change","change_id":"change:api:v2","revision":1,"action":"modify","reason":"Implement accepted API plan","element_ids":["el:file-api","el:file-config"],"anchors":[{"observed_element_id":"el:file-api","observed_state_witness":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","planned_element_id":"plan:api","planned_element_revision_id":"plan-revision:api:2","realization_binding_revision_id":"binding:api:2"},{"observed_element_id":"el:file-config","observed_state_witness":"scaffold:2026-07-23T10:00:00Z"}],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work:api"}],"provenance":"managed","producer":"agent:codex","recorded_at":"2026-07-23T10:01:00Z","applicability":{"project_id":"project:widgets","repository":"widgets","commit":"abc123"},"outcome":"completed"}"#;
 
     #[test]
     fn managed_change_round_trips_exact_bead_and_applicability() {
@@ -833,6 +1052,101 @@ mod tests {
         let encoded = serde_json::to_string(&change).unwrap();
         let decoded: ElementChange = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, change);
+    }
+
+    #[test]
+    fn v2_change_round_trips_exact_planned_and_unplanned_anchor_tuples() {
+        let change: ElementChange = serde_json::from_str(V2_ANCHORED).unwrap();
+        assert_eq!(change.schema_version(), ELEMENT_CHANGE_V2_SCHEMA_VERSION);
+        assert_eq!(change.anchors().len(), 2);
+        let planned = &change.anchors()[0];
+        assert_eq!(planned.observed_element_id().as_str(), "el:file-api");
+        assert_eq!(
+            planned.observed_state_witness().as_str(),
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            planned.planned_element_id().map(NonBlankText::as_str),
+            Some("plan:api")
+        );
+        assert_eq!(
+            planned
+                .planned_element_revision_id()
+                .map(NonBlankText::as_str),
+            Some("plan-revision:api:2")
+        );
+        assert_eq!(
+            planned
+                .realization_binding_revision_id()
+                .map(NonBlankText::as_str),
+            Some("binding:api:2")
+        );
+        assert!(change.anchors()[1].planned_element_id().is_none());
+
+        let encoded = serde_json::to_string(&change).unwrap();
+        let decoded: ElementChange = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, change);
+    }
+
+    #[test]
+    fn v2_requires_complete_planned_anchor_and_exact_observed_coverage() {
+        for field in [
+            r#","planned_element_id":"plan:api""#,
+            r#","planned_element_revision_id":"plan-revision:api:2""#,
+            r#","realization_binding_revision_id":"binding:api:2""#,
+        ] {
+            let partial = V2_ANCHORED.replace(
+                r#","planned_element_id":"plan:api","planned_element_revision_id":"plan-revision:api:2","realization_binding_revision_id":"binding:api:2""#,
+                field,
+            );
+            assert!(
+                serde_json::from_str::<ElementChange>(&partial).is_err(),
+                "accepted partial planned anchor: {partial}"
+            );
+        }
+
+        let missing = V2_ANCHORED.replace(
+            r#""element_ids":["el:file-api","el:file-config"]"#,
+            r#""element_ids":["el:file-api"]"#,
+        );
+        assert!(serde_json::from_str::<ElementChange>(&missing).is_err());
+
+        let duplicate_observed = V2_ANCHORED.replace(
+            r#""observed_element_id":"el:file-config""#,
+            r#""observed_element_id":"el:file-api""#,
+        );
+        assert!(serde_json::from_str::<ElementChange>(&duplicate_observed).is_err());
+
+        let empty = V2_ANCHORED.replace(
+            r#""anchors":[{"observed_element_id":"el:file-api","observed_state_witness":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","planned_element_id":"plan:api","planned_element_revision_id":"plan-revision:api:2","realization_binding_revision_id":"binding:api:2"},{"observed_element_id":"el:file-config","observed_state_witness":"scaffold:2026-07-23T10:00:00Z"}]"#,
+            r#""anchors":[]"#,
+        );
+        assert!(serde_json::from_str::<ElementChange>(&empty).is_err());
+    }
+
+    #[test]
+    fn v2_anchor_authority_is_strict_and_v1_remains_unchanged() {
+        let goal_field = V2_ANCHORED.replace(
+            r#""observed_state_witness":"scaffold:2026-07-23T10:00:00Z""#,
+            r#""observed_state_witness":"scaffold:2026-07-23T10:00:00Z","goal_id":"goal:api""#,
+        );
+        assert!(serde_json::from_str::<ElementChange>(&goal_field).is_err());
+
+        let wrong_bead_provider = V2_ANCHORED.replace(
+            r#""provider":"beads","record_kind":"issue""#,
+            r#""provider":"goals","record_kind":"goal""#,
+        );
+        assert!(serde_json::from_str::<ElementChange>(&wrong_bead_provider).is_err());
+
+        let blank_witness = V2_ANCHORED.replace("scaffold:2026-07-23T10:00:00Z", "   ");
+        assert!(serde_json::from_str::<ElementChange>(&blank_witness).is_err());
+
+        let v1_with_anchors = MANAGED.replace(
+            r#""element_ids":["el:file-api"]"#,
+            r#""element_ids":["el:file-api"],"anchors":[{"observed_element_id":"el:file-api","observed_state_witness":"sha256:abc"}]"#,
+        );
+        assert!(serde_json::from_str::<ElementChange>(&v1_with_anchors).is_err());
+        assert!(serde_json::from_str::<ElementChange>(MANAGED).is_ok());
     }
 
     #[test]

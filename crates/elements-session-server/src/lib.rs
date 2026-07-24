@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeSet,
+    fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -9,7 +10,9 @@ use std::{
 
 use elements_app::{
     DatasetContext, MachineError,
+    change_ledger::{self, DEFAULT_CHANGE_LEDGER},
     freshness::{FreshnessOptions, assess},
+    intent_migration,
     robot_analysis::shortest_path_response,
     robot_graph::{GraphFilter, cycles_response, graph_page, hotspots_response},
     robot_impact::{ChangeMode, ImpactService},
@@ -21,7 +24,9 @@ use elements_app::{
     },
     robot_reconcile::{IntentEvaluationOptions, policy, reconciliation},
 };
-use elements_schema::ElementKind;
+use elements_schema::{
+    ELEMENT_CHANGE_V2_SCHEMA_VERSION, ElementChangeId, ElementKind, IntentRecord,
+};
 use elements_session_protocol::{
     self as protocol, AnalysisParams, CancelParams, HierarchyParams, InitializeParams,
     InitializeResult, Message, NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent,
@@ -30,6 +35,7 @@ use elements_session_protocol::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const JSON_RPC: &str = "2.0";
 const REQUEST_QUEUE_CAPACITY: usize = 64;
@@ -427,11 +433,18 @@ impl<W: Write> Server<W> {
                         json!({
                             "id": node.id,
                             "name": node.name,
+                            "plan_kind": node.plan_kind,
                             "specificity": node.specificity,
                             "lifecycle": node.lifecycle,
                             "realization": node.realization,
+                            "current_revision_id": node.current_revision.as_ref().map_or("", |revision| revision.id.as_str()),
+                            "content_witness": node.current_revision.as_ref().map_or("", |revision| revision.content_witness.as_str()),
+                            "availability": node.availability,
+                            "applicability_state": node.applicability_state,
+                            "primary_status": node.primary_realization.as_ref().map_or("", |primary| primary.status.as_str()),
+                            "primary_observed_id": node.primary_realization.as_ref().map_or("", |primary| primary.observed_id.as_str()),
                             "parent_id": node.parent_id,
-                            "applicable": node.resolution_status != "not_applicable",
+                            "applicable": node.applicable,
                             "conformance": node.conformance,
                             "actionable": node.actionable,
                             "children": [],
@@ -470,7 +483,10 @@ impl<W: Write> Server<W> {
                     .mappings
                     .len()
                     .max(value.node.child_ids.len())
-                    .max(value.relationships.len());
+                    .max(value.relationships.len())
+                    .max(value.node.supporting_evidence.len())
+                    .max(value.node.realization_work_refs.len())
+                    .max(value.node.lifecycle_decisions.len());
                 if offset > total {
                     return Err(machine_io(
                         MachineError::new(
@@ -484,6 +500,12 @@ impl<W: Write> Server<W> {
                 let end = offset.saturating_add(page_size);
                 value.node.mappings = page_slice(value.node.mappings, offset, end);
                 value.node.child_ids = page_slice(value.node.child_ids, offset, end);
+                value.node.supporting_evidence =
+                    page_slice(value.node.supporting_evidence, offset, end);
+                value.node.realization_work_refs =
+                    page_slice(value.node.realization_work_refs, offset, end);
+                value.node.lifecycle_decisions =
+                    page_slice(value.node.lifecycle_decisions, offset, end);
                 value.relationships = page_slice(value.relationships, offset, end);
                 let mut node = value.node;
                 let mappings = std::mem::take(&mut node.mappings)
@@ -500,10 +522,191 @@ impl<W: Write> Server<W> {
                 let relationships =
                     serde_json::to_value(value.relationships).map_err(io::Error::other)?;
                 let truncated = end < total;
+                let mut data = serde_json::to_value(&node).map_err(io::Error::other)?;
+                let object = data
+                    .as_object_mut()
+                    .expect("planned node projection serializes as an object");
+                object.insert("source".into(), Value::Null);
+                object.insert(
+                    "applicability".into(),
+                    json!({"state": node.applicability_state}),
+                );
+                object.insert("mappings".into(), Value::Array(mappings));
+                object.insert("relationships".into(), relationships);
+                object.insert("findings".into(), Value::Array(Vec::new()));
+                object.insert("truncated".into(), Value::Bool(truncated));
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
-                    json!({"revision":self.revision,"data":{"id":node.id,"name":node.name,"specificity":node.specificity,"lifecycle":node.lifecycle,"realization":node.realization,"parent_id":node.parent_id,"description":node.description,"provenance":node.provenance,"confidence":node.confidence,"source":null,"applicable":node.resolution_status!="not_applicable","conformance":node.conformance,"actionable":node.actionable,"applicability":null,"mappings":mappings,"relationships":relationships,"child_ids":node.child_ids,"findings":[],"truncated":truncated},"next_page_token":truncated.then(||format!("plan-node-v1:{end}"))}),
+                    json!({"revision":self.revision,"data":data,"next_page_token":truncated.then(||format!("plan-node-v1:{end}"))}),
+                )?;
+            }
+            method::ELEMENT_CHANGE => {
+                let p: protocol::ElementChangeParams = parse(message.params)?;
+                self.require_session(&p.session_id)?;
+                self.require_revision(p.revision)?;
+                let context = self.context()?;
+                let ledger_path =
+                    authoritative_path(context, p.change_ledger.as_deref(), DEFAULT_CHANGE_LEDGER);
+                let ledger = change_ledger::load(&ledger_path).map_err(machine_io)?;
+                let change_id = ElementChangeId::new(&p.id).map_err(|error| {
+                    machine_io(
+                        MachineError::new(
+                            elements_app::ErrorKind::InvalidInput,
+                            format!("invalid Element change identity: {error}"),
+                            false,
+                        )
+                        .with_detail("id", &p.id),
+                    )
+                })?;
+                let effective = ledger.effective_change(&change_id).map_err(|error| {
+                    let kind = if ledger.change(&change_id).is_none() {
+                        elements_app::ErrorKind::NotFound
+                    } else {
+                        elements_app::ErrorKind::InvalidInput
+                    };
+                    machine_io(
+                        MachineError::new(
+                            kind,
+                            format!("inspect Element change {:?}: {error}", p.id),
+                            false,
+                        )
+                        .with_detail("id", &p.id)
+                        .with_detail("path", ledger_path.display().to_string()),
+                    )
+                })?;
+                if effective.original.schema_version() != ELEMENT_CHANGE_V2_SCHEMA_VERSION {
+                    return Err(machine_io(
+                        MachineError::new(
+                            elements_app::ErrorKind::InvalidInput,
+                            "Element change history view requires an elements.change/2.0 record",
+                            false,
+                        )
+                        .with_detail("id", &p.id)
+                        .with_detail("schema_version", effective.original.schema_version()),
+                    ));
+                }
+                let original_record =
+                    serde_json::to_value(&effective.original).map_err(io::Error::other)?;
+                let effective_record =
+                    serde_json::to_value(&effective.effective).map_err(io::Error::other)?;
+                let applicability = effective_record["applicability"]["status"]
+                    .as_str()
+                    .unwrap_or("indeterminate")
+                    .to_owned();
+                if !p.project_id.is_empty()
+                    && effective_record["applicability"]["project_id"].as_str()
+                        != Some(p.project_id.as_str())
+                {
+                    return Err(machine_io(
+                        MachineError::new(
+                            elements_app::ErrorKind::InvalidInput,
+                            "Element change does not apply to the requested project",
+                            false,
+                        )
+                        .with_detail("id", &p.id)
+                        .with_detail("project_id", &p.project_id)
+                        .with_detail(
+                            "record_project_id",
+                            effective_record["applicability"]["project_id"]
+                                .as_str()
+                                .unwrap_or(""),
+                        ),
+                    ));
+                }
+                let availability = if effective.invalidated {
+                    "invalidated"
+                } else if effective.superseded_by.is_empty() {
+                    "available"
+                } else {
+                    "superseded"
+                };
+                let anchors = effective
+                    .original
+                    .anchors()
+                    .iter()
+                    .map(|anchor| protocol::ElementChangeAnchorProjection {
+                        observed_element_id: anchor.observed_element_id().as_str().to_owned(),
+                        observed_state_witness: anchor.observed_state_witness().as_str().to_owned(),
+                        planned_element_id: anchor
+                            .planned_element_id()
+                            .map_or_else(String::new, |id| id.as_str().to_owned()),
+                        planned_element_revision_id: anchor
+                            .planned_element_revision_id()
+                            .map_or_else(String::new, |id| id.as_str().to_owned()),
+                        realization_binding_revision_id: anchor
+                            .realization_binding_revision_id()
+                            .map_or_else(String::new, |id| id.as_str().to_owned()),
+                    })
+                    .collect();
+                let bead_refs = effective
+                    .original
+                    .bead_refs()
+                    .iter()
+                    .map(|reference| {
+                        let reference = reference.as_external();
+                        protocol::ExternalReference {
+                            reference_version: reference.reference_version().to_owned(),
+                            provider: reference.provider().as_str().to_owned(),
+                            record_kind: reference.record_kind().as_str().to_owned(),
+                            native_id: reference.native_id().as_str().to_owned(),
+                            project_id: reference
+                                .project_id()
+                                .map_or_else(String::new, |id| id.as_str().to_owned()),
+                        }
+                    })
+                    .collect();
+                let data = protocol::ElementChangeProjection {
+                    schema_version: effective.original.schema_version().to_owned(),
+                    id: effective.original.change_id().as_str().to_owned(),
+                    revision: effective.original.revision(),
+                    action: original_record["action"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    reason: effective.original.reason().as_str().to_owned(),
+                    provenance: original_record["provenance"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    producer: effective.original.producer().as_str().to_owned(),
+                    recorded_at: effective.original.recorded_at().as_str().to_owned(),
+                    outcome: original_record["outcome"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    content_witness: format!(
+                        "sha256:{:x}",
+                        Sha256::digest(
+                            serde_json::to_vec(&effective.original).map_err(io::Error::other)?
+                        )
+                    ),
+                    availability: availability.into(),
+                    applicability,
+                    original_record,
+                    effective_record,
+                    anchors,
+                    bead_refs,
+                    amendment_ids: effective
+                        .amendment_ids
+                        .iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect(),
+                    superseded_by: effective
+                        .superseded_by
+                        .iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect(),
+                };
+                self.cancel_checkpoint(request_id.as_ref())?;
+                self.result(
+                    message.id,
+                    serde_json::to_value(protocol::ElementChangeResult {
+                        revision: self.revision,
+                        source_path: ledger_path.display().to_string(),
+                        data,
+                    })
+                    .map_err(io::Error::other)?,
                 )?;
             }
             method::SEARCH => {
@@ -802,6 +1005,62 @@ impl<W: Write> Server<W> {
                     json!({"revision":self.revision,"status":status,"intent_path":intent_path,"findings":findings,"items":items,"total_findings":total_findings,"next_page_token":truncated.then(||format!("analysis-v1:{end}")),"truncated":truncated}),
                 )?;
             }
+            method::PLAN_MIGRATION_AUDIT => {
+                let p: protocol::PlanMigrationAuditParams = parse(message.params)?;
+                self.require_session(&p.session_id)?;
+                self.require_revision(p.revision)?;
+                let context = self.context()?;
+                let source_path = p.intent_path.as_deref().map_or_else(
+                    || elements_app::robot_reconcile::intent_path(context),
+                    |path| authoritative_path(context, Some(path), ""),
+                );
+                let records = read_intent_records(&source_path).map_err(machine_io)?;
+                let audit =
+                    intent_migration::audit_v5(&context.model, &records).map_err(machine_io)?;
+                let offset =
+                    decode_offset_token("plan-migration-audit-v1:", p.page.page_token.as_deref())
+                        .map_err(machine_io)?;
+                if offset > audit.items.len() {
+                    return Err(machine_io(
+                        MachineError::new(
+                            elements_app::ErrorKind::InvalidInput,
+                            "plan migration audit page token is beyond the available items",
+                            true,
+                        )
+                        .with_detail("page_token", p.page.page_token.unwrap_or_default()),
+                    ));
+                }
+                let page_size = p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize;
+                let end = offset.saturating_add(page_size).min(audit.items.len());
+                let items = audit.items[offset..end]
+                    .iter()
+                    .map(migration_audit_item)
+                    .collect::<io::Result<Vec<_>>>()?;
+                let truncated = end < audit.items.len();
+                let counts = serde_json::from_value(
+                    serde_json::to_value(audit.counts).map_err(io::Error::other)?,
+                )
+                .map_err(io::Error::other)?;
+                self.cancel_checkpoint(request_id.as_ref())?;
+                self.result(
+                    message.id,
+                    serde_json::to_value(protocol::PlanMigrationAuditResult {
+                        revision: self.revision,
+                        schema_version: audit.schema_version,
+                        system_spec_version: audit.system_spec_version,
+                        read_only: audit.read_only,
+                        source_path: source_path.display().to_string(),
+                        source_schema_versions: audit.source_schema_versions,
+                        planned_record_count: audit.planned_record_count,
+                        counts,
+                        items,
+                        next_page_token: truncated
+                            .then(|| format!("plan-migration-audit-v1:{end}")),
+                        truncated,
+                    })
+                    .map_err(io::Error::other)?,
+                )?;
+            }
             method::PROVENANCE => {
                 let p: protocol::ProvenanceParams = parse(message.params)?;
                 self.require_session(&p.node.session_id)?;
@@ -883,6 +1142,9 @@ impl<W: Write> Server<W> {
                     reconciliation: true,
                     progressive_hierarchy: true,
                     planned_architecture: true,
+                    planned_architecture_v5: true,
+                    element_change_history: true,
+                    plan_migration_audit: true,
                 },
             })
             .map_err(io::Error::other)?,
@@ -1081,6 +1343,135 @@ impl<W: Write> Server<W> {
             },
         )
     }
+}
+
+fn authoritative_path(context: &DatasetContext, explicit: Option<&str>, default: &str) -> PathBuf {
+    let root = context
+        .repository_root
+        .as_ref()
+        .unwrap_or(&context.artifact_root);
+    explicit.map_or_else(
+        || root.join(default),
+        |path| {
+            let path = Path::new(path);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                root.join(path)
+            }
+        },
+    )
+}
+
+fn read_intent_records(path: &Path) -> Result<Vec<IntentRecord>, MachineError> {
+    let bytes = fs::read(path).map_err(|error| {
+        let kind = if error.kind() == io::ErrorKind::NotFound {
+            elements_app::ErrorKind::NotFound
+        } else {
+            elements_app::ErrorKind::Internal
+        };
+        MachineError::new(
+            kind,
+            format!(
+                "read plan migration audit source {}: {error}",
+                path.display()
+            ),
+            error.kind() != io::ErrorKind::InvalidData,
+        )
+        .with_detail("path", path.display().to_string())
+    })?;
+    let mut records = Vec::new();
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        let text = std::str::from_utf8(line).map_err(|error| {
+            MachineError::new(
+                elements_app::ErrorKind::InvalidInput,
+                format!(
+                    "{}:{}: plan migration audit source is not UTF-8: {error}",
+                    path.display(),
+                    index + 1
+                ),
+                false,
+            )
+            .with_detail("path", path.display().to_string())
+            .with_detail("line", (index + 1).to_string())
+        })?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        records.push(serde_json::from_str(trimmed).map_err(|error| {
+            MachineError::new(
+                elements_app::ErrorKind::InvalidInput,
+                format!(
+                    "{}:{}: invalid plan migration audit record: {error}",
+                    path.display(),
+                    index + 1
+                ),
+                false,
+            )
+            .with_detail("path", path.display().to_string())
+            .with_detail("line", (index + 1).to_string())
+        })?);
+    }
+    Ok(records)
+}
+
+fn migration_audit_item(
+    item: &intent_migration::V5MigrationAuditItem,
+) -> io::Result<protocol::PlanMigrationAuditItem> {
+    let value = serde_json::to_value(item).map_err(io::Error::other)?;
+    let category = value["category"].as_str().unwrap_or_default().to_owned();
+    let (reason, requires_human_review) = match category.as_str() {
+        "concrete_one_to_one_candidate" => (
+            "exactly one observed candidate resolves from required legacy mappings",
+            false,
+        ),
+        "missing_candidate" => (
+            "no observed candidate resolves from required legacy mappings",
+            false,
+        ),
+        "multi_match_needing_decomposition" => (
+            "multiple observed candidates require explicit plan decomposition",
+            true,
+        ),
+        "overlap_needing_resolution" => (
+            "another legacy plan claims the same singular observed candidate",
+            true,
+        ),
+        "unmapped_conceptual_record" => (
+            "conceptual legacy plan has no explicit observed mapping",
+            true,
+        ),
+        "explicit_lifecycle_decision_needed" => (
+            "legacy terminal or not-applicable lifecycle requires an explicit decision",
+            true,
+        ),
+        "composed_compatible" => (
+            "legacy composed plan can remain composed after child review",
+            false,
+        ),
+        _ => ("legacy plan has an unknown migration disposition", true),
+    };
+    Ok(protocol::PlanMigrationAuditItem {
+        plan_id: item.plan_id.clone(),
+        source_schema_version: item.source_schema_version.clone(),
+        project_id: value["project_id"].as_str().unwrap_or_default().to_owned(),
+        migration: value
+            .get("migration")
+            .cloned()
+            .filter(|value| !value.is_null()),
+        name: item.name.clone(),
+        lifecycle: value["lifecycle"].as_str().unwrap_or_default().to_owned(),
+        specificity: value["specificity"].as_str().unwrap_or_default().to_owned(),
+        category: category.clone(),
+        disposition: category,
+        reasons: vec![reason.into()],
+        requires_human_review,
+        required_mapping_ids: item.required_mapping_ids.clone(),
+        observed_ids: item.observed_ids.clone(),
+        overlap_plan_ids: item.overlap_plan_ids.clone(),
+        conflicting_plan_ids: item.overlap_plan_ids.clone(),
+    })
 }
 
 fn parse<T: DeserializeOwned>(value: Option<Value>) -> io::Result<T> {
@@ -2037,6 +2428,276 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn v5_planned_session_projection_exposes_current_revision_and_primary_overlap() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = root.path().join("scaffold.jsonl");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("elements.intent.jsonl"),
+            concat!(
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:api:1\",\"planned_element_id\":\"plan:api\",\"revision\":1,\"content_witness\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Old API\",\"specificity\":\"file\",\"lifecycle\":\"proposed\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"missing\"},\"realization_binding_revision_id\":\"binding:api:1\"}\n",
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:api:2\",\"planned_element_id\":\"plan:api\",\"revision\":2,\"content_witness\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"recorded_at\":\"2026-07-23T01:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"API\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"file:pkg/loader/ccsm.go\"},\"realization_binding_revision_id\":\"binding:api:2\"}\n",
+                "{\"schema_version\":\"elements.intent/3.0\",\"record_type\":\"planned_element\",\"id\":\"plan-revision:other:1\",\"planned_element_id\":\"plan:other\",\"revision\":1,\"content_witness\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Other\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"plan_kind\":\"concrete\",\"realization\":\"expected\",\"primary_realization\":{\"mechanism\":\"element_id\",\"element_id\":\"file:pkg/loader/ccsm.go\"},\"realization_binding_revision_id\":\"binding:other:1\"}\n"
+            ),
+        )
+        .unwrap();
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":protocol::SUPPORTED_VERSIONS,"client":{"name":"viewer","version":"1"},"capabilities":{}}),
+            ),
+            request(2, method::OPEN, json!({"input":dataset})),
+            request(
+                3,
+                method::PLAN_NODE,
+                json!({"session_id":"session-1","revision":1,"id":"plan:api"}),
+            ),
+        ];
+        let mut output = Vec::new();
+        Server::new(&mut output, root.path().to_path_buf())
+            .run(&mut BufReader::new(Cursor::new(input(&messages))))
+            .unwrap();
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        let reply = |id| {
+            replies
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+        };
+        let initialized = reply(1);
+        assert_eq!(initialized["negotiated_version"]["minor"], 1);
+        assert_eq!(initialized["capabilities"]["planned_architecture_v5"], true);
+        assert_eq!(initialized["capabilities"]["element_change_history"], true);
+        let node = &reply(3)["data"];
+        assert_eq!(node["schema_version"], "elements.intent/3.0");
+        assert_eq!(node["id"], "plan:api");
+        assert_eq!(node["current_revision"]["id"], "plan-revision:api:2");
+        assert_eq!(node["revision_count"], 2);
+        assert_eq!(
+            node["authoritative_inputs"]["planned_revision_id"],
+            "plan-revision:api:2"
+        );
+        assert!(
+            node["authoritative_inputs"]["scaffold_content_witness"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert_eq!(node["primary_realization"]["status"], "overlap");
+        assert_eq!(
+            node["primary_realization"]["candidate_ids"],
+            json!(["file:pkg/loader/ccsm.go"])
+        );
+        assert_eq!(
+            node["primary_realization"]["overlap_plan_ids"],
+            json!(["plan:other"])
+        );
+        assert_eq!(node["primary_realization"]["observed_id"], Value::Null);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One framed session covers both new read-only 1.1 services.
+    fn v11_change_history_and_migration_audit_are_exact_bounded_and_typed() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = root.path().join("scaffold.jsonl");
+        std::fs::write(
+            &dataset,
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"file:a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/a.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file:b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/b.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file:shared\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/shared.rs\"}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir(root.path().join(".elements")).unwrap();
+        std::fs::write(
+            root.path().join(".elements/elements.changes.jsonl"),
+            concat!(
+                "{\"schema_version\":\"elements.change/2.0\",\"record_type\":\"element_change\",\"change_id\":\"change:api\",\"revision\":1,\"action\":\"modify\",\"reason\":\"Implement API plan\",\"element_ids\":[\"file:a\"],",
+                "\"anchors\":[{\"observed_element_id\":\"file:a\",\"observed_state_witness\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"planned_element_id\":\"plan:candidate\",\"planned_element_revision_id\":\"plan-revision:candidate:2\",\"realization_binding_revision_id\":\"binding:candidate:2\"}],",
+                "\"bead_refs\":[{\"reference_version\":\"4.0\",\"provider\":\"beads\",\"record_kind\":\"issue\",\"native_id\":\"work:api\"}],\"provenance\":\"managed\",\"producer\":\"agent:test\",\"recorded_at\":\"2026-07-23T00:00:00Z\",\"applicability\":{\"status\":\"applicable\",\"project_id\":\"project:test\",\"commit\":\"abc123\"},\"outcome\":\"completed\"}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("elements.intent.jsonl"),
+            concat!(
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:composed\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Composed\",\"specificity\":\"capability\",\"lifecycle\":\"accepted\",\"realization\":\"composed\"}\n",
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:candidate\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"migration\":{\"system_spec_version\":\"4.0\",\"source_schema_version\":\"1.1\",\"source_sequence\":1,\"source_record_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"name\":\"Candidate\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:composed\",\"mappings\":[{\"id\":\"primary\",\"element_ids\":[\"file:a\"],\"cardinality\":\"one_or_more\"}]}\n",
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:missing\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Missing\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"element_ids\":[\"file:missing\"]}]}\n",
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:multi\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Multi\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"selector\":{\"kinds\":[\"file\"]},\"cardinality\":\"one_or_more\"}]}\n",
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:overlap-a\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Overlap A\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"element_ids\":[\"file:shared\"]}]}\n",
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:overlap-b\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Overlap B\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"semantic_locators\":[{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/shared.rs\"}]}]}\n",
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:concept\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Functional aspiration\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\",\"realization\":\"unspecified\"}\n",
+                "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:abandoned\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"Abandoned\",\"specificity\":\"file\",\"lifecycle\":\"not_applicable\",\"realization\":\"not_applicable\"}\n"
+            ),
+        )
+        .unwrap();
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":protocol::SUPPORTED_VERSIONS,"client":{"name":"viewer","version":"1"},"capabilities":{}}),
+            ),
+            request(2, method::OPEN, json!({"input":dataset})),
+            request(
+                3,
+                method::ELEMENT_CHANGE,
+                json!({"session_id":"session-1","revision":1,"id":"change:api"}),
+            ),
+            request(
+                4,
+                method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1,"page_size":6}),
+            ),
+            request(
+                5,
+                method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1,"page_size":6,"page_token":"plan-migration-audit-v1:6"}),
+            ),
+            request(
+                6,
+                method::ELEMENT_CHANGE,
+                json!({"session_id":"session-1","revision":1,"id":"change:missing"}),
+            ),
+            request(
+                7,
+                method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1,"page_token":"bad-token"}),
+            ),
+            request(
+                8,
+                method::ELEMENT_CHANGE,
+                json!({"session_id":"session-1","revision":1,"id":"change:api","project_id":"project:other"}),
+            ),
+        ];
+        let mut output = Vec::new();
+        Server::new(&mut output, root.path().to_path_buf())
+            .run(&mut BufReader::new(Cursor::new(input(&messages))))
+            .unwrap();
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        let reply = |id| {
+            replies
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+        let initialized = reply(1).result.as_ref().unwrap();
+        assert_eq!(initialized["capabilities"]["element_change_history"], true);
+        assert_eq!(initialized["capabilities"]["plan_migration_audit"], true);
+        let change = reply(3).result.as_ref().unwrap();
+        assert_eq!(change["data"]["schema_version"], "elements.change/2.0");
+        assert_eq!(change["data"]["id"], "change:api");
+        assert_eq!(change["data"]["revision"], 1);
+        assert_eq!(change["data"]["action"], "modify");
+        assert_eq!(change["data"]["reason"], "Implement API plan");
+        assert_eq!(change["data"]["provenance"], "managed");
+        assert_eq!(change["data"]["producer"], "agent:test");
+        assert_eq!(change["data"]["outcome"], "completed");
+        assert_eq!(
+            change["data"]["content_witness"].as_str().unwrap().len(),
+            71
+        );
+        assert!(
+            change["data"]["content_witness"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert_eq!(change["data"]["availability"], "available");
+        assert_eq!(change["data"]["applicability"], "applicable");
+        assert_eq!(
+            change["data"]["anchors"][0]["planned_element_revision_id"],
+            "plan-revision:candidate:2"
+        );
+        assert_eq!(
+            change["data"]["bead_refs"][0],
+            json!({
+                "reference_version": "4.0",
+                "provider": "beads",
+                "record_kind": "issue",
+                "native_id": "work:api"
+            })
+        );
+        let first = reply(4).result.as_ref().unwrap();
+        assert_eq!(first["read_only"], true);
+        assert_eq!(first["planned_record_count"], 8);
+        assert_eq!(first["items"].as_array().unwrap().len(), 6);
+        assert_eq!(first["next_page_token"], "plan-migration-audit-v1:6");
+        assert_eq!(first["counts"]["concrete_one_to_one_candidate"], 1);
+        assert_eq!(first["counts"]["missing_candidate"], 1);
+        assert_eq!(first["counts"]["multi_match_needing_decomposition"], 1);
+        assert_eq!(first["counts"]["overlap_needing_resolution"], 2);
+        assert_eq!(first["counts"]["unmapped_conceptual_record"], 1);
+        assert_eq!(first["counts"]["explicit_lifecycle_decision_needed"], 1);
+        assert_eq!(first["counts"]["composed_compatible"], 1);
+        let candidate = first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["plan_id"] == "plan:candidate")
+            .unwrap();
+        assert_eq!(candidate["project_id"], "project:test");
+        assert_eq!(
+            candidate["migration"]["source_record_digest"],
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        );
+        assert_eq!(candidate["observed_ids"], json!(["file:a"]));
+        assert_eq!(candidate["required_mapping_ids"], json!(["primary"]));
+        assert_eq!(candidate["requires_human_review"], false);
+        assert_eq!(
+            candidate["reasons"],
+            json!(["exactly one observed candidate resolves from required legacy mappings"])
+        );
+        let second = reply(5).result.as_ref().unwrap();
+        assert_eq!(second["items"].as_array().unwrap().len(), 2);
+        let overlap = second["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["plan_id"] == "plan:overlap-a")
+            .unwrap();
+        assert_eq!(overlap["category"], "overlap_needing_resolution");
+        assert_eq!(overlap["disposition"], overlap["category"]);
+        assert_eq!(overlap["requires_human_review"], true);
+        assert_eq!(
+            overlap["reasons"],
+            json!(["another legacy plan claims the same singular observed candidate"])
+        );
+        assert_eq!(overlap["conflicting_plan_ids"], overlap["overlap_plan_ids"]);
+        assert_eq!(
+            reply(6).error.as_ref().unwrap().data.as_ref().unwrap().kind,
+            "not_found"
+        );
+        assert_eq!(
+            reply(7).error.as_ref().unwrap().data.as_ref().unwrap().kind,
+            "invalid_input"
+        );
+        let mismatch = reply(8).error.as_ref().unwrap();
+        assert_eq!(mismatch.data.as_ref().unwrap().kind, "invalid_input");
+        assert_eq!(
+            mismatch.data.as_ref().unwrap().details.as_ref().unwrap()["project_id"],
+            "project:other"
         );
     }
 

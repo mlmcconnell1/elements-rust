@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use elements_schema::{
     ChangeAmendmentAction, ChangeAmendmentId, ChangeCorrection, ChangeValidationError,
-    ElementChange, ElementChangeAction, ElementChangeAmendment, ElementChangeId,
-    ElementChangeLedgerRecord, ElementId,
+    ElementChange, ElementChangeAction, ElementChangeAmendment, ElementChangeAnchor,
+    ElementChangeId, ElementChangeLedgerRecord, ElementId,
 };
 use serde::Serialize;
 
@@ -95,7 +95,9 @@ fn apply_correction(
     if let Some(value) = &fields.replacement_element_ids {
         parts.replacement_element_ids.clone_from(value);
     }
-    ElementChange::new(parts).map_err(ChangeLedgerError::InvalidCorrection)
+    change
+        .rebuild(parts)
+        .map_err(ChangeLedgerError::InvalidCorrection)
 }
 
 /// Pure append-only ledger for all Element changes in one project.
@@ -310,6 +312,52 @@ impl ElementChangeLedger {
         Ok(tombstones)
     }
 
+    /// Returns exact witnessed observed states retained after effective deletion
+    /// or native Element supersession.
+    ///
+    /// Legacy changes have no witnessed anchors and therefore contribute only
+    /// to [`Self::tombstoned_element_ids`]. Specification 5.0 anchors remain
+    /// addressable exactly as originally appended even after amendments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invariant failure only for malformed in-memory replay state.
+    pub fn tombstoned_observed_anchors(
+        &self,
+    ) -> Result<BTreeSet<ElementChangeAnchor>, ChangeLedgerError> {
+        let mut tombstones = BTreeSet::new();
+        for change in self.effective_history()? {
+            if change.invalidated {
+                continue;
+            }
+            match change.effective.action() {
+                ElementChangeAction::Delete => {
+                    tombstones.extend(change.effective.anchors().iter().cloned());
+                }
+                ElementChangeAction::Supersede => {
+                    let prior = change
+                        .effective
+                        .prior_element_ids()
+                        .iter()
+                        .collect::<BTreeSet<_>>();
+                    tombstones.extend(
+                        change
+                            .effective
+                            .anchors()
+                            .iter()
+                            .filter(|anchor| prior.contains(anchor.observed_element_id()))
+                            .cloned(),
+                    );
+                }
+                ElementChangeAction::Create
+                | ElementChangeAction::Extend
+                | ElementChangeAction::Modify
+                | ElementChangeAction::Revert => {}
+            }
+        }
+        Ok(tombstones)
+    }
+
     fn supersession_would_cycle(
         &self,
         target: &ElementChangeId,
@@ -415,6 +463,12 @@ mod tests {
     fn change(id: &str, action_fields: &str) -> ElementChangeLedgerRecord {
         record(&format!(
             r#"{{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"{id}","revision":1,{action_fields},"reason":"fixture","element_ids":["el:api"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{{}},"outcome":"completed"}}"#
+        ))
+    }
+
+    fn v2_change(id: &str, action_fields: &str) -> ElementChangeLedgerRecord {
+        record(&format!(
+            r#"{{"schema_version":"elements.change/2.0","record_type":"element_change","change_id":"{id}","revision":1,{action_fields},"reason":"v2 fixture","element_ids":["el:api"],"anchors":[{{"observed_element_id":"el:api","observed_state_witness":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","planned_element_id":"plan:api","planned_element_revision_id":"plan-revision:api:7","realization_binding_revision_id":"binding:api:3"}}],"provenance":"imported","producer":"test","recorded_at":"2026-07-23T00:00:00Z","applicability":{{}},"outcome":"completed"}}"#
         ))
     }
 
@@ -531,5 +585,73 @@ mod tests {
             amendment("change:a", "change:a", r#"{"kind":"invalidation"}"#),
         ]);
         assert_eq!(duplicate.unwrap_err(), ChangeLedgerError::DuplicateNativeId);
+    }
+
+    #[test]
+    fn v2_amendments_preserve_exact_anchor_history() {
+        let ledger = ElementChangeLedger::replay([
+            v2_change("change:v2", r#""action":"modify""#),
+            amendment(
+                "amendment:v2-outcome",
+                "change:v2",
+                r#"{"kind":"correction","fields":{"outcome":"partial"}}"#,
+            ),
+        ])
+        .unwrap();
+        let id = ElementChangeId::new("change:v2").unwrap();
+        let effective = ledger.effective_change(&id).unwrap();
+        assert_eq!(effective.original.anchors(), effective.effective.anchors());
+        let anchor = &effective.original.anchors()[0];
+        assert_eq!(
+            anchor
+                .planned_element_revision_id()
+                .map(elements_schema::NonBlankText::as_str),
+            Some("plan-revision:api:7")
+        );
+        assert_eq!(
+            anchor
+                .realization_binding_revision_id()
+                .map(elements_schema::NonBlankText::as_str),
+            Some("binding:api:3")
+        );
+
+        let invalid = ElementChangeLedger::replay([
+            v2_change("change:v2", r#""action":"modify""#),
+            amendment(
+                "amendment:rewrite-anchor",
+                "change:v2",
+                r#"{"kind":"correction","fields":{"element_ids":["el:other"]}}"#,
+            ),
+        ]);
+        assert!(matches!(
+            invalid,
+            Err(ChangeLedgerError::InvalidCorrection(
+                ChangeValidationError::AnchorElementMismatch
+            ))
+        ));
+    }
+
+    #[test]
+    fn v2_deleted_state_retains_witnessed_tombstone_and_mixed_v1_history() {
+        let ledger = ElementChangeLedger::replay([
+            change("change:legacy", r#""action":"modify""#),
+            v2_change("change:deleted", r#""action":"delete""#),
+        ])
+        .unwrap();
+        assert_eq!(ledger.records().len(), 2);
+        let tombstones = ledger.tombstoned_observed_anchors().unwrap();
+        assert_eq!(tombstones.len(), 1);
+        let anchor = tombstones.iter().next().unwrap();
+        assert_eq!(anchor.observed_element_id().as_str(), "el:api");
+        assert_eq!(
+            anchor.observed_state_witness().as_str(),
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            anchor
+                .planned_element_id()
+                .map(elements_schema::NonBlankText::as_str),
+            Some("plan:api")
+        );
     }
 }

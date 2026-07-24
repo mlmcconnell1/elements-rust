@@ -10,7 +10,7 @@ use std::{
 
 use elements_schema::{
     IntentLifecycle, IntentRecord, IntentSelector, MappingCardinality, MappingRequirement,
-    ObservedMapping, validate_intent_records,
+    ObservedMapping, PlannedElement, validate_intent_records,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -150,7 +150,9 @@ pub struct PromotionProposal {
     pub truncated: bool,
     pub items: Vec<PromotionItem>,
     pub warnings: Vec<PromotionWarning>,
-    /// Complete canonical records with only lifecycle changed to `accepted`.
+    /// Exact records to merge into the canonical stream. Legacy records and
+    /// relationships replace the selected ID; v5 planned Elements are new
+    /// retained revisions with distinct exact IDs.
     pub mutation_preview: Vec<IntentRecord>,
     pub apply: PromotionApplyInstruction,
 }
@@ -437,9 +439,13 @@ fn build_promotion_proposal(
         .iter()
         .map(|index| promotion_item(&records[*index]))
         .collect::<Result<Vec<_>, _>>()?;
+    let occupied_ids = records
+        .iter()
+        .map(|record| record.common().id.as_str())
+        .collect::<BTreeSet<_>>();
     let mutation_preview = selected
         .iter()
-        .map(|index| promoted_record(&records[*index]))
+        .map(|index| promoted_record(&records[*index], &occupied_ids))
         .collect::<Result<Vec<_>, _>>()?;
     let warnings = promotion_warnings(records, &selected_id_set, truncated);
     let proposal_digest = promotion_digest(records, &mutation_preview)?;
@@ -489,58 +495,47 @@ fn selected_promotion_indexes(
     records: &[IntentRecord],
     options: &PromotionOptions,
 ) -> Result<Vec<usize>, MachineError> {
+    let current_v5 = current_v5_revision_indexes(records);
     let by_id = records
         .iter()
         .enumerate()
         .map(|(index, record)| (record.common().id.as_str(), (index, record)))
         .collect::<BTreeMap<_, _>>();
+    let resolve_id = |id: &str| {
+        by_id
+            .get(id)
+            .map(|(index, record)| (*index, *record))
+            .or_else(|| current_v5.get(id).map(|index| (*index, &records[*index])))
+    };
     let mut selected_ids = BTreeSet::new();
     if options.all_proposed {
         selected_ids.extend(
             records
                 .iter()
-                .filter(|record| is_proposed_planned(record))
+                .enumerate()
+                .filter(|(index, record)| is_current_proposed_planned(*index, record, &current_v5))
+                .map(|(_, record)| record)
                 .map(|record| record.common().id.clone()),
         );
     } else if !options.ids.is_empty() {
         for id in &options.ids {
-            let Some((_, record)) = by_id.get(id.as_str()) else {
+            let Some((index, record)) = resolve_id(id) else {
                 return Err(invalid(format!("unknown intent id {id:?}")));
             };
-            if !is_proposed_planned(record) {
+            if !is_current_proposed_planned(index, record, &current_v5) {
                 return Err(invalid(format!(
-                    "intent {id:?} is not a proposed planned record"
+                    "intent {id:?} is not a current proposed planned record"
                 )));
             }
-            selected_ids.insert(id.clone());
+            selected_ids.insert(record.common().id.clone());
         }
     } else if let Some(parent_id) = &options.parent_id {
-        if !matches!(
-            by_id.get(parent_id.as_str()).map(|(_, record)| *record),
-            Some(IntentRecord::PlannedElement(_))
-        ) {
-            return Err(invalid(format!(
-                "parent {parent_id:?} is not a planned element"
-            )));
-        }
-        for record in records {
-            let IntentRecord::PlannedElement(element) = record else {
-                continue;
-            };
-            let mut current = Some(element.common.id.as_str());
-            while let Some(id) = current {
-                if id == parent_id {
-                    if element.lifecycle == IntentLifecycle::Proposed {
-                        selected_ids.insert(element.common.id.clone());
-                    }
-                    break;
-                }
-                current = by_id.get(id).and_then(|(_, record)| match record {
-                    IntentRecord::PlannedElement(value) => value.parent_id.as_deref(),
-                    _ => None,
-                });
-            }
-        }
+        selected_ids.extend(select_proposed_descendants(
+            records,
+            parent_id,
+            &current_v5,
+            &by_id,
+        )?);
     }
     let selected_elements = selected_ids
         .iter()
@@ -550,7 +545,12 @@ fn selected_promotion_indexes(
                 Some(IntentRecord::PlannedElement(_))
             )
         })
-        .cloned()
+        .filter_map(|id| {
+            by_id.get(id.as_str()).and_then(|(_, record)| match record {
+                IntentRecord::PlannedElement(value) => Some(value.stable_id().to_owned()),
+                _ => None,
+            })
+        })
         .collect::<BTreeSet<_>>();
     for record in records {
         if let IntentRecord::PlannedRelationship(relationship) = record
@@ -568,9 +568,98 @@ fn selected_promotion_indexes(
         .collect())
 }
 
-fn is_proposed_planned(record: &IntentRecord) -> bool {
+fn select_proposed_descendants(
+    records: &[IntentRecord],
+    parent_id: &str,
+    current_v5: &BTreeMap<&str, usize>,
+    by_id: &BTreeMap<&str, (usize, &IntentRecord)>,
+) -> Result<BTreeSet<String>, MachineError> {
+    let resolved_parent = by_id
+        .get(parent_id)
+        .map(|(index, record)| (*index, *record))
+        .or_else(|| {
+            current_v5
+                .get(parent_id)
+                .map(|index| (*index, &records[*index]))
+        });
+    let Some((parent_index, IntentRecord::PlannedElement(parent))) = resolved_parent else {
+        return Err(invalid(format!(
+            "parent {parent_id:?} is not a planned element"
+        )));
+    };
+    if parent.is_v5() && current_v5.get(parent.stable_id()).copied() != Some(parent_index) {
+        return Err(invalid(format!(
+            "parent {parent_id:?} is not the current planned element revision"
+        )));
+    }
+
+    let parent_stable_id = parent.stable_id();
+    let mut selected_ids = BTreeSet::new();
+    for (index, record) in records.iter().enumerate() {
+        let IntentRecord::PlannedElement(element) = record else {
+            continue;
+        };
+        if element.is_v5() && current_v5.get(element.stable_id()).copied() != Some(index) {
+            continue;
+        }
+        let mut current = Some(element.stable_id());
+        while let Some(id) = current {
+            if id == parent_stable_id {
+                if element.lifecycle == IntentLifecycle::Proposed {
+                    selected_ids.insert(element.common.id.clone());
+                }
+                break;
+            }
+            current = records.iter().find_map(|record| match record {
+                IntentRecord::PlannedElement(value)
+                    if value.stable_id() == id
+                        && (!value.is_v5()
+                            || current_v5.get(value.stable_id()).is_some_and(|current| {
+                                records[*current].common().id == value.common.id
+                            })) =>
+                {
+                    value.parent_id.as_deref()
+                }
+                _ => None,
+            });
+        }
+    }
+    Ok(selected_ids)
+}
+
+fn current_v5_revision_indexes(records: &[IntentRecord]) -> BTreeMap<&str, usize> {
+    let mut current = BTreeMap::<&str, (u64, usize)>::new();
+    for (index, record) in records.iter().enumerate() {
+        let IntentRecord::PlannedElement(value) = record else {
+            continue;
+        };
+        if !value.is_v5() {
+            continue;
+        }
+        let candidate = (value.revision, index);
+        if current
+            .get(value.stable_id())
+            .is_none_or(|existing| candidate.0 > existing.0)
+        {
+            current.insert(value.stable_id(), candidate);
+        }
+    }
+    current
+        .into_iter()
+        .map(|(stable_id, (_, index))| (stable_id, index))
+        .collect()
+}
+
+fn is_current_proposed_planned(
+    index: usize,
+    record: &IntentRecord,
+    current_v5: &BTreeMap<&str, usize>,
+) -> bool {
     match record {
-        IntentRecord::PlannedElement(value) => value.lifecycle == IntentLifecycle::Proposed,
+        IntentRecord::PlannedElement(value) => {
+            value.lifecycle == IntentLifecycle::Proposed
+                && (!value.is_v5() || current_v5.get(value.stable_id()).copied() == Some(index))
+        }
         IntentRecord::PlannedRelationship(value) => value.lifecycle == IntentLifecycle::Proposed,
         _ => false,
     }
@@ -604,14 +693,65 @@ fn promotion_item(record: &IntentRecord) -> Result<PromotionItem, MachineError> 
     }
 }
 
-fn promoted_record(record: &IntentRecord) -> Result<IntentRecord, MachineError> {
+fn promoted_record(
+    record: &IntentRecord,
+    occupied_ids: &BTreeSet<&str>,
+) -> Result<IntentRecord, MachineError> {
     let mut promoted = record.clone();
     match &mut promoted {
+        IntentRecord::PlannedElement(value) if value.is_v5() => {
+            promote_v5_revision(value, occupied_ids)?;
+        }
         IntentRecord::PlannedElement(value) => value.lifecycle = IntentLifecycle::Accepted,
         IntentRecord::PlannedRelationship(value) => value.lifecycle = IntentLifecycle::Accepted,
         _ => return Err(invalid("promotion selection contains a non-planned record")),
     }
     Ok(promoted)
+}
+
+fn promote_v5_revision(
+    value: &mut PlannedElement,
+    occupied_ids: &BTreeSet<&str>,
+) -> Result<(), MachineError> {
+    let previous_revision = value.revision;
+    value.revision = value
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| invalid("planned Element revision cannot be incremented"))?;
+    value.common.id = promoted_revision_id(value, previous_revision);
+    if occupied_ids.contains(value.common.id.as_str()) {
+        return Err(invalid(format!(
+            "promoted planned revision id {:?} already exists",
+            value.common.id
+        )));
+    }
+    value.lifecycle = IntentLifecycle::Accepted;
+
+    // PromotionOptions intentionally has no timestamp input. Copying recorded_at
+    // and provenance from the reviewed predecessor is the only deterministic
+    // rule that neither invents a wall-clock event nor changes source authority.
+    // The new exact ID, revision, lifecycle, and content witness still make the
+    // promotion a distinct retained state.
+    value.content_witness.clear();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.intent/3.0-planned-promotion-revision-v1\n");
+    serde_json::to_writer(DigestWriter(&mut digest), value).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("serialize promoted planned revision: {error}"),
+            true,
+        )
+    })?;
+    value.content_witness = format!("sha256:{:x}", digest.finalize());
+    Ok(())
+}
+
+fn promoted_revision_id(value: &PlannedElement, previous_revision: u64) -> String {
+    let previous_suffix = format!(":{previous_revision}");
+    value.common.id.strip_suffix(&previous_suffix).map_or_else(
+        || format!("{}:revision:{}", value.stable_id(), value.revision),
+        |prefix| format!("{prefix}:{}", value.revision),
+    )
 }
 
 fn promotion_warnings(
@@ -623,7 +763,7 @@ fn promotion_warnings(
         .iter()
         .filter_map(|record| match record {
             IntentRecord::PlannedElement(value) if selected.contains(&value.common.id) => {
-                Some(value.common.id.clone())
+                Some(value.stable_id().to_owned())
             }
             _ => None,
         })
@@ -936,6 +1076,18 @@ mod tests {
         .collect()
     }
 
+    fn v5_planned_records() -> Vec<IntentRecord> {
+        [
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:root:1","planned_element_id":"plan:root","revision":1,"content_witness":"sha256:0000000000000000000000000000000000000000000000000000000000000000","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"Root","specificity":"conceptual","lifecycle":"proposed","plan_kind":"composed","realization":"composed"}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:a:1","planned_element_id":"plan:a","revision":1,"content_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"A","specificity":"file","lifecycle":"proposed","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"file:a"},"realization_binding_revision_id":"binding:a:1","parent_id":"plan:root"}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:b:1","planned_element_id":"plan:b","revision":1,"content_witness":"sha256:2222222222222222222222222222222222222222222222222222222222222222","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"B","specificity":"file","lifecycle":"proposed","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"file:b"},"realization_binding_revision_id":"binding:b:1","parent_id":"plan:root"}"#,
+            r#"{"schema_version":"elements.intent/3.0","record_type":"planned_relationship","id":"plan-rel:a-b","provenance":"declared","project_id":"project:test","source_id":"plan:a","target_id":"plan:b","kind":"depends_on","lifecycle":"proposed","realization":"expected","observed_kinds":["import"],"rationale":"A uses B"}"#,
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_str(json).unwrap())
+        .collect()
+    }
+
     fn write_records(path: &Path, records: &[IntentRecord]) {
         write_atomic(path, records).unwrap();
     }
@@ -1214,7 +1366,7 @@ mod tests {
         assert_eq!(applied.promoted_ids.len(), 4);
         let mut expected = planned_records();
         for record in &mut expected[..4] {
-            *record = promoted_record(record).unwrap();
+            *record = promoted_record(record, &BTreeSet::new()).unwrap();
         }
         assert_eq!(read_existing(&path, false).unwrap(), expected);
         assert!(
@@ -1279,5 +1431,217 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(invalid_path).unwrap(), before);
+    }
+
+    #[test]
+    fn v5_promotion_appends_retained_revisions_and_binds_related_relationships() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.intent.jsonl");
+        let original = v5_planned_records();
+        write_records(&path, &original);
+        let options = PromotionOptions {
+            all_proposed: true,
+            ..PromotionOptions::default()
+        };
+
+        let proposal = propose_promotion(&path, &options).unwrap();
+        assert_eq!(proposal, propose_promotion(&path, &options).unwrap());
+        assert_eq!(proposal.items.len(), 4);
+        assert_eq!(proposal.mutation_preview.len(), 4);
+        let promoted_revisions = proposal
+            .mutation_preview
+            .iter()
+            .filter_map(|record| match record {
+                IntentRecord::PlannedElement(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(promoted_revisions.len(), 3);
+        assert!(promoted_revisions.iter().all(|revision| {
+            revision.revision == 2
+                && revision.lifecycle == IntentLifecycle::Accepted
+                && revision.recorded_at == "2026-07-23T00:00:00Z"
+                && revision.common.provenance == original[0].common().provenance
+                && revision.content_witness.starts_with("sha256:")
+                && !original
+                    .iter()
+                    .any(|record| record.common().id == revision.common.id)
+        }));
+        assert!(proposal.mutation_preview.iter().any(|record| matches!(
+            record,
+            IntentRecord::PlannedRelationship(value)
+                if value.common.id == "plan-rel:a-b"
+                    && value.lifecycle == IntentLifecycle::Accepted
+        )));
+
+        let applied = apply_promotion(
+            &path,
+            &options,
+            &proposal.proposal_digest,
+            &MutationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(applied.summary.created, 3);
+        assert_eq!(applied.summary.updated, 1);
+        let retained = read_existing(&path, false).unwrap();
+        assert_eq!(retained.len(), 7);
+        assert_eq!(&retained[..3], &original[..3]);
+        assert!(validate(&retained).valid);
+        for stable_id in ["plan:root", "plan:a", "plan:b"] {
+            let history = retained
+                .iter()
+                .filter_map(|record| match record {
+                    IntentRecord::PlannedElement(value) if value.stable_id() == stable_id => {
+                        Some(value)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].lifecycle, IntentLifecycle::Proposed);
+            assert_eq!(history[1].lifecycle, IntentLifecycle::Accepted);
+            assert_eq!(history[1].revision, 2);
+        }
+    }
+
+    #[test]
+    fn v5_parent_and_id_selection_resolve_stable_identity_to_current_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.intent.jsonl");
+        write_records(&path, &v5_planned_records());
+
+        let subtree = propose_promotion(
+            &path,
+            &PromotionOptions {
+                parent_id: Some("plan:root".into()),
+                ..PromotionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(subtree.total_matches, 4);
+        assert_eq!(
+            subtree
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "plan-revision:root:1",
+                "plan-revision:a:1",
+                "plan-revision:b:1",
+                "plan-rel:a-b",
+            ]
+        );
+        assert!(!subtree.warnings.iter().any(|warning| {
+            warning.code == "no_related_relationships"
+                && warning
+                    .related_ids
+                    .iter()
+                    .any(|id| id == "plan:a" || id == "plan:b")
+        }));
+
+        let stable_id = propose_promotion(
+            &path,
+            &PromotionOptions {
+                ids: BTreeSet::from(["plan:a".into()]),
+                ..PromotionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stable_id.items.len(), 1);
+        assert_eq!(stable_id.items[0].id, "plan-revision:a:1");
+    }
+
+    #[test]
+    fn v5_promotion_retry_is_idempotently_rejected_and_stale_digest_cannot_apply() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.intent.jsonl");
+        let options = PromotionOptions {
+            all_proposed: true,
+            ..PromotionOptions::default()
+        };
+        write_records(&path, &v5_planned_records());
+        let proposal = propose_promotion(&path, &options).unwrap();
+
+        let mut changed = v5_planned_records();
+        let first = propose_promotion(&path, &options).unwrap();
+        let IntentRecord::PlannedRelationship(changed_relationship) = &mut changed[3] else {
+            unreachable!();
+        };
+        changed_relationship.rationale = "relationship changed after review".into();
+        write_records(&path, &changed);
+        let relationship_changed = propose_promotion(&path, &options).unwrap();
+        assert_ne!(first.proposal_digest, relationship_changed.proposal_digest);
+        assert!(
+            relationship_changed
+                .mutation_preview
+                .iter()
+                .any(|record| matches!(
+                    record,
+                    IntentRecord::PlannedRelationship(value)
+                        if value.rationale == "relationship changed after review"
+                ))
+        );
+
+        let mut changed = v5_planned_records();
+        let IntentRecord::PlannedElement(changed_a) = &mut changed[1] else {
+            unreachable!();
+        };
+        changed_a.description = "changed after human review".into();
+        write_records(&path, &changed);
+        let changed_bytes = fs::read(&path).unwrap();
+        let stale = apply_promotion(
+            &path,
+            &options,
+            &proposal.proposal_digest,
+            &MutationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(stale.message.contains("stale or mismatched"));
+        assert_eq!(fs::read(&path).unwrap(), changed_bytes);
+
+        let current = propose_promotion(&path, &options).unwrap();
+        apply_promotion(
+            &path,
+            &options,
+            &current.proposal_digest,
+            &MutationOptions::default(),
+        )
+        .unwrap();
+        let promoted_bytes = fs::read(&path).unwrap();
+        let retry = apply_promotion(
+            &path,
+            &options,
+            &current.proposal_digest,
+            &MutationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(retry.message.contains("no proposed planned records"));
+        assert_eq!(fs::read(&path).unwrap(), promoted_bytes);
+
+        let old_exact_id = "plan-revision:a:1".to_owned();
+        let old_revision = propose_promotion(
+            &path,
+            &PromotionOptions {
+                ids: BTreeSet::from([old_exact_id]),
+                ..PromotionOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(old_revision.message.contains("not a current proposed"));
+
+        let old_parent_revision = propose_promotion(
+            &path,
+            &PromotionOptions {
+                parent_id: Some("plan-revision:root:1".into()),
+                ..PromotionOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            old_parent_revision
+                .message
+                .contains("not the current planned element revision")
+        );
     }
 }

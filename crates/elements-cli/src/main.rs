@@ -488,6 +488,15 @@ struct IntentMigrationCheckCli {
     scaffold: PathBuf,
 }
 
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust intent migration-audit-v5")]
+struct IntentMigrationAuditV5Cli {
+    #[arg(long, default_value = DEFAULT_INTENT)]
+    source: PathBuf,
+    #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
+    scaffold: PathBuf,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Scope {
     All,
@@ -1258,26 +1267,7 @@ fn output_error(error: &io::Error) -> MachineError {
 }
 
 fn capability_manifest() -> serde_json::Value {
-    let commands = [
-        ("--robot-help", "capability.manifest"),
-        ("--robot-summary", "robot.summary"),
-        ("--robot-node", "robot.node"),
-        ("--robot-search", "robot.search"),
-        ("--robot-graph", "robot.graph"),
-        ("--robot-cycles", "robot.cycles"),
-        ("--robot-hotspots", "robot.hotspots"),
-        ("--robot-layers", "robot.layers"),
-        ("--robot-rollup", "robot.rollup"),
-        ("--robot-context", "robot.context"),
-        ("--robot-impact", "robot.impact"),
-        ("--robot-shortest-path", "robot.shortest_path"),
-        ("--robot-topo-sort", "robot.topo_sort"),
-        ("--robot-violations", "robot.violations"),
-        ("--robot-progress", "robot.progress"),
-        ("--robot-plan", "robot.plan"),
-        ("--robot-plan-node", "robot.plan_node"),
-        ("--robot-reconcile", "robot.reconciliation"),
-    ];
+    let commands = robot_commands();
     serde_json::json!({
         "manifest_version":"1", "engine":{"name":"elements-rust","version":env!("CARGO_PKG_VERSION")},
         "discovery_command":"elements-rust --robot-help",
@@ -1324,13 +1314,72 @@ fn capability_manifest() -> serde_json::Value {
             "cursor":{"version":3,"prefix":"context-budget-v3"},
             "resolution_only_budget":true
         },
+        "planned_architecture_capabilities":{
+            "legacy_projection":{"supported":true,"schema_versions":["1.1","elements.intent/2.0"]},
+            "v5_projection":{
+                "supported":true,
+                "schema_version":"elements.intent/3.0",
+                "current_revision":true,
+                "singular_primary_realization":true,
+                "reverse_primary_uniqueness":true,
+                "supporting_evidence_is_non_primary":true,
+                "lifecycle_decisions":true,
+                "realization_work_refs":true,
+                "freshness_states":["current","stale","indeterminate"],
+                "resolution_states":["missing","realized","ambiguous","overlap","composed","stale","indeterminate","not_applicable"]
+            }
+        },
+        "migration_capabilities":{
+            "specification_5_audit":{
+                "supported":true,
+                "read_only":true,
+                "command":"elements-rust intent migration-audit-v5",
+                "source_schema_versions":["1.1","elements.intent/2.0"],
+                "target_schema_version":"elements.intent/3.0",
+                "invents_decomposition":false,
+                "dispositions":[
+                    "concrete_one_to_one_candidate",
+                    "missing_candidate",
+                    "multi_match_needing_decomposition",
+                    "overlap_needing_resolution",
+                    "unmapped_conceptual_record",
+                    "explicit_lifecycle_decision_needed",
+                    "composed_compatible"
+                ]
+            }
+        },
         "commands":commands.into_iter().map(|(name,schema)| serde_json::json!({
             "name":format!("elements-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"],
             "capabilities": if name == "--robot-cycles" {
                 vec!["cycle_relation_kinds", "cycle_granularity", "cycle_interpretation"]
+            } else if matches!(name, "--robot-plan" | "--robot-plan-node" | "--robot-reconcile") {
+                vec!["planned_architecture_v5", "singular_primary_realization", "current_planned_revision"]
             } else { Vec::<&str>::new() }
         })).collect::<Vec<_>>()
     })
+}
+
+fn robot_commands() -> [(&'static str, &'static str); 18] {
+    [
+        ("--robot-help", "capability.manifest"),
+        ("--robot-summary", "robot.summary"),
+        ("--robot-node", "robot.node"),
+        ("--robot-search", "robot.search"),
+        ("--robot-graph", "robot.graph"),
+        ("--robot-cycles", "robot.cycles"),
+        ("--robot-hotspots", "robot.hotspots"),
+        ("--robot-layers", "robot.layers"),
+        ("--robot-rollup", "robot.rollup"),
+        ("--robot-context", "robot.context"),
+        ("--robot-impact", "robot.impact"),
+        ("--robot-shortest-path", "robot.shortest_path"),
+        ("--robot-topo-sort", "robot.topo_sort"),
+        ("--robot-violations", "robot.violations"),
+        ("--robot-progress", "robot.progress"),
+        ("--robot-plan", "robot.plan"),
+        ("--robot-plan-node", "robot.plan_node"),
+        ("--robot-reconcile", "robot.reconciliation"),
+    ]
 }
 
 #[allow(clippy::too_many_lines)] // complete public JSON Schema remains auditable in one value
@@ -1692,6 +1741,7 @@ fn run_intent(
         "promote" => run_intent_promote(arguments, cwd, stdout, stderr),
         "migrate-v4" => run_intent_migrate_v4(arguments, cwd, stdout, stderr),
         "migration-check" => run_intent_migration_check(arguments, cwd, stdout, stderr),
+        "migration-audit-v5" => run_intent_migration_audit_v5(arguments, cwd, stdout, stderr),
         _ => mutation_error(stderr, &format!("unknown intent command {command:?}")),
     }
 }
@@ -1864,7 +1914,7 @@ fn write_change_mutation_response(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate         Validate an intent file or input stream\n  view             Inspect filtered intent records\n  import           Atomically merge an intent batch\n  upsert           Atomically insert or replace one intent record\n  mapping          Suggest a deterministic mapping from an observed element\n  promotion        Generate a read-only proposed-to-accepted review proposal\n  promote          Apply an explicitly approved, digest-bound proposal\n  migrate-v4       Validate and migrate legacy intent with retained recovery bytes\n  migration-check  Verify the deterministic v4 migration and report\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate            Validate an intent file or input stream\n  view                Inspect filtered intent records\n  import              Atomically merge an intent batch\n  upsert              Atomically insert or replace one intent record\n  mapping             Suggest a deterministic mapping from an observed element\n  promotion           Generate a read-only proposed-to-accepted review proposal\n  promote             Apply an explicitly approved, digest-bound proposal\n  migrate-v4          Validate and migrate legacy intent with retained recovery bytes\n  migration-check     Verify the deterministic v4 migration and report\n  migration-audit-v5  Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn intent_path(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
@@ -2142,6 +2192,41 @@ fn run_intent_migration_check(
         repository_root: cwd,
     };
     match arch_app::intent_migration::check(&paths) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_intent_migration_audit_v5(
+    arguments: Vec<OsString>,
+    cwd: &std::path::Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match IntentMigrationAuditV5Cli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let source = intent_path(&cli.source, cwd);
+    let scaffold = intent_path(&cli.scaffold, cwd);
+    let records = match std::fs::read(&source)
+        .map_err(|error| {
+            format!(
+                "read v5 migration audit source {}: {error}",
+                source.display()
+            )
+        })
+        .and_then(|bytes| {
+            arch_app::intent_mutation::parse_intent_input(&bytes).map_err(|error| error.message)
+        }) {
+        Ok(records) => records,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    let context = match DatasetContext::load(Some(&scaffold), cwd) {
+        Ok(context) => context,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    match arch_app::intent_migration::audit_v5(&context.model, &records) {
         Ok(response) => write_json_stdout(stdout, stderr, &response),
         Err(error) => mutation_error(stderr, &error.message),
     }
@@ -2985,6 +3070,88 @@ mod tests {
         format!(
             r#"{{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"{id}","revision":1,"action":"modify","reason":"CLI fixture","element_ids":["el:api"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{{}},"outcome":"completed"}}"#
         )
+    }
+
+    #[test]
+    fn robot_manifest_advertises_versioned_v5_planning_semantics() {
+        let manifest = capability_manifest();
+        let v5 = &manifest["planned_architecture_capabilities"]["v5_projection"];
+        assert_eq!(v5["schema_version"], "elements.intent/3.0");
+        assert_eq!(v5["singular_primary_realization"], true);
+        assert_eq!(v5["reverse_primary_uniqueness"], true);
+        assert!(
+            v5["resolution_states"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("overlap"))
+        );
+        let plan = manifest["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == "elements-rust --robot-plan")
+            .unwrap();
+        assert!(
+            plan["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("planned_architecture_v5"))
+        );
+        assert_eq!(
+            manifest["migration_capabilities"]["specification_5_audit"]["read_only"],
+            true
+        );
+        assert_eq!(
+            manifest["migration_capabilities"]["specification_5_audit"]["invents_decomposition"],
+            false
+        );
+    }
+
+    #[test]
+    fn v5_migration_audit_cli_is_read_only_and_machine_readable() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("scaffold.jsonl"),
+            "{\"record_type\":\"element\",\"id\":\"file:api\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/api.rs\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("legacy.jsonl"),
+            "{\"schema_version\":\"elements.intent/2.0\",\"record_type\":\"planned_element\",\"id\":\"plan:api\",\"provenance\":\"declared\",\"project_id\":\"project:test\",\"name\":\"API\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[{\"id\":\"primary\",\"element_ids\":[\"file:api\"]}]}\n",
+        )
+        .unwrap();
+        let source_before = fs::read(root.path().join("legacy.jsonl")).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "elements-rust",
+                    "intent",
+                    "migration-audit-v5",
+                    "--source",
+                    "legacy.jsonl",
+                    "--scaffold",
+                    "scaffold.jsonl",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let audit: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(audit["read_only"], true);
+        assert_eq!(
+            audit["items"][0]["category"],
+            "concrete_one_to_one_candidate"
+        );
+        assert_eq!(
+            fs::read(root.path().join("legacy.jsonl")).unwrap(),
+            source_before
+        );
     }
 
     #[test]

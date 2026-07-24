@@ -84,10 +84,36 @@ The long-lived Rust session protocol uses explicit version negotiation during in
 - A minor change is backward-compatible, including additive optional methods, events, capabilities, enum values handled as unknown, or fields with defined defaults.
 - Initialization exchanges protocol range, application version, and capabilities. The peers select a mutually supported version or fail with a structured incompatibility error.
 - Optional behavior is capability-negotiated; version numbers alone must not imply support.
+- Listing an optional method or schema in the language-neutral manifest reserves
+  and types the surface but does not advertise runtime availability. A client
+  calls that surface only when the negotiated protocol version and its specific
+  capability permit it.
+- A server capability is a positive behavioral assertion, not a roadmap flag.
+  The server advertises it only when the authoritative projection, validation,
+  structured errors, and required freshness/applicability behavior are
+  implemented.
 - Requests and responses derived from repository state carry a model revision so the viewer can discard stale results.
 - Unknown optional fields must be ignored. Unknown required methods, required capabilities, or incompatible major versions must fail explicitly.
 
 Protocol messages are defined in a language-neutral specification with shared fixtures. Go and Rust bindings must conform to that specification rather than evolving independently.
+
+Protocol 1.1 preserves the complete 1.0 compatibility surface and introduces
+three independently gated Specification 5.0 capabilities:
+
+- `planned_architecture_v5` covers the v5 planned projection and may be
+  advertised only when the current retained planned revision, singular
+  planned-to-observed reconciliation result, and its authoritative inputs are
+  available;
+- `element_change_history` covers immutable Element-change resolution with
+  exact anchor tuples;
+- `plan_migration_audit` covers read-only legacy-plan classification.
+
+No capability in this set implies either of the others. In particular, an
+engine may correctly advertise `planned_architecture_v5` while leaving
+`element_change_history` and `plan_migration_audit` false. A negotiated 1.1
+version without the relevant capability remains unsupported for that optional
+operation, while a peer that negotiates 1.0 continues to use the legacy
+contract.
 
 ## Artifact and Schema Versioning
 
