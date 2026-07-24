@@ -327,7 +327,13 @@ fn analyze(
         .collect::<BTreeMap<_, _>>();
     let mut roots = BTreeSet::new();
     for change in &mut changes {
-        if let Some(id) = paths.get(&change.path) {
+        let resolved_id = paths.get(&change.path).or_else(|| {
+            change
+                .old_path
+                .as_ref()
+                .and_then(|old_path| paths.get(old_path))
+        });
+        if let Some(id) = resolved_id {
             change.node_id = Some(id.clone());
             change.resolved = true;
             roots.insert(id.clone());
