@@ -1368,34 +1368,64 @@ mod tests {
 
     #[test]
     fn tracked_planned_intent_fixture_is_valid_and_reconciles() {
-        let fixture =
+        let source =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/planned-intent");
-        let context =
-            DatasetContext::load(Some(&fixture.join("elements.scaffold.jsonl")), &fixture).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        fs::copy(
+            source.join("elements.intent.jsonl"),
+            fixture.path().join("elements.intent.jsonl"),
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(fixture.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::copy(
+            source.join("elements.scaffold.jsonl"),
+            fixture.path().join("elements.scaffold.jsonl"),
+        )
+        .unwrap();
+        let context = DatasetContext::load(
+            Some(&fixture.path().join("elements.scaffold.jsonl")),
+            fixture.path(),
+        )
+        .unwrap();
         let response = plan(
             &context,
             &IntentEvaluationOptions::default(),
             &PlanOptions::default(),
         )
         .unwrap();
-        assert_eq!(response.nodes.len(), 4);
+        assert_eq!(response.nodes.len(), 6);
         assert_eq!(response.relationships.len(), 1);
         assert_eq!(
             response.relationships[0].state,
             ReconciliationState::Satisfied
         );
-        assert!(
-            response.nodes.iter().any(|node| {
-                node.id == "plan:application" && node.resolution_status == "unmapped"
-            })
-        );
+        let application = response
+            .nodes
+            .iter()
+            .find(|node| node.id == "plan:application")
+            .unwrap();
+        assert_eq!(application.resolution_status, "composed");
+        assert_eq!(application.conformance, PlanConformance::Conforming);
         let package = response
             .nodes
             .iter()
             .find(|node| node.id == "plan:package")
             .unwrap();
-        assert_eq!(package.mappings[0].status, "not_evaluated");
-        assert!(package.mappings[0].observed_ids.is_empty());
+        assert_eq!(package.resolution_status, "not_evaluated_lifecycle");
+        assert!(package.observed_ids.is_empty());
+        let api = response
+            .nodes
+            .iter()
+            .find(|node| node.id == "plan:api")
+            .unwrap();
+        assert_eq!(api.current_revision.as_ref().unwrap().revision, 2);
         assert!(
             response
                 .nodes
