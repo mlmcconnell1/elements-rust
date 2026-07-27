@@ -1,8 +1,10 @@
 use elements_app::DatasetContext;
 use elements_app::robot_read::{RobotFilter, summary};
-use elements_app::scaffold::{ScaffoldOptions, default_extractors, generate};
-use elements_core::{ArchitectureModel, registry::Registry};
-use elements_schema::Record;
+use elements_app::scaffold::{
+    ScaffoldOptions, default_extractors, generate, write_semantic_artifact,
+};
+use elements_core::{ArchitectureModel, SemanticGraph, registry::Registry};
+use elements_schema::{Record, V6Record, decode_v6_record, validate_v6_records};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -400,4 +402,135 @@ fn selfhost_scaffold_is_structural_loadable_and_robot_consumable() {
     assert!(response.total_nodes > count(elements_schema::ElementKind::File));
     assert!(response.total_edges > 0);
     assert!(!response.packages.is_empty());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn semantic_scaffold_round_trips_real_extractors_with_honest_coverage() {
+    let repo = tempfile::tempdir().unwrap();
+    write(repo.path(), "go.mod", "module example.test/semantic\n");
+    write(repo.path(), "main.go", "package main\nfunc main() {\n}\n");
+    write(
+        repo.path(),
+        "py/app.py",
+        "class Service:\n    def run(self):\n        return 1\n",
+    );
+    write(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname='semantic'\nversion='0.1.0'\n",
+    );
+    write(repo.path(), "src/lib.rs", "pub fn load() {}\n");
+    let options = ScaffoldOptions {
+        languages: BTreeSet::from(["go".into(), "python".into(), "rust".into()]),
+    };
+    let mut registry = Registry::new();
+    let first = generate(repo.path(), &options, &default_extractors(), &mut registry).unwrap();
+    let bytes = first.to_semantic_jsonl().unwrap();
+    let artifact = repo.path().join(".elements/test-semantic-scaffold.jsonl");
+    write_semantic_artifact(&first, &artifact).unwrap();
+    assert_eq!(fs::read(&artifact).unwrap(), bytes);
+    let decoded = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(decode_v6_record)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(!validate_v6_records(&decoded).has_errors());
+    assert_eq!(
+        decoded
+            .iter()
+            .filter(|record| matches!(record, V6Record::LensDefinition(_)))
+            .count(),
+        7
+    );
+    assert_eq!(
+        decoded
+            .iter()
+            .filter(|record| matches!(record, V6Record::RelationshipType(_)))
+            .count(),
+        elements_schema::CORE_RELATIONSHIP_TYPES.len()
+    );
+
+    let observed = decoded
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::ObservedElement(value) => Some(value),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        observed
+            .iter()
+            .all(|element| element.semantic_locator.is_some())
+    );
+    for name in ["main", "Service", "run"] {
+        let element = observed
+            .iter()
+            .find(|element| element.name.as_deref() == Some(name))
+            .unwrap();
+        assert!(
+            element.source_fragments.iter().any(|fragment| {
+                fragment.line_start.is_some()
+                    && fragment.line_end.is_some()
+                    && fragment.input_witness.as_str().starts_with("sha256:")
+            }),
+            "{name} must retain witnessed source span evidence"
+        );
+    }
+
+    let definitions = decoded
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::RelationshipType(value) => Some((value.relationship_type_id.as_str(), value)),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let element_kinds = observed
+        .iter()
+        .map(|element| (element.id.as_str(), element.element_kind.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    for relationship in decoded.iter().filter_map(|record| match record {
+        V6Record::ObservedRelationship(value) => Some(value),
+        _ => None,
+    }) {
+        let definition = definitions[relationship.relationship_type_id.as_str()];
+        assert!(definition
+            .valid_source_kinds
+            .iter()
+            .any(|kind| kind.as_str() == element_kinds[relationship.source_element_id.as_str()]));
+        assert!(definition
+            .valid_target_kinds
+            .iter()
+            .any(|kind| kind.as_str() == element_kinds[relationship.target_element_id.as_str()]));
+    }
+    let coverage = decoded
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::ObservationCoverage(value) => Some(value),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        coverage.len(),
+        elements_schema::CORE_RELATIONSHIP_TYPES.len()
+    );
+    assert!(coverage.iter().any(|coverage| {
+        coverage.relationship_type_id.as_ref().is_some_and(|id| {
+            id.as_str() == "elements.core/instantiates"
+                && coverage.state == elements_schema::CoverageState::NotObserved
+        })
+    }));
+    assert!(
+        SemanticGraph::from_records(&decoded)
+            .diagnostics()
+            .is_empty()
+    );
+
+    let mut registry_bytes = Vec::new();
+    registry.save(&mut registry_bytes).unwrap();
+    let mut restored = Registry::load(&registry_bytes[..]).unwrap();
+    let second = generate(repo.path(), &options, &default_extractors(), &mut restored).unwrap();
+    assert_eq!(bytes, second.to_semantic_jsonl().unwrap());
+    assert_eq!(first.to_jsonl().unwrap(), second.to_jsonl().unwrap());
 }

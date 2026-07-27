@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{BeadReference, ProjectId, RealizationWorkRole};
+use crate::{BeadReference, ProjectId, RealizationWorkRole, SemanticLocator};
 
 /// Multi-application system specification implemented by these contracts.
 pub const V6_SYSTEM_SPEC_VERSION: &str = "6.0";
@@ -21,6 +21,8 @@ pub const V6_PLANNED_ASSERTION_SCHEMA_VERSION: &str = "elements.intent/4.0";
 pub const V6_SEMANTIC_GRAPH_SCHEMA_VERSION: &str = "elements.graph/2.0";
 /// Relationship-type definition schema.
 pub const V6_RELATIONSHIP_REGISTRY_SCHEMA_VERSION: &str = "elements.relationship_registry/1.0";
+/// Relationship-lens definition schema.
+pub const V6_LENS_REGISTRY_SCHEMA_VERSION: &str = "elements.lens_registry/1.0";
 /// Observation-coverage schema.
 pub const V6_OBSERVATION_COVERAGE_SCHEMA_VERSION: &str = "elements.observation_coverage/1.0";
 /// Planned-to-observed correspondence schema.
@@ -663,6 +665,42 @@ pub struct RelationshipTypeDefinition {
     pub recorded_at: V6Identity,
 }
 
+/// One immutable, discoverable relationship-lens definition.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LensDefinition {
+    pub schema_version: String,
+    pub record_type: String,
+    pub id: V6Identity,
+    pub lens_id: V6Identity,
+    pub revision: u64,
+    pub content_witness: ContentWitness,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationship_family_ids: Vec<RelationshipTypeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationship_type_ids: Vec<RelationshipTypeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub element_kinds: Vec<V6Identity>,
+    pub compatibility_version: V6Identity,
+    pub provider_id: V6Identity,
+    pub provenance: V6Provenance,
+    pub recorded_at: V6Identity,
+}
+
+/// Exact source evidence which contributed to one observed Element.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedSourceFragment {
+    pub repo_relative_path: V6Identity,
+    pub language: V6Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<usize>,
+    pub input_witness: ContentWitness,
+}
+
 /// Observed semantic Element record.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -672,6 +710,12 @@ pub struct ObservedElementRecord {
     pub id: V6Identity,
     pub revision_id: V6Identity,
     pub element_kind: V6Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_locator: Option<SemanticLocator>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_fragments: Vec<ObservedSourceFragment>,
     pub content_witness: ContentWitness,
     pub snapshot: SnapshotWitness,
     pub applicability: ApplicabilityContext,
@@ -853,6 +897,7 @@ pub struct ReconciliationRecord {
 pub enum V6Record {
     PlannedAssertion(PlannedArchitectureAssertion),
     RelationshipType(RelationshipTypeDefinition),
+    LensDefinition(LensDefinition),
     ObservedElement(ObservedElementRecord),
     ObservedRelationship(ObservedRelationshipRecord),
     ObservationCoverage(ObservationCoverageRecord),
@@ -887,6 +932,7 @@ impl<'de> Deserialize<'de> for V6Record {
             "relationship_type_definition" => {
                 decode!(RelationshipType, RelationshipTypeDefinition)
             }
+            "lens_definition" => decode!(LensDefinition, LensDefinition),
             "observed_element" => decode!(ObservedElement, ObservedElementRecord),
             "observed_relationship" => {
                 decode!(ObservedRelationship, ObservedRelationshipRecord)
@@ -914,6 +960,7 @@ impl Serialize for V6Record {
         match self {
             Self::PlannedAssertion(record) => record.serialize(serializer),
             Self::RelationshipType(record) => record.serialize(serializer),
+            Self::LensDefinition(record) => record.serialize(serializer),
             Self::ObservedElement(record) => record.serialize(serializer),
             Self::ObservedRelationship(record) => record.serialize(serializer),
             Self::ObservationCoverage(record) => record.serialize(serializer),
@@ -1018,6 +1065,7 @@ impl V6Record {
         match self {
             Self::PlannedAssertion(record) => record.assertion_id.as_str(),
             Self::RelationshipType(record) => record.relationship_type_id.as_str(),
+            Self::LensDefinition(record) => record.lens_id.as_str(),
             Self::ObservedElement(record) => record.id.as_str(),
             Self::ObservedRelationship(record) => record.id.as_str(),
             Self::ObservationCoverage(record) => record.coverage_id.as_str(),
@@ -1032,6 +1080,7 @@ impl V6Record {
         match self {
             Self::PlannedAssertion(record) => Some(record.id.as_str()),
             Self::RelationshipType(record) => Some(record.id.as_str()),
+            Self::LensDefinition(record) => Some(record.id.as_str()),
             Self::ObservedElement(record) => Some(record.revision_id.as_str()),
             Self::ObservedRelationship(record) => Some(record.revision_id.as_str()),
             Self::ObservationCoverage(record) => Some(record.revision_id.as_str()),
@@ -1046,6 +1095,7 @@ impl V6Record {
         match self {
             Self::PlannedAssertion(record) => &record.schema_version,
             Self::RelationshipType(record) => &record.schema_version,
+            Self::LensDefinition(record) => &record.schema_version,
             Self::ObservedElement(record) => &record.schema_version,
             Self::ObservedRelationship(record) => &record.schema_version,
             Self::ObservationCoverage(record) => &record.schema_version,
@@ -1060,6 +1110,7 @@ impl V6Record {
         match self {
             Self::PlannedAssertion(record) => &record.content_witness,
             Self::RelationshipType(record) => &record.content_witness,
+            Self::LensDefinition(record) => &record.content_witness,
             Self::ObservedElement(record) => &record.content_witness,
             Self::ObservedRelationship(record) => &record.content_witness,
             Self::ObservationCoverage(record) => &record.content_witness,
@@ -1078,6 +1129,9 @@ impl V6Record {
             Self::PlannedAssertion(record) => validate_assertion(&mut result, self, record),
             Self::RelationshipType(record) => {
                 validate_relationship_definition(&mut result, self, record);
+            }
+            Self::LensDefinition(record) => {
+                validate_lens_definition(&mut result, self, record);
             }
             Self::ObservedElement(record) => {
                 validate_observation_common(
@@ -1138,6 +1192,11 @@ fn validate_version_and_type(result: &mut V6ValidationResult, record: &V6Record)
             V6_RELATIONSHIP_REGISTRY_SCHEMA_VERSION,
             value.record_type.as_str(),
             "relationship_type_definition",
+        ),
+        V6Record::LensDefinition(value) => (
+            V6_LENS_REGISTRY_SCHEMA_VERSION,
+            value.record_type.as_str(),
+            "lens_definition",
         ),
         V6Record::ObservedElement(value) => (
             V6_SEMANTIC_GRAPH_SCHEMA_VERSION,
@@ -1227,21 +1286,47 @@ fn validate_assertion(
             "accepted assertions require rationale",
         );
     }
-    let terminal = matches!(
+    let decision_required = matches!(
         record.lifecycle,
-        AssertionLifecycle::Withdrawn
+        AssertionLifecycle::Accepted
+            | AssertionLifecycle::Withdrawn
             | AssertionLifecycle::NotApplicable
             | AssertionLifecycle::Superseded
     );
-    if terminal != record.lifecycle_decision.is_some() {
+    if decision_required != record.lifecycle_decision.is_some() {
         result.error(
             whole,
             V6ValidationCode::InvalidLifecycleDecision,
             "lifecycle_decision",
-            "terminal lifecycle states require exactly one explicit decision",
+            "accepted and terminal lifecycle states require exactly one explicit decision",
         );
     }
     if let Some(decision) = &record.lifecycle_decision {
+        let kind_matches_lifecycle = matches!(
+            (record.lifecycle, decision.kind),
+            (
+                AssertionLifecycle::Accepted,
+                AssertionLifecycleDecisionKind::Acceptance
+            ) | (
+                AssertionLifecycle::Withdrawn,
+                AssertionLifecycleDecisionKind::Withdrawal
+                    | AssertionLifecycleDecisionKind::Replacement
+            ) | (
+                AssertionLifecycle::NotApplicable,
+                AssertionLifecycleDecisionKind::NotApplicable
+            ) | (
+                AssertionLifecycle::Superseded,
+                AssertionLifecycleDecisionKind::Supersession
+            )
+        );
+        if !kind_matches_lifecycle {
+            result.error(
+                whole,
+                V6ValidationCode::InvalidLifecycleDecision,
+                "lifecycle_decision.kind",
+                "decision kind must match the retained lifecycle",
+            );
+        }
         let needs_replacement = matches!(
             decision.kind,
             AssertionLifecycleDecisionKind::Replacement
@@ -1479,6 +1564,34 @@ fn validate_relationship_definition(
             V6ValidationCode::BlankRequiredField,
             "relationship_type_definition",
             "source/target kinds, applicability, authority, and provenance are required",
+        );
+    }
+}
+
+fn validate_lens_definition(
+    result: &mut V6ValidationResult,
+    whole: &V6Record,
+    record: &LensDefinition,
+) {
+    validate_positive_revision(result, whole, record.revision);
+    if record.relationship_family_ids.is_empty() && record.relationship_type_ids.is_empty() {
+        result.error(
+            whole,
+            V6ValidationCode::BlankRequiredField,
+            "lens_definition",
+            "at least one relationship family or type is required",
+        );
+    }
+    for relationship_type_id in record
+        .relationship_family_ids
+        .iter()
+        .chain(record.relationship_type_ids.iter())
+    {
+        validate_relationship_identity(
+            result,
+            whole,
+            "relationship_type_ids",
+            relationship_type_id,
         );
     }
 }
@@ -1917,6 +2030,7 @@ fn expected_schema_for_type(record_type: &str) -> Option<&'static str> {
     match record_type {
         "planned_architecture_assertion" => Some(V6_PLANNED_ASSERTION_SCHEMA_VERSION),
         "relationship_type_definition" => Some(V6_RELATIONSHIP_REGISTRY_SCHEMA_VERSION),
+        "lens_definition" => Some(V6_LENS_REGISTRY_SCHEMA_VERSION),
         "observed_element" | "observed_relationship" => Some(V6_SEMANTIC_GRAPH_SCHEMA_VERSION),
         "observation_coverage" => Some(V6_OBSERVATION_COVERAGE_SCHEMA_VERSION),
         "correspondence_revision" => Some(V6_CORRESPONDENCE_SCHEMA_VERSION),
@@ -1966,6 +2080,7 @@ pub fn validate_v6_records<'a>(
     let mut revision_ids = BTreeSet::new();
     let mut histories: BTreeMap<(String, &'static str), Vec<(u64, &V6Record)>> = BTreeMap::new();
     let mut assertion_revision_ids = BTreeSet::new();
+    let mut relationship_definition_revisions = BTreeMap::new();
     let mut coverage_revision_ids = BTreeSet::new();
     let mut correspondence_revision_ids = BTreeSet::new();
 
@@ -1992,6 +2107,19 @@ pub fn validate_v6_records<'a>(
             V6Record::RelationshipType(value) => {
                 histories
                     .entry((value.relationship_type_id.to_string(), "relationship_type"))
+                    .or_default()
+                    .push((value.revision, record));
+                relationship_definition_revisions.insert(
+                    value.id.as_str(),
+                    (
+                        value.relationship_type_id.as_str(),
+                        value.content_witness.as_str(),
+                    ),
+                );
+            }
+            V6Record::LensDefinition(value) => {
+                histories
+                    .entry((value.lens_id.to_string(), "lens_definition"))
                     .or_default()
                     .push((value.revision, record));
             }
@@ -2035,6 +2163,47 @@ pub fn validate_v6_records<'a>(
 
     for record in &records {
         match record {
+            V6Record::ObservedRelationship(value) => {
+                if let Some(revision_id) = &value.relationship_definition_revision_id {
+                    let resolved = relationship_definition_revisions
+                        .get(revision_id.as_str())
+                        .is_some_and(|(relationship_type_id, witness)| {
+                            *relationship_type_id == value.relationship_type_id.as_str()
+                                && value
+                                    .relationship_definition_witness
+                                    .as_ref()
+                                    .is_some_and(|value| value.as_str() == *witness)
+                        });
+                    if !resolved {
+                        result.error(
+                            record,
+                            V6ValidationCode::BrokenReference,
+                            "relationship_definition_revision_id",
+                            "does not resolve to the exact typed definition and witness",
+                        );
+                    }
+                }
+            }
+            V6Record::ObservationCoverage(value) => {
+                for revision_id in &value.relationship_definition_revision_ids {
+                    let resolved = relationship_definition_revisions
+                        .get(revision_id.as_str())
+                        .is_some_and(|(relationship_type_id, _)| {
+                            value
+                                .relationship_type_id
+                                .as_ref()
+                                .is_none_or(|value| value.as_str() == *relationship_type_id)
+                        });
+                    if !resolved {
+                        result.error(
+                            record,
+                            V6ValidationCode::BrokenReference,
+                            "relationship_definition_revision_ids",
+                            "contains an unknown or differently typed definition revision",
+                        );
+                    }
+                }
+            }
             V6Record::Correspondence(value) => {
                 if !assertion_revision_ids.contains(value.planned_assertion_revision_id.as_str()) {
                     result.error(
@@ -2077,9 +2246,8 @@ pub fn validate_v6_records<'a>(
             }
             V6Record::PlannedAssertion(_)
             | V6Record::RelationshipType(_)
-            | V6Record::ObservedElement(_)
-            | V6Record::ObservedRelationship(_)
-            | V6Record::ObservationCoverage(_) => {}
+            | V6Record::LensDefinition(_)
+            | V6Record::ObservedElement(_) => {}
         }
     }
     result.sort();
@@ -2119,6 +2287,7 @@ pub fn v6_schema_manifest() -> V6SchemaManifest {
                 "relationship_registry",
                 V6_RELATIONSHIP_REGISTRY_SCHEMA_VERSION,
             ),
+            ("lens_registry", V6_LENS_REGISTRY_SCHEMA_VERSION),
         ]),
         assertion_target_kinds: vec!["node", "relationship", "placement", "cardinality"],
         coverage_states: vec![

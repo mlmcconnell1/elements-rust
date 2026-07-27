@@ -15,13 +15,21 @@ use elements_core::{
     pyextract::PythonExtractor,
     registry::{Kind, Locator, Registry, RegistryError},
     rustextract::RustExtractor,
+    semantic_graph::{LensDefinition, core_lenses},
 };
 use elements_schema::{
-    CommonFields, Containment, ContainmentType, Dependency, DependencyKind, Element, ElementKind,
-    FunctionFact, Model, Origin, Provenance, Record, RecordType, SemanticLocator, SourceTrace,
-    StructuralLevel,
+    ApplicabilityContext, CommonFields, Containment, ContainmentType, ContentWitness,
+    CoverageState, Dependency, DependencyKind, Element, ElementKind, FunctionFact, Model,
+    ObservationAuthority, ObservationCoverageRecord, ObservedElementRecord,
+    ObservedRelationshipRecord, Origin, ProjectId, Provenance, Record, RecordType,
+    RelationshipCardinalitySemantics, RelationshipDirection, RelationshipSemantics,
+    RelationshipTypeDefinition, RelationshipTypeId, SemanticLocator, SnapshotWitness, SourceTrace,
+    StructuralLevel, V6_OBSERVATION_COVERAGE_SCHEMA_VERSION,
+    V6_RELATIONSHIP_REGISTRY_SCHEMA_VERSION, V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity,
+    V6Provenance, V6ProvenanceKind, V6Record, compute_v6_content_witness,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Default, Deserialize)]
 struct CargoManifest {
@@ -58,6 +66,7 @@ struct CargoTarget {
 }
 
 pub const DEFAULT_OUTPUT: &str = ".elements/elements.scaffold.jsonl";
+pub const DEFAULT_SEMANTIC_OUTPUT: &str = ".elements/elements.semantic-scaffold.jsonl";
 pub const DEFAULT_REGISTRY: &str = ".elements/elements.registry.jsonl";
 const FIXTURE_DIRECTORIES: &[&str] = &[
     "fixture",
@@ -124,6 +133,10 @@ impl From<serde_json::Error> for ScaffoldError {
 
 pub struct ScaffoldOutput {
     pub records: Vec<Record>,
+    /// Specification 6 observations derived from the same extractor inputs.
+    pub semantic_records: Vec<V6Record>,
+    /// Discoverable lens definitions used to project `semantic_records`.
+    pub lens_definitions: Vec<LensDefinition>,
     pub warnings: Vec<String>,
 }
 
@@ -152,6 +165,36 @@ impl ScaffoldOutput {
     pub fn to_jsonl(&self) -> Result<Vec<u8>, ScaffoldError> {
         let mut bytes = Vec::new();
         self.write_jsonl(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Write the specification 6 semantic scaffold as deterministic JSONL.
+    ///
+    /// Lens definitions precede retained graph, registry, and coverage records.
+    /// Existing CCSM JSONL remains available through [`Self::write_jsonl`].
+    ///
+    /// # Errors
+    /// Returns an error if serialization or writing fails.
+    pub fn write_semantic_jsonl(&self, mut writer: impl Write) -> Result<(), ScaffoldError> {
+        for record in &self.semantic_records {
+            serde_json::to_writer(&mut writer, record)?;
+            writer
+                .write_all(b"\n")
+                .map_err(|source| ScaffoldError::Io {
+                    path: PathBuf::from("<output>"),
+                    source,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Return the deterministic specification 6 semantic scaffold.
+    ///
+    /// # Errors
+    /// Returns an error if JSON serialization fails.
+    pub fn to_semantic_jsonl(&self) -> Result<Vec<u8>, ScaffoldError> {
+        let mut bytes = Vec::new();
+        self.write_semantic_jsonl(&mut bytes)?;
         Ok(bytes)
     }
 }
@@ -196,6 +239,7 @@ pub fn generate(
         .walk(repo_root)
         .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
     let mut extracted = Vec::new();
+    let mut input_witnesses = BTreeMap::new();
     let mut warnings = Vec::new();
     for file in files {
         let candidates = extractors.candidates(&file.relative_path);
@@ -207,6 +251,10 @@ pub fn generate(
                 path: file.absolute_path.clone(),
                 source,
             })?;
+            input_witnesses.insert(
+                file.relative_path.to_string_lossy().replace('\\', "/"),
+                witness_bytes(b"elements.source-input/1\0", &content),
+            );
             extracted.push(fixture_artifact_result(&file.relative_path, &content));
             continue;
         }
@@ -226,6 +274,10 @@ pub fn generate(
             path: file.absolute_path.clone(),
             source,
         })?;
+        input_witnesses.insert(
+            file.relative_path.to_string_lossy().replace('\\', "/"),
+            witness_bytes(b"elements.source-input/1\0", &content),
+        );
         let input = elements_core::extraction::ExtractionInput {
             repo_root,
             relative_path: &file.relative_path,
@@ -243,7 +295,13 @@ pub fn generate(
         extracted.push(result);
     }
     extracted.sort_by(|left, right| left.facts.path.cmp(&right.facts.path));
-    records_from_facts(repo_root, &extracted, warnings, identities)
+    records_from_facts(
+        repo_root,
+        &extracted,
+        &input_witnesses,
+        warnings,
+        identities,
+    )
 }
 
 fn is_fixture_artifact(path: &Path) -> bool {
@@ -354,6 +412,7 @@ fn cargo_path_matches(pattern: &str, path: &str) -> bool {
 fn records_from_facts(
     repo_root: &Path,
     extracted: &[ExtractionResult],
+    input_witnesses: &BTreeMap<String, ContentWitness>,
     mut warnings: Vec<String>,
     identities: &mut Registry,
 ) -> Result<ScaffoldOutput, ScaffoldError> {
@@ -616,7 +675,14 @@ fn records_from_facts(
         }
     }
     records[2..].sort_by_key(record_key);
-    Ok(ScaffoldOutput { records, warnings })
+    let semantic_records =
+        semantic_records_from_scaffold(&records, extracted, input_witnesses, &codebase_id)?;
+    Ok(ScaffoldOutput {
+        records,
+        semantic_records,
+        lens_definitions: core_lenses(),
+        warnings,
+    })
 }
 
 fn emit_relations(
@@ -795,14 +861,22 @@ fn emit_declarations(
         if !emitted_ids.insert(id.clone()) {
             continue;
         }
-        records.push(Record::Element(Box::new(basic_element(
+        let mut element = basic_element(
             &id,
             element_symbol_kind(&symbol.kind),
             StructuralLevel::Declaration,
             symbol.name.clone(),
             facts.language.clone(),
             semantic_locator(&locator),
-        ))));
+        );
+        element.common.source = Some(SourceTrace {
+            file: facts.path.clone(),
+            language: facts.language.clone(),
+            extractor: "elements-rust".into(),
+            line_start: symbol.line_start.unwrap_or(0),
+            line_end: symbol.line_end.unwrap_or(0),
+        });
+        records.push(Record::Element(Box::new(element)));
         records.push(containment(
             file_id,
             &id,
@@ -840,14 +914,22 @@ fn emit_declarations(
         if !emitted_ids.insert(id.clone()) {
             continue;
         }
-        records.push(Record::Element(Box::new(basic_element(
+        let mut element = basic_element(
             &id,
             element_symbol_kind(&symbol.kind),
             StructuralLevel::Member,
             symbol.name.clone(),
             facts.language.clone(),
             semantic_locator(&locator),
-        ))));
+        );
+        element.common.source = Some(SourceTrace {
+            file: facts.path.clone(),
+            language: facts.language.clone(),
+            extractor: "elements-rust".into(),
+            line_start: symbol.line_start.unwrap_or(0),
+            line_end: symbol.line_end.unwrap_or(0),
+        });
+        records.push(Record::Element(Box::new(element)));
         records.push(containment(
             parent,
             &id,
@@ -1305,6 +1387,625 @@ fn record_key(record: &Record) -> (u8, String) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
+fn semantic_records_from_scaffold(
+    records: &[Record],
+    extracted: &[ExtractionResult],
+    input_witnesses: &BTreeMap<String, ContentWitness>,
+    codebase_id: &str,
+) -> Result<Vec<V6Record>, ScaffoldError> {
+    let ordered_inputs = if input_witnesses.is_empty() {
+        vec![witness_bytes(
+            b"elements.empty-source-scope/1\0",
+            codebase_id.as_bytes(),
+        )]
+    } else {
+        input_witnesses.values().cloned().collect()
+    };
+    let snapshot_content = witness_chunks(
+        b"elements.source-snapshot/1\0",
+        input_witnesses
+            .iter()
+            .flat_map(|(path, witness)| [path.as_bytes(), witness.as_str().as_bytes()]),
+    );
+    let snapshot = SnapshotWitness {
+        snapshot_id: v6_id(format!("snapshot:{}", &snapshot_content.as_str()[7..])),
+        content_witness: snapshot_content,
+        observed_at: v6_id("content-addressed"),
+        provider_id: v6_id("elements.source-extractors"),
+        input_witnesses: ordered_inputs.clone(),
+    };
+    let project_id = ProjectId::new(format!("project:{codebase_id}"))
+        .expect("registry ID is a valid project ID");
+    let applicability = |semantic_plane: &str| ApplicabilityContext {
+        project_id: project_id.clone(),
+        semantic_plane: Some(v6_id(semantic_plane)),
+        repository: Some(v6_id(format!("repository:{codebase_id}"))),
+        revision: Some(snapshot.snapshot_id.clone()),
+        branch: None,
+        scope_element_ids: vec![v6_id(codebase_id)],
+        scope_path_patterns: vec![],
+        language: None,
+        analyzer_id: Some(v6_id("elements.source-extractors")),
+        analyzer_version: Some(v6_id(env!("CARGO_PKG_VERSION"))),
+        build_profile: None,
+        build_features: vec![],
+        build_target: None,
+        dependency_resolution_witness: None,
+        environment: None,
+        configuration_witness: None,
+        deployment_target: None,
+        runtime_interval: None,
+        extensions: BTreeMap::new(),
+    };
+    let provenance = || V6Provenance {
+        kind: V6ProvenanceKind::Observed,
+        actor: v6_id("elements.source-extractors"),
+        authority_witness: None,
+    };
+
+    let lenses = core_lenses();
+    let mut result = relationship_type_definitions()?;
+    result.extend(lenses.iter().cloned().map(V6Record::LensDefinition));
+    let definition_revisions = result
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::RelationshipType(definition) => Some((
+                definition.relationship_type_id.to_string(),
+                (definition.id.clone(), definition.content_witness.clone()),
+            )),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    for element in records.iter().filter_map(|record| match record {
+        Record::Element(element) => Some(element.as_ref()),
+        _ => None,
+    }) {
+        let observed = ObservedElementRecord {
+            schema_version: V6_SEMANTIC_GRAPH_SCHEMA_VERSION.into(),
+            record_type: "observed_element".into(),
+            id: v6_id(element.common.id.clone()),
+            revision_id: v6_id(format!(
+                "observed-element:{}:{}",
+                element.common.id, snapshot.snapshot_id
+            )),
+            element_kind: v6_id(element_kind_name(element.kind)),
+            name: (!element.name.is_empty()).then(|| element.name.clone()),
+            semantic_locator: element.semantic_locator.clone(),
+            source_fragments: element
+                .common
+                .source
+                .as_ref()
+                .and_then(|source| {
+                    input_witnesses.get(&source.file).map(|input_witness| {
+                        elements_schema::ObservedSourceFragment {
+                            repo_relative_path: v6_id(&source.file),
+                            language: v6_id(if source.language.is_empty() {
+                                &element.language
+                            } else {
+                                &source.language
+                            }),
+                            line_start: (source.line_start > 0).then_some(source.line_start),
+                            line_end: (source.line_end > 0).then_some(source.line_end),
+                            input_witness: input_witness.clone(),
+                        }
+                    })
+                })
+                .into_iter()
+                .collect(),
+            content_witness: zero_witness(),
+            snapshot: snapshot.clone(),
+            applicability: applicability("elements.plane/source"),
+            provenance: provenance(),
+            recorded_at: v6_id("content-addressed"),
+        };
+        result.push(finalize_v6(V6Record::ObservedElement(observed))?);
+    }
+
+    for record in records {
+        let relationship = match record {
+            Record::Containment(edge) => {
+                let relationship_type = match edge.containment_type {
+                    Some(ContainmentType::Declaration | ContainmentType::Member) => {
+                        "elements.core/lexically_declares"
+                    }
+                    Some(
+                        ContainmentType::Physical
+                        | ContainmentType::Package
+                        | ContainmentType::File,
+                    )
+                    | None => "elements.core/source_contains",
+                    // Cargo/module structure remains a sparse build-lens
+                    // observation until a build analyzer witnesses inclusion.
+                    Some(
+                        ContainmentType::CrateTarget
+                        | ContainmentType::Module
+                        | ContainmentType::ModuleFile,
+                    ) => continue,
+                };
+                Some((
+                    edge.common.id.as_str(),
+                    edge.parent.as_str(),
+                    edge.child.as_str(),
+                    relationship_type,
+                ))
+            }
+            Record::Dependency(edge) => Some((
+                edge.common.id.as_str(),
+                edge.source.as_str(),
+                edge.target.as_str(),
+                "elements.core/depends_on",
+            )),
+            _ => None,
+        };
+        let Some((legacy_id, source, target, relationship_type)) = relationship else {
+            continue;
+        };
+        let (definition_revision_id, definition_witness) = &definition_revisions[relationship_type];
+        let observed = ObservedRelationshipRecord {
+            schema_version: V6_SEMANTIC_GRAPH_SCHEMA_VERSION.into(),
+            record_type: "observed_relationship".into(),
+            id: v6_id(format!("semantic:{legacy_id}")),
+            revision_id: v6_id(format!(
+                "observed-relationship:{legacy_id}:{}",
+                snapshot.snapshot_id
+            )),
+            source_element_id: v6_id(source),
+            target_element_id: v6_id(target),
+            relationship_type_id: relationship_type_id(relationship_type),
+            relationship_definition_revision_id: Some(definition_revision_id.clone()),
+            relationship_definition_witness: Some(definition_witness.clone()),
+            content_witness: zero_witness(),
+            snapshot: snapshot.clone(),
+            applicability: applicability(if relationship_type == "elements.core/depends_on" {
+                "elements.plane/dependency"
+            } else {
+                "elements.plane/source"
+            }),
+            provenance: provenance(),
+            recorded_at: v6_id("content-addressed"),
+            extensions: BTreeMap::new(),
+        };
+        result.push(finalize_v6(V6Record::ObservedRelationship(observed))?);
+    }
+
+    let incomplete_source = extracted.iter().any(|extraction| {
+        !extraction.warnings.is_empty() || extraction.facts.parse_confidence.get() < 1.0
+    });
+    for relationship_type in elements_schema::CORE_RELATIONSHIP_TYPES {
+        let (state, limitation) = match *relationship_type {
+            "elements.core/source_contains" => (
+                CoverageState::Partial,
+                "source traversal covers selected repository/package/file Elements; directories and generated exclusions are not complete",
+            ),
+            "elements.core/lexically_declares" => (
+                CoverageState::Partial,
+                if incomplete_source {
+                    "selected addressable declarations only; at least one input had parse warnings or reduced confidence"
+                } else {
+                    "selected addressable declarations only; lower-level syntax is intentionally not promoted"
+                },
+            ),
+            "elements.core/depends_on" => (
+                CoverageState::Partial,
+                "syntactically resolved imports and conservative implements evidence only; no type, call, or dynamic-dispatch completeness",
+            ),
+            _ => (
+                CoverageState::NotObserved,
+                "the built-in source extractors do not claim semantic, build, artifact, runtime, deployment, or ownership completeness",
+            ),
+        };
+        let coverage_id = format!("coverage:{relationship_type}:{codebase_id}");
+        let coverage = ObservationCoverageRecord {
+            schema_version: V6_OBSERVATION_COVERAGE_SCHEMA_VERSION.into(),
+            record_type: "observation_coverage".into(),
+            coverage_id: v6_id(&coverage_id),
+            revision_id: v6_id(format!("{coverage_id}:{}", snapshot.snapshot_id)),
+            revision: 1,
+            content_witness: zero_witness(),
+            relationship_type_id: Some(relationship_type_id(*relationship_type)),
+            relationship_family_id: None,
+            state,
+            applicability: applicability(semantic_plane_for_relationship(relationship_type)),
+            snapshot: snapshot.clone(),
+            provider_id: v6_id("elements.source-extractors"),
+            analyzer_id: v6_id("elements.source-extractors"),
+            analyzer_version: v6_id(env!("CARGO_PKG_VERSION")),
+            relationship_definition_revision_ids: vec![
+                definition_revisions[*relationship_type].0.clone(),
+            ],
+            input_witnesses: ordered_inputs.clone(),
+            limitations: Some(limitation.into()),
+            provenance: provenance(),
+            recorded_at: v6_id("content-addressed"),
+        };
+        result.push(finalize_v6(V6Record::ObservationCoverage(coverage))?);
+    }
+
+    result.sort_by(|left, right| {
+        (
+            semantic_record_rank(left),
+            left.record_id(),
+            left.revision_id(),
+        )
+            .cmp(&(
+                semantic_record_rank(right),
+                right.record_id(),
+                right.revision_id(),
+            ))
+    });
+    Ok(result)
+}
+
+#[allow(clippy::too_many_lines)]
+fn relationship_type_definitions() -> Result<Vec<V6Record>, ScaffoldError> {
+    let definitions = [
+        (
+            "elements.core/source_contains",
+            "elements.family/source",
+            "elements.lens/source",
+            RelationshipSemantics::PathCapable,
+            RelationshipCardinalitySemantics::Both,
+        ),
+        (
+            "elements.core/lexically_declares",
+            "elements.family/source",
+            "elements.lens/source",
+            RelationshipSemantics::DirectOnly,
+            RelationshipCardinalitySemantics::Target,
+        ),
+        (
+            "elements.core/semantic_member_of",
+            "elements.family/semantic",
+            "elements.lens/semantic",
+            RelationshipSemantics::PathCapable,
+            RelationshipCardinalitySemantics::Both,
+        ),
+        (
+            "elements.core/defines",
+            "elements.family/semantic",
+            "elements.lens/semantic",
+            RelationshipSemantics::DirectOnly,
+            RelationshipCardinalitySemantics::Source,
+        ),
+        (
+            "elements.core/included_in_build",
+            "elements.family/build",
+            "elements.lens/build",
+            RelationshipSemantics::PathCapable,
+            RelationshipCardinalitySemantics::Both,
+        ),
+        (
+            "elements.core/depends_on",
+            "elements.family/dependency",
+            "elements.lens/dependency",
+            RelationshipSemantics::Transitive,
+            RelationshipCardinalitySemantics::None,
+        ),
+        (
+            "elements.core/exports",
+            "elements.family/dependency",
+            "elements.lens/dependency",
+            RelationshipSemantics::DirectOnly,
+            RelationshipCardinalitySemantics::Source,
+        ),
+        (
+            "elements.core/generated_from",
+            "elements.family/build",
+            "elements.lens/build",
+            RelationshipSemantics::PathCapable,
+            RelationshipCardinalitySemantics::None,
+        ),
+        (
+            "elements.core/compiled_into",
+            "elements.family/build",
+            "elements.lens/build",
+            RelationshipSemantics::DirectOnly,
+            RelationshipCardinalitySemantics::Target,
+        ),
+        (
+            "elements.core/instantiates",
+            "elements.family/runtime",
+            "elements.lens/runtime",
+            RelationshipSemantics::DirectOnly,
+            RelationshipCardinalitySemantics::Both,
+        ),
+        (
+            "elements.core/provisions",
+            "elements.family/deployment",
+            "elements.lens/deployment",
+            RelationshipSemantics::DirectOnly,
+            RelationshipCardinalitySemantics::Both,
+        ),
+        (
+            "elements.core/owned_by",
+            "elements.family/ownership",
+            "elements.lens/ownership",
+            RelationshipSemantics::DirectOnly,
+            RelationshipCardinalitySemantics::Target,
+        ),
+    ];
+    definitions
+        .into_iter()
+        .map(
+            |(type_id, family, lens, _traversal_hint, cardinality_semantics)| {
+                let (source_kinds, target_kinds, analyzer_class, authority_provenance) =
+                    relationship_definition_metadata(type_id);
+                let definition = RelationshipTypeDefinition {
+                    schema_version: V6_RELATIONSHIP_REGISTRY_SCHEMA_VERSION.into(),
+                    record_type: "relationship_type_definition".into(),
+                    id: v6_id(format!("relationship-definition:{type_id}:1")),
+                    relationship_type_id: relationship_type_id(type_id),
+                    revision: 1,
+                    content_witness: zero_witness(),
+                    family_id: relationship_type_id(family),
+                    default_lens: v6_id(lens),
+                    valid_source_kinds: source_kinds.iter().map(|kind| v6_id(*kind)).collect(),
+                    valid_target_kinds: target_kinds.iter().map(|kind| v6_id(*kind)).collect(),
+                    direction: RelationshipDirection::Directed,
+                    inverse_relationship_type_id: None,
+                    // Traversal/path behavior belongs to a planned path
+                    // assertion. No core edge is implicitly transitive.
+                    semantics: RelationshipSemantics::DirectOnly,
+                    cardinality_semantics,
+                    applicability_rules: vec![v6_id(
+                        "requires-compatible-snapshot-and-applicability",
+                    )],
+                    observation_authorities: vec![ObservationAuthority {
+                        provider_id: v6_id("registered-provider"),
+                        analyzer_class: v6_id(analyzer_class),
+                        provenance: authority_provenance,
+                    }],
+                    provenance_requirements: vec![v6_id(
+                        "exact-provider-analyzer-input-and-semantics-witnesses",
+                    )],
+                    compatibility_version: v6_id("1.0"),
+                    provider_id: v6_id("elements"),
+                    recorded_at: v6_id("content-addressed"),
+                };
+                finalize_v6(V6Record::RelationshipType(definition))
+            },
+        )
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)]
+fn relationship_definition_metadata(
+    relationship_type: &str,
+) -> (
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static str,
+    V6ProvenanceKind,
+) {
+    const SOURCE_CONTAINERS: &[&str] = &["codebase", "package", "file"];
+    const DECLARATIONS: &[&str] = &[
+        "package",
+        "module",
+        "type",
+        "interface",
+        "class",
+        "function",
+        "const",
+        "var",
+        "method",
+        "field",
+    ];
+    const SEMANTIC: &[&str] = &[
+        "package",
+        "module",
+        "type",
+        "interface",
+        "class",
+        "function",
+        "const",
+        "var",
+        "method",
+        "field",
+    ];
+    const BUILD_INPUTS: &[&str] = &[
+        "codebase",
+        "package",
+        "file",
+        "crate_target",
+        "module",
+        "generated_declaration",
+    ];
+    const ARTIFACTS: &[&str] = &["build_target", "artifact", "generated_artifact"];
+    const RUNTIME_BLUEPRINTS: &[&str] = &["service", "executable", "artifact"];
+    const RUNTIME_INSTANCES: &[&str] = &["process", "service_instance", "runtime_instance"];
+    const DEPLOYMENT_DECLARATIONS: &[&str] = &[
+        "stack",
+        "resource_declaration",
+        "infrastructure_declaration",
+    ];
+    const DEPLOYMENT_RESOURCES: &[&str] = &["provisioned_resource", "runtime_resource"];
+    const OWNERS: &[&str] = &["owner", "team", "organization"];
+    const ANY_ADDRESSABLE: &[&str] = &[
+        "codebase",
+        "package",
+        "file",
+        "crate_target",
+        "module",
+        "type",
+        "interface",
+        "class",
+        "function",
+        "const",
+        "var",
+        "method",
+        "field",
+        "build_target",
+        "artifact",
+        "service",
+        "process",
+        "service_instance",
+        "stack",
+        "resource_declaration",
+        "provisioned_resource",
+    ];
+    match relationship_type {
+        "elements.core/source_contains" => (
+            SOURCE_CONTAINERS,
+            SOURCE_CONTAINERS,
+            "source-syntax",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/lexically_declares" => (
+            &["file", "module", "type", "interface", "class"],
+            DECLARATIONS,
+            "source-syntax",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/semantic_member_of" => (
+            SEMANTIC,
+            SEMANTIC,
+            "language-semantic-analyzer",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/defines" => (
+            DECLARATIONS,
+            SEMANTIC,
+            "language-semantic-analyzer",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/included_in_build" | "elements.core/compiled_into" => (
+            BUILD_INPUTS,
+            ARTIFACTS,
+            "build-analyzer",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/depends_on" | "elements.core/exports" => (
+            ANY_ADDRESSABLE,
+            ANY_ADDRESSABLE,
+            "language-or-build-analyzer",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/generated_from" => (
+            &["generated_declaration", "generated_artifact"],
+            BUILD_INPUTS,
+            "build-analyzer",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/instantiates" => (
+            RUNTIME_BLUEPRINTS,
+            RUNTIME_INSTANCES,
+            "runtime-observer",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/provisions" => (
+            DEPLOYMENT_DECLARATIONS,
+            DEPLOYMENT_RESOURCES,
+            "infrastructure-observer",
+            V6ProvenanceKind::Observed,
+        ),
+        "elements.core/owned_by" => (
+            ANY_ADDRESSABLE,
+            OWNERS,
+            "reviewed-declaration",
+            V6ProvenanceKind::Declared,
+        ),
+        _ => (
+            ANY_ADDRESSABLE,
+            ANY_ADDRESSABLE,
+            "extension-provider",
+            V6ProvenanceKind::Observed,
+        ),
+    }
+}
+
+fn finalize_v6(mut record: V6Record) -> Result<V6Record, ScaffoldError> {
+    let witness = compute_v6_content_witness(&record)?;
+    match &mut record {
+        V6Record::PlannedAssertion(value) => value.content_witness = witness,
+        V6Record::RelationshipType(value) => value.content_witness = witness,
+        V6Record::LensDefinition(value) => value.content_witness = witness,
+        V6Record::ObservedElement(value) => value.content_witness = witness,
+        V6Record::ObservedRelationship(value) => value.content_witness = witness,
+        V6Record::ObservationCoverage(value) => value.content_witness = witness,
+        V6Record::Correspondence(value) => value.content_witness = witness,
+        V6Record::Reconciliation(value) => value.content_witness = witness,
+    }
+    Ok(record)
+}
+
+fn witness_bytes(domain: &[u8], bytes: &[u8]) -> ContentWitness {
+    witness_chunks(domain, [bytes])
+}
+
+fn witness_chunks<'a>(domain: &[u8], chunks: impl IntoIterator<Item = &'a [u8]>) -> ContentWitness {
+    let mut digest = Sha256::new();
+    digest.update(domain);
+    for chunk in chunks {
+        digest.update((chunk.len() as u64).to_be_bytes());
+        digest.update(chunk);
+    }
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+        .expect("SHA-256 formatting is a valid content witness")
+}
+
+fn zero_witness() -> ContentWitness {
+    ContentWitness::new(format!("sha256:{}", "0".repeat(64)))
+        .expect("fixed placeholder is a valid content witness")
+}
+
+fn v6_id(value: impl Into<String>) -> V6Identity {
+    V6Identity::new(value).expect("generated scaffold identity is non-blank and printable")
+}
+
+fn relationship_type_id(value: impl Into<String>) -> RelationshipTypeId {
+    RelationshipTypeId::new(value).expect("built-in relationship identity is namespaced")
+}
+
+fn element_kind_name(kind: ElementKind) -> &'static str {
+    match kind {
+        ElementKind::Codebase => "codebase",
+        ElementKind::Package => "package",
+        ElementKind::File => "file",
+        ElementKind::CrateTarget => "crate_target",
+        ElementKind::Module => "module",
+        ElementKind::Type => "type",
+        ElementKind::Interface => "interface",
+        ElementKind::Class => "class",
+        ElementKind::Function => "function",
+        ElementKind::Const => "const",
+        ElementKind::Var => "var",
+        ElementKind::Method => "method",
+        ElementKind::Field => "field",
+    }
+}
+
+fn semantic_plane_for_relationship(relationship_type: &str) -> &'static str {
+    match relationship_type {
+        "elements.core/source_contains" | "elements.core/lexically_declares" => {
+            "elements.plane/source"
+        }
+        "elements.core/semantic_member_of" | "elements.core/defines" => "elements.plane/semantic",
+        "elements.core/included_in_build"
+        | "elements.core/generated_from"
+        | "elements.core/compiled_into" => "elements.plane/build",
+        "elements.core/depends_on" | "elements.core/exports" => "elements.plane/dependency",
+        "elements.core/instantiates" => "elements.plane/runtime",
+        "elements.core/provisions" => "elements.plane/deployment",
+        "elements.core/owned_by" => "elements.plane/ownership",
+        _ => "elements.plane/unknown",
+    }
+}
+
+const fn semantic_record_rank(record: &V6Record) -> u8 {
+    match record {
+        V6Record::RelationshipType(_) => 0,
+        V6Record::LensDefinition(_) => 1,
+        V6Record::ObservedElement(_) => 2,
+        V6Record::ObservedRelationship(_) => 3,
+        V6Record::ObservationCoverage(_) => 4,
+        V6Record::PlannedAssertion(_) => 5,
+        V6Record::Correspondence(_) => 6,
+        V6Record::Reconciliation(_) => 7,
+    }
+}
+
 /// Compare a freshly generated canonical scaffold with an existing artifact.
 ///
 /// # Errors
@@ -1369,6 +2070,20 @@ pub fn write_artifact(output: &ScaffoldOutput, path: &Path) -> Result<(), Scaffo
         })?;
     }
     atomic_write(path, &output.to_jsonl()?)
+}
+
+/// Persist the typed specification 6 semantic scaffold artifact atomically.
+///
+/// # Errors
+/// Returns an error for directory creation, serialization, or atomic replacement failures.
+pub fn write_semantic_artifact(output: &ScaffoldOutput, path: &Path) -> Result<(), ScaffoldError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
+            path: parent.into(),
+            source,
+        })?;
+    }
+    atomic_write(path, &output.to_semantic_jsonl()?)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {

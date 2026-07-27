@@ -13,9 +13,11 @@ pub mod jsonl;
 pub mod lineage;
 mod model;
 mod overlay;
+pub mod planned_assertions;
 pub mod pyextract;
 pub mod registry;
 pub mod rustextract;
+pub mod semantic_graph;
 pub mod strands;
 
 pub use analysis::*;
@@ -25,6 +27,9 @@ pub use model::{ArchitectureModel, LookupError, ModelBuildError, SemanticLocator
 pub use overlay::{
     AnnotationProvenance, ElementView, OrphanMode, Overlay, OverlayBuildError, ProjectedAnnotation,
     adjacent_annotation_path,
+};
+pub use semantic_graph::{
+    LensDefinition, SemanticGraph, SemanticGraphDiagnostic, SemanticLens, core_lenses,
 };
 pub use strands::*;
 

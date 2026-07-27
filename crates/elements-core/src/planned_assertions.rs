@@ -1,0 +1,1003 @@
+//! Retained Specification 6 planned-assertion histories and authoring transitions.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use elements_schema::{
+    ApplicabilityContext, AssertionLifecycle, AssertionLifecycleDecision,
+    AssertionLifecycleDecisionKind, ContentWitness, PlannedArchitectureAssertion,
+    PlannedAssertionTarget, ProjectId, V6_PLANNED_ASSERTION_SCHEMA_VERSION, V6Identity,
+    V6Provenance, V6ProvenanceKind, V6RealizationWorkReference, V6Record,
+    compute_v6_content_witness, validate_v6_records,
+};
+use serde::Serialize;
+
+use crate::{DomainError, DomainErrorKind};
+
+/// Authored content for the first revision of a stable assertion.
+#[derive(Clone, Debug)]
+pub struct AssertionProposal {
+    pub assertion_id: V6Identity,
+    pub project_id: ProjectId,
+    pub applicability: ApplicabilityContext,
+    pub rationale: String,
+    pub target: PlannedAssertionTarget,
+    pub realization_work_refs: Vec<V6RealizationWorkReference>,
+}
+
+/// Replacement content requested during review of a proposed or deferred assertion.
+#[derive(Clone, Debug)]
+pub struct AssertionRevision {
+    pub applicability: ApplicabilityContext,
+    pub rationale: String,
+    pub target: PlannedAssertionTarget,
+    pub realization_work_refs: Vec<V6RealizationWorkReference>,
+}
+
+/// Exact authoring metadata for one immutable revision.
+#[derive(Clone, Debug)]
+pub struct RevisionAttribution {
+    pub revision_id: V6Identity,
+    pub recorded_at: V6Identity,
+    pub provenance: V6Provenance,
+}
+
+/// Attributable review or terminal decision.
+#[derive(Clone, Debug)]
+pub struct ReviewAttribution {
+    pub actor: V6Identity,
+    pub authority_witness: ContentWitness,
+    pub rationale: V6Identity,
+}
+
+/// Supported retained lifecycle and review mutations after initial proposal.
+#[derive(Clone, Debug)]
+pub enum AssertionTransition {
+    /// Retain review feedback as a new proposed revision with replacement content.
+    Revise(Box<AssertionRevision>),
+    Accept(ReviewAttribution),
+    /// Defer review; attribution and the supplied reason are retained on the new revision.
+    Defer {
+        rationale: String,
+    },
+    /// Reject a proposal while retaining the reviewed revision and decision.
+    Reject(ReviewAttribution),
+    /// Withdraw a previously accepted assertion.
+    Withdraw(ReviewAttribution),
+    NotApplicable(ReviewAttribution),
+    Replace {
+        decision: ReviewAttribution,
+        replacement_assertion_id: V6Identity,
+    },
+    Supersede {
+        decision: ReviewAttribution,
+        replacement_assertion_id: V6Identity,
+    },
+}
+
+impl AssertionTransition {
+    /// Stable operation name used in previews and audit responses.
+    #[must_use]
+    pub const fn operation(&self) -> &'static str {
+        match self {
+            Self::Revise(_) => "revise",
+            Self::Accept(_) => "accept",
+            Self::Defer { .. } => "defer",
+            Self::Reject(_) => "reject",
+            Self::Withdraw(_) => "withdraw",
+            Self::NotApplicable(_) => "not_applicable",
+            Self::Replace { .. } => "replace",
+            Self::Supersede { .. } => "supersede",
+        }
+    }
+}
+
+/// Result of comparing assertion applicability to an evaluation context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicabilityMatch {
+    Applicable,
+    Indeterminate,
+    Incompatible,
+}
+
+/// Why a current assertion may or may not constrain reconciliation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormativeEligibility {
+    Normative,
+    Proposed,
+    Deferred,
+    Terminal,
+    UnattributedAcceptance,
+    DerivedOrObserved,
+    ApplicabilityIndeterminate,
+    ApplicabilityIncompatible,
+}
+
+/// Validated retained assertion histories indexed by living identity.
+#[derive(Clone, Debug, Default)]
+pub struct RetainedAssertions {
+    histories: BTreeMap<String, Vec<PlannedArchitectureAssertion>>,
+    revision_ids: BTreeSet<String>,
+}
+
+impl RetainedAssertions {
+    /// Builds retained histories after complete v6 validation.
+    ///
+    /// # Errors
+    /// Returns a typed invalid-input error for malformed, conflicting, or gapped histories.
+    pub fn try_from_records(
+        records: impl IntoIterator<Item = PlannedArchitectureAssertion>,
+    ) -> Result<Self, DomainError> {
+        let records = records.into_iter().collect::<Vec<_>>();
+        let wrapped = records
+            .iter()
+            .cloned()
+            .map(V6Record::PlannedAssertion)
+            .collect::<Vec<_>>();
+        let validation = validate_v6_records(&wrapped);
+        if let Some(issue) = validation.issues.first() {
+            return Err(invalid(format!(
+                "{} {}: {}",
+                issue.record_id, issue.field, issue.message
+            )));
+        }
+        let mut histories = BTreeMap::<String, Vec<PlannedArchitectureAssertion>>::new();
+        let mut revision_ids = BTreeSet::new();
+        for record in records {
+            if !revision_ids.insert(record.id.to_string()) {
+                return Err(conflict(format!(
+                    "assertion revision identity {:?} is already retained",
+                    record.id.as_str()
+                )));
+            }
+            histories
+                .entry(record.assertion_id.to_string())
+                .or_default()
+                .push(record);
+        }
+        for history in histories.values_mut() {
+            history.sort_by_key(|record| record.revision);
+            validate_history(history)?;
+        }
+        Ok(Self {
+            histories,
+            revision_ids,
+        })
+    }
+
+    /// Returns the immutable history for one living assertion identity.
+    #[must_use]
+    pub fn history(&self, assertion_id: &str) -> &[PlannedArchitectureAssertion] {
+        self.histories.get(assertion_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the current revision for one living assertion identity.
+    #[must_use]
+    pub fn current(&self, assertion_id: &str) -> Option<&PlannedArchitectureAssertion> {
+        self.history(assertion_id).last()
+    }
+
+    /// Returns every current revision in stable living-identity order.
+    pub fn current_revisions(&self) -> impl Iterator<Item = &PlannedArchitectureAssertion> {
+        self.histories.values().filter_map(|history| history.last())
+    }
+
+    /// Selects only attributable, accepted, applicable, non-derived assertions.
+    pub fn normative<'a>(
+        &'a self,
+        context: &'a ApplicabilityContext,
+    ) -> impl Iterator<Item = &'a PlannedArchitectureAssertion> + 'a {
+        self.current_revisions()
+            .filter(|record| eligibility(record, context) == NormativeEligibility::Normative)
+    }
+
+    /// Creates and validates the first immutable revision without mutating this history.
+    ///
+    /// # Errors
+    /// Rejects living or exact identity collisions and invalid records.
+    pub fn preview_proposal(
+        &self,
+        attribution: RevisionAttribution,
+        proposal: AssertionProposal,
+    ) -> Result<PlannedArchitectureAssertion, DomainError> {
+        if self.histories.contains_key(proposal.assertion_id.as_str()) {
+            return Err(conflict(format!(
+                "planned assertion {:?} already exists",
+                proposal.assertion_id.as_str()
+            )));
+        }
+        self.reject_revision_collision(&attribution.revision_id)?;
+        finalize(PlannedArchitectureAssertion {
+            schema_version: V6_PLANNED_ASSERTION_SCHEMA_VERSION.into(),
+            record_type: "planned_architecture_assertion".into(),
+            id: attribution.revision_id,
+            assertion_id: proposal.assertion_id,
+            revision: 1,
+            content_witness: zero_witness(),
+            recorded_at: attribution.recorded_at,
+            project_id: proposal.project_id,
+            lifecycle: AssertionLifecycle::Proposed,
+            applicability: proposal.applicability,
+            provenance: attribution.provenance,
+            rationale: proposal.rationale,
+            target: proposal.target,
+            realization_work_refs: proposal.realization_work_refs,
+            lifecycle_decision: None,
+        })
+    }
+
+    /// Creates and validates the next immutable revision without mutating this history.
+    ///
+    /// # Errors
+    /// Rejects unknown assertions, invalid transitions, identity collisions, and invalid records.
+    pub fn preview_transition(
+        &self,
+        assertion_id: &str,
+        attribution: RevisionAttribution,
+        transition: AssertionTransition,
+    ) -> Result<PlannedArchitectureAssertion, DomainError> {
+        let previous = self.current(assertion_id).ok_or_else(|| {
+            DomainError::new(
+                DomainErrorKind::NotFound,
+                format!("unknown planned assertion {assertion_id:?}"),
+                false,
+            )
+        })?;
+        self.reject_revision_collision(&attribution.revision_id)?;
+        validate_transition(previous, &transition)?;
+        let mut candidate = previous.clone();
+        candidate.id = attribution.revision_id;
+        candidate.revision = candidate
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("planned assertion revision cannot be incremented"))?;
+        candidate.content_witness = zero_witness();
+        candidate.recorded_at = attribution.recorded_at.clone();
+        candidate.provenance = attribution.provenance;
+        candidate.lifecycle_decision = None;
+        match transition {
+            AssertionTransition::Revise(revision) => {
+                candidate.lifecycle = AssertionLifecycle::Proposed;
+                candidate.applicability = revision.applicability;
+                candidate.rationale = revision.rationale;
+                candidate.target = revision.target;
+                candidate.realization_work_refs = revision.realization_work_refs;
+            }
+            AssertionTransition::Accept(decision) => {
+                candidate.lifecycle = AssertionLifecycle::Accepted;
+                candidate.lifecycle_decision = Some(lifecycle_decision(
+                    decision,
+                    AssertionLifecycleDecisionKind::Acceptance,
+                    &attribution.recorded_at,
+                    None,
+                ));
+            }
+            AssertionTransition::Defer { rationale } => {
+                candidate.lifecycle = AssertionLifecycle::Deferred;
+                candidate.rationale = rationale;
+            }
+            AssertionTransition::Reject(decision) | AssertionTransition::Withdraw(decision) => {
+                candidate.lifecycle = AssertionLifecycle::Withdrawn;
+                candidate.lifecycle_decision = Some(lifecycle_decision(
+                    decision,
+                    AssertionLifecycleDecisionKind::Withdrawal,
+                    &attribution.recorded_at,
+                    None,
+                ));
+            }
+            AssertionTransition::NotApplicable(decision) => {
+                candidate.lifecycle = AssertionLifecycle::NotApplicable;
+                candidate.lifecycle_decision = Some(lifecycle_decision(
+                    decision,
+                    AssertionLifecycleDecisionKind::NotApplicable,
+                    &attribution.recorded_at,
+                    None,
+                ));
+            }
+            AssertionTransition::Replace {
+                decision,
+                replacement_assertion_id,
+            } => {
+                candidate.lifecycle = AssertionLifecycle::Withdrawn;
+                candidate.lifecycle_decision = Some(lifecycle_decision(
+                    decision,
+                    AssertionLifecycleDecisionKind::Replacement,
+                    &attribution.recorded_at,
+                    Some(replacement_assertion_id),
+                ));
+            }
+            AssertionTransition::Supersede {
+                decision,
+                replacement_assertion_id,
+            } => {
+                candidate.lifecycle = AssertionLifecycle::Superseded;
+                candidate.lifecycle_decision = Some(lifecycle_decision(
+                    decision,
+                    AssertionLifecycleDecisionKind::Supersession,
+                    &attribution.recorded_at,
+                    Some(replacement_assertion_id),
+                ));
+            }
+        }
+        finalize(candidate)
+    }
+
+    fn reject_revision_collision(&self, revision_id: &V6Identity) -> Result<(), DomainError> {
+        if self.revision_ids.contains(revision_id.as_str()) {
+            Err(conflict(format!(
+                "assertion revision identity {:?} is already retained",
+                revision_id.as_str()
+            )))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Determines whether one current assertion can constrain an evaluation context.
+#[must_use]
+pub fn eligibility(
+    record: &PlannedArchitectureAssertion,
+    context: &ApplicabilityContext,
+) -> NormativeEligibility {
+    match record.lifecycle {
+        AssertionLifecycle::Proposed => return NormativeEligibility::Proposed,
+        AssertionLifecycle::Deferred => return NormativeEligibility::Deferred,
+        AssertionLifecycle::Withdrawn
+        | AssertionLifecycle::NotApplicable
+        | AssertionLifecycle::Superseded => return NormativeEligibility::Terminal,
+        AssertionLifecycle::Accepted => {}
+    }
+    if !matches!(
+        record
+            .lifecycle_decision
+            .as_ref()
+            .map(|decision| decision.kind),
+        Some(AssertionLifecycleDecisionKind::Acceptance)
+    ) {
+        return NormativeEligibility::UnattributedAcceptance;
+    }
+    if matches!(
+        record.provenance.kind,
+        V6ProvenanceKind::Derived | V6ProvenanceKind::Observed
+    ) {
+        return NormativeEligibility::DerivedOrObserved;
+    }
+    match match_applicability(&record.applicability, context) {
+        ApplicabilityMatch::Applicable => NormativeEligibility::Normative,
+        ApplicabilityMatch::Indeterminate => NormativeEligibility::ApplicabilityIndeterminate,
+        ApplicabilityMatch::Incompatible => NormativeEligibility::ApplicabilityIncompatible,
+    }
+}
+
+/// Compares every dimension constrained by an assertion to an evaluation context.
+#[must_use]
+pub fn match_applicability(
+    required: &ApplicabilityContext,
+    actual: &ApplicabilityContext,
+) -> ApplicabilityMatch {
+    if required.project_id != actual.project_id {
+        return ApplicabilityMatch::Incompatible;
+    }
+    let mut outcome = ApplicabilityMatch::Applicable;
+    macro_rules! compare_optional {
+        ($field:ident) => {
+            match (&required.$field, &actual.$field) {
+                (Some(left), Some(right)) if left != right => {
+                    return ApplicabilityMatch::Incompatible;
+                }
+                (Some(_), None) => outcome = ApplicabilityMatch::Indeterminate,
+                _ => {}
+            }
+        };
+    }
+    macro_rules! compare_collection {
+        ($field:ident) => {
+            if !required.$field.is_empty() {
+                if actual.$field.is_empty() {
+                    outcome = ApplicabilityMatch::Indeterminate;
+                } else if required.$field != actual.$field {
+                    return ApplicabilityMatch::Incompatible;
+                }
+            }
+        };
+    }
+    compare_optional!(semantic_plane);
+    compare_optional!(repository);
+    compare_optional!(revision);
+    compare_optional!(branch);
+    compare_collection!(scope_element_ids);
+    compare_collection!(scope_path_patterns);
+    compare_optional!(language);
+    compare_optional!(analyzer_id);
+    compare_optional!(analyzer_version);
+    compare_optional!(build_profile);
+    compare_collection!(build_features);
+    compare_optional!(build_target);
+    compare_optional!(dependency_resolution_witness);
+    compare_optional!(environment);
+    compare_optional!(configuration_witness);
+    compare_optional!(deployment_target);
+    compare_optional!(runtime_interval);
+    for (key, value) in &required.extensions {
+        match actual.extensions.get(key) {
+            Some(actual) if actual != value => return ApplicabilityMatch::Incompatible,
+            None => outcome = ApplicabilityMatch::Indeterminate,
+            Some(_) => {}
+        }
+    }
+    outcome
+}
+
+fn validate_transition(
+    record: &PlannedArchitectureAssertion,
+    transition: &AssertionTransition,
+) -> Result<(), DomainError> {
+    let valid = match transition {
+        AssertionTransition::Revise(_) | AssertionTransition::Accept(_) => matches!(
+            record.lifecycle,
+            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred
+        ),
+        AssertionTransition::Defer { .. } => record.lifecycle == AssertionLifecycle::Proposed,
+        AssertionTransition::Reject(_) => matches!(
+            record.lifecycle,
+            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred
+        ),
+        AssertionTransition::Withdraw(_) | AssertionTransition::Supersede { .. } => {
+            record.lifecycle == AssertionLifecycle::Accepted
+        }
+        AssertionTransition::Replace { .. } => matches!(
+            record.lifecycle,
+            AssertionLifecycle::Proposed
+                | AssertionLifecycle::Deferred
+                | AssertionLifecycle::Accepted
+        ),
+        AssertionTransition::NotApplicable(_) => !is_terminal(record.lifecycle),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "operation {} is invalid from lifecycle {:?}",
+            transition.operation(),
+            record.lifecycle
+        )))
+    }
+}
+
+fn validate_history(history: &[PlannedArchitectureAssertion]) -> Result<(), DomainError> {
+    let Some(first) = history.first() else {
+        return Ok(());
+    };
+    for pair in history.windows(2) {
+        let previous = &pair[0];
+        let current = &pair[1];
+        if current.project_id != first.project_id {
+            return Err(conflict(format!(
+                "planned assertion {:?} changes project identity at revision {}",
+                first.assertion_id.as_str(),
+                current.revision
+            )));
+        }
+        if target_kind(&current.target) != target_kind(&first.target) {
+            return Err(conflict(format!(
+                "planned assertion {:?} changes target kind at revision {}",
+                first.assertion_id.as_str(),
+                current.revision
+            )));
+        }
+        let legal = match previous.lifecycle {
+            AssertionLifecycle::Proposed => matches!(
+                current.lifecycle,
+                AssertionLifecycle::Proposed
+                    | AssertionLifecycle::Accepted
+                    | AssertionLifecycle::Deferred
+                    | AssertionLifecycle::Withdrawn
+                    | AssertionLifecycle::NotApplicable
+            ),
+            AssertionLifecycle::Deferred => matches!(
+                current.lifecycle,
+                AssertionLifecycle::Proposed
+                    | AssertionLifecycle::Accepted
+                    | AssertionLifecycle::Withdrawn
+                    | AssertionLifecycle::NotApplicable
+            ),
+            AssertionLifecycle::Accepted => matches!(
+                current.lifecycle,
+                AssertionLifecycle::Withdrawn
+                    | AssertionLifecycle::NotApplicable
+                    | AssertionLifecycle::Superseded
+            ),
+            AssertionLifecycle::Withdrawn
+            | AssertionLifecycle::NotApplicable
+            | AssertionLifecycle::Superseded => false,
+        };
+        if !legal {
+            return Err(conflict(format!(
+                "planned assertion {:?} has illegal lifecycle transition {:?} -> {:?}",
+                first.assertion_id.as_str(),
+                previous.lifecycle,
+                current.lifecycle
+            )));
+        }
+    }
+    Ok(())
+}
+
+const fn target_kind(target: &PlannedAssertionTarget) -> &'static str {
+    match target {
+        PlannedAssertionTarget::Node { .. } => "node",
+        PlannedAssertionTarget::Relationship { .. } => "relationship",
+        PlannedAssertionTarget::Placement { .. } => "placement",
+        PlannedAssertionTarget::Cardinality { .. } => "cardinality",
+    }
+}
+
+fn finalize(
+    mut candidate: PlannedArchitectureAssertion,
+) -> Result<PlannedArchitectureAssertion, DomainError> {
+    let wrapped = V6Record::PlannedAssertion(candidate.clone());
+    candidate.content_witness = compute_v6_content_witness(&wrapped).map_err(|error| {
+        DomainError::new(
+            DomainErrorKind::Internal,
+            format!("compute planned assertion content witness: {error}"),
+            true,
+        )
+    })?;
+    let wrapped = V6Record::PlannedAssertion(candidate.clone());
+    let validation = wrapped.validate();
+    if let Some(issue) = validation.issues.first() {
+        return Err(invalid(format!("{}: {}", issue.field, issue.message)));
+    }
+    Ok(candidate)
+}
+
+fn lifecycle_decision(
+    decision: ReviewAttribution,
+    kind: AssertionLifecycleDecisionKind,
+    decided_at: &V6Identity,
+    replacement_assertion_id: Option<V6Identity>,
+) -> AssertionLifecycleDecision {
+    AssertionLifecycleDecision {
+        kind,
+        actor: decision.actor,
+        authority_witness: decision.authority_witness,
+        decided_at: decided_at.clone(),
+        rationale: decision.rationale,
+        replacement_assertion_id,
+    }
+}
+
+fn zero_witness() -> ContentWitness {
+    ContentWitness::new(format!("sha256:{}", "0".repeat(64)))
+        .expect("fixed zero SHA-256 witness is valid")
+}
+
+const fn is_terminal(lifecycle: AssertionLifecycle) -> bool {
+    matches!(
+        lifecycle,
+        AssertionLifecycle::Withdrawn
+            | AssertionLifecycle::NotApplicable
+            | AssertionLifecycle::Superseded
+    )
+}
+
+fn invalid(message: impl Into<String>) -> DomainError {
+    DomainError::new(DomainErrorKind::InvalidInput, message, false)
+}
+
+fn conflict(message: impl Into<String>) -> DomainError {
+    DomainError::new(DomainErrorKind::Conflict, message, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use elements_schema::{
+        ApplicabilityContext, AssertionLifecycle, ContentWitness, PlannedAssertionTarget,
+        ProjectId, V6Identity, V6Provenance, V6ProvenanceKind,
+    };
+
+    use super::*;
+
+    fn identity(value: &str) -> V6Identity {
+        V6Identity::new(value).unwrap()
+    }
+
+    fn attribution(id: &str, actor: &str) -> RevisionAttribution {
+        RevisionAttribution {
+            revision_id: identity(id),
+            recorded_at: identity("2026-07-27T12:00:00Z"),
+            provenance: V6Provenance {
+                kind: V6ProvenanceKind::Declared,
+                actor: identity(actor),
+                authority_witness: None,
+            },
+        }
+    }
+
+    fn context(plane: Option<&str>) -> ApplicabilityContext {
+        serde_json::from_value(serde_json::json!({
+            "project_id": "project:test",
+            "semantic_plane": plane,
+        }))
+        .unwrap()
+    }
+
+    fn proposal() -> AssertionProposal {
+        AssertionProposal {
+            assertion_id: identity("plan:api"),
+            project_id: ProjectId::new("project:test").unwrap(),
+            applicability: context(Some("semantic")),
+            rationale: "The API has one direct counterpart while composition stays open".into(),
+            target: serde_json::from_value(serde_json::json!({
+                "kind": "node",
+                "name": "API",
+                "element_kind": "semantic/package",
+                "direct_realization": "required"
+            }))
+            .unwrap(),
+            realization_work_refs: Vec::new(),
+        }
+    }
+
+    fn review() -> ReviewAttribution {
+        ReviewAttribution {
+            actor: identity("user:reviewer"),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            rationale: identity("Reviewed architecture decision"),
+        }
+    }
+
+    fn work_refs() -> Vec<V6RealizationWorkReference> {
+        serde_json::from_value(serde_json::json!([{
+            "bead_ref": {
+                "reference_version": "4.0",
+                "provider": "beads",
+                "record_kind": "issue",
+                "native_id": "work:assertion"
+            },
+            "role": "verify",
+            "rationale": "Advisory work reference",
+            "provenance": {
+                "kind": "declared",
+                "actor": "user:author"
+            },
+            "recorded_at": "2026-07-27T12:00:00Z"
+        }]))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_attributable_accepted_and_applicable_current_revisions_are_normative() {
+        let empty = RetainedAssertions::default();
+        let proposed = empty
+            .preview_proposal(
+                attribution("assertion-revision:api:1", "user:author"),
+                proposal(),
+            )
+            .unwrap();
+        let proposed_store = RetainedAssertions::try_from_records([proposed.clone()]).unwrap();
+        assert_eq!(
+            eligibility(&proposed, &context(Some("semantic"))),
+            NormativeEligibility::Proposed
+        );
+        assert_eq!(
+            proposed_store.normative(&context(Some("semantic"))).count(),
+            0
+        );
+
+        let accepted = proposed_store
+            .preview_transition(
+                "plan:api",
+                attribution("assertion-revision:api:2", "user:reviewer"),
+                AssertionTransition::Accept(review()),
+            )
+            .unwrap();
+        let accepted_store =
+            RetainedAssertions::try_from_records([proposed, accepted.clone()]).unwrap();
+        assert_eq!(
+            accepted_store.normative(&context(Some("semantic"))).count(),
+            1
+        );
+        assert_eq!(
+            eligibility(&accepted, &context(None)),
+            NormativeEligibility::ApplicabilityIndeterminate
+        );
+        assert_eq!(
+            accepted_store.normative(&context(Some("runtime"))).count(),
+            0
+        );
+
+        let mut derived = accepted;
+        derived.provenance.kind = V6ProvenanceKind::Derived;
+        derived.content_witness = zero_witness();
+        derived = finalize(derived).unwrap();
+        assert_eq!(
+            eligibility(&derived, &context(Some("semantic"))),
+            NormativeEligibility::DerivedOrObserved
+        );
+    }
+
+    #[test]
+    fn node_realization_and_composition_closure_remain_independent_assertions() {
+        let empty = RetainedAssertions::default();
+        let node = empty
+            .preview_proposal(
+                attribution("assertion-revision:api:1", "user:author"),
+                proposal(),
+            )
+            .unwrap();
+        assert!(matches!(
+            node.target,
+            PlannedAssertionTarget::Node {
+                direct_realization: elements_schema::DirectRealization::Required,
+                ..
+            }
+        ));
+
+        let cardinality = empty
+            .preview_proposal(
+                attribution("assertion-revision:members:1", "user:author"),
+                AssertionProposal {
+                    assertion_id: identity("assertion:members"),
+                    project_id: ProjectId::new("project:test").unwrap(),
+                    applicability: context(Some("semantic")),
+                    rationale: "This scope explicitly closes semantic membership".into(),
+                    target: serde_json::from_value(serde_json::json!({
+                        "kind": "cardinality",
+                        "subject": {"planned_element_id": "plan:api"},
+                        "relationship_type_id": "elements.core/semantic_member_of",
+                        "direction": "outgoing",
+                        "minimum": 0,
+                        "maximum": 3,
+                        "membership": "exhaustive"
+                    }))
+                    .unwrap(),
+                    realization_work_refs: work_refs(),
+                },
+            )
+            .unwrap();
+        let store = RetainedAssertions::try_from_records([node, cardinality]).unwrap();
+        assert_eq!(store.current_revisions().count(), 2);
+        assert_eq!(
+            store
+                .current("assertion:members")
+                .unwrap()
+                .realization_work_refs,
+            work_refs()
+        );
+    }
+
+    #[test]
+    fn imported_histories_reject_illegal_post_acceptance_and_terminal_transitions() {
+        let proposed = RetainedAssertions::default()
+            .preview_proposal(
+                attribution("assertion-revision:api:1", "user:author"),
+                proposal(),
+            )
+            .unwrap();
+        let store = RetainedAssertions::try_from_records([proposed.clone()]).unwrap();
+        let accepted = store
+            .preview_transition(
+                "plan:api",
+                attribution("assertion-revision:api:2", "user:reviewer"),
+                AssertionTransition::Accept(review()),
+            )
+            .unwrap();
+        let mut reopened = accepted.clone();
+        reopened.id = identity("assertion-revision:api:3");
+        reopened.revision = 3;
+        reopened.lifecycle = AssertionLifecycle::Proposed;
+        reopened.lifecycle_decision = None;
+        reopened.content_witness = zero_witness();
+        reopened = finalize(reopened).unwrap();
+        let error =
+            RetainedAssertions::try_from_records([proposed, accepted, reopened]).unwrap_err();
+        assert_eq!(error.kind, DomainErrorKind::Conflict);
+        assert!(error.message.contains("illegal lifecycle transition"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One retained sequence proves every review transition.
+    fn review_and_terminal_workflows_retain_every_revision() {
+        let proposed = RetainedAssertions::default()
+            .preview_proposal(
+                attribution("assertion-revision:api:1", "user:author"),
+                proposal(),
+            )
+            .unwrap();
+        let store = RetainedAssertions::try_from_records([proposed.clone()]).unwrap();
+        let deferred = store
+            .preview_transition(
+                "plan:api",
+                attribution("assertion-revision:api:2", "user:reviewer"),
+                AssertionTransition::Defer {
+                    rationale: "Await dependency review".into(),
+                },
+            )
+            .unwrap();
+        let store =
+            RetainedAssertions::try_from_records([proposed.clone(), deferred.clone()]).unwrap();
+        let revised = store
+            .preview_transition(
+                "plan:api",
+                attribution("assertion-revision:api:3", "user:author"),
+                AssertionTransition::Revise(Box::new(AssertionRevision {
+                    applicability: context(Some("semantic")),
+                    rationale: "Revised after dependency review".into(),
+                    target: proposal().target,
+                    realization_work_refs: Vec::new(),
+                })),
+            )
+            .unwrap();
+        let store =
+            RetainedAssertions::try_from_records([proposed.clone(), deferred, revised.clone()])
+                .unwrap();
+        let accepted = store
+            .preview_transition(
+                "plan:api",
+                attribution("assertion-revision:api:4", "user:reviewer"),
+                AssertionTransition::Accept(review()),
+            )
+            .unwrap();
+        let store = RetainedAssertions::try_from_records([
+            proposed.clone(),
+            store.history("plan:api")[1].clone(),
+            revised,
+            accepted.clone(),
+        ])
+        .unwrap();
+        let superseded = store
+            .preview_transition(
+                "plan:api",
+                attribution("assertion-revision:api:5", "user:reviewer"),
+                AssertionTransition::Supersede {
+                    decision: review(),
+                    replacement_assertion_id: identity("plan:api-v2"),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            superseded.lifecycle_decision.as_ref().unwrap().kind,
+            AssertionLifecycleDecisionKind::Supersession
+        );
+        let withdrawn = store
+            .preview_transition(
+                "plan:api",
+                attribution("assertion-revision:api:withdrawn", "user:reviewer"),
+                AssertionTransition::Withdraw(review()),
+            )
+            .unwrap();
+        assert_eq!(
+            withdrawn.lifecycle_decision.as_ref().unwrap().kind,
+            AssertionLifecycleDecisionKind::Withdrawal
+        );
+
+        for (transition, expected_kind) in [
+            (
+                AssertionTransition::Reject(review()),
+                AssertionLifecycleDecisionKind::Withdrawal,
+            ),
+            (
+                AssertionTransition::NotApplicable(review()),
+                AssertionLifecycleDecisionKind::NotApplicable,
+            ),
+            (
+                AssertionTransition::Replace {
+                    decision: review(),
+                    replacement_assertion_id: identity("plan:replacement"),
+                },
+                AssertionLifecycleDecisionKind::Replacement,
+            ),
+        ] {
+            let revision_id = format!("assertion-revision:api:{}", transition.operation());
+            let terminal = RetainedAssertions::try_from_records([proposed.clone()])
+                .unwrap()
+                .preview_transition(
+                    "plan:api",
+                    attribution(&revision_id, "user:reviewer"),
+                    transition,
+                )
+                .unwrap();
+            assert_eq!(
+                terminal.lifecycle_decision.as_ref().unwrap().kind,
+                expected_kind
+            );
+            assert!(RetainedAssertions::try_from_records([proposed.clone(), terminal]).is_ok());
+        }
+    }
+
+    #[test]
+    fn relationship_and_level_skipping_targets_retain_typed_constraints_and_work_refs() {
+        let cases = [
+            (
+                "assertion:required-path",
+                serde_json::json!({
+                    "kind": "relationship",
+                    "source": {"selector": {"element_kinds": ["semantic/package"]}},
+                    "target": {"planned_element_id": "plan:storage"},
+                    "relationship_type_id": "elements.core/depends_on",
+                    "strength": "required",
+                    "match": {
+                        "kind": "path",
+                        "minimum_hops": 1,
+                        "maximum_hops": 3,
+                        "relationship_type_ids": ["elements.core/depends_on"],
+                        "allowed_intermediate_kinds": ["semantic/interface"]
+                    }
+                }),
+                "relationship",
+            ),
+            (
+                "assertion:prohibited-direct",
+                serde_json::json!({
+                    "kind": "relationship",
+                    "source": {"planned_element_id": "plan:api"},
+                    "target": {"selector": {"tags": ["storage"]}},
+                    "relationship_type_id": "elements.core/depends_on",
+                    "strength": "prohibited",
+                    "match": {"kind": "direct"}
+                }),
+                "relationship",
+            ),
+            (
+                "assertion:level-skipping",
+                serde_json::json!({
+                    "kind": "placement",
+                    "ancestor": {"planned_element_id": "plan:system"},
+                    "descendant": {"selector": {"path_patterns": ["src/**"]}},
+                    "match": "descendant_path",
+                    "composition_type_ids": ["elements.core/semantic_member_of"],
+                    "allowed_intermediate_kinds": ["semantic/package"],
+                    "prohibited_intermediate_kinds": ["semantic/runtime"]
+                }),
+                "placement",
+            ),
+        ];
+        for (index, (assertion_id, target, expected_kind)) in cases.into_iter().enumerate() {
+            let record = RetainedAssertions::default()
+                .preview_proposal(
+                    attribution(&format!("assertion-revision:target:{index}"), "user:author"),
+                    AssertionProposal {
+                        assertion_id: identity(assertion_id),
+                        project_id: ProjectId::new("project:test").unwrap(),
+                        applicability: context(Some("semantic")),
+                        rationale: "Retain the exact sparse constraint".into(),
+                        target: serde_json::from_value(target).unwrap(),
+                        realization_work_refs: serde_json::from_value(serde_json::json!([{
+                            "bead_ref": {
+                                "reference_version": "4.0",
+                                "provider": "beads",
+                                "record_kind": "issue",
+                                "native_id": format!("work:{index}")
+                            },
+                            "role": "verify",
+                            "rationale": "Advisory implementation breadcrumb",
+                            "provenance": {
+                                "kind": "declared",
+                                "actor": "user:author"
+                            },
+                            "recorded_at": "2026-07-27T12:00:00Z"
+                        }]))
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(target_kind(&record.target), expected_kind);
+            assert_eq!(record.realization_work_refs.len(), 1);
+            if let PlannedAssertionTarget::Placement {
+                match_semantics,
+                allowed_intermediate_kinds,
+                ..
+            } = &record.target
+            {
+                assert_eq!(
+                    *match_semantics,
+                    elements_schema::PlacementMatch::DescendantPath
+                );
+                assert_eq!(allowed_intermediate_kinds.len(), 1);
+            }
+        }
+    }
+}

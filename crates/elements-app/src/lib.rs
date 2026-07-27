@@ -24,6 +24,7 @@ pub mod freshness;
 pub mod intent_migration;
 pub mod intent_mutation;
 pub mod merge;
+pub mod planned_assertion_workflow;
 pub mod robot_analysis;
 pub mod robot_context;
 pub mod robot_graph;
