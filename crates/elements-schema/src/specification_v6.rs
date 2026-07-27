@@ -794,7 +794,30 @@ pub struct ObservationCoverageRecord {
 pub struct CorrespondenceCandidate {
     pub observed_element_id: V6Identity,
     pub observed_state_witness: ContentWitness,
+    pub disposition: CorrespondenceCandidateDisposition,
     pub confidence: f64,
+    pub rationale: V6Identity,
+}
+
+/// Evidence-backed disposition of one retained correspondence candidate.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrespondenceCandidateDisposition {
+    Compatible,
+    Stale,
+    Incompatible,
+    Conflicting,
+}
+
+/// Supporting or cross-plane evidence that is not a primary counterpart.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrespondenceSupportingEvidence {
+    pub observed_element_id: V6Identity,
+    pub observed_state_witness: ContentWitness,
+    pub semantic_plane: V6Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationship_type_id: Option<RelationshipTypeId>,
     pub rationale: V6Identity,
 }
 
@@ -820,10 +843,16 @@ pub struct CorrespondenceRevision {
     pub revision_id: V6Identity,
     pub revision: u64,
     pub content_witness: ContentWitness,
+    pub planned_assertion_id: V6Identity,
     pub planned_assertion_revision_id: V6Identity,
+    pub planned_assertion_witness: ContentWitness,
     pub semantic_plane: V6Identity,
     pub mechanism: CorrespondenceMechanism,
+    /// Exact retained declaration, locator, selector, migration source, or analyzer expression.
+    pub mechanism_evidence: V6Identity,
     pub candidates: Vec<CorrespondenceCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supporting_evidence: Vec<CorrespondenceSupportingEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_primary_element_id: Option<V6Identity>,
     pub ambiguous: bool,
@@ -832,6 +861,8 @@ pub struct CorrespondenceRevision {
     pub analyzer_versions: Vec<V6Identity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relationship_definition_revision_ids: Vec<V6Identity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationship_definition_witnesses: Vec<ContentWitness>,
     pub input_witnesses: Vec<ContentWitness>,
     pub snapshot: SnapshotWitness,
     pub applicability: ApplicabilityContext,
@@ -1670,15 +1701,74 @@ fn validate_correspondence(
 ) {
     validate_positive_revision(result, whole, record.revision);
     validate_observation_common(result, whole, &record.snapshot, &record.applicability);
-    if record.candidates.is_empty() || record.input_witnesses.is_empty() {
+    if record.input_witnesses.is_empty() {
+        result.error(
+            whole,
+            V6ValidationCode::InvalidCorrespondence,
+            "input_witnesses",
+            "correspondence requires witnessed inputs even when no candidates were found",
+        );
+    }
+    if record.analyzer_versions.is_empty() {
+        result.error(
+            whole,
+            V6ValidationCode::InvalidCorrespondence,
+            "analyzer_versions",
+            "correspondence requires at least one exact analyzer version",
+        );
+    }
+    if record.relationship_definition_revision_ids.len()
+        != record.relationship_definition_witnesses.len()
+    {
+        result.error(
+            whole,
+            V6ValidationCode::InvalidCorrespondence,
+            "relationship_definition_witnesses",
+            "relationship definition revisions and witnesses must be paired",
+        );
+    }
+    if record.applicability.semantic_plane.as_ref() != Some(&record.semantic_plane) {
+        result.error(
+            whole,
+            V6ValidationCode::InvalidCorrespondence,
+            "semantic_plane",
+            "must equal applicability.semantic_plane",
+        );
+    }
+    validate_correspondence_candidates(result, whole, record);
+}
+
+fn validate_correspondence_candidates(
+    result: &mut V6ValidationResult,
+    whole: &V6Record,
+    record: &CorrespondenceRevision,
+) {
+    let mut candidate_ids = BTreeSet::new();
+    if record.candidates.windows(2).any(|pair| {
+        (
+            &pair[0].observed_element_id,
+            &pair[0].observed_state_witness,
+        ) > (
+            &pair[1].observed_element_id,
+            &pair[1].observed_state_witness,
+        )
+    }) {
         result.error(
             whole,
             V6ValidationCode::InvalidCorrespondence,
             "candidates",
-            "correspondence requires candidates and input witnesses",
+            "candidates must use canonical observed identity and witness order",
         );
     }
     for (index, candidate) in record.candidates.iter().enumerate() {
+        if !candidate_ids.insert(candidate.observed_element_id.as_str()) {
+            result.error(
+                whole,
+                V6ValidationCode::InvalidCorrespondence,
+                format!("candidates[{index}].observed_element_id"),
+                "candidate observed Element identities must be unique",
+            );
+        }
         if !valid_confidence(candidate.confidence) {
             result.error(
                 whole,
@@ -1700,16 +1790,16 @@ fn validate_correspondence(
         );
     }
     if let Some(selected) = &record.selected_primary_element_id
-        && !record
-            .candidates
-            .iter()
-            .any(|candidate| &candidate.observed_element_id == selected)
+        && !record.candidates.iter().any(|candidate| {
+            &candidate.observed_element_id == selected
+                && candidate.disposition == CorrespondenceCandidateDisposition::Compatible
+        })
     {
         result.error(
             whole,
             V6ValidationCode::InvalidCorrespondence,
             "selected_primary_element_id",
-            "must identify a retained candidate",
+            "must identify a retained compatible candidate",
         );
     }
     if record.ambiguous && record.selected_primary_element_id.is_some() {
@@ -1718,6 +1808,23 @@ fn validate_correspondence(
             V6ValidationCode::InvalidCorrespondence,
             "selected_primary_element_id",
             "ambiguous correspondence cannot select a primary counterpart",
+        );
+    }
+    let compatible_count = record
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.disposition == CorrespondenceCandidateDisposition::Compatible)
+        .count();
+    let has_conflict = record
+        .candidates
+        .iter()
+        .any(|candidate| candidate.disposition == CorrespondenceCandidateDisposition::Conflicting);
+    if (compatible_count > 1 || has_conflict) && !record.ambiguous {
+        result.error(
+            whole,
+            V6ValidationCode::InvalidCorrespondence,
+            "ambiguous",
+            "multiple compatible or conflicting candidates require explicit ambiguity",
         );
     }
 }

@@ -320,7 +320,7 @@ normative negative conclusion only from compatible `complete` coverage.
 ## Correspondence revisions
 
 An `elements.correspondence/2.0` record has a stable
-`correspondence_id`, immutable exact `id`, contiguous revision, content witness,
+`correspondence_id`, immutable exact `revision_id`, contiguous revision, content witness,
 and recording time. It pins:
 
 - exact planned node assertion identity, revision identity, and witness;
@@ -328,7 +328,8 @@ and recording time. It pins:
 - applicability and semantic observation plane;
 - observed snapshot;
 - matching mechanism and the evidence it used;
-- ambiguity and optional confidence;
+- each candidate's compatible, stale, incompatible, or conflicting disposition,
+  plus ambiguity and optional confidence;
 - analyzer versions; and
 - relevant relationship-type definition revisions and content witnesses.
 

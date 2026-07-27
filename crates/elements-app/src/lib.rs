@@ -15,6 +15,7 @@ use elements_schema::Annotation;
 
 pub mod change_ledger;
 pub mod change_provider;
+pub mod correspondence_workflow;
 pub mod enrich_audit;
 pub mod enrich_mutation;
 pub mod enrich_request;
