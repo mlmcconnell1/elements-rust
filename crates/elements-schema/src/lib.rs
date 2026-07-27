@@ -6,6 +6,7 @@ mod change_ledger;
 mod change_provider;
 mod intent;
 mod reference;
+mod specification_v6;
 
 pub use annotation::*;
 pub use ccsm::*;
@@ -13,6 +14,7 @@ pub use change_ledger::*;
 pub use change_provider::*;
 pub use intent::*;
 pub use reference::*;
+pub use specification_v6::*;
 
 /// Stable crate identity used by initial workspace dependency checks.
 pub const CRATE_NAME: &str = "elements-schema";
