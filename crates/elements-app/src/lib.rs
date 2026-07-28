@@ -17,6 +17,7 @@ pub mod change_ledger;
 pub mod change_provider;
 pub mod compatibility_projection;
 pub mod correspondence_workflow;
+pub mod decision_ledger;
 pub mod delegation_validation;
 pub mod enrich_audit;
 pub mod enrich_mutation;

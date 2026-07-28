@@ -500,6 +500,8 @@ pub struct RiskClassification {
     pub catalog_witness: ContentWitness,
     pub decisions: Vec<ActionRiskDecision>,
     pub classification_witness: ContentWitness,
+    #[serde(skip)]
+    classification_seal: ContentWitness,
 }
 
 #[derive(Default)]
@@ -693,6 +695,7 @@ pub fn classify(
         &catalog_witness,
         &decisions,
     )?;
+    let classification_seal = classification_seal(&classification_witness);
     Ok(RiskClassification {
         schema_version: RISK_CLASSIFICATION_VERSION,
         project_id: request.project_id.clone(),
@@ -702,7 +705,85 @@ pub fn classify(
         catalog_witness,
         decisions,
         classification_witness,
+        classification_seal,
     })
+}
+
+pub(crate) fn verify_risk_classification(
+    classification: &RiskClassification,
+) -> Result<(), MachineError> {
+    if classification.schema_version != RISK_CLASSIFICATION_VERSION
+        || classification_seal(&classification.classification_witness)
+            != classification.classification_seal
+    {
+        return Err(classification_error(
+            ErrorKind::StaleState,
+            "invalid_risk_classification",
+            "risk classification was not produced by the classifier service",
+        ));
+    }
+    verify_effective_profile_selection(
+        &classification.effective_selection,
+        &classification.project_id,
+        &classification.catalog_witness,
+    )?;
+    let expected = classification_witness(
+        &classification.project_id,
+        &classification.evaluated_at,
+        &classification.effective_selection,
+        &classification.input_witness,
+        &classification.catalog_witness,
+        &classification.decisions,
+    )?;
+    if expected != classification.classification_witness {
+        return Err(classification_error(
+            ErrorKind::StaleState,
+            "invalid_risk_classification",
+            "risk classification fields do not match their service witness",
+        ));
+    }
+    for decision in &classification.decisions {
+        verify_action_risk_decision(decision)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_action_risk_decision(
+    decision: &ActionRiskDecision,
+) -> Result<(), MachineError> {
+    let expected = decision_witness(
+        &decision.operation,
+        &decision.operation_witness,
+        &decision.facts,
+        &decision.facts_witness,
+        &decision.evidence,
+        &decision.risk_preflight_witness,
+        decision.severity,
+        &decision.risk_codes,
+        &decision.supporting_facts,
+        decision.policy_outcome,
+        &decision.policy_rationale_code,
+        decision.effective_rule.as_ref(),
+        decision.delegation.as_ref(),
+        decision.required_review.as_ref(),
+        decision.handling,
+        &decision.decision_codes,
+    )?;
+    if expected != decision.decision_witness {
+        return Err(classification_error(
+            ErrorKind::StaleState,
+            "invalid_risk_decision",
+            "risk decision fields do not match their classifier witness",
+        ));
+    }
+    Ok(())
+}
+
+fn classification_seal(classification_witness: &ContentWitness) -> ContentWitness {
+    domain_witness(
+        b"elements.automation-risk.classification-seal/1\0",
+        classification_witness.as_str().as_bytes(),
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2567,6 +2648,14 @@ mod tests {
                 policy: expanded.definition.policy.clone(),
                 policy_rule_id: selected_rule.rule_id.clone(),
                 review_requirement: EffectiveReviewRequirement {
+                    authorized_proposer: elements_schema::AutomationActor {
+                        actor_id: id("actor:test-proposer"),
+                        kind: elements_schema::AutomationActorKind::Agent,
+                        display_name: None,
+                    },
+                    authorized_applier: None,
+                    same_actor_approval_allowed: selected_rule.self_approval,
+                    same_actor_application_allowed: false,
                     policy_review_mode: selected_rule.review_mode,
                     policy_quorum: selected_rule.quorum,
                     delegation_review_mode: selected_rule.review_mode,
@@ -3266,6 +3355,24 @@ mod tests {
     }
 
     #[test]
+    fn mutating_a_classification_breaks_its_private_service_seal() {
+        let (catalog, expanded, selection) = fixture();
+        let evidence = evidence();
+        let input = action(
+            "action:forged-classification",
+            expanded.policy.applicability[0].clone(),
+            facts("forged-classification"),
+            &evidence,
+            authorization(&expanded, rule(&expanded.policy, false)),
+        );
+        let mut classification =
+            classify_fixture(&catalog, &selection, &evidence, &[input]).unwrap();
+        verify_risk_classification(&classification).unwrap();
+        classification.project_id = id("project:forged");
+        assert!(verify_risk_classification(&classification).is_err());
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn serialized_classification_and_queue_golden_is_stable() {
         #[derive(Serialize)]
@@ -3398,8 +3505,8 @@ mod tests {
       "kind": "project",
       "project_id": "project:risk-classifier-test"
     },
-    "classification_witness": "sha256:5eb4af68bf0fff7b1e9a0d93158ff2c9d63c5154f8a732e0187c3c1332e45424",
-    "input_witness": "sha256:691d6d11a6488d1ea4b58e1e3505c92889c6d8b531c19fad8bff828870ff1a12",
+    "classification_witness": "sha256:08baeada1c5c29ec8cec9af820841951bc68a435578b9b6dfafbcdaf3ebd05df",
+    "input_witness": "sha256:17182ea474f1152a82fe0e875f066034480e48df8f79f46cff1dab5a0fe39022",
     "action_id": "action:golden-routine",
     "handling": "automatic_action",
     "severity": "routine",
@@ -3411,7 +3518,7 @@ mod tests {
     "facts_witness": "sha256:a43b7d3e5be6a306660496fbd3cd23aa5f8e97e36531973fc24394bca189b506",
     "supporting_facts": [],
     "operation_witness": "sha256:b184a213d55227376d7deaeddac92b623ea8edca258890577f447320e1e6ce52",
-    "decision_witness": "sha256:0006e5368f1402a1ced525fd49953e81733fe882bb10f86ee35ee2bd4d8e368c",
+    "decision_witness": "sha256:c4826d32247b4ea4dbc6d170888e789f235c513956cfa5666ad62c1c5d6e8e60",
     "queue_groups": []
   },
   {
@@ -3420,8 +3527,8 @@ mod tests {
       "kind": "path",
       "pattern": "docs/golden.md"
     },
-    "classification_witness": "sha256:519097323d2c213f0347952771430c4bf36f52118536811167604a30f5bf3c62",
-    "input_witness": "sha256:2b658b37aac18f8be665d6c9f84478e2f3db84db643f631cd8a6c7da090d74d6",
+    "classification_witness": "sha256:d68a8ed766f2cdf5aedbf9fbf107c5de7a44a738520b78fa17d135aa3425893c",
+    "input_witness": "sha256:e4bb442ae83117c5aff8332b32eb85bf77baf81de3a803154ba3796885249359",
     "action_id": "action:golden-human",
     "handling": "human_decision",
     "severity": "medium",
@@ -3451,11 +3558,11 @@ mod tests {
       }
     ],
     "operation_witness": "sha256:d3563e96722b909470f26008cc325e7c1ee37979b6ba94a475fd2aaf67de2913",
-    "decision_witness": "sha256:41169c2afb202bbbd2d73654994910915829a691a3deedc547d7a1f21d70ffd1",
+    "decision_witness": "sha256:1870aad200108fb039b53f01d5e029216fac414cb13cc97b870e35d29514c8f8",
     "queue_groups": [
       {
-        "group_id": "risk-group:a5f03a3506ee4ceca7de026b",
-        "group_witness": "sha256:c9df6f6dd14374f9da720fc7266b4956ab431331d47d2c4e3f20abdfdb910f7c",
+        "group_id": "risk-group:8207e92165b59afa8bf76de0",
+        "group_witness": "sha256:4eeecec5433ebedfe43ef58e7b7fa11b0f8af2ae7d5058bbd883a8f17cb46cac",
         "queue_kind": "human_decision",
         "approvable": true,
         "handling": "human_decision",
@@ -3474,8 +3581,8 @@ mod tests {
       "kind": "ownership",
       "owner_id": "owner:architecture-governance"
     },
-    "classification_witness": "sha256:4cef7894436dd7f10981bc69615140a783291a1a5df909aced82b0a863cd7517",
-    "input_witness": "sha256:217575de6acd962d211b028f1b1ebb6442a197869e0da992c71a5e60a965f7ea",
+    "classification_witness": "sha256:31a2cf90fb81bb2d7ef14617083f56ac67864a572bcd8759cc990ca1e2883640",
+    "input_witness": "sha256:b59e7260bf0316b9dc642e5c206d7de5df4567db228977ab766d1e7d02c4b8e1",
     "action_id": "action:golden-blocked",
     "handling": "blocked",
     "severity": "critical",

@@ -72,7 +72,16 @@ pub enum ScopeResolutionStatus {
 /// Review controls retained for queueing after proposer or reviewer authority
 /// validation and enforced before applier authority is granted.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct EffectiveReviewRequirement {
+    /// Exact proposer whose authority was validated.
+    pub authorized_proposer: AutomationActor,
+    /// Exact application actor validated for this use, when application was requested.
+    pub authorized_applier: Option<AutomationActor>,
+    /// Both the policy rule and delegation permit proposer self-approval.
+    pub same_actor_approval_allowed: bool,
+    /// Both the policy rule and delegation permit proposer self-application.
+    pub same_actor_application_allowed: bool,
     pub policy_review_mode: AutomationReviewMode,
     pub policy_quorum: u16,
     pub delegation_review_mode: AutomationReviewMode,
@@ -1311,6 +1320,10 @@ fn validate_roles_and_reviews(
     }
 
     Ok(EffectiveReviewRequirement {
+        authorized_proposer: request.proposer.clone(),
+        authorized_applier: request.applier.cloned(),
+        same_actor_approval_allowed: rule.self_approval && delegation_same_actor,
+        same_actor_application_allowed: rule.self_application && delegation_same_actor,
         policy_review_mode: rule.review_mode,
         policy_quorum: rule.quorum,
         delegation_review_mode: request.delegation.review_mode,
