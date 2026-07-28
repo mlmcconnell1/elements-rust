@@ -1115,6 +1115,12 @@ fn validate_record_fields(
                 "authority.issued_at",
                 &value.authority.issued_at,
             );
+            validate_automation_timestamp(
+                result,
+                record,
+                "authority.issued_at",
+                &value.authority.issued_at,
+            );
             validate_nonempty_collection(
                 result,
                 record,
@@ -1138,8 +1144,10 @@ fn validate_record_fields(
                 );
             }
             validate_id(result, record, "expires_at", &value.expires_at);
+            validate_automation_timestamp(result, record, "expires_at", &value.expires_at);
             if let Some(revoked_at) = &value.revoked_at {
                 validate_id(result, record, "revoked_at", revoked_at);
+                validate_automation_timestamp(result, record, "revoked_at", revoked_at);
             }
             validate_producer(
                 result,
@@ -1148,6 +1156,12 @@ fn validate_record_fields(
                 &value.validation.validator,
             );
             validate_id(
+                result,
+                record,
+                "validation.validated_at",
+                &value.validation.validated_at,
+            );
+            validate_automation_timestamp(
                 result,
                 record,
                 "validation.validated_at",
@@ -1182,6 +1196,42 @@ fn validate_record_fields(
                 value.review_mode,
                 value.quorum,
             );
+            if value.expires_at <= value.authority.issued_at {
+                result.error(
+                    record,
+                    AutomationValidationCode::InvalidLifecycle,
+                    "expires_at",
+                    "delegation expiry must be later than issuance",
+                );
+            }
+            if value.validation.validated_at < value.authority.issued_at
+                || value.validation.validated_at > value.revision.recorded_at
+            {
+                result.error(
+                    record,
+                    AutomationValidationCode::InvalidLifecycle,
+                    "validation.validated_at",
+                    "delegation validation must occur after issuance and no later than recording",
+                );
+            }
+            if value.authority.issued_at > value.revision.recorded_at {
+                result.error(
+                    record,
+                    AutomationValidationCode::InvalidLifecycle,
+                    "authority.issued_at",
+                    "delegation assertion cannot be issued after its record",
+                );
+            }
+            if value.revoked_at.as_ref().is_some_and(|revoked_at| {
+                revoked_at < &value.authority.issued_at || revoked_at > &value.revision.recorded_at
+            }) {
+                result.error(
+                    record,
+                    AutomationValidationCode::InvalidLifecycle,
+                    "revoked_at",
+                    "delegation revocation must be between issuance and recording",
+                );
+            }
         }
         AutomationGovernanceRecord::DecisionBundle(value) => {
             validate_id(result, record, "project_id", &value.project_id);
@@ -1798,6 +1848,22 @@ fn validate_collection(
             AutomationValidationCode::OversizedCollection,
             field,
             format!("collection exceeds {AUTOMATION_MAX_COLLECTION_ITEMS} items"),
+        );
+    }
+}
+
+fn validate_automation_timestamp(
+    result: &mut AutomationValidationResult,
+    record: &AutomationGovernanceRecord,
+    field: &str,
+    value: &V6Identity,
+) {
+    if !is_canonical_automation_timestamp(value.as_str()) {
+        result.error(
+            record,
+            AutomationValidationCode::InvalidLifecycle,
+            field,
+            "time must be YYYY-MM-DDTHH:MM:SSZ",
         );
     }
 }
@@ -2511,6 +2577,30 @@ mod tests {
         ] {
             assert!(!is_canonical_automation_timestamp(invalid), "{invalid}");
         }
+    }
+
+    #[test]
+    fn delegation_times_are_canonical_and_chronologically_consistent() {
+        let mut records = representative_records();
+        let AutomationGovernanceRecord::Delegation(delegation) = &mut records[2] else {
+            unreachable!("representative record changed kind");
+        };
+        delegation.expires_at = id("2026-07-28T19:54:00Z");
+        let invalid_order = finalize(records[2].clone()).validate();
+        assert!(invalid_order.issues.iter().any(|issue| {
+            issue.code == AutomationValidationCode::InvalidLifecycle && issue.field == "expires_at"
+        }));
+
+        let mut records = representative_records();
+        let AutomationGovernanceRecord::Delegation(delegation) = &mut records[2] else {
+            unreachable!("representative record changed kind");
+        };
+        delegation.validation.validated_at = id("not-a-time");
+        let invalid_format = finalize(records[2].clone()).validate();
+        assert!(invalid_format.issues.iter().any(|issue| {
+            issue.code == AutomationValidationCode::InvalidLifecycle
+                && issue.field == "validation.validated_at"
+        }));
     }
 
     fn actor(actor_id: &str, kind: AutomationActorKind) -> AutomationActor {

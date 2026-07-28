@@ -295,6 +295,11 @@ impl AutomationPolicyCatalog {
         &self.catalog_witness
     }
 
+    #[must_use]
+    pub const fn project_id(&self) -> &V6Identity {
+        &self.project_id
+    }
+
     /// Returns all four profile definitions in stable profile-name order.
     #[must_use]
     pub fn list_profiles(&self) -> Vec<AutomationProfileDefinition> {
