@@ -4,9 +4,9 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use elements_schema::{
-    ChangeAmendmentAction, ChangeAmendmentId, ChangeCorrection, ChangeValidationError,
-    ElementChange, ElementChangeAction, ElementChangeAmendment, ElementChangeAnchor,
-    ElementChangeId, ElementChangeLedgerRecord, ElementId,
+    AffectedObservedTarget, ChangeAmendmentAction, ChangeAmendmentId, ChangeCorrection,
+    ChangeValidationError, ElementChange, ElementChangeAction, ElementChangeAmendment,
+    ElementChangeAnchor, ElementChangeId, ElementChangeLedgerRecord, ElementId,
 };
 use serde::Serialize;
 
@@ -19,6 +19,8 @@ pub struct EffectiveElementChange {
     pub effective: ElementChange,
     /// Whether a later amendment invalidates the change.
     pub invalidated: bool,
+    /// Whether a later amendment marks the observed evidence stale.
+    pub stale: bool,
     /// Later changes replacing this entry's implementation role.
     pub superseded_by: Vec<ElementChangeId>,
     /// Amendment identities applied in append order.
@@ -31,6 +33,7 @@ impl EffectiveElementChange {
             effective: original.clone(),
             original,
             invalidated: false,
+            stale: false,
             superseded_by: Vec::new(),
             amendment_ids: Vec::new(),
         }
@@ -42,6 +45,7 @@ impl EffectiveElementChange {
                 self.effective = apply_correction(&self.effective, fields)?;
             }
             ChangeAmendmentAction::Invalidation => self.invalidated = true,
+            ChangeAmendmentAction::Staleness => self.stale = true,
             ChangeAmendmentAction::Supersession {
                 replacement_change_ids,
             } => {
@@ -346,6 +350,57 @@ impl ElementChangeLedger {
                             .anchors()
                             .iter()
                             .filter(|anchor| prior.contains(anchor.observed_element_id()))
+                            .cloned(),
+                    );
+                }
+                ElementChangeAction::Create
+                | ElementChangeAction::Extend
+                | ElementChangeAction::Modify
+                | ElementChangeAction::Revert => {}
+            }
+        }
+        Ok(tombstones)
+    }
+
+    /// Returns exact Specification 6 observed states retained after deletion or
+    /// native Element supersession.
+    ///
+    /// Both before-only deletion tombstones and full before/after transitions
+    /// remain addressable after correction, staleness, and supersession
+    /// amendments. Invalidated records remain in raw history but do not
+    /// contribute current tombstone projections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invariant failure only for malformed in-memory replay state.
+    pub fn tombstoned_observed_targets(
+        &self,
+    ) -> Result<BTreeSet<AffectedObservedTarget>, ChangeLedgerError> {
+        let mut tombstones = BTreeSet::new();
+        for change in self.effective_history()? {
+            if change.invalidated {
+                continue;
+            }
+            match change.effective.action() {
+                ElementChangeAction::Delete => {
+                    tombstones.extend(change.effective.affected_observed_targets().iter().cloned());
+                }
+                ElementChangeAction::Supersede => {
+                    let prior = change
+                        .effective
+                        .prior_element_ids()
+                        .iter()
+                        .collect::<BTreeSet<_>>();
+                    tombstones.extend(
+                        change
+                            .effective
+                            .affected_observed_targets()
+                            .iter()
+                            .filter(|target| {
+                                target
+                                    .observed_element_id()
+                                    .is_some_and(|id| prior.contains(id))
+                            })
                             .cloned(),
                     );
                 }

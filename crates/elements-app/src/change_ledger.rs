@@ -8,8 +8,8 @@ use std::{
 
 use elements_core::change_ledger::{EffectiveElementChange, ElementChangeLedger};
 use elements_schema::{
-    ChangeAmendmentAction, ElementChangeAnchor, ElementChangeId, ElementChangeLedgerRecord,
-    ElementId,
+    AffectedObservedTarget, ChangeAmendmentAction, ElementChangeAnchor, ElementChangeId,
+    ElementChangeLedgerRecord, ElementId,
 };
 use serde::Serialize;
 
@@ -57,6 +57,9 @@ pub struct InspectResponse {
     /// Exact witnessed Specification 5.0 observed states retained as tombstones.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tombstoned_observed_anchors: Vec<ElementChangeAnchor>,
+    /// Exact witnessed Specification 6 observed targets retained as tombstones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tombstoned_observed_targets: Vec<AffectedObservedTarget>,
     /// Total record count before filters.
     pub total_records: usize,
     /// Total original change count before filters.
@@ -175,6 +178,23 @@ pub fn invalidate(
 ) -> Result<AppendResponse, MachineError> {
     expect_amendment_action(&record, "invalidation", |action| {
         matches!(action, ChangeAmendmentAction::Invalidation)
+    })?;
+    append_validated(path, record, dry_run)
+}
+
+/// Appends one immutable staleness amendment after validating full history.
+///
+/// # Errors
+///
+/// Returns a typed failure without writing when the record is not a staleness
+/// amendment or when replay validation fails.
+pub fn mark_stale(
+    path: &Path,
+    record: ElementChangeLedgerRecord,
+    dry_run: bool,
+) -> Result<AppendResponse, MachineError> {
+    expect_amendment_action(&record, "staleness", |action| {
+        matches!(action, ChangeAmendmentAction::Staleness)
     })?;
     append_validated(path, record, dry_run)
 }
@@ -366,11 +386,24 @@ pub fn inspect(
         .into_iter()
         .filter(|anchor| element_id.is_none_or(|selected| anchor.observed_element_id() == selected))
         .collect();
+    let tombstoned_observed_targets = ledger
+        .tombstoned_observed_targets()
+        .map_err(|error| {
+            invalid(format!(
+                "invalid witnessed Specification 6 tombstone history: {error}"
+            ))
+        })?
+        .into_iter()
+        .filter(|target| {
+            element_id.is_none_or(|selected| target.observed_element_id() == Some(selected))
+        })
+        .collect();
     Ok(InspectResponse {
         records,
         effective_changes,
         tombstoned_element_ids,
         tombstoned_observed_anchors,
+        tombstoned_observed_targets,
         total_records,
         total_changes,
     })
@@ -698,5 +731,91 @@ mod tests {
         let partial = br#"{"schema_version":"elements.change/2.0","record_type":"element_change","change_id":"change:partial","revision":1,"action":"modify","reason":"partial anchor","element_ids":["el:api"],"anchors":[{"observed_element_id":"el:api","observed_state_witness":"sha256:abc","planned_element_id":"plan:api"}],"provenance":"imported","producer":"test","recorded_at":"2026-07-23T00:00:00Z","applicability":{},"outcome":"completed"}"#;
         assert!(parse_record(partial).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn v3_fixture_replays_all_anchor_kinds_transitions_and_amendments() {
+        let bytes = include_bytes!("../../../testdata/specification-v6/change-anchors.jsonl");
+        let ledger = load_snapshot(Path::new("change-anchors.jsonl"), bytes).unwrap();
+        assert_eq!(ledger.records().len(), 12);
+        let history = ledger.effective_history().unwrap();
+        assert_eq!(history.len(), 8);
+
+        let kinds = history
+            .iter()
+            .flat_map(|change| change.original.planned_assertion_anchors())
+            .map(|anchor| anchor.assertion_kind)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            kinds,
+            [
+                elements_schema::PlannedAssertionAnchorKind::Node,
+                elements_schema::PlannedAssertionAnchorKind::Relationship,
+                elements_schema::PlannedAssertionAnchorKind::Placement,
+                elements_schema::PlannedAssertionAnchorKind::Cardinality,
+            ]
+            .into_iter()
+            .collect()
+        );
+
+        let move_change = history
+            .iter()
+            .find(|change| change.original.change_id().as_str() == "change:v6-move")
+            .unwrap();
+        assert!(move_change.stale);
+        assert_eq!(
+            move_change.original.affected_observed_targets(),
+            move_change.effective.affected_observed_targets()
+        );
+        let cardinality = history
+            .iter()
+            .find(|change| change.original.change_id().as_str() == "change:v6-cardinality")
+            .unwrap();
+        assert_eq!(
+            cardinality.original.outcome(),
+            elements_schema::ElementChangeOutcome::Partial
+        );
+        assert_eq!(
+            cardinality.effective.outcome(),
+            elements_schema::ElementChangeOutcome::Completed
+        );
+        assert_eq!(
+            cardinality.original.planned_assertion_anchors(),
+            cardinality.effective.planned_assertion_anchors()
+        );
+        assert!(
+            history
+                .iter()
+                .find(|change| change.original.change_id().as_str() == "change:v6-relationship")
+                .unwrap()
+                .invalidated
+        );
+        assert_eq!(
+            history
+                .iter()
+                .find(|change| change.original.change_id().as_str() == "change:v6-node")
+                .unwrap()
+                .superseded_by[0]
+                .as_str(),
+            "change:v6-rename"
+        );
+
+        let tombstones = ledger.tombstoned_observed_targets().unwrap();
+        let tombstone_ids = tombstones
+            .iter()
+            .map(AffectedObservedTarget::identity)
+            .collect::<std::collections::BTreeSet<_>>();
+        for expected in ["el:deleted", "el:split-old", "el:merge-a", "el:merge-b"] {
+            assert!(tombstone_ids.contains(expected), "missing {expected}");
+        }
+        assert!(
+            history
+                .iter()
+                .find(|change| change.original.change_id().as_str() == "change:v6-rename")
+                .unwrap()
+                .original
+                .planned_assertion_anchors()
+                .is_empty()
+        );
     }
 }

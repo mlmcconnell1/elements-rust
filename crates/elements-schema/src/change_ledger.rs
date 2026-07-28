@@ -5,12 +5,17 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{BeadReference, ChangeAmendmentId, ElementChangeId, ElementId, ProjectId};
+use crate::{
+    BeadReference, ChangeAmendmentId, ContentWitness, ElementChangeId, ElementId, ProjectId,
+    V6Identity,
+};
 
 /// Wire version for immutable Element changes.
 pub const ELEMENT_CHANGE_SCHEMA_VERSION: &str = "elements.change/1.0";
 /// Wire version for Specification 5.0 immutable Element changes with exact anchors.
 pub const ELEMENT_CHANGE_V2_SCHEMA_VERSION: &str = "elements.change/2.0";
+/// Wire version for Specification 6.0 changes with generalized assertion anchors.
+pub const ELEMENT_CHANGE_V3_SCHEMA_VERSION: &str = "elements.change/3.0";
 /// Wire version for amendments to Element changes.
 pub const CHANGE_AMENDMENT_SCHEMA_VERSION: &str = "elements.change_amendment/1.0";
 
@@ -274,6 +279,145 @@ impl<'de> Deserialize<'de> for ElementChangeAnchor {
     }
 }
 
+/// Planned-architecture assertion subtype pinned by a Specification 6 change.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedAssertionAnchorKind {
+    /// Planned semantic Element assertion.
+    Node,
+    /// Planned typed relationship assertion.
+    Relationship,
+    /// Planned direct or transitive placement assertion.
+    Placement,
+    /// Planned relationship cardinality assertion.
+    Cardinality,
+}
+
+/// Exact immutable planned-assertion revision addressed by a change.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedAssertionChangeAnchor {
+    /// Stable living assertion identity.
+    pub assertion_id: V6Identity,
+    /// Exact retained assertion revision identity.
+    pub assertion_revision_id: V6Identity,
+    /// Assertion subtype, retained independently of later revisions.
+    pub assertion_kind: PlannedAssertionAnchorKind,
+    /// Canonical content witness of the exact assertion revision.
+    pub assertion_content_witness: ContentWitness,
+}
+
+/// Exact immutable correspondence revision applicable to a change.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrespondenceChangeAnchor {
+    /// Stable correspondence identity.
+    pub correspondence_id: V6Identity,
+    /// Exact retained correspondence revision identity.
+    pub correspondence_revision_id: V6Identity,
+    /// Canonical content witness of the exact correspondence revision.
+    pub correspondence_content_witness: ContentWitness,
+}
+
+/// Exact immutable reconciliation revision applicable to a change.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconciliationChangeAnchor {
+    /// Stable reconciliation identity.
+    pub reconciliation_id: V6Identity,
+    /// Exact retained reconciliation revision identity.
+    pub reconciliation_revision_id: V6Identity,
+    /// Canonical content witness of the exact reconciliation revision.
+    pub reconciliation_content_witness: ContentWitness,
+}
+
+/// One observed architecture target and its immutable before/after state evidence.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(tag = "target_kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AffectedObservedTarget {
+    /// Stable observed semantic Element identity.
+    Element {
+        /// Persistent observed Element identity.
+        observed_element_id: ElementId,
+        /// Exact state before the change, absent for creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_state_witness: Option<ContentWitness>,
+        /// Exact state after the change, absent for deletion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_state_witness: Option<ContentWitness>,
+    },
+    /// Stable observed semantic relationship identity.
+    Relationship {
+        /// Persistent observed relationship identity.
+        observed_relationship_id: V6Identity,
+        /// Exact state before the change, absent for creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_state_witness: Option<ContentWitness>,
+        /// Exact state after the change, absent for deletion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_state_witness: Option<ContentWitness>,
+    },
+}
+
+impl AffectedObservedTarget {
+    /// Returns the observed target identity regardless of its semantic kind.
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        match self {
+            Self::Element {
+                observed_element_id,
+                ..
+            } => observed_element_id.as_str(),
+            Self::Relationship {
+                observed_relationship_id,
+                ..
+            } => observed_relationship_id.as_str(),
+        }
+    }
+
+    /// Returns the stable Element identity for an Element target.
+    #[must_use]
+    pub const fn observed_element_id(&self) -> Option<&ElementId> {
+        match self {
+            Self::Element {
+                observed_element_id,
+                ..
+            } => Some(observed_element_id),
+            Self::Relationship { .. } => None,
+        }
+    }
+
+    /// Returns the exact state witness before the change.
+    #[must_use]
+    pub const fn before_state_witness(&self) -> Option<&ContentWitness> {
+        match self {
+            Self::Element {
+                before_state_witness,
+                ..
+            }
+            | Self::Relationship {
+                before_state_witness,
+                ..
+            } => before_state_witness.as_ref(),
+        }
+    }
+
+    /// Returns the exact state witness after the change.
+    #[must_use]
+    pub const fn after_state_witness(&self) -> Option<&ContentWitness> {
+        match self {
+            Self::Element {
+                after_state_witness,
+                ..
+            }
+            | Self::Relationship {
+                after_state_witness,
+                ..
+            } => after_state_witness.as_ref(),
+        }
+    }
+}
+
 /// Validated fields used to construct an immutable [`ElementChange`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ElementChangeParts {
@@ -289,6 +433,14 @@ pub struct ElementChangeParts {
     pub element_ids: Vec<ElementId>,
     /// Exact immutable observed-state and applicable planned-revision anchors.
     pub anchors: Vec<ElementChangeAnchor>,
+    /// Exact Specification 6 observed targets and before/after state evidence.
+    pub affected_observed_targets: Vec<AffectedObservedTarget>,
+    /// Exact Specification 6 planned assertion revisions addressed by the change.
+    pub planned_assertion_anchors: Vec<PlannedAssertionChangeAnchor>,
+    /// Exact Specification 6 correspondence revisions applicable to the change.
+    pub correspondence_anchors: Vec<CorrespondenceChangeAnchor>,
+    /// Exact Specification 6 reconciliation revisions applicable to the change.
+    pub reconciliation_anchors: Vec<ReconciliationChangeAnchor>,
     /// Implementation artifacts or revisions affected by the action.
     pub artifacts: Vec<ImplementationArtifact>,
     /// Causal or materially contributing Beads.
@@ -323,6 +475,14 @@ pub struct ElementChange {
     element_ids: Vec<ElementId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     anchors: Vec<ElementChangeAnchor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    affected_observed_targets: Vec<AffectedObservedTarget>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    planned_assertion_anchors: Vec<PlannedAssertionChangeAnchor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    correspondence_anchors: Vec<CorrespondenceChangeAnchor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reconciliation_anchors: Vec<ReconciliationChangeAnchor>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     artifacts: Vec<ImplementationArtifact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -361,6 +521,16 @@ impl ElementChange {
         Self::new_for_version(parts, ELEMENT_CHANGE_V2_SCHEMA_VERSION)
     }
 
+    /// Constructs and validates a Specification 6.0 immutable Element change.
+    ///
+    /// # Errors
+    ///
+    /// Requires exact observed before/after evidence and rejects incomplete,
+    /// repeated, or legacy mixed anchor shapes.
+    pub fn new_v3(parts: ElementChangeParts) -> Result<Self, ChangeValidationError> {
+        Self::new_for_version(parts, ELEMENT_CHANGE_V3_SCHEMA_VERSION)
+    }
+
     fn new_for_version(
         parts: ElementChangeParts,
         schema_version: &'static str,
@@ -368,7 +538,7 @@ impl ElementChange {
         if parts.revision == 0 {
             return Err(ChangeValidationError::ZeroRevision);
         }
-        if parts.element_ids.is_empty() {
+        if schema_version != ELEMENT_CHANGE_V3_SCHEMA_VERSION && parts.element_ids.is_empty() {
             return Err(ChangeValidationError::EmptyElements);
         }
         if has_duplicates(&parts.element_ids)
@@ -379,29 +549,7 @@ impl ElementChange {
         {
             return Err(ChangeValidationError::DuplicateIdentity);
         }
-        if schema_version == ELEMENT_CHANGE_SCHEMA_VERSION {
-            if !parts.anchors.is_empty() {
-                return Err(ChangeValidationError::UnexpectedAnchors);
-            }
-        } else {
-            if parts.anchors.is_empty() {
-                return Err(ChangeValidationError::EmptyAnchors);
-            }
-            if has_duplicates(&parts.anchors) {
-                return Err(ChangeValidationError::DuplicateAnchor);
-            }
-            let anchored_element_ids = parts
-                .anchors
-                .iter()
-                .map(ElementChangeAnchor::observed_element_id)
-                .collect::<BTreeSet<_>>();
-            let affected_element_ids = parts.element_ids.iter().collect::<BTreeSet<_>>();
-            if anchored_element_ids.len() != parts.anchors.len()
-                || anchored_element_ids != affected_element_ids
-            {
-                return Err(ChangeValidationError::AnchorElementMismatch);
-            }
-        }
+        validate_anchor_shapes(&parts, schema_version)?;
         if parts.provenance == ChangeProvenance::Managed && parts.bead_refs.is_empty() {
             return Err(ChangeValidationError::ManagedChangeWithoutBead);
         }
@@ -439,6 +587,10 @@ impl ElementChange {
             reason: parts.reason,
             element_ids: parts.element_ids,
             anchors: parts.anchors,
+            affected_observed_targets: parts.affected_observed_targets,
+            planned_assertion_anchors: parts.planned_assertion_anchors,
+            correspondence_anchors: parts.correspondence_anchors,
+            reconciliation_anchors: parts.reconciliation_anchors,
             artifacts: parts.artifacts,
             bead_refs: parts.bead_refs,
             provenance: parts.provenance,
@@ -492,6 +644,30 @@ impl ElementChange {
     #[must_use]
     pub fn anchors(&self) -> &[ElementChangeAnchor] {
         &self.anchors
+    }
+
+    /// Returns exact Specification 6 observed targets and before/after witnesses.
+    #[must_use]
+    pub fn affected_observed_targets(&self) -> &[AffectedObservedTarget] {
+        &self.affected_observed_targets
+    }
+
+    /// Returns exact Specification 6 planned-assertion revision anchors.
+    #[must_use]
+    pub fn planned_assertion_anchors(&self) -> &[PlannedAssertionChangeAnchor] {
+        &self.planned_assertion_anchors
+    }
+
+    /// Returns exact Specification 6 correspondence revision anchors.
+    #[must_use]
+    pub fn correspondence_anchors(&self) -> &[CorrespondenceChangeAnchor] {
+        &self.correspondence_anchors
+    }
+
+    /// Returns exact Specification 6 reconciliation revision anchors.
+    #[must_use]
+    pub fn reconciliation_anchors(&self) -> &[ReconciliationChangeAnchor] {
+        &self.reconciliation_anchors
     }
 
     /// Returns exact causal Bead references. An empty slice is valid for non-managed provenance.
@@ -564,6 +740,10 @@ impl ElementChange {
             reason: self.reason.clone(),
             element_ids: self.element_ids.clone(),
             anchors: self.anchors.clone(),
+            affected_observed_targets: self.affected_observed_targets.clone(),
+            planned_assertion_anchors: self.planned_assertion_anchors.clone(),
+            correspondence_anchors: self.correspondence_anchors.clone(),
+            reconciliation_anchors: self.reconciliation_anchors.clone(),
             artifacts: self.artifacts.clone(),
             bead_refs: self.bead_refs.clone(),
             provenance: self.provenance,
@@ -602,6 +782,14 @@ struct ElementChangeWire {
     #[serde(default)]
     anchors: Vec<ElementChangeAnchor>,
     #[serde(default)]
+    affected_observed_targets: Vec<AffectedObservedTarget>,
+    #[serde(default)]
+    planned_assertion_anchors: Vec<PlannedAssertionChangeAnchor>,
+    #[serde(default)]
+    correspondence_anchors: Vec<CorrespondenceChangeAnchor>,
+    #[serde(default)]
+    reconciliation_anchors: Vec<ReconciliationChangeAnchor>,
+    #[serde(default)]
     artifacts: Vec<ImplementationArtifact>,
     #[serde(default)]
     bead_refs: Vec<BeadReference>,
@@ -626,6 +814,7 @@ impl<'de> Deserialize<'de> for ElementChange {
         let wire = ElementChangeWire::deserialize(deserializer)?;
         if wire.schema_version != ELEMENT_CHANGE_SCHEMA_VERSION
             && wire.schema_version != ELEMENT_CHANGE_V2_SCHEMA_VERSION
+            && wire.schema_version != ELEMENT_CHANGE_V3_SCHEMA_VERSION
         {
             return Err(serde::de::Error::custom(
                 ChangeValidationError::UnsupportedVersion(wire.schema_version),
@@ -643,6 +832,10 @@ impl<'de> Deserialize<'de> for ElementChange {
             reason: wire.reason,
             element_ids: wire.element_ids,
             anchors: wire.anchors,
+            affected_observed_targets: wire.affected_observed_targets,
+            planned_assertion_anchors: wire.planned_assertion_anchors,
+            correspondence_anchors: wire.correspondence_anchors,
+            reconciliation_anchors: wire.reconciliation_anchors,
             artifacts: wire.artifacts,
             bead_refs: wire.bead_refs,
             provenance: wire.provenance,
@@ -654,10 +847,11 @@ impl<'de> Deserialize<'de> for ElementChange {
             prior_element_ids: wire.prior_element_ids,
             replacement_element_ids: wire.replacement_element_ids,
         };
-        if wire.schema_version == ELEMENT_CHANGE_V2_SCHEMA_VERSION {
-            Self::new_v2(parts)
-        } else {
-            Self::new(parts)
+        match wire.schema_version.as_str() {
+            ELEMENT_CHANGE_SCHEMA_VERSION => Self::new(parts),
+            ELEMENT_CHANGE_V2_SCHEMA_VERSION => Self::new_v2(parts),
+            ELEMENT_CHANGE_V3_SCHEMA_VERSION => Self::new_v3(parts),
+            _ => unreachable!("version was checked above"),
         }
         .map_err(serde::de::Error::custom)
     }
@@ -729,6 +923,8 @@ pub enum ChangeAmendmentAction {
     },
     /// Excludes the target from current architectural claims.
     Invalidation,
+    /// Marks the target's observations as stale without erasing its exact history.
+    Staleness,
     /// Identifies later change entries replacing the target's implementation role.
     Supersession {
         /// Stable identities of replacement changes already in the ledger.
@@ -796,7 +992,9 @@ impl ElementChangeAmendment {
                     return Err(ChangeValidationError::SelfSupersession);
                 }
             }
-            ChangeAmendmentAction::Correction { .. } | ChangeAmendmentAction::Invalidation => {}
+            ChangeAmendmentAction::Correction { .. }
+            | ChangeAmendmentAction::Invalidation
+            | ChangeAmendmentAction::Staleness => {}
         }
         Ok(Self {
             schema_version: CHANGE_AMENDMENT_SCHEMA_VERSION,
@@ -927,6 +1125,78 @@ fn has_duplicates<T: Ord>(values: &[T]) -> bool {
     values.iter().collect::<BTreeSet<_>>().len() != values.len()
 }
 
+fn validate_anchor_shapes(
+    parts: &ElementChangeParts,
+    schema_version: &str,
+) -> Result<(), ChangeValidationError> {
+    if schema_version == ELEMENT_CHANGE_SCHEMA_VERSION {
+        if !parts.anchors.is_empty() {
+            return Err(ChangeValidationError::UnexpectedAnchors);
+        }
+        return validate_absent_v3_anchors(parts);
+    }
+    if schema_version == ELEMENT_CHANGE_V2_SCHEMA_VERSION {
+        if parts.anchors.is_empty() {
+            return Err(ChangeValidationError::EmptyAnchors);
+        }
+        validate_absent_v3_anchors(parts)?;
+        if has_duplicates(&parts.anchors) {
+            return Err(ChangeValidationError::DuplicateAnchor);
+        }
+        let anchored_element_ids = parts
+            .anchors
+            .iter()
+            .map(ElementChangeAnchor::observed_element_id)
+            .collect::<BTreeSet<_>>();
+        let affected_element_ids = parts.element_ids.iter().collect::<BTreeSet<_>>();
+        if anchored_element_ids.len() != parts.anchors.len()
+            || anchored_element_ids != affected_element_ids
+        {
+            return Err(ChangeValidationError::AnchorElementMismatch);
+        }
+        return Ok(());
+    }
+    if !parts.anchors.is_empty() {
+        return Err(ChangeValidationError::UnexpectedLegacyAnchors);
+    }
+    if parts.affected_observed_targets.is_empty() {
+        return Err(ChangeValidationError::EmptyObservedTargets);
+    }
+    if has_duplicates(&parts.affected_observed_targets)
+        || has_duplicates(&parts.planned_assertion_anchors)
+        || has_duplicates(&parts.correspondence_anchors)
+        || has_duplicates(&parts.reconciliation_anchors)
+    {
+        return Err(ChangeValidationError::DuplicateAnchor);
+    }
+    if parts.affected_observed_targets.iter().any(|target| {
+        target.before_state_witness().is_none() && target.after_state_witness().is_none()
+    }) {
+        return Err(ChangeValidationError::MissingObservedStateWitness);
+    }
+    let target_element_ids = parts
+        .affected_observed_targets
+        .iter()
+        .filter_map(AffectedObservedTarget::observed_element_id)
+        .collect::<BTreeSet<_>>();
+    let affected_element_ids = parts.element_ids.iter().collect::<BTreeSet<_>>();
+    if target_element_ids != affected_element_ids {
+        return Err(ChangeValidationError::ObservedTargetElementMismatch);
+    }
+    Ok(())
+}
+
+fn validate_absent_v3_anchors(parts: &ElementChangeParts) -> Result<(), ChangeValidationError> {
+    if !parts.affected_observed_targets.is_empty()
+        || !parts.planned_assertion_anchors.is_empty()
+        || !parts.correspondence_anchors.is_empty()
+        || !parts.reconciliation_anchors.is_empty()
+    {
+        return Err(ChangeValidationError::UnexpectedV3Anchors);
+    }
+    Ok(())
+}
+
 fn has_duplicate_bead_refs(values: &[BeadReference]) -> bool {
     let keys = values
         .iter()
@@ -954,10 +1224,20 @@ pub enum ChangeValidationError {
     EmptyAnchors,
     /// Legacy change records cannot carry Specification 5.0 anchor tuples.
     UnexpectedAnchors,
+    /// Specification 6 changes cannot mix in legacy tuple anchors.
+    UnexpectedLegacyAnchors,
+    /// Pre-v6 changes cannot carry generalized anchor collections.
+    UnexpectedV3Anchors,
     /// Planned identity, revision, and binding fields must appear together.
     PartialPlannedAnchor,
     /// An exact anchor tuple was repeated.
     DuplicateAnchor,
+    /// Specification 6 changes require at least one observed target.
+    EmptyObservedTargets,
+    /// An observed target must retain at least one side of its state transition.
+    MissingObservedStateWitness,
+    /// Element targets must exactly correspond to the affected Element list.
+    ObservedTargetElementMismatch,
     /// Anchor observed identities must exactly cover the affected Element set.
     AnchorElementMismatch,
     /// A repeated Element, change, replacement, or Bead identity was supplied.
@@ -999,12 +1279,25 @@ impl fmt::Display for ChangeValidationError {
             Self::UnexpectedAnchors => {
                 formatter.write_str("anchors require schema version elements.change/2.0")
             }
+            Self::UnexpectedLegacyAnchors => formatter
+                .write_str("elements.change/3.0 records cannot carry legacy anchors"),
+            Self::UnexpectedV3Anchors => formatter.write_str(
+                "generalized anchor collections require schema version elements.change/3.0",
+            ),
             Self::PartialPlannedAnchor => formatter.write_str(
                 "planned_element_id, planned_element_revision_id, and realization_binding_revision_id must be all present or all absent",
             ),
             Self::DuplicateAnchor => {
                 formatter.write_str("anchors must not contain duplicate tuples")
             }
+            Self::EmptyObservedTargets => formatter
+                .write_str("elements.change/3.0 records require affected_observed_targets"),
+            Self::MissingObservedStateWitness => formatter.write_str(
+                "affected observed targets require a before_state_witness or after_state_witness",
+            ),
+            Self::ObservedTargetElementMismatch => formatter.write_str(
+                "Element-kind observed targets must uniquely and exactly match element_ids",
+            ),
             Self::AnchorElementMismatch => formatter.write_str(
                 "anchor observed_element_id values must uniquely and exactly match element_ids",
             ),
@@ -1040,6 +1333,7 @@ mod tests {
 
     const MANAGED: &str = r#"{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"change:api:v1","revision":1,"action":"modify","reason":"Add exact references","element_ids":["el:file-api"],"artifacts":[{"kind":"source","identity":"src/api.rs","revision":"abc123"}],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work.v4/42","project_id":"project:widgets"}],"provenance":"managed","producer":"agent:codex","recorded_at":"2026-07-20T12:00:00Z","applicability":{"project_id":"project:widgets","environment":"production","version":"1.2.0","commit":"abc123"},"outcome":"completed"}"#;
     const V2_ANCHORED: &str = r#"{"schema_version":"elements.change/2.0","record_type":"element_change","change_id":"change:api:v2","revision":1,"action":"modify","reason":"Implement accepted API plan","element_ids":["el:file-api","el:file-config"],"anchors":[{"observed_element_id":"el:file-api","observed_state_witness":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","planned_element_id":"plan:api","planned_element_revision_id":"plan-revision:api:2","realization_binding_revision_id":"binding:api:2"},{"observed_element_id":"el:file-config","observed_state_witness":"scaffold:2026-07-23T10:00:00Z"}],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work:api"}],"provenance":"managed","producer":"agent:codex","recorded_at":"2026-07-23T10:01:00Z","applicability":{"project_id":"project:widgets","repository":"widgets","commit":"abc123"},"outcome":"completed"}"#;
+    const V3_ANCHORED: &str = r#"{"schema_version":"elements.change/3.0","record_type":"element_change","change_id":"change:api:v3","revision":1,"action":"modify","reason":"Implement exact relationship assertion","element_ids":["el:api"],"affected_observed_targets":[{"target_kind":"element","observed_element_id":"el:api","before_state_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","after_state_witness":"sha256:2222222222222222222222222222222222222222222222222222222222222222"},{"target_kind":"relationship","observed_relationship_id":"relationship:api-store","after_state_witness":"sha256:3333333333333333333333333333333333333333333333333333333333333333"}],"planned_assertion_anchors":[{"assertion_id":"assertion:api-store","assertion_revision_id":"assertion-revision:api-store:2","assertion_kind":"relationship","assertion_content_witness":"sha256:4444444444444444444444444444444444444444444444444444444444444444"}],"correspondence_anchors":[{"correspondence_id":"correspondence:api-store","correspondence_revision_id":"correspondence-revision:api-store:3","correspondence_content_witness":"sha256:5555555555555555555555555555555555555555555555555555555555555555"}],"reconciliation_anchors":[{"reconciliation_id":"reconciliation:api-store","reconciliation_revision_id":"reconciliation-revision:api-store:4","reconciliation_content_witness":"sha256:6666666666666666666666666666666666666666666666666666666666666666"}],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work:api"}],"provenance":"managed","producer":"agent:codex","recorded_at":"2026-07-27T10:01:00Z","applicability":{"project_id":"project:widgets","repository":"widgets","commit":"def456"},"outcome":"completed"}"#;
 
     #[test]
     fn managed_change_round_trips_exact_bead_and_applicability() {
@@ -1086,6 +1380,74 @@ mod tests {
         let encoded = serde_json::to_string(&change).unwrap();
         let decoded: ElementChange = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, change);
+    }
+
+    #[test]
+    fn v3_change_round_trips_separate_observed_assertion_and_analysis_anchors() {
+        let change: ElementChange = serde_json::from_str(V3_ANCHORED).unwrap();
+        assert_eq!(change.schema_version(), ELEMENT_CHANGE_V3_SCHEMA_VERSION);
+        assert_eq!(change.affected_observed_targets().len(), 2);
+        assert_eq!(
+            change.affected_observed_targets()[1].identity(),
+            "relationship:api-store"
+        );
+        assert_eq!(
+            change.planned_assertion_anchors()[0].assertion_kind,
+            PlannedAssertionAnchorKind::Relationship
+        );
+        assert_eq!(change.correspondence_anchors().len(), 1);
+        assert_eq!(change.reconciliation_anchors().len(), 1);
+        assert_eq!(change.bead_refs().len(), 1);
+        let encoded = serde_json::to_string(&change).unwrap();
+        assert!(!encoded.contains("realization_work_refs"));
+        assert_eq!(
+            serde_json::from_str::<ElementChange>(&encoded).unwrap(),
+            change
+        );
+    }
+
+    #[test]
+    fn v3_assertion_kinds_and_planned_or_unplanned_shapes_are_exact() {
+        for kind in ["node", "relationship", "placement", "cardinality"] {
+            let input = V3_ANCHORED.replace(
+                r#""assertion_kind":"relationship""#,
+                &format!(r#""assertion_kind":"{kind}""#),
+            );
+            assert!(serde_json::from_str::<ElementChange>(&input).is_ok());
+        }
+        let planned_only = V3_ANCHORED
+            .replace(r#","correspondence_anchors":[{"correspondence_id":"correspondence:api-store","correspondence_revision_id":"correspondence-revision:api-store:3","correspondence_content_witness":"sha256:5555555555555555555555555555555555555555555555555555555555555555"}]"#, "")
+            .replace(r#","reconciliation_anchors":[{"reconciliation_id":"reconciliation:api-store","reconciliation_revision_id":"reconciliation-revision:api-store:4","reconciliation_content_witness":"sha256:6666666666666666666666666666666666666666666666666666666666666666"}]"#, "");
+        assert!(serde_json::from_str::<ElementChange>(&planned_only).is_ok());
+        let no_plan = planned_only.replace(r#","planned_assertion_anchors":[{"assertion_id":"assertion:api-store","assertion_revision_id":"assertion-revision:api-store:2","assertion_kind":"relationship","assertion_content_witness":"sha256:4444444444444444444444444444444444444444444444444444444444444444"}]"#, "");
+        assert!(serde_json::from_str::<ElementChange>(&no_plan).is_ok());
+    }
+
+    #[test]
+    fn v3_rejects_unwitnessed_duplicates_mismatches_and_foreign_work_fields() {
+        let unwitnessed = V3_ANCHORED.replace(
+            r#","before_state_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","after_state_witness":"sha256:2222222222222222222222222222222222222222222222222222222222222222""#,
+            "",
+        );
+        assert!(serde_json::from_str::<ElementChange>(&unwitnessed).is_err());
+        let mismatch = V3_ANCHORED.replace(r#""element_ids":["el:api"]"#, r#""element_ids":[] "#);
+        assert!(serde_json::from_str::<ElementChange>(&mismatch).is_err());
+        let mixed = V3_ANCHORED.replace(
+            r#""affected_observed_targets":"#,
+            r#""anchors":[{"observed_element_id":"el:api","observed_state_witness":"legacy"}],"affected_observed_targets":"#,
+        );
+        assert!(serde_json::from_str::<ElementChange>(&mixed).is_err());
+        let advisory = V3_ANCHORED.replace(
+            r#""outcome":"completed""#,
+            r#""realization_work_refs":[],"outcome":"completed""#,
+        );
+        assert!(serde_json::from_str::<ElementChange>(&advisory).is_err());
+    }
+
+    #[test]
+    fn existing_v2_canonical_serialization_is_byte_stable_with_v3_installed() {
+        let change: ElementChange = serde_json::from_str(V2_ANCHORED).unwrap();
+        assert_eq!(serde_json::to_string(&change).unwrap(), V2_ANCHORED);
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod model;
 mod overlay;
 pub mod planned_assertions;
 pub mod pyextract;
+pub mod reconciliation_v6;
 pub mod registry;
 pub mod rustextract;
 pub mod semantic_graph;

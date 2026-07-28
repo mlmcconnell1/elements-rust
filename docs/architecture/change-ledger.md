@@ -39,11 +39,43 @@ another implementation change with no applicable plan/binding. Amendments
 cannot rewrite anchors. Deletes and Element supersessions retain witnessed
 observed-state tombstones alongside the stable Element identities.
 
+Specification 6.0 adds `elements.change/3.0` without changing the v5 tuple
+shape or bytes. A v3 change uses four independent exact-revision collections:
+
+- `affected_observed_targets` tags an observed `element` or `relationship` and
+  retains at least one of its `before_state_witness` and
+  `after_state_witness`;
+- `planned_assertion_anchors` pins the stable identity, exact revision,
+  content witness, and `node`, `relationship`, `placement`, or `cardinality`
+  assertion kind;
+- `correspondence_anchors` pins exact correspondence revisions and witnesses;
+  and
+- `reconciliation_anchors` pins exact reconciliation revisions and witnesses.
+
+The observed targets are the architecture-change evidence. Planned,
+correspondence, and reconciliation anchors state the exact retained decisions
+and analyses the change addressed; they do not replace the observed evidence.
+A v3 relationship-only change may have no `element_ids`, while every
+Element-kind observed target must correspond exactly to `element_ids`. Creation
+may omit the before witness and deletion may omit the after witness. Move,
+rename, split, merge, and other transitions retain both sides whenever both
+states exist.
+
+Generalized anchors are not correctable. Corrections can change the same
+interpretive fields as older entries while original and effective views retain
+the exact anchor collections. A `staleness` amendment marks observation
+evidence stale without deleting it. Invalidation and supersession likewise
+preserve raw history, exact revision targets, and before/after tombstones.
+`bead_refs` remain causal provenance; planned assertions'
+`realization_work_refs` are advisory and are rejected as fields on a change
+record. Local validation never consults Bead status or Goal assessment.
+
 A `change_amendment` has its own stable ID and appends one of three
 non-destructive interpretations:
 
 - `correction` supplies corrected assertions while retaining original values;
 - `invalidation` excludes the target from current architectural claims; or
+- `staleness` marks its retained observation evidence as no longer current; or
 - `supersession` identifies later change entries replacing the target's role.
 
 Identity, producer, and original timestamp are not correctable. Replacement
