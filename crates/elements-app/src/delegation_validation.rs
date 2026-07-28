@@ -121,8 +121,26 @@ pub struct DelegationValidationRequest<'a> {
     pub evaluated_at: &'a V6Identity,
     /// Exact witness for the proposed operation or review payload.
     pub operation_witness: &'a ContentWitness,
+    /// Exact risk preflight that supplied the risk, impact, operation, and
+    /// selected policy rule validated by this request.
+    pub risk_preflight_witness: &'a ContentWitness,
     /// Replay witnesses already durably consumed by the caller.
     pub consumed_replay_witnesses: &'a BTreeSet<ContentWitness>,
+}
+
+/// Exact context that a successful validation authorized.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ValidatedDelegationContext {
+    pub project_id: V6Identity,
+    pub action_class: AutomationActionClass,
+    pub scopes: Vec<AutomationScope>,
+    pub risk: AutomationRiskSeverity,
+    pub impact: u64,
+    pub operation_witness: ContentWitness,
+    pub risk_preflight_witness: ContentWitness,
+    pub delegated_role: DelegatedRole,
+    pub evaluated_at: V6Identity,
+    pub context_witness: ContentWitness,
 }
 
 /// Successful, mutation-free delegation validation.
@@ -135,8 +153,17 @@ pub struct ValidatedDelegation {
     pub policy: AutomationPolicyWitness,
     pub policy_rule_id: V6Identity,
     pub review_requirement: EffectiveReviewRequirement,
+    pub validated_context: ValidatedDelegationContext,
     /// Must be atomically reserved before applying a mutation.
     pub replay_witness: ContentWitness,
+    validation_witness: ContentWitness,
+}
+
+impl ValidatedDelegation {
+    #[must_use]
+    pub const fn validation_witness(&self) -> &ContentWitness {
+        &self.validation_witness
+    }
 }
 
 /// Validates one exact delegation use without mutating repository or replay
@@ -165,7 +192,8 @@ pub fn validate_delegation(
     validate_scopes(request, rule)?;
     let review_requirement = validate_roles_and_reviews(request, rule)?;
 
-    let replay_witness = compute_replay_witness(request, rule)?;
+    let validated_context = validated_context(request)?;
+    let replay_witness = compute_replay_witness(request, rule, &validated_context)?;
     if request.consumed_replay_witnesses.contains(&replay_witness) {
         return Err(delegation_error(
             ErrorKind::StaleState,
@@ -175,7 +203,7 @@ pub fn validate_delegation(
         .with_detail("replay_witness", replay_witness.to_string()));
     }
 
-    Ok(ValidatedDelegation {
+    let mut validated = ValidatedDelegation {
         status: "authorized",
         authority_boundary: DelegationAuthorityBoundary::ExternallyAssertedNotElementsAuthority,
         authority_boundary_code: EXTERNAL_ASSERTION_BOUNDARY,
@@ -183,8 +211,67 @@ pub fn validate_delegation(
         policy: policy_witness,
         policy_rule_id: rule.rule_id.clone(),
         review_requirement,
+        validated_context,
         replay_witness,
+        validation_witness: domain_witness(
+            b"elements.automation-delegation.validation-placeholder/1\0",
+            b"",
+        ),
+    };
+    validated.validation_witness = validated_delegation_witness(&validated)?;
+    Ok(validated)
+}
+
+pub(crate) fn verify_validated_delegation(
+    validated: &ValidatedDelegation,
+) -> Result<(), MachineError> {
+    if validated_delegation_witness(validated)? != validated.validation_witness {
+        return Err(delegation_error(
+            ErrorKind::StaleState,
+            "invalid_validated_delegation",
+            "validated delegation fields do not match the service witness",
+        ));
+    }
+    Ok(())
+}
+
+fn validated_delegation_witness(
+    validated: &ValidatedDelegation,
+) -> Result<ContentWitness, MachineError> {
+    #[derive(Serialize)]
+    struct Input<'a> {
+        status: &'a str,
+        authority_boundary: DelegationAuthorityBoundary,
+        authority_boundary_code: &'a str,
+        delegation: &'a AutomationDelegationWitness,
+        policy: &'a AutomationPolicyWitness,
+        policy_rule_id: &'a V6Identity,
+        review_requirement: &'a EffectiveReviewRequirement,
+        validated_context: &'a ValidatedDelegationContext,
+        replay_witness: &'a ContentWitness,
+    }
+    let bytes = serde_json::to_vec(&Input {
+        status: validated.status,
+        authority_boundary: validated.authority_boundary,
+        authority_boundary_code: validated.authority_boundary_code,
+        delegation: &validated.delegation,
+        policy: &validated.policy,
+        policy_rule_id: &validated.policy_rule_id,
+        review_requirement: &validated.review_requirement,
+        validated_context: &validated.validated_context,
+        replay_witness: &validated.replay_witness,
     })
+    .map_err(|error| {
+        delegation_error(
+            ErrorKind::Internal,
+            "validated_delegation_witness_failed",
+            format!("serialize validated delegation: {error}"),
+        )
+    })?;
+    Ok(domain_witness(
+        b"elements.automation-delegation.validated/1\0",
+        &bytes,
+    ))
 }
 
 fn validate_request_bounds(request: &DelegationValidationRequest<'_>) -> Result<(), MachineError> {
@@ -711,7 +798,7 @@ fn validate_action_and_limits(
             "requested risk exceeds delegated authority",
         ));
     }
-    if request.risk > rule.maximum_risk {
+    if !rule.exception_rule && request.risk > rule.maximum_risk {
         return Err(delegation_error(
             ErrorKind::Conflict,
             "policy_risk_exceeded",
@@ -725,14 +812,14 @@ fn validate_action_and_limits(
             "requested impact exceeds delegated authority",
         ));
     }
-    if request.impact > rule.maximum_impact {
+    if !rule.exception_rule && request.impact > rule.maximum_impact {
         return Err(delegation_error(
             ErrorKind::Conflict,
             "policy_impact_exceeded",
             "requested impact exceeds the selected policy rule",
         ));
     }
-    if rule.maximum_delegation_lifetime_seconds != 0 {
+    if !rule.exception_rule && rule.maximum_delegation_lifetime_seconds != 0 {
         let issued = timestamp_seconds(request.delegation.authority.issued_at.as_str())?;
         let expires = timestamp_seconds(request.delegation.expires_at.as_str())?;
         let lifetime = expires.checked_sub(issued).ok_or_else(|| {
@@ -1270,11 +1357,11 @@ fn validate_review_integrity(
             )
             .with_detail("review_id", review.review_id.to_string()));
         }
-        if review.decision_witness != *request.operation_witness {
+        if review.decision_witness != *request.risk_preflight_witness {
             return Err(delegation_error(
                 ErrorKind::Conflict,
                 "review_witness_mismatch",
-                "review decision is not bound to the exact requested operation witness",
+                "review decision is not bound to the exact risk preflight witness",
             )
             .with_detail("review_id", review.review_id.to_string()));
         }
@@ -1423,9 +1510,66 @@ const fn days_in_month(year: u64, month: u64) -> u16 {
     }
 }
 
+fn validated_context(
+    request: &DelegationValidationRequest<'_>,
+) -> Result<ValidatedDelegationContext, MachineError> {
+    #[derive(Serialize)]
+    struct Input<'a> {
+        project_id: &'a V6Identity,
+        action_class: AutomationActionClass,
+        scopes: &'a [AutomationScope],
+        risk: AutomationRiskSeverity,
+        impact: u64,
+        operation_witness: &'a ContentWitness,
+        risk_preflight_witness: &'a ContentWitness,
+        delegated_role: DelegatedRole,
+        evaluated_at: &'a V6Identity,
+    }
+    let mut scopes = request.scopes.to_vec();
+    scopes.sort_by(|left, right| {
+        canonical_json(left)
+            .expect("validated scope always serializes")
+            .cmp(&canonical_json(right).expect("validated scope always serializes"))
+    });
+    let bytes = serde_json::to_vec(&Input {
+        project_id: request.project_id,
+        action_class: request.action_class,
+        scopes: &scopes,
+        risk: request.risk,
+        impact: request.impact,
+        operation_witness: request.operation_witness,
+        risk_preflight_witness: request.risk_preflight_witness,
+        delegated_role: request.delegated_role,
+        evaluated_at: request.evaluated_at,
+    })
+    .map_err(|error| {
+        delegation_error(
+            ErrorKind::Internal,
+            "validated_context_witness_failed",
+            format!("serialize validated delegation context: {error}"),
+        )
+    })?;
+    Ok(ValidatedDelegationContext {
+        project_id: request.project_id.clone(),
+        action_class: request.action_class,
+        scopes,
+        risk: request.risk,
+        impact: request.impact,
+        operation_witness: request.operation_witness.clone(),
+        risk_preflight_witness: request.risk_preflight_witness.clone(),
+        delegated_role: request.delegated_role,
+        evaluated_at: request.evaluated_at.clone(),
+        context_witness: domain_witness(
+            b"elements.automation-delegation.validated-context/1\0",
+            &bytes,
+        ),
+    })
+}
+
 fn compute_replay_witness(
     request: &DelegationValidationRequest<'_>,
     rule: &AutomationPolicyRule,
+    validated_context: &ValidatedDelegationContext,
 ) -> Result<ContentWitness, MachineError> {
     #[derive(Serialize)]
     struct ReplayInput<'a> {
@@ -1436,6 +1580,7 @@ fn compute_replay_witness(
         scopes: Vec<&'a AutomationScope>,
         delegated_role: DelegatedRole,
         operation_witness: &'a ContentWitness,
+        validated_context_witness: &'a ContentWitness,
     }
     let mut canonical_scopes = request
         .scopes
@@ -1454,6 +1599,7 @@ fn compute_replay_witness(
             .collect(),
         delegated_role: request.delegated_role,
         operation_witness: request.operation_witness,
+        validated_context_witness: &validated_context.context_witness,
     };
     let bytes = serde_json::to_vec(&input).map_err(|error| {
         delegation_error(
@@ -1516,11 +1662,26 @@ fn delegation_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    use crate::{
+        policy_catalog::{AutomationPolicyCatalog, AutomationProfile},
+        profile_selection::{
+            ProfileSelectionMutation, apply_profile_selection_preview, preview_set_profile,
+            resolve_effective_profile, target_for_profile,
+        },
+        risk_classification::{
+            ActionRiskFacts, ArchitectureEffect, FactStatus, ImpactFacts, MutationKind,
+            PublicSurface, ReversalSupport, RiskPreflightRequest, ScopeEffect, finalize_preflight,
+            preflight_action,
+        },
+    };
     use elements_schema::{
         AUTOMATION_DELEGATION_SCHEMA_VERSION, AUTOMATION_POLICY_SCHEMA_VERSION,
-        AutomationActorKind, AutomationHandling, AutomationImpactMetric, AutomationProducer,
-        AutomationRelationshipVocabularyAuthority, AutomationReviewTiming, AutomationRevision,
-        ElementsDelegationValidation, compute_automation_content_witness,
+        AutomationActorKind, AutomationEvidence, AutomationEvidenceFreshness,
+        AutomationEvidenceKind, AutomationHandling, AutomationImpactMetric, AutomationOperation,
+        AutomationProducer, AutomationRelationshipVocabularyAuthority, AutomationReviewTiming,
+        AutomationRevision, ElementsDelegationValidation, compute_automation_content_witness,
     };
 
     const DELEGATION_RECORD_TYPE: &str = "automation_delegation_revision";
@@ -1765,6 +1926,7 @@ mod tests {
                 resolved_scope_projects: &self.resolved_scope_projects,
                 evaluated_at: &self.evaluated_at,
                 operation_witness: Box::leak(Box::new(witness('e'))),
+                risk_preflight_witness: Box::leak(Box::new(witness('e'))),
                 consumed_replay_witnesses: &self.consumed,
             }
         }
@@ -1922,6 +2084,25 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn reviews_bind_preflight_facts_not_only_the_operation_payload() {
+        let scenario = solo();
+        let operation = witness('f');
+        let preflight = witness('e');
+        let mut request = scenario.request();
+        request.operation_witness = &operation;
+        request.risk_preflight_witness = &preflight;
+        validate_delegation(&request).unwrap();
+
+        let mut wrong = solo();
+        wrong.reviews[0].decision_witness = operation.clone();
+        let mut request = wrong.request();
+        request.operation_witness = &operation;
+        request.risk_preflight_witness = &preflight;
+        let error = validate_delegation(&request).unwrap_err();
+        assert_eq!(error.details["delegation_code"], "review_witness_mismatch");
     }
 
     #[test]
@@ -2489,6 +2670,292 @@ mod tests {
 
         let error = validate_delegation(&scenario.request()).unwrap_err();
         assert_eq!(error.details["delegation_code"], "policy_blocked");
+    }
+
+    #[test]
+    fn exception_rule_limits_route_review_without_overriding_delegated_caps() {
+        let mut scenario = solo();
+        scenario.policy.rules[0].exception_rule = true;
+        scenario.policy.rules[0].handling = AutomationHandling::HumanDecision;
+        scenario.policy.rules[0].maximum_risk = AutomationRiskSeverity::Low;
+        scenario.policy.rules[0].maximum_impact = 1;
+        scenario.policy.rules[0].maximum_delegation_lifetime_seconds = 1;
+        scenario.policy.rules[0].mandatory_exception_codes = vec![id("risk:destructive")];
+        stamp_policy(&mut scenario.policy);
+        scenario.delegation.maximum_risk = AutomationRiskSeverity::High;
+        scenario.delegation.maximum_impact = 8;
+        scenario.delegation.policy_constraints = vec![policy_witness(&scenario.policy)];
+        stamp_delegation(&mut scenario.delegation);
+        scenario.risk = AutomationRiskSeverity::Medium;
+        scenario.impact = 2;
+
+        let validated = validate_delegation(&scenario.request()).unwrap();
+        assert_eq!(
+            validated.review_requirement.policy_review_mode,
+            AutomationReviewMode::SameActor
+        );
+
+        scenario.delegation.maximum_risk = AutomationRiskSeverity::Low;
+        stamp_delegation(&mut scenario.delegation);
+        let error = validate_delegation(&scenario.request()).unwrap_err();
+        assert_eq!(error.details["delegation_code"], "delegation_risk_exceeded");
+
+        let mut routine = solo();
+        routine.policy.rules[0].maximum_delegation_lifetime_seconds = 1;
+        stamp_policy(&mut routine.policy);
+        routine.delegation.policy_constraints = vec![policy_witness(&routine.policy)];
+        stamp_delegation(&mut routine.delegation);
+        let error = validate_delegation(&routine.request()).unwrap_err();
+        assert_eq!(
+            error.details["delegation_code"],
+            "delegation_lifetime_exceeded"
+        );
+    }
+
+    fn integration_evidence(name: &str, evaluated_at: &V6Identity) -> Vec<AutomationEvidence> {
+        [
+            AutomationEvidenceKind::Architecture,
+            AutomationEvidenceKind::ChangeContract,
+            AutomationEvidenceKind::Policy,
+            AutomationEvidenceKind::Delegation,
+            AutomationEvidenceKind::Review,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| AutomationEvidence {
+            evidence_id: id(format!("evidence:{name}:{index}")),
+            kind,
+            source: id("source:integration-test"),
+            content_witness: witness(
+                char::from_digit(u32::try_from(index + 1).unwrap(), 10).unwrap(),
+            ),
+            observed_at: evaluated_at.clone(),
+            freshness: AutomationEvidenceFreshness::Current,
+        })
+        .collect()
+    }
+
+    fn integration_facts(name: &str, ambiguity: FactStatus, impact: usize) -> ActionRiskFacts {
+        ActionRiskFacts {
+            mutation: MutationKind::Modify,
+            record_status: FactStatus::Current,
+            relationship_vocabulary: crate::risk_classification::RelationshipVocabularyEffect::None,
+            relationship_type_id: None,
+            relationship_vocabulary_authority:
+                AutomationRelationshipVocabularyAuthority::NotApplicable,
+            architecture: ArchitectureEffect::None,
+            architecture_status: FactStatus::Current,
+            scope_effect: ScopeEffect::SameScope,
+            public_surface: PublicSurface::Internal,
+            sensitive_boundaries: Vec::new(),
+            ambiguity_status: ambiguity,
+            impact: ImpactFacts {
+                metric: AutomationImpactMetric::AffectedElements,
+                affected_count: u64::try_from(impact).unwrap(),
+                affected_element_ids: (0..impact)
+                    .map(|index| id(format!("element:{name}:{index}")))
+                    .collect(),
+                status: FactStatus::Current,
+                content_witness: witness('6'),
+            },
+            reversal: ReversalSupport::Available,
+            explicit_exception_codes: Vec::new(),
+        }
+    }
+
+    fn validated_selected_preflight(
+        catalog: &AutomationPolicyCatalog,
+        selection: &crate::profile_selection::EffectiveProfileSelection,
+        selection_store_path: &Path,
+        invocation_override: Option<&crate::profile_selection::ProfileSelectionTarget>,
+        name: &str,
+        ambiguity: FactStatus,
+        impact: usize,
+    ) -> (
+        crate::risk_classification::RiskPreflight,
+        ValidatedDelegation,
+        Vec<AutomationEvidence>,
+    ) {
+        let project_id = selection.project_id.clone();
+        let evaluated_at = id("2026-07-29T00:00:00Z");
+        let expanded = catalog.expand_profile(selection.profile).unwrap();
+        let scope = path("src/lib.rs");
+        let evidence = integration_evidence(name, &evaluated_at);
+        let operation = AutomationOperation {
+            action_id: id(format!("action:{name}")),
+            action_class: AutomationActionClass::ArchitectureMutation,
+            scopes: vec![scope.clone()],
+            payload_witness: witness('7'),
+            before_witness: Some(witness('8')),
+            after_witness: Some(witness('9')),
+        };
+        let facts = integration_facts(name, ambiguity, impact);
+        let evidence_ids = evidence
+            .iter()
+            .map(|item| item.evidence_id.clone())
+            .collect::<Vec<_>>();
+        let preflight = preflight_action(
+            catalog,
+            &RiskPreflightRequest {
+                project_id: &project_id,
+                evaluated_at: &evaluated_at,
+                effective_selection: selection,
+                selection_store_path,
+                invocation_override,
+                delegation_lifetime_seconds: 86_400,
+                evidence: &evidence,
+                operation: &operation,
+                facts: &facts,
+                evidence_ids: &evidence_ids,
+                delegated_role: DelegatedRole::Proposer,
+            },
+        )
+        .unwrap();
+        assert!(
+            preflight
+                .effective_rule
+                .as_ref()
+                .is_some_and(|winner| winner.rule.exception_rule)
+        );
+
+        let mut scenario = solo();
+        scenario.policy = expanded.policy;
+        scenario.scopes = vec![scope];
+        scenario.reviews.clear();
+        scenario.applier = None;
+        scenario.risk = preflight.risk;
+        scenario.impact = preflight.impact;
+        scenario.delegation.maximum_risk = AutomationRiskSeverity::Critical;
+        scenario.delegation.maximum_impact = 512;
+        scenario.delegation.policy_constraints = vec![policy_witness(&scenario.policy)];
+        stamp_delegation(&mut scenario.delegation);
+        let mut request = scenario.request();
+        request.operation_witness = &preflight.operation_witness;
+        request.risk_preflight_witness = &preflight.preflight_witness;
+        let validated = validate_delegation(&request).unwrap();
+        (preflight, validated, evidence)
+    }
+
+    fn run_risk_delegation_integration(name: &str, ambiguity: FactStatus, impact: usize) {
+        let project_id = id("project:test");
+        let evaluated_at = id("2026-07-29T00:00:00Z");
+        let catalog = AutomationPolicyCatalog::shipped(&project_id).unwrap();
+        let target = target_for_profile(&catalog, AutomationProfile::Solo).unwrap();
+        let store_path = Path::new("unused-selection-store");
+        let selection = resolve_effective_profile(
+            store_path,
+            &catalog,
+            &project_id,
+            Some(&target),
+            &evaluated_at,
+        )
+        .unwrap();
+        let (preflight, validated, evidence) = validated_selected_preflight(
+            &catalog,
+            &selection,
+            store_path,
+            Some(&target),
+            name,
+            ambiguity,
+            impact,
+        );
+        let decision =
+            finalize_preflight(&catalog, store_path, Some(&target), &preflight, &validated)
+                .unwrap();
+        assert_eq!(decision.handling, AutomationHandling::HumanDecision);
+        assert_eq!(decision.risk_preflight_witness, preflight.preflight_witness);
+        assert_eq!(decision.facts_witness, preflight.facts_witness);
+        assert_eq!(decision.evidence, evidence);
+
+        let mut tampered = validated.clone();
+        tampered.validated_context.impact += 1;
+        let error = finalize_preflight(
+            &catalog,
+            Path::new("unused-selection-store"),
+            Some(&target),
+            &preflight,
+            &tampered,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.details.get("delegation_code").map(String::as_str),
+            Some("invalid_validated_delegation")
+        );
+    }
+
+    #[test]
+    fn real_risk_preflight_delegation_and_finalization_cover_exception_routes() {
+        for (name, ambiguity, impact) in [
+            ("ambiguity", FactStatus::Indeterminate, 1_usize),
+            ("large-impact", FactStatus::Current, 257_usize),
+        ] {
+            run_risk_delegation_integration(name, ambiguity, impact);
+        }
+    }
+
+    #[test]
+    fn repository_selection_head_change_rejects_an_old_preflight_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("selection.jsonl");
+        let project_id = id("project:test");
+        let catalog = AutomationPolicyCatalog::shipped(&project_id).unwrap();
+        let solo_target = target_for_profile(&catalog, AutomationProfile::Solo).unwrap();
+        let solo_preview = preview_set_profile(
+            &store,
+            &catalog,
+            &project_id,
+            solo_target,
+            ProfileSelectionMutation {
+                revision_id: id("selection-revision:solo:1"),
+                expected_current: None,
+                recorded_at: id("2026-07-28T22:00:00Z"),
+                actor: actor("human:selection-admin"),
+                producer: producer(),
+                reason: "Select Solo".into(),
+            },
+        )
+        .unwrap();
+        apply_profile_selection_preview(&store, &catalog, &solo_preview, false).unwrap();
+        let evaluated_at = id("2026-07-29T00:00:00Z");
+        let solo_selection =
+            resolve_effective_profile(&store, &catalog, &project_id, None, &evaluated_at).unwrap();
+        let (preflight, validated, _) = validated_selected_preflight(
+            &catalog,
+            &solo_selection,
+            &store,
+            None,
+            "stale-selection",
+            FactStatus::Indeterminate,
+            1,
+        );
+
+        let segregated_target =
+            target_for_profile(&catalog, AutomationProfile::Segregated).unwrap();
+        let segregated_preview = preview_set_profile(
+            &store,
+            &catalog,
+            &project_id,
+            segregated_target,
+            ProfileSelectionMutation {
+                revision_id: id("selection-revision:segregated:2"),
+                expected_current: Some(solo_preview.after),
+                recorded_at: id("2026-07-29T00:01:00Z"),
+                actor: actor("human:selection-admin"),
+                producer: producer(),
+                reason: "Tighten controls".into(),
+            },
+        )
+        .unwrap();
+        apply_profile_selection_preview(&store, &catalog, &segregated_preview, false).unwrap();
+
+        let error = finalize_preflight(&catalog, &store, None, &preflight, &validated).unwrap_err();
+        assert_eq!(
+            error
+                .details
+                .get("risk_classifier_code")
+                .map(String::as_str),
+            Some("stale_preflight_selection")
+        );
     }
 
     fn canonical_scenario() -> Scenario {

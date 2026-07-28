@@ -108,6 +108,7 @@ pub struct ProfileSelectionApplyResponse {
 /// Effective selection with exact provenance.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct EffectiveProfileSelection {
+    pub project_id: V6Identity,
     pub source: AutomationSelectionSource,
     pub profile: AutomationProfile,
     pub profile_id: V6Identity,
@@ -116,6 +117,16 @@ pub struct EffectiveProfileSelection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_selection: Option<ProfileSelectionWitness>,
     pub catalog_witness: ContentWitness,
+    resolution_witness: ContentWitness,
+}
+
+impl EffectiveProfileSelection {
+    /// Opaque proof that the profile-selection service resolved this exact
+    /// project, source, definition, policy set, and catalog snapshot.
+    #[must_use]
+    pub const fn resolution_witness(&self) -> &ContentWitness {
+        &self.resolution_witness
+    }
 }
 
 /// Bounded immutable profile-selection history.
@@ -589,7 +600,8 @@ fn effective_from_target(
 ) -> Result<EffectiveProfileSelection, MachineError> {
     let definition = selected_profile_definition(target, catalog, source)?;
     validate_target_pins(target, &definition, catalog, evaluated_at, source)?;
-    Ok(EffectiveProfileSelection {
+    let mut effective = EffectiveProfileSelection {
+        project_id: catalog.project_id().clone(),
         source,
         profile: definition.profile,
         profile_id: target.profile_id.clone(),
@@ -597,7 +609,65 @@ fn effective_from_target(
         policy_revisions: target.policy_revisions.clone(),
         repository_selection,
         catalog_witness: catalog.catalog_witness().clone(),
+        resolution_witness: zero_witness(),
+    };
+    effective.resolution_witness = effective_selection_witness(&effective)?;
+    Ok(effective)
+}
+
+pub(crate) fn verify_effective_profile_selection(
+    selection: &EffectiveProfileSelection,
+    project_id: &V6Identity,
+    catalog_witness: &ContentWitness,
+) -> Result<(), MachineError> {
+    if &selection.project_id != project_id
+        || &selection.catalog_witness != catalog_witness
+        || effective_selection_witness(selection)? != selection.resolution_witness
+    {
+        return Err(selection_error(
+            ErrorKind::StaleState,
+            "invalid_effective_selection_resolution",
+            "effective profile selection is not an exact current service resolution",
+        ));
+    }
+    Ok(())
+}
+
+fn effective_selection_witness(
+    selection: &EffectiveProfileSelection,
+) -> Result<ContentWitness, MachineError> {
+    #[derive(Serialize)]
+    struct Input<'a> {
+        project_id: &'a V6Identity,
+        source: AutomationSelectionSource,
+        profile: AutomationProfile,
+        profile_id: &'a V6Identity,
+        profile_definition: &'a AutomationProfileDefinition,
+        policy_revisions: &'a [AutomationPolicyWitness],
+        repository_selection: &'a Option<ProfileSelectionWitness>,
+        catalog_witness: &'a ContentWitness,
+    }
+    let bytes = serde_json::to_vec(&Input {
+        project_id: &selection.project_id,
+        source: selection.source,
+        profile: selection.profile,
+        profile_id: &selection.profile_id,
+        profile_definition: &selection.profile_definition,
+        policy_revisions: &selection.policy_revisions,
+        repository_selection: &selection.repository_selection,
+        catalog_witness: &selection.catalog_witness,
     })
+    .map_err(|error| {
+        selection_error(
+            ErrorKind::Internal,
+            "effective_selection_witness_failed",
+            format!("serialize effective selection resolution: {error}"),
+        )
+    })?;
+    Ok(domain_witness(
+        b"elements.automation-profile-selection.effective/1\0",
+        &bytes,
+    ))
 }
 
 fn selected_profile_definition(

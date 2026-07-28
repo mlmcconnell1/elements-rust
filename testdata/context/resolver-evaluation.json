@@ -10,7 +10,7 @@
     "maximum_node_memory_proxy": 256
   },
   "cases": [
-    {"category":"implementation","query":"Implement cursor continuation validation in robot context","confidence":"weak","relevant":[{"path":"crates/elements-app/src/robot_context.rs","kind":"file"}]},
+    {"category":"implementation","query":"Implement cursor continuation validation in robot context","confidence":"ambiguous","relevant":[{"path":"crates/elements-app/src/robot_context.rs","kind":"file"}]},
     {"category":"debugging","query":"Debug context cursor pagination","confidence":"weak","relevant":[{"path":"crates/elements-app/src/robot_context.rs","kind":"file"}]},
     {"category":"continuation_cursor","query":"context continuation cursor","confidence":"weak","relevant":[{"path":"crates/elements-app/src/robot_context.rs","kind":"file"}]},
     {"category":"boundary_review","query":"Review architecture boundary between schema and core","confidence":"strong","selection_mode":"multi","relevant":[{"path":"crates/elements-core/src/graph.rs","kind":"file"},{"path":"crates/elements-schema/src/intent.rs","kind":"file"},{"path":"crates/elements-core","kind":"crate_target"}]},

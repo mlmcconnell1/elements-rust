@@ -31,12 +31,17 @@ const BUILTIN_CATALOG_TOOL_VERSION: &str = "automation-policy-catalog/1.0";
 
 const MANDATORY_EXCEPTION_CODES: &[&str] = &[
     "risk:ambiguity",
+    "risk:architecture-constraint",
     "risk:cross-scope",
     "risk:destructive",
     "risk:foreign-authority",
+    "risk:incomplete-evidence",
+    "risk:large-impact",
     "risk:missing-reversal",
+    "risk:policy-exception",
     "risk:prohibited-edge",
     "risk:public-api",
+    "risk:public-schema",
     "risk:relationship-vocabulary",
     "risk:security-privacy-data",
     "risk:stale-evidence",
@@ -198,6 +203,9 @@ pub struct PolicyResolutionCandidate {
     pub precedence: i32,
     pub handling: AutomationHandling,
     pub rule: AutomationPolicyRule,
+    /// Exact evidence kinds absent from otherwise applicable non-exception
+    /// rules in this same policy. Exception routing preserves these facts.
+    pub routed_missing_evidence: Vec<AutomationEvidenceKind>,
 }
 
 /// Deterministic policy resolution result.
@@ -739,14 +747,30 @@ impl AutomationPolicyCatalog {
             if !scope_set_matches(&entry.policy.applicability, &query.scope) {
                 continue;
             }
+            let missing_non_exception_evidence = entry
+                .policy
+                .rules
+                .iter()
+                .filter(|rule| !rule.exception_rule && rule_context_matches(rule, query))
+                .flat_map(|rule| rule.required_evidence.iter().copied())
+                .filter(|required| !query.evidence_kinds.contains(required))
+                .map(|kind| (enum_name(kind), kind))
+                .collect::<BTreeMap<_, _>>()
+                .into_values()
+                .collect::<Vec<_>>();
             for rule in &entry.policy.rules {
-                if rule_matches(rule, query) {
+                if rule_matches(rule, query, &missing_non_exception_evidence) {
                     candidates.push(PolicyResolutionCandidate {
                         policy: policy_witness(&entry.policy),
                         rule_id: rule.rule_id.clone(),
                         precedence: entry.policy.precedence,
                         handling: rule.handling,
                         rule: rule.clone(),
+                        routed_missing_evidence: if rule.exception_rule {
+                            missing_non_exception_evidence.clone()
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
             }
@@ -828,11 +852,18 @@ fn page_entries(entries: &[PolicyCatalogEntry], page: PolicyPageRequest) -> Poli
     }
 }
 
-fn rule_matches(rule: &AutomationPolicyRule, query: &PolicyResolutionQuery) -> bool {
-    if !rule.action_classes.contains(&query.action_class)
-        || !scope_set_matches(&rule.scopes, &query.scope)
-        || query.relationship_vocabulary_authority > rule.relationship_vocabulary_authority
-    {
+fn rule_context_matches(rule: &AutomationPolicyRule, query: &PolicyResolutionQuery) -> bool {
+    rule.action_classes.contains(&query.action_class)
+        && scope_set_matches(&rule.scopes, &query.scope)
+        && query.relationship_vocabulary_authority <= rule.relationship_vocabulary_authority
+}
+
+fn rule_matches(
+    rule: &AutomationPolicyRule,
+    query: &PolicyResolutionQuery,
+    missing_non_exception_evidence: &[AutomationEvidenceKind],
+) -> bool {
+    if !rule_context_matches(rule, query) {
         return false;
     }
     let mandatory_code = query.risk_codes.iter().any(|code| {
@@ -874,6 +905,7 @@ fn rule_matches(rule: &AutomationPolicyRule, query: &PolicyResolutionQuery) -> b
             || vocabulary_exception
             || reversal_exception
             || governance_action
+            || !missing_non_exception_evidence.is_empty()
     } else {
         !mandatory_code
             && !exceeds_limits
@@ -1479,6 +1511,18 @@ fn policy_error(kind: ErrorKind, code: &'static str, message: impl Into<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    use crate::{
+        delegation_validation::DelegatedRole,
+        profile_selection::{ProfileSelectionTarget, resolve_effective_profile},
+        risk_classification::{
+            ActionRiskFacts, ArchitectureEffect, FactStatus, ImpactFacts, MutationKind,
+            PublicSurface, ReversalSupport, RiskPreflightRequest, RiskSupportingFact, ScopeEffect,
+            preflight_action,
+        },
+    };
+    use elements_schema::{AutomationEvidence, AutomationEvidenceFreshness, AutomationOperation};
 
     fn id(value: impl Into<String>) -> V6Identity {
         V6Identity::new(value).expect("test identity must be valid")
@@ -2387,5 +2431,164 @@ mod tests {
         assert_eq!(forward.catalog_witness(), reverse.catalog_witness());
         assert_eq!(forward.list_profiles(), reverse.list_profiles());
         assert_eq!(forward.policies, reverse.policies);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn missing_custom_routine_evidence_routes_same_policy_exception_only() {
+        let mut custom = custom_policy(
+            "required-policy-evidence",
+            1_000,
+            Some("2026-07-01T00:00:00Z"),
+            None,
+        );
+        custom.rules[0].required_evidence = vec![AutomationEvidenceKind::Policy];
+        let mut exception = custom.rules[0].clone();
+        exception.rule_id = id("policy-rule:repository:required-policy-evidence:exception");
+        exception.exception_rule = true;
+        exception.handling = AutomationHandling::HumanDecision;
+        exception.required_evidence = vec![AutomationEvidenceKind::Review];
+        custom.rules.push(exception);
+        custom.revision.content_witness = zero_witness();
+        custom.revision.content_witness =
+            compute_automation_content_witness(&AutomationGovernanceRecord::Policy(custom.clone()))
+                .unwrap();
+        let catalog =
+            AutomationPolicyCatalog::with_repository_policies(&project_id(), vec![custom.clone()])
+                .unwrap();
+        let mut custom_query = query(&[&custom]);
+        custom_query.evidence_kinds = vec![
+            AutomationEvidenceKind::Architecture,
+            AutomationEvidenceKind::ChangeContract,
+            AutomationEvidenceKind::Delegation,
+            AutomationEvidenceKind::Review,
+        ];
+        let resolved = catalog.resolve(&custom_query);
+        let winner = resolved.winner.expect("exception must be selected");
+        assert!(winner.rule.exception_rule);
+        assert_eq!(winner.policy.policy_id, custom.policy_id);
+        assert_eq!(
+            winner.routed_missing_evidence,
+            vec![AutomationEvidenceKind::Policy]
+        );
+
+        let solo = catalog.expand_profile(AutomationProfile::Solo).unwrap();
+        let mut built_query = query(&[&solo.policy]);
+        built_query.scope = AutomationScope::Project {
+            project_id: project_id(),
+        };
+        let built = catalog.resolve(&built_query);
+        assert!(
+            !built
+                .winner
+                .expect("baseline evidence permits built-in routine")
+                .rule
+                .exception_rule
+        );
+
+        let mut policy_revisions = vec![solo.definition.policy];
+        policy_revisions.push(policy_witness(&custom));
+        let target = ProfileSelectionTarget {
+            profile_id: solo.definition.profile_id,
+            policy_revisions,
+        };
+        let evaluated_at = id("2026-07-29T00:00:00Z");
+        let selection = resolve_effective_profile(
+            Path::new("unused-selection-store"),
+            &catalog,
+            &project_id(),
+            Some(&target),
+            &evaluated_at,
+        )
+        .unwrap();
+        let evidence = custom_query
+            .evidence_kinds
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| AutomationEvidence {
+                evidence_id: id(format!("evidence:custom:{index}")),
+                kind: *kind,
+                source: id("source:custom-policy-test"),
+                content_witness: zero_witness(),
+                observed_at: evaluated_at.clone(),
+                freshness: AutomationEvidenceFreshness::Current,
+            })
+            .collect::<Vec<_>>();
+        let operation = AutomationOperation {
+            action_id: id("action:custom-missing-policy"),
+            action_class: AutomationActionClass::ArchitectureMutation,
+            scopes: vec![project_scope()],
+            payload_witness: zero_witness(),
+            before_witness: Some(zero_witness()),
+            after_witness: Some(zero_witness()),
+        };
+        let facts = ActionRiskFacts {
+            mutation: MutationKind::Modify,
+            record_status: FactStatus::Current,
+            relationship_vocabulary: crate::risk_classification::RelationshipVocabularyEffect::None,
+            relationship_type_id: None,
+            relationship_vocabulary_authority:
+                AutomationRelationshipVocabularyAuthority::NotApplicable,
+            architecture: ArchitectureEffect::None,
+            architecture_status: FactStatus::Current,
+            scope_effect: ScopeEffect::SameScope,
+            public_surface: PublicSurface::Internal,
+            sensitive_boundaries: Vec::new(),
+            ambiguity_status: FactStatus::Current,
+            impact: ImpactFacts {
+                metric: AutomationImpactMetric::AffectedElements,
+                affected_element_ids: vec![id("element:custom")],
+                affected_count: 1,
+                status: FactStatus::Current,
+                content_witness: zero_witness(),
+            },
+            reversal: ReversalSupport::Available,
+            explicit_exception_codes: Vec::new(),
+        };
+        let evidence_ids = evidence
+            .iter()
+            .map(|item| item.evidence_id.clone())
+            .collect::<Vec<_>>();
+        let preflight = preflight_action(
+            &catalog,
+            &RiskPreflightRequest {
+                project_id: &project_id(),
+                evaluated_at: &evaluated_at,
+                effective_selection: &selection,
+                selection_store_path: Path::new("unused-selection-store"),
+                invocation_override: Some(&target),
+                delegation_lifetime_seconds: 60,
+                evidence: &evidence,
+                operation: &operation,
+                facts: &facts,
+                evidence_ids: &evidence_ids,
+                delegated_role: DelegatedRole::Proposer,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            preflight
+                .risk_codes
+                .iter()
+                .map(V6Identity::as_str)
+                .collect::<Vec<_>>(),
+            vec!["risk:incomplete-evidence"]
+        );
+        assert!(preflight.supporting_facts.iter().any(|fact| matches!(
+            fact,
+            RiskSupportingFact::Evidence {
+                evidence_kind: AutomationEvidenceKind::Policy,
+                status: FactStatus::Missing,
+                ..
+            }
+        )));
+        assert!(!preflight.supporting_facts.iter().any(|fact| matches!(
+            fact,
+            RiskSupportingFact::Evidence {
+                evidence_kind: AutomationEvidenceKind::Review,
+                status: FactStatus::Missing,
+                ..
+            }
+        )));
     }
 }
