@@ -104,7 +104,7 @@ and migration-ledger paths but does not append to them.
 ```bash
 spec_v6_scratch="$(mktemp -d)"
 printf '%s\n' \
-  '{"schema_version":"elements.workflow/1.0","operation":"orient","page":{"limit":20}}' \
+  '{"schema_version":"elements.workflow/1.0","operation":"orient","page":{"limit":20,"max_bytes":65536,"max_tokens":16384}}' \
   > "$spec_v6_scratch/orient.json"
 printf '%s\n' \
   '{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:spec-v6-readiness"}' \
@@ -172,3 +172,35 @@ At this handoff:
    record unsupported or stale inputs, compare concise and expert retrieval,
    and measure retrieval/decision support separately from edit correctness.
    It should link this implementation evidence rather than rewriting it.
+
+## Post-readiness dogfood migration (2026-07-28)
+
+After the implementation handoff above, the operator separately reviewed and
+accepted all 46 current planned Elements and authorized an append-only apply
+from `.elements/elements.intent.jsonl` and
+`.elements/elements.changes.jsonl` to:
+
+- `.elements/elements.v6.jsonl`;
+- `.elements/elements.v6.migration-links.jsonl`.
+
+The reviewed audit witness was
+`sha256:0c7f098642088f462272591eb50cf03c965e9154a724df1a3fcfed836d368055`.
+Apply appended 46 native node assertions, 45 conservative descendant-path
+placement assertions, and 91 exact migration links. A second apply appended
+zero bytes and reported all 91 targets already applied.
+
+The retained authorities remained unchanged:
+
+- `.elements/elements.intent.jsonl`:
+  `sha256:8a4041218487384688c710aa5d357f251e6a06f2fd3868923ad16b3fbca6e6cf`;
+- `.elements/elements.changes.jsonl`:
+  `sha256:35a16f20771c129b92c878e803c1614259fd0ebf32c24def6c450de24bf36e0a`.
+
+The audit also retained 48 historical planned revisions and three exact
+`elements.change/2.0` anchors. Thirty-four older intent relationships and ten
+`elements.change/1.0` records remain readable only from their unchanged legacy
+sources; no native v6 relationship or change semantics were fabricated for
+them. Native workflow loading succeeds over the new authority, but
+reconciliation remains indeterminate until separately witnessed observations,
+coverage, and correspondence are supplied. No Goal fulfillment assessment was
+derived or persisted from this migration.
