@@ -41,6 +41,57 @@ pub const AUTOMATION_RECEIPT_SCHEMA_VERSION: &str = "elements.automation_receipt
 /// Append-only reversal-bundle schema.
 pub const AUTOMATION_REVERSAL_SCHEMA_VERSION: &str = "elements.automation_reversal/1.0";
 
+/// Reports whether text is a canonical whole-second UTC timestamp.
+///
+/// This intentionally accepts only `YYYY-MM-DDTHH:MM:SSZ`, keeping lexical
+/// ordering identical to chronological ordering within the supported range.
+#[must_use]
+pub fn is_canonical_automation_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+        || !bytes.iter().enumerate().all(|(index, byte)| {
+            matches!(index, 4 | 7 | 10 | 13 | 16 | 19) || byte.is_ascii_digit()
+        })
+    {
+        return false;
+    }
+    let Some(year) = numeric_component(bytes, 0, 4) else {
+        return false;
+    };
+    let Some(month) = numeric_component(bytes, 5, 7) else {
+        return false;
+    };
+    let Some(day) = numeric_component(bytes, 8, 10) else {
+        return false;
+    };
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year != 0
+        && (1..=days_in_month).contains(&day)
+        && numeric_component(bytes, 11, 13).is_some_and(|hour| hour <= 23)
+        && numeric_component(bytes, 14, 16).is_some_and(|minute| minute <= 59)
+        && numeric_component(bytes, 17, 19).is_some_and(|second| second <= 59)
+}
+
+const fn is_leap_year(year: u16) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+fn numeric_component(bytes: &[u8], start: usize, end: usize) -> Option<u16> {
+    std::str::from_utf8(&bytes[start..end]).ok()?.parse().ok()
+}
+
 const PROFILE_SELECTION_RECORD_TYPE: &str = "automation_profile_selection_revision";
 const POLICY_RECORD_TYPE: &str = "automation_policy_revision";
 const DELEGATION_RECORD_TYPE: &str = "automation_delegation_revision";
@@ -231,6 +282,82 @@ pub enum AutomationReviewMode {
     Quorum,
 }
 
+/// When a policy requires review relative to application.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationReviewTiming {
+    #[default]
+    None,
+    BeforeApply,
+    AfterApply,
+    BeforeAndAfter,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_review_timing(value: &AutomationReviewTiming) -> bool {
+    matches!(value, AutomationReviewTiming::None)
+}
+
+/// Separation constraints orthogonal to review mode and quorum.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationRoleSeparation {
+    #[default]
+    None,
+    ReviewerDistinctFromProposer,
+    ApplierDistinctFromProposer,
+    AllRolesDistinct,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_role_separation(value: &AutomationRoleSeparation) -> bool {
+    matches!(value, AutomationRoleSeparation::None)
+}
+
+/// Authority a rule can exercise over relationship vocabulary.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationRelationshipVocabularyAuthority {
+    #[default]
+    NotApplicable,
+    ExistingTypesOnly,
+    ScopedExtensionNamespaces,
+    ElementsCoreRegistry,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_vocabulary_authority(
+    value: &AutomationRelationshipVocabularyAuthority,
+) -> bool {
+    matches!(
+        value,
+        AutomationRelationshipVocabularyAuthority::NotApplicable
+    )
+}
+
+/// Metric used by `maximum_impact`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationImpactMetric {
+    #[default]
+    AffectedElements,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_impact_metric(value: &AutomationImpactMetric) -> bool {
+    matches!(value, AutomationImpactMetric::AffectedElements)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Lifecycle for policy and profile revisions.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -268,6 +395,7 @@ pub struct AutomationProfileSelectionRevision {
 
 /// One explicit policy rule. Preset expansion and precedence are application
 /// concerns, while the complete resolved rule remains language-neutral here.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutomationPolicyRule {
@@ -275,13 +403,31 @@ pub struct AutomationPolicyRule {
     pub action_classes: Vec<AutomationActionClass>,
     pub scopes: Vec<AutomationScope>,
     pub handling: AutomationHandling,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exception_rule: bool,
     pub self_approval: bool,
     pub review_mode: AutomationReviewMode,
+    #[serde(default, skip_serializing_if = "is_default_review_timing")]
+    pub review_timing: AutomationReviewTiming,
+    #[serde(default, skip_serializing_if = "is_default_role_separation")]
+    pub role_separation: AutomationRoleSeparation,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub self_application: bool,
     pub quorum: u16,
     pub maximum_risk: AutomationRiskSeverity,
+    #[serde(default, skip_serializing_if = "is_default_impact_metric")]
+    pub impact_metric: AutomationImpactMetric,
     pub maximum_impact: u64,
     pub evidence_max_age_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_evidence: Vec<AutomationEvidenceKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mandatory_exception_codes: Vec<V6Identity>,
     pub reversal_required: bool,
+    #[serde(default, skip_serializing_if = "is_default_vocabulary_authority")]
+    pub relationship_vocabulary_authority: AutomationRelationshipVocabularyAuthority,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub maximum_delegation_lifetime_seconds: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -307,6 +453,10 @@ pub struct AutomationPolicyRevision {
     pub applicability: Vec<AutomationScope>,
     pub precedence: i32,
     pub rules: Vec<AutomationPolicyRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_from: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<V6Identity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<AutomationPolicyWitness>,
     pub rationale: String,
@@ -636,6 +786,7 @@ pub enum AutomationValidationCode {
     InvalidReference,
     InvalidLifecycle,
     InvalidQuorum,
+    InvalidReviewRequirement,
     WitnessMismatch,
     ExternalAuthorityBoundary,
 }
@@ -821,6 +972,14 @@ fn validate_revision(result: &mut AutomationValidationResult, record: &Automatio
         "revision.recorded_at",
         &revision.recorded_at,
     );
+    if !is_canonical_automation_timestamp(revision.recorded_at.as_str()) {
+        result.error(
+            record,
+            AutomationValidationCode::InvalidRevision,
+            "revision.recorded_at",
+            "revision time must be YYYY-MM-DDTHH:MM:SSZ",
+        );
+    }
     validate_actor(
         result,
         record,
@@ -897,6 +1056,41 @@ fn validate_record_fields(
             validate_text(result, record, "rationale", &value.rationale);
             validate_scopes(result, record, "applicability", &value.applicability);
             validate_policy_rules(result, record, &value.rules);
+            if let Some(effective_from) = &value.effective_from {
+                validate_id(result, record, "effective_from", effective_from);
+                if !is_canonical_automation_timestamp(effective_from.as_str()) {
+                    result.error(
+                        record,
+                        AutomationValidationCode::InvalidLifecycle,
+                        "effective_from",
+                        "policy effective time must be YYYY-MM-DDTHH:MM:SSZ",
+                    );
+                }
+            }
+            if let Some(expires_at) = &value.expires_at {
+                validate_id(result, record, "expires_at", expires_at);
+                if !is_canonical_automation_timestamp(expires_at.as_str()) {
+                    result.error(
+                        record,
+                        AutomationValidationCode::InvalidLifecycle,
+                        "expires_at",
+                        "policy expiry must be YYYY-MM-DDTHH:MM:SSZ",
+                    );
+                }
+            }
+            if value
+                .effective_from
+                .as_ref()
+                .zip(value.expires_at.as_ref())
+                .is_some_and(|(start, end)| start >= end)
+            {
+                result.error(
+                    record,
+                    AutomationValidationCode::InvalidLifecycle,
+                    "expires_at",
+                    "policy expiry must sort after its canonical effective time",
+                );
+            }
             if let Some(supersedes) = &value.supersedes {
                 validate_policy_witness(result, record, "supersedes", supersedes);
             }
@@ -1083,6 +1277,7 @@ fn validate_record_fields(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_policy_rules(
     result: &mut AutomationValidationResult,
     record: &AutomationGovernanceRecord,
@@ -1129,6 +1324,107 @@ fn validate_policy_rules(
             rule.review_mode,
             rule.quorum,
         );
+        let reviewer_must_differ = matches!(
+            rule.role_separation,
+            AutomationRoleSeparation::ReviewerDistinctFromProposer
+                | AutomationRoleSeparation::AllRolesDistinct
+        );
+        let applier_must_differ = matches!(
+            rule.role_separation,
+            AutomationRoleSeparation::ApplierDistinctFromProposer
+                | AutomationRoleSeparation::AllRolesDistinct
+        );
+        if reviewer_must_differ
+            && matches!(
+                rule.review_mode,
+                AutomationReviewMode::None | AutomationReviewMode::SameActor
+            )
+        {
+            result.error(
+                record,
+                AutomationValidationCode::InvalidReviewRequirement,
+                format!("rules[{index}].role_separation"),
+                "separate reviewer requires an external-review mode",
+            );
+        }
+        if applier_must_differ
+            && !matches!(
+                rule.review_mode,
+                AutomationReviewMode::SeparateReviewerAndApplier | AutomationReviewMode::Quorum
+            )
+        {
+            result.error(
+                record,
+                AutomationValidationCode::InvalidReviewRequirement,
+                format!("rules[{index}].role_separation"),
+                "separate applier requires separate-reviewer-and-applier or quorum mode",
+            );
+        }
+        if reviewer_must_differ && rule.self_approval {
+            result.error(
+                record,
+                AutomationValidationCode::InvalidReviewRequirement,
+                format!("rules[{index}].self_approval"),
+                "self approval conflicts with reviewer/proposer separation",
+            );
+        }
+        if applier_must_differ && rule.self_application {
+            result.error(
+                record,
+                AutomationValidationCode::InvalidReviewRequirement,
+                format!("rules[{index}].self_application"),
+                "self application conflicts with applier/proposer separation",
+            );
+        }
+        if (rule.review_mode == AutomationReviewMode::None)
+            != (rule.review_timing == AutomationReviewTiming::None)
+        {
+            result.error(
+                record,
+                AutomationValidationCode::InvalidReviewRequirement,
+                format!("rules[{index}].review_timing"),
+                "review timing is none exactly when review mode is none",
+            );
+        }
+        validate_collection(
+            result,
+            record,
+            &format!("rules[{index}].required_evidence"),
+            rule.required_evidence.len(),
+        );
+        validate_collection(
+            result,
+            record,
+            &format!("rules[{index}].mandatory_exception_codes"),
+            rule.mandatory_exception_codes.len(),
+        );
+        validate_ids(
+            result,
+            record,
+            &format!("rules[{index}].mandatory_exception_codes"),
+            &rule.mandatory_exception_codes,
+        );
+        if rule.relationship_vocabulary_authority
+            != AutomationRelationshipVocabularyAuthority::NotApplicable
+            && !rule
+                .action_classes
+                .contains(&AutomationActionClass::RelationshipVocabulary)
+        {
+            result.error(
+                record,
+                AutomationValidationCode::InvalidReference,
+                format!("rules[{index}].relationship_vocabulary_authority"),
+                "relationship vocabulary authority requires that action class",
+            );
+        }
+        if rule.exception_rule && rule.mandatory_exception_codes.is_empty() {
+            result.error(
+                record,
+                AutomationValidationCode::InvalidReference,
+                format!("rules[{index}].mandatory_exception_codes"),
+                "exception rules require at least one stable exception code",
+            );
+        }
     }
 }
 
@@ -1786,6 +2082,14 @@ pub fn validate_automation_governance_records(
                 "predecessor content witness does not match retained revision",
             );
         }
+        if revision.recorded_at <= previous.revision().recorded_at {
+            result.error(
+                record,
+                AutomationValidationCode::StaleRevision,
+                "revision.recorded_at",
+                "revision time must be later than its retained predecessor",
+            );
+        }
     }
     for record in records {
         match record {
@@ -2187,6 +2491,28 @@ mod tests {
             .expect("test witness must be valid")
     }
 
+    #[test]
+    fn automation_timestamps_are_real_whole_second_utc_values() {
+        for valid in [
+            "2024-02-29T23:59:59Z",
+            "2026-07-28T00:00:00Z",
+            "2000-02-29T12:34:56Z",
+        ] {
+            assert!(is_canonical_automation_timestamp(valid), "{valid}");
+        }
+        for invalid in [
+            "0000-01-01T00:00:00Z",
+            "2023-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01T00:00:00+00:00",
+        ] {
+            assert!(!is_canonical_automation_timestamp(invalid), "{invalid}");
+        }
+    }
+
     fn actor(actor_id: &str, kind: AutomationActorKind) -> AutomationActor {
         AutomationActor {
             actor_id: id(actor_id),
@@ -2288,13 +2614,23 @@ mod tests {
             action_classes: vec![AutomationActionClass::ArchitectureMutation],
             scopes: vec![scope()],
             handling: AutomationHandling::AutomaticAction,
+            exception_rule: false,
             self_approval: true,
             review_mode: AutomationReviewMode::None,
+            review_timing: AutomationReviewTiming::None,
+            role_separation: AutomationRoleSeparation::None,
+            self_application: false,
             quorum: 0,
             maximum_risk: AutomationRiskSeverity::Low,
+            impact_metric: AutomationImpactMetric::AffectedElements,
             maximum_impact: 16,
             evidence_max_age_seconds: 3600,
+            required_evidence: Vec::new(),
+            mandatory_exception_codes: Vec::new(),
             reversal_required: true,
+            relationship_vocabulary_authority:
+                AutomationRelationshipVocabularyAuthority::NotApplicable,
+            maximum_delegation_lifetime_seconds: 0,
         }
     }
 
@@ -2309,6 +2645,8 @@ mod tests {
             applicability: vec![scope()],
             precedence: 100,
             rules: vec![policy_rule("policy-rule:routine")],
+            effective_from: None,
+            expires_at: None,
             supersedes: None,
             rationale: "Allow delegated routine changes with exact audit evidence".into(),
         })
@@ -2703,6 +3041,7 @@ mod tests {
         second.revision.revision = 2;
         second.revision.previous_revision_id = Some(first.revision().revision_id.clone());
         second.revision.previous_content_witness = Some(first.revision().content_witness.clone());
+        second.revision.recorded_at = id("2026-07-28T20:01:00Z");
         second.lifecycle = AutomationDefinitionLifecycle::Deprecated;
         second.rationale = "Retain revision one and append a deprecation decision".into();
         let second = finalize(AutomationGovernanceRecord::Policy(second));
