@@ -111,10 +111,19 @@ fn robot_help_describes_only_callable_r0_commands() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["manifest_version"], "1");
     let commands = value["commands"].as_array().unwrap();
-    assert_eq!(commands.len(), 18);
+    assert_eq!(commands.len(), 19);
     assert!(commands.iter().any(|command| {
         command["name"] == "elements-rust --robot-context" && command["schema"] == "robot.context"
     }));
+    assert!(commands.iter().any(|command| {
+        command["name"] == "elements-rust --robot-v6-workflow"
+            && command["schema"] == "elements.workflow/1.0"
+    }));
+    assert_eq!(
+        value["native_v6_capabilities"]["workflow_adapter"]["contract_version"],
+        "elements.workflow/1.0"
+    );
+    assert_eq!(value["native_v6_capabilities"]["reference_version"], "4.0");
     assert_eq!(value["filter_semantics"], "conjunctive");
     assert_eq!(
         value["robot_context_capabilities"]["selected_anchor_cardinality"]["maximum"],

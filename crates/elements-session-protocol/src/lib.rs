@@ -5,7 +5,7 @@ use serde_json::Value;
 
 pub const PROTOCOL_NAME: &str = "elements-viewer-session";
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 1;
+pub const PROTOCOL_MINOR: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub mod error_code {
@@ -40,6 +40,14 @@ pub mod method {
     pub const POLICY: &str = "analysis/policyViolations";
     pub const RECONCILE: &str = "analysis/reconcile";
     pub const PLAN_MIGRATION_AUDIT: &str = "analysis/planMigrationAudit";
+    pub const V6_ORIENT: &str = "workflow/orient";
+    pub const V6_PROPOSE_ARCHITECTURE: &str = "workflow/proposeArchitecture";
+    pub const V6_REVIEW_ARCHITECTURE_PROPOSAL: &str = "workflow/reviewArchitectureProposal";
+    pub const V6_GET_CHANGE_CONTRACT: &str = "workflow/getChangeContract";
+    pub const V6_CHECK_PROPOSED_CHANGE: &str = "workflow/checkProposedChange";
+    pub const V6_RECONCILE: &str = "workflow/reconcile";
+    pub const V6_EXPLAIN_VIOLATION: &str = "workflow/explainViolation";
+    pub const V6_SHOW_LENS: &str = "workflow/showLens";
     pub const PROVENANCE: &str = "view/provenance";
     pub const CANCEL: &str = "$/cancelRequest";
     pub const SHUTDOWN: &str = "shutdown";
@@ -71,7 +79,7 @@ pub struct VersionRange {
 
 pub const SUPPORTED_VERSIONS: VersionRange = VersionRange {
     min: Version { major: 1, minor: 0 },
-    max: Version { major: 1, minor: 1 },
+    max: Version { major: 1, minor: 2 },
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,6 +180,59 @@ pub struct ServerCapabilities {
     pub element_change_history: bool,
     #[serde(default)]
     pub plan_migration_audit: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub native_v6_records: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relationship_registry_v6: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observation_coverage_v6: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub correspondence_v6: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reconciliation_v6: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub migration_v6: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub change_anchors_v3: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lenses_v6: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub change_contracts_v6: bool,
+    #[serde(default, skip_serializing_if = "V6WorkflowCapabilities::is_empty")]
+    pub workflows_v6: V6WorkflowCapabilities,
+}
+
+/// Independently discoverable Specification 6 workflow operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct V6WorkflowCapabilities {
+    #[serde(default)]
+    pub orient: bool,
+    #[serde(default)]
+    pub propose_architecture: bool,
+    #[serde(default)]
+    pub review_architecture_proposal: bool,
+    #[serde(default)]
+    pub get_change_contract: bool,
+    #[serde(default)]
+    pub check_proposed_change: bool,
+    #[serde(default)]
+    pub reconcile: bool,
+    #[serde(default)]
+    pub explain_violation: bool,
+    #[serde(default)]
+    pub show_lens: bool,
+}
+
+impl V6WorkflowCapabilities {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde skip predicates receive a field reference.
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +240,31 @@ pub struct OpenParams {
     pub input: String,
     #[serde(default)]
     pub annotations: Vec<String>,
+}
+
+/// Protocol 1.2 envelope for one transport-independent v6 workflow.
+///
+/// `request`, `v6_records`, and `change_records` retain their native wire
+/// contracts. The session adapter validates and delegates them to the shared
+/// Elements application workflow without persisting any supplied record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6WorkflowParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    pub request: Value,
+    #[serde(default)]
+    pub v6_records: Option<Vec<Value>>,
+    #[serde(default)]
+    pub change_records: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6WorkflowResult {
+    pub revision: u64,
+    pub data: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1155,6 +1241,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One contract test audits the full language-neutral surface.
     fn rust_bindings_match_language_neutral_contract() {
         let contract: Value =
             serde_json::from_str(include_str!("../../../protocol/viewer-session-v1.json")).unwrap();
@@ -1184,6 +1271,14 @@ mod tests {
             method::POLICY,
             method::RECONCILE,
             method::PLAN_MIGRATION_AUDIT,
+            method::V6_ORIENT,
+            method::V6_PROPOSE_ARCHITECTURE,
+            method::V6_REVIEW_ARCHITECTURE_PROPOSAL,
+            method::V6_GET_CHANGE_CONTRACT,
+            method::V6_CHECK_PROPOSED_CHANGE,
+            method::V6_RECONCILE,
+            method::V6_EXPLAIN_VIOLATION,
+            method::V6_SHOW_LENS,
             method::PROVENANCE,
             method::CANCEL,
             method::SHUTDOWN,
@@ -1240,6 +1335,66 @@ mod tests {
                 .contains(&serde_json::json!("status"))
         );
         assert_eq!(contract["methods"][method::GRAPH]["result"], "GraphResult");
+        assert_eq!(
+            contract["capability_contracts"]["v6_workflows"]["since_version"],
+            serde_json::json!({"major": 1, "minor": 2})
+        );
+        assert_eq!(
+            contract["capability_contracts"]["v6_workflows"]["methods"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+    }
+
+    #[test]
+    fn v12_negotiation_and_v6_capabilities_are_additive_and_independent() {
+        assert_eq!(
+            negotiate(
+                VersionRange {
+                    min: Version { major: 1, minor: 0 },
+                    max: Version { major: 1, minor: 2 },
+                },
+                SUPPORTED_VERSIONS
+            ),
+            Some(Version { major: 1, minor: 2 })
+        );
+        let legacy: ServerCapabilities = serde_json::from_value(serde_json::json!({
+            "planned_architecture": true,
+            "planned_architecture_v5": true
+        }))
+        .unwrap();
+        assert!(!legacy.native_v6_records);
+        assert!(!legacy.relationship_registry_v6);
+        assert!(!legacy.workflows_v6.orient);
+
+        let params: V6WorkflowParams = serde_json::from_value(serde_json::json!({
+            "session_id": "session-1",
+            "revision": 3,
+            "request": {
+                "schema_version": "elements.workflow/1.0",
+                "operation": "orient"
+            },
+            "v6_records": [],
+            "change_records": []
+        }))
+        .unwrap();
+        assert_eq!(params.session_id, "session-1");
+        assert_eq!(params.request["operation"], "orient");
+        assert_eq!(params.v6_records, Some(Vec::new()));
+        assert_eq!(params.change_records, Some(Vec::new()));
+
+        let unavailable: V6WorkflowParams = serde_json::from_value(serde_json::json!({
+            "session_id": "session-1",
+            "request": {
+                "schema_version": "elements.workflow/1.0",
+                "operation": "orient"
+            }
+        }))
+        .unwrap();
+        assert!(unavailable.v6_records.is_none());
+        assert!(unavailable.change_records.is_none());
     }
 
     #[test]

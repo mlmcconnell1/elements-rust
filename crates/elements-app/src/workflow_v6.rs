@@ -1,0 +1,3739 @@
+//! Bounded, transport-independent Specification 6 architecture workflows.
+//!
+//! This module is intentionally a projection layer. It reads the retained v6
+//! assertion, observation, correspondence, reconciliation, and registry
+//! records supplied by its caller. It never writes a sidecar, claims external
+//! provider authority, or treats a proposal preview as accepted architecture.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use elements_core::{
+    change_ledger::ElementChangeLedger,
+    planned_assertions::{
+        AssertionTransition, RetainedAssertions, ReviewAttribution, RevisionAttribution,
+    },
+    reconciliation_v6::{ReconciliationRun, ReconciliationService},
+    semantic_graph::{SemanticGraph, core_lenses},
+};
+use elements_schema::{
+    ApplicabilityContext, AssertionEndpoint, AssertionLifecycle, AssertionStrength, ContentWitness,
+    CorrespondenceRevision, CoverageState, ElementChangeLedgerRecord, LensDefinition,
+    ObservationCoverageRecord, ObservedElementRecord, ObservedRelationshipRecord, PlacementMatch,
+    PlannedArchitectureAssertion, PlannedAssertionTarget, ReconciliationAspect,
+    ReconciliationRecord, ReconciliationState, RelationshipTypeDefinition, SnapshotWitness,
+    V6Identity, V6Provenance, V6Record, V6ValidationCode, validate_v6_records,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{ErrorKind, MachineError};
+
+/// Version of the transport-independent workflow request and response contract.
+pub const WORKFLOW_SCHEMA_VERSION: &str = "elements.workflow/1.0";
+/// Maximum records returned by one workflow page.
+pub const MAX_WORKFLOW_PAGE_SIZE: usize = 128;
+/// Maximum serialized item bytes accepted by one workflow page.
+pub const MAX_WORKFLOW_PAGE_BYTES: usize = 256 * 1024;
+/// Maximum approximate tokens accepted by one workflow page.
+pub const MAX_WORKFLOW_PAGE_TOKENS: usize = 64 * 1024;
+/// Maximum serialized bytes accepted for a proposed change.
+pub const MAX_PROPOSED_CHANGE_BYTES: usize = 64 * 1024;
+/// Maximum caller-declared token estimate accepted for a proposed change.
+pub const MAX_PROPOSED_CHANGE_TOKENS: usize = 16 * 1024;
+
+/// Stable workflow identities advertised through capability discovery.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowOperation {
+    Orient,
+    ProposeArchitecture,
+    ReviewArchitectureProposal,
+    GetChangeContract,
+    CheckProposedChange,
+    Reconcile,
+    ExplainViolation,
+    ShowLens,
+}
+
+impl WorkflowOperation {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orient => "orient",
+            Self::ProposeArchitecture => "propose_architecture",
+            Self::ReviewArchitectureProposal => "review_architecture_proposal",
+            Self::GetChangeContract => "get_change_contract",
+            Self::CheckProposedChange => "check_proposed_change",
+            Self::Reconcile => "reconcile",
+            Self::ExplainViolation => "explain_violation",
+            Self::ShowLens => "show_lens",
+        }
+    }
+}
+
+/// Agent-oriented views over the same retained record set.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowRole {
+    Planner,
+    #[default]
+    Implementer,
+    Reviewer,
+    Repair,
+}
+
+/// Concise output hides graph machinery; expert output retains exact evidence.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowDetail {
+    #[default]
+    Concise,
+    Expert,
+}
+
+/// Deterministic item, byte, and token bounds plus an opaque continuation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowPageRequest {
+    #[serde(default)]
+    pub continuation: Option<String>,
+    pub limit: usize,
+    pub max_bytes: usize,
+    pub max_tokens: usize,
+}
+
+impl Default for WorkflowPageRequest {
+    fn default() -> Self {
+        Self {
+            continuation: None,
+            limit: 32,
+            max_bytes: 64 * 1024,
+            max_tokens: 16 * 1024,
+        }
+    }
+}
+
+/// A bounded proposed implementation change. It is never retained by this service.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposedChange {
+    pub proposal_id: String,
+    #[serde(default)]
+    pub touched_element_ids: Vec<String>,
+    #[serde(default)]
+    pub added_relationship_type_ids: Vec<String>,
+    #[serde(default)]
+    pub removed_relationship_type_ids: Vec<String>,
+    #[serde(default)]
+    pub artifact_paths: Vec<String>,
+    /// Exact caller-side serialized input size.
+    pub input_bytes: usize,
+    /// Caller-side token estimate. Elements does not claim tokenizer authority.
+    pub estimated_tokens: usize,
+}
+
+/// Attributable, preview-only review decision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPreviewRequest {
+    pub decision: ReviewDecision,
+    pub revision_id: V6Identity,
+    pub recorded_at: V6Identity,
+    pub provenance: V6Provenance,
+    pub actor: V6Identity,
+    pub authority_witness: ContentWitness,
+    pub rationale: V6Identity,
+}
+
+/// Review transitions supported by the workflow preview.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Accept,
+    Reject,
+    Defer,
+}
+
+/// Versioned structured input for every v6 workflow.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct WorkflowRequest {
+    pub schema_version: String,
+    #[serde(default)]
+    pub role: WorkflowRole,
+    #[serde(default)]
+    pub detail: WorkflowDetail,
+    #[serde(default)]
+    pub page: WorkflowPageRequest,
+    #[serde(flatten)]
+    pub operation: WorkflowOperationRequest,
+}
+
+/// Operation-specific workflow inputs.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)] // wire variants retain their strict typed payloads
+pub enum WorkflowOperationRequest {
+    Orient {
+        #[serde(default)]
+        focus_element_ids: Vec<String>,
+        #[serde(default)]
+        applicability: Option<ApplicabilityContext>,
+    },
+    ProposeArchitecture {
+        proposal: PlannedArchitectureAssertion,
+    },
+    ReviewArchitectureProposal {
+        assertion_id: String,
+        /// Digest returned by `propose_architecture` for the exact reviewed bytes.
+        expected_preview_digest: String,
+        review: ReviewPreviewRequest,
+    },
+    GetChangeContract {
+        task: String,
+        #[serde(default)]
+        scope_element_ids: Vec<String>,
+        applicability: ApplicabilityContext,
+    },
+    CheckProposedChange {
+        proposal: ProposedChange,
+        applicability: ApplicabilityContext,
+    },
+    Reconcile {
+        applicability: ApplicabilityContext,
+        snapshot: SnapshotWitness,
+        producer_version: V6Identity,
+        evaluated_at: V6Identity,
+    },
+    ExplainViolation {
+        reconciliation_revision_id: String,
+    },
+    ShowLens {
+        lens_id: String,
+    },
+}
+
+impl WorkflowOperationRequest {
+    const fn operation(&self) -> WorkflowOperation {
+        match self {
+            Self::Orient { .. } => WorkflowOperation::Orient,
+            Self::ProposeArchitecture { .. } => WorkflowOperation::ProposeArchitecture,
+            Self::ReviewArchitectureProposal { .. } => {
+                WorkflowOperation::ReviewArchitectureProposal
+            }
+            Self::GetChangeContract { .. } => WorkflowOperation::GetChangeContract,
+            Self::CheckProposedChange { .. } => WorkflowOperation::CheckProposedChange,
+            Self::Reconcile { .. } => WorkflowOperation::Reconcile,
+            Self::ExplainViolation { .. } => WorkflowOperation::ExplainViolation,
+            Self::ShowLens { .. } => WorkflowOperation::ShowLens,
+        }
+    }
+}
+
+/// One discoverable workflow capability.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkflowCapability {
+    pub operation: WorkflowOperation,
+    pub contract_version: &'static str,
+    pub read_only: bool,
+    pub retry_safe_preview: bool,
+    pub supports_continuation: bool,
+    pub roles: Vec<WorkflowRole>,
+}
+
+/// Capability document suitable for any transport.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkflowCapabilities {
+    pub schema_version: &'static str,
+    pub provider: &'static str,
+    pub authority: &'static str,
+    pub capabilities: Vec<WorkflowCapability>,
+}
+
+/// Returns all Specification 6 workflows in stable identity order.
+#[must_use]
+pub fn capabilities() -> WorkflowCapabilities {
+    let roles = vec![
+        WorkflowRole::Planner,
+        WorkflowRole::Implementer,
+        WorkflowRole::Reviewer,
+        WorkflowRole::Repair,
+    ];
+    let capabilities = [
+        WorkflowOperation::Orient,
+        WorkflowOperation::ProposeArchitecture,
+        WorkflowOperation::ReviewArchitectureProposal,
+        WorkflowOperation::GetChangeContract,
+        WorkflowOperation::CheckProposedChange,
+        WorkflowOperation::Reconcile,
+        WorkflowOperation::ExplainViolation,
+        WorkflowOperation::ShowLens,
+    ]
+    .into_iter()
+    .map(|operation| WorkflowCapability {
+        operation,
+        contract_version: WORKFLOW_SCHEMA_VERSION,
+        read_only: true,
+        retry_safe_preview: matches!(
+            operation,
+            WorkflowOperation::ProposeArchitecture | WorkflowOperation::ReviewArchitectureProposal
+        ),
+        supports_continuation: true,
+        roles: roles.clone(),
+    })
+    .collect();
+    WorkflowCapabilities {
+        schema_version: elements_schema::V6_CAPABILITIES_SCHEMA_VERSION,
+        provider: "elements",
+        authority: "elements_architecture_records_only",
+        capabilities,
+    }
+}
+
+/// Explicit authority boundary for one response.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkflowAuthority {
+    pub provider: &'static str,
+    pub authoritative_record_families: Vec<&'static str>,
+    pub unsupported_authority_claims: Vec<&'static str>,
+}
+
+/// Freshness status derived only from witnessed retained inputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowFreshness {
+    Current,
+    Stale,
+    Indeterminate,
+    Incompatible,
+}
+
+/// Freshness label with exact source witnesses.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkflowFreshnessReport {
+    pub status: WorkflowFreshness,
+    pub snapshot_ids: Vec<String>,
+    pub snapshot_witnesses: Vec<String>,
+}
+
+/// Role selection disclosed to consumers rather than implied by omissions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RoleProjection {
+    pub role: WorkflowRole,
+    pub emphasizes: Vec<&'static str>,
+    pub does_not_claim: Vec<&'static str>,
+}
+
+/// One omission made to meet a bound or detail-level policy.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkflowOmission {
+    pub reason: &'static str,
+    pub record_type: &'static str,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<String>,
+}
+
+/// Exact acquisition trace retained in expert responses.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RetrievalTrace {
+    pub record_type: &'static str,
+    pub record_id: String,
+    pub revision_id: String,
+    pub content_witness: String,
+}
+
+/// Stable page metadata. Budgets cover the complete serialized response envelope.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkflowPage {
+    pub offset: usize,
+    pub returned: usize,
+    pub total: usize,
+    pub returned_bytes: usize,
+    pub approximate_tokens: usize,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
+}
+
+/// Exact reference to an authoritative planned assertion.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AssertionReference {
+    pub assertion_id: String,
+    pub revision_id: String,
+    pub content_witness: String,
+    pub rationale: String,
+}
+
+/// Evidence state surfaced in a change contract.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ContractEvidence {
+    pub reconciliation_revision_id: String,
+    pub state: ReconciliationState,
+    pub subcode: String,
+    pub message: String,
+}
+
+/// Bounded contract summary. Detailed collections are separately paged entries.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChangeContract {
+    pub task: String,
+    pub scope_element_ids: Vec<String>,
+    pub source_set_witness: String,
+    pub required_assertion_count: usize,
+    pub prohibited_assertion_count: usize,
+    pub observed_anchor_count: usize,
+    pub observed_neighborhood_count: usize,
+    pub stale_or_indeterminate_count: usize,
+    pub freedom_notes: Vec<String>,
+    pub unavailable_authorities: Vec<&'static str>,
+}
+
+/// One independently pageable change-contract section entry.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "section", content = "value", rename_all = "snake_case")]
+pub enum ChangeContractEntry {
+    RequiredAssertion(AssertionReference),
+    ProhibitedAssertion(AssertionReference),
+    ObservedAnchor(ObservedElementRecord),
+    ObservedNeighborhood(ObservedRelationshipRecord),
+    StaleOrIndeterminateEvidence(ContractEvidence),
+    ValidationExpectation(String),
+    Omission(WorkflowOmission),
+    FollowUpHandle(String),
+    StaleContextWitness(String),
+}
+
+/// Review-safe architecture proposal preview.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ArchitectureProposalPreview {
+    pub proposal: PlannedArchitectureAssertion,
+    pub preview_digest: String,
+    pub authoritative: bool,
+    pub would_be_normative_if_applied: bool,
+    pub mutates_authoritative_records: bool,
+    pub validation_issues: Vec<elements_schema::V6ValidationIssue>,
+}
+
+/// Likely effect of a proposed change; never a persisted reconciliation result.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProposedConformanceEffect {
+    pub planned_assertion_revision_id: String,
+    pub prior_state: Option<ReconciliationState>,
+    pub likely_effect: &'static str,
+    pub reasons: Vec<String>,
+    pub hard_failure_claimed: bool,
+}
+
+/// Generated reconciliation plus its explicit gate classification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReconciliationProjection {
+    pub record: ReconciliationRecord,
+    pub hard_gate: bool,
+    pub freshness_witnesses: Vec<String>,
+    pub analyzer_witnesses: Vec<String>,
+}
+
+/// Kind of concise architecture presentation row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitecturePresentationKind {
+    PlannedConstituent,
+    PlannedConstraint,
+    UnplannedConstituent,
+    LevelSkipEllipsis,
+}
+
+/// Explicit relationship constraint carried by a concise row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureRelationshipConstraint {
+    Required,
+    Prohibited,
+    Unconstrained,
+    NotApplicable,
+}
+
+/// Evidence interpretation that does not collapse open-world uncertainty.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureEvidenceState {
+    ConfirmedPresent,
+    ConfirmedAbsence,
+    Missing,
+    Indeterminate,
+    Ambiguous,
+    Stale,
+    NotApplicable,
+    NotEvaluated,
+    Superseded,
+}
+
+/// Exact retained record backing one concise conformance label.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ArchitectureConformanceProjection {
+    pub aspect: ReconciliationAspect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ReconciliationState>,
+    pub evidence_state: ArchitectureEvidenceState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconciliation_revision_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_witness: Option<String>,
+}
+
+/// Exact observed record linked to a concise constituent row.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ArchitectureObservedReference {
+    pub element_id: String,
+    pub revision_id: String,
+    pub content_witness: String,
+}
+
+/// Bounded default architecture view. Rows are projections, never graph records.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ArchitectureProjectionRow {
+    pub id: String,
+    pub presentation_kind: ArchitecturePresentationKind,
+    /// True only for an ellipsis rendered between retained level-skipping endpoints.
+    pub presentation_only: bool,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descendant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assertion: Option<AssertionReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<ArchitectureObservedReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<AssertionLifecycle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<&'static str>,
+    pub normative: bool,
+    pub applicability: &'static str,
+    pub relationship_constraint: ArchitectureRelationshipConstraint,
+    pub direct_conformance: ArchitectureConformanceProjection,
+    pub aggregate_conformance: ArchitectureConformanceProjection,
+    pub source_witnesses: Vec<String>,
+}
+
+/// Bounded workflow result entries. Variants preserve authoritative record types.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum WorkflowItem {
+    ArchitectureProjection(ArchitectureProjectionRow),
+    PlannedAssertion(PlannedArchitectureAssertion),
+    RelationshipDefinition(RelationshipTypeDefinition),
+    LensDefinition(LensDefinition),
+    ObservedElement(ObservedElementRecord),
+    ObservedRelationship(ObservedRelationshipRecord),
+    Coverage(ObservationCoverageRecord),
+    Correspondence(CorrespondenceRevision),
+    Reconciliation(ReconciliationRecord),
+    ReconciliationProjection(ReconciliationProjection),
+    ElementChange(ElementChangeLedgerRecord),
+    ChangeContract(ChangeContract),
+    ChangeContractEntry(ChangeContractEntry),
+    ArchitectureProposalPreview(ArchitectureProposalPreview),
+    ProposedConformanceEffect(ProposedConformanceEffect),
+    Explanation(String),
+}
+
+/// Versioned bounded output shared by all transports.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkflowResponse {
+    pub schema_version: &'static str,
+    pub operation: WorkflowOperation,
+    pub role_projection: RoleProjection,
+    pub authority: WorkflowAuthority,
+    pub freshness: WorkflowFreshnessReport,
+    pub source_content_witness: String,
+    pub items: Vec<WorkflowItem>,
+    pub omissions: Vec<WorkflowOmission>,
+    pub retrieval_trace: Vec<RetrievalTrace>,
+    pub page: WorkflowPage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_digest: Option<String>,
+}
+
+/// Authoritative inputs composed by the workflow layer without copying authority.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkflowDataset<'a> {
+    pub v6_records: &'a [V6Record],
+    pub change_records: &'a [ElementChangeLedgerRecord],
+}
+
+impl<'a> WorkflowDataset<'a> {
+    /// Builds a record-only dataset when no change ledger is available.
+    #[must_use]
+    pub const fn records_only(v6_records: &'a [V6Record]) -> Self {
+        Self {
+            v6_records,
+            change_records: &[],
+        }
+    }
+}
+
+/// Executes one deterministic, read-only workflow over authoritative v6 records.
+///
+/// # Errors
+///
+/// Returns typed errors for unsupported versions, malformed records, invalid
+/// bounds, stale continuations, oversized proposed changes, and missing targets.
+#[allow(clippy::too_many_lines)]
+pub fn execute(
+    records: &[V6Record],
+    request: &WorkflowRequest,
+) -> Result<WorkflowResponse, MachineError> {
+    execute_dataset(WorkflowDataset::records_only(records), request)
+}
+
+/// Executes over the v6 architecture authority plus optional immutable change records.
+///
+/// # Errors
+///
+/// Returns the same typed errors as [`execute`], and rejects invalid change-ledger replay.
+#[allow(clippy::too_many_lines)]
+pub fn execute_dataset(
+    dataset: WorkflowDataset<'_>,
+    request: &WorkflowRequest,
+) -> Result<WorkflowResponse, MachineError> {
+    let records = dataset.v6_records;
+    validate_request(request)?;
+    validate_records(records)?;
+    ElementChangeLedger::replay(dataset.change_records.iter().cloned())
+        .map_err(|error| invalid(format!("invalid authoritative change records: {error}")))?;
+    let operation = request.operation.operation();
+    let source_content_witness = source_witness(records, dataset.change_records)?;
+    let mut omissions = Vec::new();
+    let mut preview_digest = None;
+    let mut items = match &request.operation {
+        WorkflowOperationRequest::Orient {
+            focus_element_ids,
+            applicability,
+        } => {
+            if request.detail == WorkflowDetail::Concise {
+                architecture_projection_items(records, focus_element_ids, applicability.as_ref())
+            } else {
+                orient_items(
+                    records,
+                    dataset.change_records,
+                    request.role,
+                    focus_element_ids,
+                    applicability.as_ref(),
+                )
+            }
+        }
+        WorkflowOperationRequest::ProposeArchitecture { proposal } => {
+            let preview = proposal_preview(proposal)?;
+            preview_digest = Some(preview.preview_digest.clone());
+            vec![WorkflowItem::ArchitectureProposalPreview(preview)]
+        }
+        WorkflowOperationRequest::ReviewArchitectureProposal {
+            assertion_id,
+            expected_preview_digest,
+            review,
+        } => {
+            let preview =
+                review_proposal_items(records, assertion_id, expected_preview_digest, review)?;
+            preview_digest = Some(preview.preview_digest.clone());
+            vec![WorkflowItem::ArchitectureProposalPreview(preview)]
+        }
+        WorkflowOperationRequest::GetChangeContract {
+            task,
+            scope_element_ids,
+            applicability,
+        } => build_change_contract(
+            records,
+            dataset.change_records,
+            task,
+            scope_element_ids,
+            applicability,
+            request.detail,
+        )?,
+        WorkflowOperationRequest::CheckProposedChange {
+            proposal,
+            applicability,
+        } => check_change_items(records, proposal, applicability)?,
+        WorkflowOperationRequest::Reconcile {
+            applicability,
+            snapshot,
+            producer_version,
+            evaluated_at,
+        } => reconcile_items(
+            records,
+            applicability,
+            snapshot,
+            producer_version,
+            evaluated_at,
+        )?,
+        WorkflowOperationRequest::ExplainViolation {
+            reconciliation_revision_id,
+        } => explanation_items(records, reconciliation_revision_id, request.detail)?,
+        WorkflowOperationRequest::ShowLens { lens_id } => {
+            lens_items(records, lens_id, request.detail)?
+        }
+    };
+    items.sort_by_key(item_sort_key);
+    if request.detail == WorkflowDetail::Concise {
+        let hidden = if operation == WorkflowOperation::Orient {
+            records.len() + dataset.change_records.len()
+        } else {
+            expert_item_count(&items, operation)
+        };
+        if hidden > 0 {
+            omissions.push(WorkflowOmission {
+                reason: "concise_projection",
+                record_type: "expert_evidence",
+                count: hidden,
+                follow_up: Some(if operation == WorkflowOperation::Orient {
+                    format!("orient_expert:{source_content_witness}")
+                } else {
+                    format!("show_lens_or_explain:{source_content_witness}")
+                }),
+            });
+        }
+    }
+    let freshness = freshness_report(records);
+    let (items, page, page_omissions) = page_items(
+        items,
+        &request.page,
+        operation,
+        &source_content_witness,
+        &request_witness(request)?,
+    )?;
+    omissions.extend(page_omissions);
+    let retrieval_trace = if request.detail == WorkflowDetail::Expert {
+        retrieval_trace(&items)
+    } else {
+        Vec::new()
+    };
+    let mut response = WorkflowResponse {
+        schema_version: WORKFLOW_SCHEMA_VERSION,
+        operation,
+        role_projection: role_projection(request.role),
+        authority: authority(),
+        freshness,
+        source_content_witness,
+        items,
+        omissions,
+        retrieval_trace,
+        page,
+        preview_digest,
+    };
+    enforce_response_budget(
+        &mut response,
+        &request.page,
+        operation,
+        &request_witness(request)?,
+        request.detail,
+    )?;
+    Ok(response)
+}
+
+fn validate_request(request: &WorkflowRequest) -> Result<(), MachineError> {
+    if request.schema_version != WORKFLOW_SCHEMA_VERSION {
+        return Err(invalid("unsupported v6 workflow request version")
+            .with_detail("expected", WORKFLOW_SCHEMA_VERSION)
+            .with_detail("actual", &request.schema_version));
+    }
+    if request.page.limit == 0 || request.page.limit > MAX_WORKFLOW_PAGE_SIZE {
+        return Err(
+            invalid("workflow page limit is outside the supported bound")
+                .with_detail("maximum", MAX_WORKFLOW_PAGE_SIZE.to_string()),
+        );
+    }
+    if request.page.max_bytes == 0 || request.page.max_bytes > MAX_WORKFLOW_PAGE_BYTES {
+        return Err(
+            invalid("workflow byte budget is outside the supported bound")
+                .with_detail("maximum", MAX_WORKFLOW_PAGE_BYTES.to_string()),
+        );
+    }
+    if request.page.max_tokens == 0 || request.page.max_tokens > MAX_WORKFLOW_PAGE_TOKENS {
+        return Err(
+            invalid("workflow token budget is outside the supported bound")
+                .with_detail("maximum", MAX_WORKFLOW_PAGE_TOKENS.to_string()),
+        );
+    }
+    match &request.operation {
+        WorkflowOperationRequest::ReviewArchitectureProposal { assertion_id, .. }
+        | WorkflowOperationRequest::ExplainViolation {
+            reconciliation_revision_id: assertion_id,
+        }
+        | WorkflowOperationRequest::ShowLens {
+            lens_id: assertion_id,
+        } if assertion_id.trim().is_empty() => Err(invalid("workflow identity must not be blank")),
+        WorkflowOperationRequest::GetChangeContract { task, .. } if task.trim().is_empty() => {
+            Err(invalid("change-contract task must not be blank"))
+        }
+        WorkflowOperationRequest::CheckProposedChange { proposal, .. } => {
+            validate_proposed_change(proposal)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_proposed_change(proposal: &ProposedChange) -> Result<(), MachineError> {
+    if proposal.proposal_id.trim().is_empty() {
+        return Err(invalid("proposed change identity must not be blank"));
+    }
+    let actual_bytes = serde_json::to_vec(proposal)
+        .map_err(|error| internal(format!("serialize proposed change: {error}")))?
+        .len();
+    if proposal.input_bytes > MAX_PROPOSED_CHANGE_BYTES || actual_bytes > MAX_PROPOSED_CHANGE_BYTES
+    {
+        return Err(invalid("proposed change exceeds the byte budget")
+            .with_detail("actual_serialized_bytes", actual_bytes.to_string())
+            .with_detail("declared_input_bytes", proposal.input_bytes.to_string())
+            .with_detail("maximum", MAX_PROPOSED_CHANGE_BYTES.to_string()));
+    }
+    if proposal.estimated_tokens > MAX_PROPOSED_CHANGE_TOKENS
+        || approximate_tokens(actual_bytes) > MAX_PROPOSED_CHANGE_TOKENS
+    {
+        return Err(invalid("proposed change exceeds the token budget")
+            .with_detail(
+                "actual_approximate_tokens",
+                approximate_tokens(actual_bytes).to_string(),
+            )
+            .with_detail(
+                "declared_estimated_tokens",
+                proposal.estimated_tokens.to_string(),
+            )
+            .with_detail("maximum", MAX_PROPOSED_CHANGE_TOKENS.to_string()));
+    }
+    Ok(())
+}
+
+fn validate_records(records: &[V6Record]) -> Result<(), MachineError> {
+    let validation = validate_v6_records(records);
+    if let Some(issue) = validation.issues.iter().find(|issue| {
+        !matches!(
+            issue.code,
+            V6ValidationCode::UnknownCoreRelationshipType
+                | V6ValidationCode::UnresolvedRelationshipType
+        )
+    }) {
+        return Err(invalid(format!(
+            "{} {}: {}",
+            issue.record_id, issue.field, issue.message
+        ))
+        .with_detail(
+            "validation_code",
+            format!("{:?}", issue.code).to_lowercase(),
+        ));
+    }
+    Ok(())
+}
+
+fn source_witness(
+    records: &[V6Record],
+    change_records: &[ElementChangeLedgerRecord],
+) -> Result<String, MachineError> {
+    let mut bytes = records
+        .iter()
+        .map(|record| {
+            serde_json::to_vec(record)
+                .map_err(|error| internal(format!("serialize v6 source record: {error}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    bytes.sort();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.workflow.source-set/v1\0");
+    for record in bytes {
+        digest.update(record.len().to_be_bytes());
+        digest.update(record);
+    }
+    let mut changes = change_records
+        .iter()
+        .map(|record| {
+            serde_json::to_vec(record)
+                .map_err(|error| internal(format!("serialize Element change record: {error}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    changes.sort();
+    for change in changes {
+        digest.update(change.len().to_be_bytes());
+        digest.update(change);
+    }
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
+fn request_witness(request: &WorkflowRequest) -> Result<String, MachineError> {
+    let mut canonical = request.clone();
+    canonical.page.continuation = None;
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|error| internal(format!("serialize workflow request: {error}")))?;
+    let mut digest = Sha256::new();
+    digest.update(b"elements.workflow.request/v1\0");
+    digest.update(bytes);
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
+fn architecture_projection_items(
+    records: &[V6Record],
+    focus_element_ids: &[String],
+    applicability: Option<&ApplicabilityContext>,
+) -> Vec<WorkflowItem> {
+    let assertions = current_assertions(records);
+    let current_revision_ids = assertions
+        .iter()
+        .map(|assertion| assertion.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let correspondences = current_correspondences(records, &current_revision_ids);
+    let observed = current_observed_elements(records);
+    let observed_by_id = observed
+        .iter()
+        .map(|record| (record.id.to_string(), *record))
+        .collect::<BTreeMap<_, _>>();
+    let selected_observed_ids = correspondences
+        .values()
+        .filter_map(|correspondence| correspondence.selected_primary_element_id.as_ref())
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>();
+    let placement_parents = assertions
+        .iter()
+        .filter_map(|assertion| {
+            let PlannedAssertionTarget::Placement {
+                ancestor,
+                descendant,
+                ..
+            } = &assertion.target
+            else {
+                return None;
+            };
+            Some((
+                endpoint_planned_id(descendant)?.to_owned(),
+                endpoint_planned_id(ancestor)?.to_owned(),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let context = ArchitectureProjectionContext {
+        records,
+        applicability: applicability.cloned(),
+        focus: focus_element_ids.iter().cloned().collect(),
+        correspondences,
+        observed_by_id,
+        placement_parents,
+    };
+    let mut rows = Vec::new();
+    for assertion in assertions {
+        rows.extend(assertion_projection_rows(&context, assertion));
+    }
+    for value in observed {
+        if !selected_observed_ids.contains(value.id.as_str())
+            && let Some(row) = unplanned_projection_row(&context, value)
+        {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+struct ArchitectureProjectionContext<'a> {
+    records: &'a [V6Record],
+    applicability: Option<ApplicabilityContext>,
+    focus: BTreeSet<String>,
+    correspondences: BTreeMap<&'a str, &'a CorrespondenceRevision>,
+    observed_by_id: BTreeMap<String, &'a ObservedElementRecord>,
+    placement_parents: BTreeMap<String, String>,
+}
+
+fn assertion_projection_rows(
+    context: &ArchitectureProjectionContext<'_>,
+    assertion: &PlannedArchitectureAssertion,
+) -> Vec<WorkflowItem> {
+    let correspondence = context.correspondences.get(assertion.id.as_str()).copied();
+    let observed_reference = correspondence
+        .and_then(|value| value.selected_primary_element_id.as_ref())
+        .and_then(|id| context.observed_by_id.get(id.as_str()))
+        .map(|value| architecture_observed_reference(value));
+    let applicability_match =
+        projection_applicability(&assertion.applicability, context.applicability.as_ref());
+    let direct = architecture_conformance(
+        context.records,
+        assertion,
+        ReconciliationAspect::Local,
+        context.applicability.as_ref(),
+    );
+    let aggregate = architecture_conformance(
+        context.records,
+        assertion,
+        ReconciliationAspect::Aggregate,
+        context.applicability.as_ref(),
+    );
+    let mut witnesses = vec![assertion.content_witness.to_string()];
+    witnesses.extend(correspondence.map(|value| value.content_witness.to_string()));
+    witnesses.extend(
+        observed_reference
+            .as_ref()
+            .map(|value| value.content_witness.clone()),
+    );
+    witnesses.extend(
+        [&direct, &aggregate]
+            .into_iter()
+            .filter_map(|value| value.content_witness.clone()),
+    );
+    witnesses.sort();
+    witnesses.dedup();
+    let row = ArchitectureProjectionRow {
+        id: format!("architecture:assertion:{}", assertion.id),
+        presentation_kind: if matches!(&assertion.target, PlannedAssertionTarget::Node { .. }) {
+            ArchitecturePresentationKind::PlannedConstituent
+        } else {
+            ArchitecturePresentationKind::PlannedConstraint
+        },
+        presentation_only: false,
+        display_name: assertion_display_name(assertion),
+        parent_id: context
+            .placement_parents
+            .get(assertion.assertion_id.as_str())
+            .cloned(),
+        descendant_id: None,
+        assertion: Some(assertion_reference(assertion)),
+        observed: observed_reference,
+        lifecycle: Some(assertion.lifecycle),
+        target_kind: Some(assertion_target_kind(&assertion.target)),
+        normative: assertion.lifecycle == AssertionLifecycle::Accepted
+            && assertion_is_attributable(assertion)
+            && applicability_match == ApplicabilityMatch::Applicable,
+        applicability: applicability_label(applicability_match),
+        relationship_constraint: assertion_relationship_constraint(&assertion.target),
+        direct_conformance: direct,
+        aggregate_conformance: aggregate,
+        source_witnesses: witnesses,
+    };
+    let mut rows = architecture_row_is_focused(&row, &context.focus)
+        .then_some(WorkflowItem::ArchitectureProjection(row))
+        .into_iter()
+        .collect::<Vec<_>>();
+    if let Some(ellipsis) = level_skip_ellipsis(assertion, applicability_match)
+        && architecture_row_is_focused(&ellipsis, &context.focus)
+    {
+        rows.push(WorkflowItem::ArchitectureProjection(ellipsis));
+    }
+    rows
+}
+
+fn level_skip_ellipsis(
+    assertion: &PlannedArchitectureAssertion,
+    applicability: ApplicabilityMatch,
+) -> Option<ArchitectureProjectionRow> {
+    let PlannedAssertionTarget::Placement {
+        ancestor,
+        descendant,
+        match_semantics: PlacementMatch::DescendantPath,
+        ..
+    } = &assertion.target
+    else {
+        return None;
+    };
+    Some(ArchitectureProjectionRow {
+        id: format!("architecture:ellipsis:{}", assertion.id),
+        presentation_kind: ArchitecturePresentationKind::LevelSkipEllipsis,
+        presentation_only: true,
+        display_name: "…".into(),
+        parent_id: Some(endpoint_planned_id(ancestor)?.to_owned()),
+        descendant_id: Some(endpoint_planned_id(descendant)?.to_owned()),
+        assertion: Some(assertion_reference(assertion)),
+        observed: None,
+        lifecycle: Some(assertion.lifecycle),
+        target_kind: Some("placement"),
+        normative: false,
+        applicability: applicability_label(applicability),
+        relationship_constraint: ArchitectureRelationshipConstraint::NotApplicable,
+        direct_conformance: unevaluated_conformance(ReconciliationAspect::Local),
+        aggregate_conformance: unevaluated_conformance(ReconciliationAspect::Aggregate),
+        source_witnesses: vec![assertion.content_witness.to_string()],
+    })
+}
+
+fn unplanned_projection_row(
+    context: &ArchitectureProjectionContext<'_>,
+    value: &ObservedElementRecord,
+) -> Option<WorkflowItem> {
+    let applicability_match =
+        projection_applicability(&value.applicability, context.applicability.as_ref());
+    let row = ArchitectureProjectionRow {
+        id: format!("architecture:unplanned:{}", value.revision_id),
+        presentation_kind: ArchitecturePresentationKind::UnplannedConstituent,
+        presentation_only: false,
+        display_name: value.name.clone().unwrap_or_else(|| value.id.to_string()),
+        parent_id: None,
+        descendant_id: None,
+        assertion: None,
+        observed: Some(architecture_observed_reference(value)),
+        lifecycle: None,
+        target_kind: None,
+        normative: false,
+        applicability: applicability_label(applicability_match),
+        relationship_constraint: ArchitectureRelationshipConstraint::Unconstrained,
+        direct_conformance: unevaluated_conformance(ReconciliationAspect::Local),
+        aggregate_conformance: unevaluated_conformance(ReconciliationAspect::Aggregate),
+        source_witnesses: vec![
+            value.content_witness.to_string(),
+            value.snapshot.content_witness.to_string(),
+        ],
+    };
+    architecture_row_is_focused(&row, &context.focus)
+        .then_some(WorkflowItem::ArchitectureProjection(row))
+}
+
+fn current_correspondences<'a>(
+    records: &'a [V6Record],
+    current_assertion_revision_ids: &BTreeSet<&str>,
+) -> BTreeMap<&'a str, &'a CorrespondenceRevision> {
+    let mut current = BTreeMap::<&str, &CorrespondenceRevision>::new();
+    for value in records.iter().filter_map(|record| match record {
+        V6Record::Correspondence(value)
+            if current_assertion_revision_ids
+                .contains(value.planned_assertion_revision_id.as_str()) =>
+        {
+            Some(value)
+        }
+        _ => None,
+    }) {
+        current
+            .entry(value.planned_assertion_revision_id.as_str())
+            .and_modify(|retained| {
+                if (
+                    value.revision,
+                    value.recorded_at.as_str(),
+                    value.revision_id.as_str(),
+                    value.content_witness.as_str(),
+                ) > (
+                    retained.revision,
+                    retained.recorded_at.as_str(),
+                    retained.revision_id.as_str(),
+                    retained.content_witness.as_str(),
+                ) {
+                    *retained = value;
+                }
+            })
+            .or_insert(value);
+    }
+    current
+}
+
+fn architecture_conformance(
+    records: &[V6Record],
+    assertion: &PlannedArchitectureAssertion,
+    aspect: ReconciliationAspect,
+    applicability: Option<&ApplicabilityContext>,
+) -> ArchitectureConformanceProjection {
+    if assertion.lifecycle != AssertionLifecycle::Accepted {
+        return ArchitectureConformanceProjection {
+            aspect,
+            state: None,
+            evidence_state: if assertion.lifecycle == AssertionLifecycle::NotApplicable {
+                ArchitectureEvidenceState::NotApplicable
+            } else {
+                ArchitectureEvidenceState::NotEvaluated
+            },
+            reconciliation_revision_id: None,
+            content_witness: None,
+        };
+    }
+    let reconciliation = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::Reconciliation(value)
+                if value.planned_assertion_revision_id == assertion.id
+                    && value.aspect == aspect =>
+            {
+                let applicability_rank =
+                    applicability.map_or(2, |context| {
+                        match applicability_match(&value.applicability, context) {
+                            ApplicabilityMatch::Applicable => 2,
+                            ApplicabilityMatch::Indeterminate => 1,
+                            ApplicabilityMatch::Incompatible => 0,
+                        }
+                    });
+                (applicability_rank > 0).then_some((applicability_rank, value))
+            }
+            _ => None,
+        })
+        .max_by(|(left_rank, left), (right_rank, right)| {
+            (
+                left_rank,
+                left.evaluated_at.as_str(),
+                left.revision,
+                left.revision_id.as_str(),
+                left.content_witness.as_str(),
+            )
+                .cmp(&(
+                    right_rank,
+                    right.evaluated_at.as_str(),
+                    right.revision,
+                    right.revision_id.as_str(),
+                    right.content_witness.as_str(),
+                ))
+        })
+        .map(|(_, value)| value);
+    let Some(reconciliation) = reconciliation else {
+        return ArchitectureConformanceProjection {
+            aspect,
+            state: None,
+            evidence_state: ArchitectureEvidenceState::Indeterminate,
+            reconciliation_revision_id: None,
+            content_witness: None,
+        };
+    };
+    ArchitectureConformanceProjection {
+        aspect,
+        state: Some(reconciliation.state),
+        evidence_state: reconciliation_evidence_state(assertion, reconciliation.state),
+        reconciliation_revision_id: Some(reconciliation.revision_id.to_string()),
+        content_witness: Some(reconciliation.content_witness.to_string()),
+    }
+}
+
+fn reconciliation_evidence_state(
+    assertion: &PlannedArchitectureAssertion,
+    state: ReconciliationState,
+) -> ArchitectureEvidenceState {
+    match state {
+        ReconciliationState::Satisfied
+            if matches!(
+                &assertion.target,
+                PlannedAssertionTarget::Relationship {
+                    strength: AssertionStrength::Prohibited,
+                    ..
+                }
+            ) =>
+        {
+            ArchitectureEvidenceState::ConfirmedAbsence
+        }
+        ReconciliationState::Satisfied | ReconciliationState::Violated => {
+            ArchitectureEvidenceState::ConfirmedPresent
+        }
+        ReconciliationState::Missing => ArchitectureEvidenceState::Missing,
+        ReconciliationState::Ambiguous => ArchitectureEvidenceState::Ambiguous,
+        ReconciliationState::Indeterminate => ArchitectureEvidenceState::Indeterminate,
+        ReconciliationState::Stale => ArchitectureEvidenceState::Stale,
+        ReconciliationState::NotApplicable => ArchitectureEvidenceState::NotApplicable,
+        ReconciliationState::Superseded => ArchitectureEvidenceState::Superseded,
+    }
+}
+
+const fn unevaluated_conformance(
+    aspect: ReconciliationAspect,
+) -> ArchitectureConformanceProjection {
+    ArchitectureConformanceProjection {
+        aspect,
+        state: None,
+        evidence_state: ArchitectureEvidenceState::NotEvaluated,
+        reconciliation_revision_id: None,
+        content_witness: None,
+    }
+}
+
+fn architecture_observed_reference(value: &ObservedElementRecord) -> ArchitectureObservedReference {
+    ArchitectureObservedReference {
+        element_id: value.id.to_string(),
+        revision_id: value.revision_id.to_string(),
+        content_witness: value.content_witness.to_string(),
+    }
+}
+
+fn projection_applicability(
+    retained: &ApplicabilityContext,
+    requested: Option<&ApplicabilityContext>,
+) -> ApplicabilityMatch {
+    requested.map_or(ApplicabilityMatch::Applicable, |value| {
+        applicability_match(retained, value)
+    })
+}
+
+const fn applicability_label(value: ApplicabilityMatch) -> &'static str {
+    match value {
+        ApplicabilityMatch::Applicable => "applicable",
+        ApplicabilityMatch::Indeterminate => "indeterminate",
+        ApplicabilityMatch::Incompatible => "incompatible",
+    }
+}
+
+const fn assertion_target_kind(target: &PlannedAssertionTarget) -> &'static str {
+    match target {
+        PlannedAssertionTarget::Node { .. } => "node",
+        PlannedAssertionTarget::Relationship { .. } => "relationship",
+        PlannedAssertionTarget::Placement { .. } => "placement",
+        PlannedAssertionTarget::Cardinality { .. } => "cardinality",
+    }
+}
+
+const fn assertion_relationship_constraint(
+    target: &PlannedAssertionTarget,
+) -> ArchitectureRelationshipConstraint {
+    match target {
+        PlannedAssertionTarget::Relationship {
+            strength: AssertionStrength::Required,
+            ..
+        } => ArchitectureRelationshipConstraint::Required,
+        PlannedAssertionTarget::Relationship {
+            strength: AssertionStrength::Prohibited,
+            ..
+        } => ArchitectureRelationshipConstraint::Prohibited,
+        PlannedAssertionTarget::Node { .. } => ArchitectureRelationshipConstraint::Unconstrained,
+        PlannedAssertionTarget::Placement { .. } | PlannedAssertionTarget::Cardinality { .. } => {
+            ArchitectureRelationshipConstraint::NotApplicable
+        }
+    }
+}
+
+fn assertion_display_name(assertion: &PlannedArchitectureAssertion) -> String {
+    match &assertion.target {
+        PlannedAssertionTarget::Node { name, .. } => name.to_string(),
+        PlannedAssertionTarget::Relationship { .. }
+        | PlannedAssertionTarget::Placement { .. }
+        | PlannedAssertionTarget::Cardinality { .. } => assertion.rationale.clone(),
+    }
+}
+
+fn endpoint_planned_id(endpoint: &AssertionEndpoint) -> Option<&str> {
+    match endpoint {
+        AssertionEndpoint::PlannedElement(value) => Some(value.planned_element_id.as_str()),
+        AssertionEndpoint::Selector(_) => None,
+    }
+}
+
+fn architecture_row_is_focused(row: &ArchitectureProjectionRow, focus: &BTreeSet<String>) -> bool {
+    focus.is_empty()
+        || focus.contains(row.id.as_str())
+        || row.assertion.as_ref().is_some_and(|value| {
+            focus.contains(value.assertion_id.as_str())
+                || focus.contains(value.revision_id.as_str())
+        })
+        || row.observed.as_ref().is_some_and(|value| {
+            focus.contains(value.element_id.as_str()) || focus.contains(value.revision_id.as_str())
+        })
+        || row
+            .parent_id
+            .as_ref()
+            .is_some_and(|value| focus.contains(value.as_str()))
+        || row
+            .descendant_id
+            .as_ref()
+            .is_some_and(|value| focus.contains(value.as_str()))
+}
+
+fn orient_items(
+    records: &[V6Record],
+    change_records: &[ElementChangeLedgerRecord],
+    role: WorkflowRole,
+    focus_element_ids: &[String],
+    applicability: Option<&ApplicabilityContext>,
+) -> Vec<WorkflowItem> {
+    let focus = focus_element_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let focused = |id: &str| focus.is_empty() || focus.contains(id);
+    let current_assertion_ids = current_assertions(records)
+        .into_iter()
+        .map(|record| record.id.to_string())
+        .collect::<BTreeSet<_>>();
+    let mut items = records
+        .iter()
+        .filter_map(|record| match (role, record) {
+            (WorkflowRole::Planner | WorkflowRole::Reviewer, V6Record::PlannedAssertion(value))
+                if current_assertion_ids.contains(value.id.as_str()) =>
+            {
+                Some(WorkflowItem::PlannedAssertion(value.clone()))
+            }
+            (WorkflowRole::Planner | WorkflowRole::Reviewer, V6Record::Correspondence(value))
+                if correspondence_is_focused(value, &focus) =>
+            {
+                Some(WorkflowItem::Correspondence(value.clone()))
+            }
+            (WorkflowRole::Implementer, V6Record::PlannedAssertion(value))
+                if current_assertion_ids.contains(value.id.as_str())
+                    && value.lifecycle == AssertionLifecycle::Accepted =>
+            {
+                (assertion_is_attributable(value)
+                    && applicability.is_some_and(|context| {
+                        applicability_match(&value.applicability, context)
+                            == ApplicabilityMatch::Applicable
+                    }))
+                .then(|| WorkflowItem::PlannedAssertion(value.clone()))
+            }
+            (WorkflowRole::Implementer, V6Record::ObservedElement(value))
+                if focused(value.id.as_str()) =>
+            {
+                Some(WorkflowItem::ObservedElement(value.clone()))
+            }
+            (WorkflowRole::Reviewer, V6Record::Reconciliation(value)) => {
+                Some(WorkflowItem::Reconciliation(value.clone()))
+            }
+            (WorkflowRole::Repair, V6Record::Reconciliation(value))
+                if matches!(
+                    value.state,
+                    ReconciliationState::Missing
+                        | ReconciliationState::Violated
+                        | ReconciliationState::Ambiguous
+                        | ReconciliationState::Indeterminate
+                        | ReconciliationState::Stale
+                ) =>
+            {
+                Some(WorkflowItem::Reconciliation(value.clone()))
+            }
+            (WorkflowRole::Repair, V6Record::ObservationCoverage(value))
+                if !matches!(
+                    value.state,
+                    CoverageState::Complete | CoverageState::NotApplicable
+                ) =>
+            {
+                Some(WorkflowItem::Coverage(value.clone()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if matches!(role, WorkflowRole::Reviewer | WorkflowRole::Repair) {
+        items.extend(
+            change_records
+                .iter()
+                .cloned()
+                .map(WorkflowItem::ElementChange),
+        );
+    }
+    items
+}
+
+fn correspondence_is_focused(
+    correspondence: &CorrespondenceRevision,
+    focus: &BTreeSet<&str>,
+) -> bool {
+    focus.is_empty()
+        || correspondence
+            .selected_primary_element_id
+            .as_ref()
+            .is_some_and(|id| focus.contains(id.as_str()))
+        || correspondence
+            .candidates
+            .iter()
+            .any(|candidate| focus.contains(candidate.observed_element_id.as_str()))
+}
+
+fn proposal_preview(
+    proposal: &PlannedArchitectureAssertion,
+) -> Result<ArchitectureProposalPreview, MachineError> {
+    if proposal.lifecycle != AssertionLifecycle::Proposed || proposal.lifecycle_decision.is_some() {
+        return Err(invalid(
+            "propose_architecture accepts only non-normative proposed assertion revisions",
+        ));
+    }
+    let validation = validate_v6_records(&[V6Record::PlannedAssertion(proposal.clone())]);
+    if validation.has_errors() {
+        return Err(invalid("architecture proposal is not a valid v6 assertion")
+            .with_detail("issue_count", validation.issues.len().to_string()));
+    }
+    let bytes = serde_json::to_vec(proposal)
+        .map_err(|error| internal(format!("serialize architecture proposal: {error}")))?;
+    Ok(ArchitectureProposalPreview {
+        proposal: proposal.clone(),
+        preview_digest: format!("sha256:{:x}", Sha256::digest(bytes)),
+        authoritative: false,
+        would_be_normative_if_applied: false,
+        mutates_authoritative_records: false,
+        validation_issues: validation.issues,
+    })
+}
+
+fn review_proposal_items(
+    records: &[V6Record],
+    assertion_id: &str,
+    expected_preview_digest: &str,
+    review: &ReviewPreviewRequest,
+) -> Result<ArchitectureProposalPreview, MachineError> {
+    let retained = RetainedAssertions::try_from_records(records.iter().filter_map(|record| {
+        if let V6Record::PlannedAssertion(value) = record {
+            Some(value.clone())
+        } else {
+            None
+        }
+    }))
+    .map_err(MachineError::from)?;
+    let current = retained.current(assertion_id).ok_or_else(|| {
+        MachineError::new(
+            ErrorKind::NotFound,
+            format!("unknown planned assertion {assertion_id:?}"),
+            false,
+        )
+    })?;
+    if !matches!(
+        current.lifecycle,
+        AssertionLifecycle::Proposed | AssertionLifecycle::Deferred
+    ) {
+        return Err(MachineError::new(
+            ErrorKind::Conflict,
+            "only proposed or deferred architecture can enter proposal review",
+            false,
+        ));
+    }
+    let current_digest = format!(
+        "sha256:{:x}",
+        Sha256::digest(
+            serde_json::to_vec(current)
+                .map_err(|error| internal(format!("serialize reviewed proposal: {error}")))?
+        )
+    );
+    if current_digest != expected_preview_digest {
+        return Err(MachineError::new(
+            ErrorKind::StaleState,
+            "review preview digest does not match the current proposed assertion bytes",
+            true,
+        )
+        .with_detail("expected_preview_digest", expected_preview_digest)
+        .with_detail("actual_preview_digest", current_digest));
+    }
+    if review.authority_witness.as_str() != expected_preview_digest {
+        return Err(invalid(
+            "review authority witness must bind the exact reviewed proposal digest",
+        )
+        .with_detail("expected_authority_witness", expected_preview_digest)
+        .with_detail(
+            "actual_authority_witness",
+            review.authority_witness.to_string(),
+        ));
+    }
+    let decision = ReviewAttribution {
+        actor: review.actor.clone(),
+        authority_witness: review.authority_witness.clone(),
+        rationale: review.rationale.clone(),
+    };
+    let transition = match review.decision {
+        ReviewDecision::Accept => AssertionTransition::Accept(decision),
+        ReviewDecision::Reject => AssertionTransition::Reject(decision),
+        ReviewDecision::Defer => AssertionTransition::Defer {
+            rationale: review.rationale.to_string(),
+        },
+    };
+    let candidate = retained
+        .preview_transition(
+            assertion_id,
+            RevisionAttribution {
+                revision_id: review.revision_id.clone(),
+                recorded_at: review.recorded_at.clone(),
+                provenance: review.provenance.clone(),
+            },
+            transition,
+        )
+        .map_err(MachineError::from)?;
+    let bytes = serde_json::to_vec(&candidate)
+        .map_err(|error| internal(format!("serialize architecture review preview: {error}")))?;
+    Ok(ArchitectureProposalPreview {
+        authoritative: false,
+        would_be_normative_if_applied: candidate.lifecycle == AssertionLifecycle::Accepted,
+        proposal: candidate,
+        preview_digest: format!("sha256:{:x}", Sha256::digest(bytes)),
+        mutates_authoritative_records: false,
+        validation_issues: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_lines)] // keeps every contract section and omission visibly co-located
+fn build_change_contract(
+    records: &[V6Record],
+    change_records: &[ElementChangeLedgerRecord],
+    task: &str,
+    scope_element_ids: &[String],
+    applicability: &ApplicabilityContext,
+    detail: WorkflowDetail,
+) -> Result<Vec<WorkflowItem>, MachineError> {
+    let scope = scope_element_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let current = current_assertions(records);
+    let mut required_assertions = Vec::new();
+    let mut prohibited_assertions = Vec::new();
+    let mut scoped_assertion_revision_ids = BTreeSet::new();
+    for assertion in current {
+        if assertion.lifecycle != AssertionLifecycle::Accepted
+            || !assertion_is_attributable(assertion)
+            || applicability_match(&assertion.applicability, applicability)
+                != ApplicabilityMatch::Applicable
+            || (!assertion_matches_scope(assertion, &scope, records)
+                && !assertion_matches_change_scope(assertion, &scope, change_records))
+        {
+            continue;
+        }
+        scoped_assertion_revision_ids.insert(assertion.id.to_string());
+        let reference = assertion_reference(assertion);
+        if assertion_is_prohibited(assertion) {
+            prohibited_assertions.push(reference);
+        } else if assertion_is_required(assertion) {
+            required_assertions.push(reference);
+        }
+    }
+    let anchor_ids = contract_anchor_ids(records, &scope);
+    let observed_anchors = current_observed_elements(records)
+        .into_iter()
+        .filter(|value| {
+            anchor_ids.contains(value.id.as_str())
+                && applicability_match(&value.applicability, applicability)
+                    != ApplicabilityMatch::Incompatible
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let observed_neighborhood = current_observed_relationships(records)
+        .into_iter()
+        .filter(|value| {
+            (anchor_ids.contains(value.source_element_id.as_str())
+                || anchor_ids.contains(value.target_element_id.as_str()))
+                && applicability_match(&value.applicability, applicability)
+                    != ApplicabilityMatch::Incompatible
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let stale_or_indeterminate_evidence = latest_reconciliations(records)
+        .into_values()
+        .filter_map(|value| {
+            if scoped_assertion_revision_ids.contains(value.planned_assertion_revision_id.as_str())
+                && applicability_match(&value.applicability, applicability)
+                    != ApplicabilityMatch::Incompatible
+                && matches!(
+                    value.state,
+                    ReconciliationState::Stale | ReconciliationState::Indeterminate
+                )
+            {
+                Some(ContractEvidence {
+                    reconciliation_revision_id: value.revision_id.to_string(),
+                    state: value.state,
+                    subcode: value.subcode.to_string(),
+                    message: value.message.clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let stale_context_witnesses = latest_reconciliations(records)
+        .into_values()
+        .filter_map(|value| {
+            if scoped_assertion_revision_ids.contains(value.planned_assertion_revision_id.as_str())
+                && applicability_match(&value.applicability, applicability)
+                    != ApplicabilityMatch::Incompatible
+                && matches!(
+                    value.state,
+                    ReconciliationState::Stale | ReconciliationState::Indeterminate
+                )
+            {
+                Some(
+                    value
+                        .input_witnesses
+                        .iter()
+                        .map(ToString::to_string)
+                        .chain(std::iter::once(value.snapshot.content_witness.to_string())),
+                )
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut omissions = Vec::new();
+    let incomplete_coverage_count = current_coverages(records)
+        .into_iter()
+        .filter(|coverage| {
+            applicability_match(&coverage.applicability, applicability)
+                != ApplicabilityMatch::Incompatible
+                && (coverage
+                    .applicability
+                    .scope_element_ids
+                    .iter()
+                    .any(|id| scope.is_empty() || scope.contains(id.as_str()))
+                    || scope.is_empty())
+        })
+        .filter(|coverage| {
+            !matches!(
+                coverage.state,
+                CoverageState::Complete | CoverageState::NotApplicable
+            )
+        })
+        .count();
+    if incomplete_coverage_count > 0 {
+        omissions.push(WorkflowOmission {
+            reason: "incomplete_observation_coverage",
+            record_type: "observed_relationship",
+            count: incomplete_coverage_count,
+            follow_up: Some("show_lens:coverage".into()),
+        });
+    }
+    if detail == WorkflowDetail::Concise && !observed_neighborhood.is_empty() {
+        omissions.push(WorkflowOmission {
+            reason: "concise_projection",
+            record_type: "observed_relationship",
+            count: observed_neighborhood.len(),
+            follow_up: Some("get_change_contract:expert".into()),
+        });
+    }
+    let projected_neighborhood = if detail == WorkflowDetail::Concise {
+        Vec::new()
+    } else {
+        observed_neighborhood.clone()
+    };
+    let validation_expectations = required_assertions
+        .iter()
+        .map(|item| format!("reconcile required assertion {}", item.revision_id))
+        .chain(
+            prohibited_assertions
+                .iter()
+                .map(|item| format!("reconcile prohibited assertion {}", item.revision_id)),
+        )
+        .collect::<Vec<_>>();
+    let follow_up_handles: Vec<String> = omissions
+        .iter()
+        .filter_map(|omission| omission.follow_up.clone())
+        .chain(
+            stale_context_witnesses
+                .iter()
+                .map(|witness| format!("refresh_observation:{witness}")),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let source_set_witness = source_witness(records, change_records)?;
+    let contract_assertion_revision_ids = required_assertions
+        .iter()
+        .chain(&prohibited_assertions)
+        .map(|value| value.revision_id.clone())
+        .collect::<BTreeSet<String>>();
+    let summary = ChangeContract {
+        task: task.to_owned(),
+        scope_element_ids: scope.into_iter().map(str::to_owned).collect(),
+        source_set_witness,
+        required_assertion_count: required_assertions.len(),
+        prohibited_assertion_count: prohibited_assertions.len(),
+        observed_anchor_count: observed_anchors.len(),
+        observed_neighborhood_count: observed_neighborhood.len(),
+        stale_or_indeterminate_count: stale_or_indeterminate_evidence.len(),
+        freedom_notes: vec![
+            "Accepted applicable assertions constrain architecture, not implementation steps."
+                .into(),
+            "Unlisted choices remain subject to reported omissions and fresh provider evidence."
+                .into(),
+        ],
+        unavailable_authorities: vec!["goals", "beads", "rosetta", "work_execution"],
+    };
+    let mut items = vec![WorkflowItem::ChangeContract(summary)];
+    items.extend(required_assertions.into_iter().map(|value| {
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::RequiredAssertion(value))
+    }));
+    items.extend(prohibited_assertions.into_iter().map(|value| {
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ProhibitedAssertion(value))
+    }));
+    items.extend(observed_anchors.into_iter().map(|value| {
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedAnchor(value))
+    }));
+    items.extend(projected_neighborhood.into_iter().map(|value| {
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedNeighborhood(value))
+    }));
+    items.extend(stale_or_indeterminate_evidence.into_iter().map(|value| {
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::StaleOrIndeterminateEvidence(value))
+    }));
+    items.extend(validation_expectations.into_iter().map(|value| {
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ValidationExpectation(value))
+    }));
+    items.extend(
+        omissions
+            .into_iter()
+            .map(|value| WorkflowItem::ChangeContractEntry(ChangeContractEntry::Omission(value))),
+    );
+    items.extend(follow_up_handles.into_iter().map(|value| {
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::FollowUpHandle(value))
+    }));
+    items.extend(stale_context_witnesses.into_iter().map(|value| {
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::StaleContextWitness(value))
+    }));
+    let matching_change_ids = change_records
+        .iter()
+        .filter_map(|record| match record {
+            ElementChangeLedgerRecord::Change(change)
+                if change.schema_version() == elements_schema::ELEMENT_CHANGE_V3_SCHEMA_VERSION
+                    && (change.planned_assertion_anchors().iter().any(|anchor| {
+                        contract_assertion_revision_ids
+                            .contains(anchor.assertion_revision_id.as_str())
+                    }) || change
+                        .element_ids()
+                        .iter()
+                        .any(|id| anchor_ids.contains(id.as_str()))) =>
+            {
+                Some(change.change_id().as_str().to_owned())
+            }
+            ElementChangeLedgerRecord::Change(_) | ElementChangeLedgerRecord::Amendment(_) => None,
+        })
+        .collect::<BTreeSet<_>>();
+    items.extend(change_records.iter().filter_map(|record| match record {
+        ElementChangeLedgerRecord::Change(change)
+            if matching_change_ids.contains(change.change_id().as_str()) =>
+        {
+            Some(WorkflowItem::ElementChange(record.clone()))
+        }
+        ElementChangeLedgerRecord::Amendment(amendment)
+            if matching_change_ids.contains(amendment.target_change_id().as_str()) =>
+        {
+            Some(WorkflowItem::ElementChange(record.clone()))
+        }
+        ElementChangeLedgerRecord::Change(_) | ElementChangeLedgerRecord::Amendment(_) => None,
+    }));
+    Ok(items)
+}
+
+fn check_change_items(
+    records: &[V6Record],
+    proposal: &ProposedChange,
+    applicability: &ApplicabilityContext,
+) -> Result<Vec<WorkflowItem>, MachineError> {
+    validate_proposed_change(proposal)?;
+    let touched = proposal
+        .touched_element_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let added_types = proposal
+        .added_relationship_type_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let removed_types = proposal
+        .removed_relationship_type_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let affected_revisions = affected_assertion_revisions(records, &touched);
+    let reconciliations = latest_reconciliations(records);
+    let mut effects = Vec::new();
+    for assertion in current_assertions(records) {
+        if applicability_match(&assertion.applicability, applicability)
+            == ApplicabilityMatch::Incompatible
+        {
+            continue;
+        }
+        let relationship_type = assertion_relationship_type(assertion);
+        let relationship_touched = relationship_type
+            .is_some_and(|value| added_types.contains(value) || removed_types.contains(value));
+        if !relationship_touched && !affected_revisions.contains(assertion.id.as_str()) {
+            continue;
+        }
+        let prior_state = reconciliations
+            .get(assertion.id.as_str())
+            .map(|record| record.state);
+        let normative = assertion.lifecycle == AssertionLifecycle::Accepted
+            && assertion_is_attributable(assertion)
+            && applicability_match(&assertion.applicability, applicability)
+                == ApplicabilityMatch::Applicable;
+        let (likely_effect, reasons) = if !normative {
+            (
+                "non_gating_lifecycle",
+                vec!["proposed, deferred, terminal, or inapplicable assertions do not gate".into()],
+            )
+        } else if assertion_is_prohibited(assertion)
+            && relationship_type.is_some_and(|value| added_types.contains(value))
+        {
+            (
+                "potential_prohibited_relationship",
+                vec![
+                    "the proposal adds a relationship type prohibited by an accepted assertion"
+                        .into(),
+                ],
+            )
+        } else if assertion_is_required(assertion)
+            && relationship_type.is_some_and(|value| removed_types.contains(value))
+        {
+            (
+                "potential_required_relationship_missing",
+                vec![
+                    "the proposal removes a relationship type required by an accepted assertion"
+                        .into(),
+                ],
+            )
+        } else {
+            (
+                "requires_fresh_reconciliation",
+                vec![
+                    "affected authoritative evidence must be refreshed before conformance is known"
+                        .into(),
+                ],
+            )
+        };
+        effects.push(WorkflowItem::ProposedConformanceEffect(
+            ProposedConformanceEffect {
+                planned_assertion_revision_id: assertion.id.to_string(),
+                prior_state,
+                likely_effect,
+                reasons,
+                // A proposal is not observed evidence and cannot establish a hard failure.
+                hard_failure_claimed: false,
+            },
+        ));
+    }
+    if effects.is_empty() {
+        effects.push(WorkflowItem::ProposedConformanceEffect(
+            ProposedConformanceEffect {
+                planned_assertion_revision_id: "none".into(),
+                prior_state: None,
+                likely_effect: "no_likely_effect_in_supplied_scope",
+                reasons: vec![
+                    "no supplied authoritative assertion or correspondence matched the proposal"
+                        .into(),
+                    "this does not prove that omitted or unavailable constraints do not exist"
+                        .into(),
+                ],
+                hard_failure_claimed: false,
+            },
+        ));
+    }
+    Ok(effects)
+}
+
+fn reconcile_items(
+    records: &[V6Record],
+    applicability: &ApplicabilityContext,
+    snapshot: &SnapshotWitness,
+    producer_version: &V6Identity,
+    evaluated_at: &V6Identity,
+) -> Result<Vec<WorkflowItem>, MachineError> {
+    ReconciliationService::evaluate(
+        records,
+        &ReconciliationRun {
+            applicability: applicability.clone(),
+            snapshot: snapshot.clone(),
+            producer_version: producer_version.clone(),
+            evaluated_at: evaluated_at.clone(),
+        },
+    )
+    .map_err(MachineError::from)
+    .map(|outcomes| {
+        outcomes
+            .into_iter()
+            .map(|outcome| {
+                WorkflowItem::ReconciliationProjection(ReconciliationProjection {
+                    record: outcome.record,
+                    hard_gate: outcome.hard_gate,
+                    freshness_witnesses: outcome
+                        .freshness_witnesses
+                        .into_iter()
+                        .map(|value| value.to_string())
+                        .collect(),
+                    analyzer_witnesses: outcome
+                        .analyzer_witnesses
+                        .into_iter()
+                        .map(|value| value.to_string())
+                        .collect(),
+                })
+            })
+            .collect()
+    })
+}
+
+fn explanation_items(
+    records: &[V6Record],
+    reconciliation_revision_id: &str,
+    detail: WorkflowDetail,
+) -> Result<Vec<WorkflowItem>, MachineError> {
+    let reconciliation = records
+        .iter()
+        .find_map(|record| match record {
+            V6Record::Reconciliation(value)
+                if value.revision_id.as_str() == reconciliation_revision_id =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::NotFound,
+                format!("unknown reconciliation revision {reconciliation_revision_id:?}"),
+                false,
+            )
+        })?;
+    let mut items = vec![
+        WorkflowItem::Explanation(format!(
+            "{}: {} ({})",
+            format!("{:?}", reconciliation.state).to_lowercase(),
+            reconciliation.message,
+            reconciliation.subcode
+        )),
+        WorkflowItem::Reconciliation(reconciliation.clone()),
+    ];
+    if detail == WorkflowDetail::Concise {
+        return Ok(items);
+    }
+    let correspondence_ids = reconciliation
+        .endpoint_correspondence_revision_ids
+        .iter()
+        .map(V6Identity::as_str)
+        .collect::<BTreeSet<_>>();
+    let observed_ids = reconciliation
+        .observed_record_revision_ids
+        .iter()
+        .map(V6Identity::as_str)
+        .collect::<BTreeSet<_>>();
+    let definition_ids = reconciliation
+        .relationship_definition_revision_ids
+        .iter()
+        .map(V6Identity::as_str)
+        .collect::<BTreeSet<_>>();
+    let coverage_ids = reconciliation
+        .coverage_revision_ids
+        .iter()
+        .map(V6Identity::as_str)
+        .collect::<BTreeSet<_>>();
+    for record in records {
+        match record {
+            V6Record::PlannedAssertion(value)
+                if value.id == reconciliation.planned_assertion_revision_id =>
+            {
+                items.push(WorkflowItem::PlannedAssertion(value.clone()));
+            }
+            V6Record::Correspondence(value)
+                if correspondence_ids.contains(value.revision_id.as_str()) =>
+            {
+                items.push(WorkflowItem::Correspondence(value.clone()));
+            }
+            V6Record::ObservedElement(value)
+                if observed_ids.contains(value.revision_id.as_str()) =>
+            {
+                items.push(WorkflowItem::ObservedElement(value.clone()));
+            }
+            V6Record::ObservedRelationship(value)
+                if observed_ids.contains(value.revision_id.as_str()) =>
+            {
+                items.push(WorkflowItem::ObservedRelationship(value.clone()));
+            }
+            V6Record::RelationshipType(value) if definition_ids.contains(value.id.as_str()) => {
+                items.push(WorkflowItem::RelationshipDefinition(value.clone()));
+            }
+            V6Record::ObservationCoverage(value)
+                if coverage_ids.contains(value.revision_id.as_str()) =>
+            {
+                items.push(WorkflowItem::Coverage(value.clone()));
+            }
+            _ => {}
+        }
+    }
+    Ok(items)
+}
+
+fn lens_items(
+    records: &[V6Record],
+    lens_id: &str,
+    detail: WorkflowDetail,
+) -> Result<Vec<WorkflowItem>, MachineError> {
+    let mut retained = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::LensDefinition(value) if value.lens_id.as_str() == lens_id => {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    retained.extend(
+        core_lenses()
+            .into_iter()
+            .filter(|definition| definition.lens_id.as_str() == lens_id),
+    );
+    retained.sort_by(|left, right| {
+        left.revision
+            .cmp(&right.revision)
+            .then_with(|| left.content_witness.cmp(&right.content_witness))
+    });
+    let lens = retained.last().ok_or_else(|| {
+        MachineError::new(
+            ErrorKind::NotFound,
+            format!("unknown lens {lens_id:?}"),
+            false,
+        )
+    })?;
+    let projection = SemanticGraph::from_records(records).project(lens);
+    let mut items = vec![
+        WorkflowItem::LensDefinition(lens.clone()),
+        WorkflowItem::Explanation(format!(
+            "lens projects {} elements, {} relationships, {} coverage records, and {} diagnostics",
+            projection.elements.len(),
+            projection.relationships.len(),
+            projection.coverage.len(),
+            projection.diagnostics.len()
+        )),
+    ];
+    if detail == WorkflowDetail::Concise {
+        return Ok(items);
+    }
+    for observations in projection.elements.into_values() {
+        items.extend(observations.into_iter().map(WorkflowItem::ObservedElement));
+    }
+    let definition_type_ids = projection
+        .relationships
+        .iter()
+        .map(|relationship| relationship.relationship_type_id.as_str())
+        .map(str::to_owned)
+        .collect::<BTreeSet<String>>();
+    items.extend(
+        projection
+            .relationships
+            .into_iter()
+            .map(WorkflowItem::ObservedRelationship),
+    );
+    items.extend(projection.coverage.into_iter().map(WorkflowItem::Coverage));
+    items.extend(records.iter().filter_map(|record| match record {
+        V6Record::RelationshipType(value)
+            if definition_type_ids.contains(value.relationship_type_id.as_str()) =>
+        {
+            Some(WorkflowItem::RelationshipDefinition(value.clone()))
+        }
+        _ => None,
+    }));
+    Ok(items)
+}
+
+fn page_items(
+    items: Vec<WorkflowItem>,
+    request: &WorkflowPageRequest,
+    operation: WorkflowOperation,
+    source_content_witness: &str,
+    request_content_witness: &str,
+) -> Result<(Vec<WorkflowItem>, WorkflowPage, Vec<WorkflowOmission>), MachineError> {
+    let total = items.len();
+    let offset = decode_continuation(
+        request.continuation.as_deref(),
+        operation,
+        source_content_witness,
+        request_content_witness,
+    )?;
+    if offset > total {
+        return Err(MachineError::new(
+            ErrorKind::StaleState,
+            "workflow continuation is beyond the current result collection",
+            true,
+        )
+        .with_detail("offset", offset.to_string())
+        .with_detail("total", total.to_string()));
+    }
+    let mut page_items = Vec::new();
+    let mut item_bytes: usize = 0;
+    for item in items.into_iter().skip(offset).take(request.limit) {
+        let bytes = serde_json::to_vec(&item)
+            .map_err(|error| internal(format!("serialize workflow item: {error}")))?
+            .len();
+        let prospective_bytes = item_bytes.saturating_add(bytes);
+        if prospective_bytes > request.max_bytes
+            || approximate_tokens(prospective_bytes) > request.max_tokens
+        {
+            if page_items.is_empty() {
+                return Err(invalid("workflow budget is too small for the next result")
+                    .with_detail("required_item_bytes", bytes.to_string())
+                    .with_detail(
+                        "required_item_tokens",
+                        approximate_tokens(bytes).to_string(),
+                    ));
+            }
+            break;
+        }
+        item_bytes = prospective_bytes;
+        page_items.push(item);
+    }
+    let returned = page_items.len();
+    let next_offset = offset + returned;
+    let has_more = next_offset < total;
+    let continuation = has_more.then(|| {
+        encode_continuation(
+            operation,
+            source_content_witness,
+            request_content_witness,
+            next_offset,
+        )
+    });
+    let omissions = has_more
+        .then(|| WorkflowOmission {
+            reason: "bounded_page",
+            record_type: "workflow_item",
+            count: total - next_offset,
+            follow_up: continuation.clone(),
+        })
+        .into_iter()
+        .collect();
+    Ok((
+        page_items,
+        WorkflowPage {
+            offset,
+            returned,
+            total,
+            returned_bytes: 0,
+            approximate_tokens: 0,
+            has_more,
+            continuation,
+        },
+        omissions,
+    ))
+}
+
+fn enforce_response_budget(
+    response: &mut WorkflowResponse,
+    request: &WorkflowPageRequest,
+    operation: WorkflowOperation,
+    request_content_witness: &str,
+    detail: WorkflowDetail,
+) -> Result<(), MachineError> {
+    loop {
+        settle_response_accounting(response)?;
+        if response.page.returned_bytes <= request.max_bytes
+            && response.page.approximate_tokens <= request.max_tokens
+        {
+            return Ok(());
+        }
+        if response.items.pop().is_none() {
+            return Err(
+                invalid("workflow budget is too small for the response envelope")
+                    .with_detail("required_bytes", response.page.returned_bytes.to_string())
+                    .with_detail(
+                        "required_tokens",
+                        response.page.approximate_tokens.to_string(),
+                    ),
+            );
+        }
+        response.page.returned = response.items.len();
+        let next_offset = response.page.offset + response.page.returned;
+        response.page.has_more = next_offset < response.page.total;
+        response.page.continuation = response.page.has_more.then(|| {
+            encode_continuation(
+                operation,
+                &response.source_content_witness,
+                request_content_witness,
+                next_offset,
+            )
+        });
+        response.retrieval_trace = if detail == WorkflowDetail::Expert {
+            retrieval_trace(&response.items)
+        } else {
+            Vec::new()
+        };
+        response
+            .omissions
+            .retain(|item| item.reason != "bounded_page");
+        if response.page.has_more {
+            response.omissions.push(WorkflowOmission {
+                reason: "bounded_page",
+                record_type: "workflow_item",
+                count: response.page.total - next_offset,
+                follow_up: response.page.continuation.clone(),
+            });
+        }
+    }
+}
+
+fn settle_response_accounting(response: &mut WorkflowResponse) -> Result<(), MachineError> {
+    response.page.returned_bytes = 0;
+    response.page.approximate_tokens = 0;
+    for _ in 0..8 {
+        let bytes = serde_json::to_vec(response)
+            .map_err(|error| internal(format!("serialize workflow response: {error}")))?
+            .len();
+        let tokens = approximate_tokens(bytes);
+        if response.page.returned_bytes == bytes && response.page.approximate_tokens == tokens {
+            return Ok(());
+        }
+        response.page.returned_bytes = bytes;
+        response.page.approximate_tokens = tokens;
+    }
+    Err(internal("workflow response accounting did not converge"))
+}
+
+fn encode_continuation(
+    operation: WorkflowOperation,
+    source_content_witness: &str,
+    request_content_witness: &str,
+    offset: usize,
+) -> String {
+    format!(
+        "wf1.{}.{}.{}.{}",
+        operation.as_str(),
+        source_content_witness.trim_start_matches("sha256:"),
+        request_content_witness.trim_start_matches("sha256:"),
+        offset
+    )
+}
+
+fn decode_continuation(
+    continuation: Option<&str>,
+    operation: WorkflowOperation,
+    source_content_witness: &str,
+    request_content_witness: &str,
+) -> Result<usize, MachineError> {
+    let Some(continuation) = continuation else {
+        return Ok(0);
+    };
+    let parts = continuation.split('.').collect::<Vec<_>>();
+    let valid_prefix = parts.len() == 5
+        && parts[0] == "wf1"
+        && parts[1] == operation.as_str()
+        && parts[2] == source_content_witness.trim_start_matches("sha256:")
+        && parts[3] == request_content_witness.trim_start_matches("sha256:");
+    if !valid_prefix {
+        return Err(MachineError::new(
+            ErrorKind::StaleState,
+            "workflow continuation does not match the operation, inputs, role, detail, or source set",
+            true,
+        ));
+    }
+    parts[4].parse::<usize>().map_err(|_| {
+        invalid("workflow continuation has an invalid offset")
+            .with_detail("continuation", continuation)
+    })
+}
+
+const fn approximate_tokens(bytes: usize) -> usize {
+    bytes.saturating_add(3) / 4
+}
+
+fn retrieval_trace(items: &[WorkflowItem]) -> Vec<RetrievalTrace> {
+    let mut traces = items
+        .iter()
+        .filter_map(direct_retrieval_trace)
+        .collect::<Vec<_>>();
+    traces.extend(items.iter().filter_map(derived_retrieval_trace));
+    traces.sort_by(|left, right| {
+        left.record_type
+            .cmp(right.record_type)
+            .then_with(|| left.record_id.cmp(&right.record_id))
+            .then_with(|| left.revision_id.cmp(&right.revision_id))
+    });
+    traces.dedup();
+    traces
+}
+
+fn direct_retrieval_trace(item: &WorkflowItem) -> Option<RetrievalTrace> {
+    let (record_type, record_id, revision_id, content_witness) = match item {
+        WorkflowItem::PlannedAssertion(value) => Some((
+            "planned_architecture_assertion",
+            value.assertion_id.as_str(),
+            value.id.as_str(),
+            value.content_witness.as_str(),
+        )),
+        WorkflowItem::RelationshipDefinition(value) => Some((
+            "relationship_type_definition",
+            value.relationship_type_id.as_str(),
+            value.id.as_str(),
+            value.content_witness.as_str(),
+        )),
+        WorkflowItem::LensDefinition(value) => Some((
+            "lens_definition",
+            value.lens_id.as_str(),
+            value.id.as_str(),
+            value.content_witness.as_str(),
+        )),
+        WorkflowItem::ObservedElement(value) => Some((
+            "observed_element",
+            value.id.as_str(),
+            value.revision_id.as_str(),
+            value.content_witness.as_str(),
+        )),
+        WorkflowItem::ObservedRelationship(value) => Some((
+            "observed_relationship",
+            value.id.as_str(),
+            value.revision_id.as_str(),
+            value.content_witness.as_str(),
+        )),
+        WorkflowItem::Coverage(value) => Some((
+            "observation_coverage",
+            value.coverage_id.as_str(),
+            value.revision_id.as_str(),
+            value.content_witness.as_str(),
+        )),
+        WorkflowItem::Correspondence(value) => Some((
+            "correspondence_revision",
+            value.correspondence_id.as_str(),
+            value.revision_id.as_str(),
+            value.content_witness.as_str(),
+        )),
+        WorkflowItem::Reconciliation(value) => Some((
+            "reconciliation",
+            value.reconciliation_id.as_str(),
+            value.revision_id.as_str(),
+            value.content_witness.as_str(),
+        )),
+        WorkflowItem::ReconciliationProjection(value) => Some((
+            "reconciliation_preview",
+            value.record.reconciliation_id.as_str(),
+            value.record.revision_id.as_str(),
+            value.record.content_witness.as_str(),
+        )),
+        WorkflowItem::ArchitectureProjection(_)
+        | WorkflowItem::ElementChange(_)
+        | WorkflowItem::ChangeContract(_)
+        | WorkflowItem::ChangeContractEntry(_)
+        | WorkflowItem::ArchitectureProposalPreview(_)
+        | WorkflowItem::ProposedConformanceEffect(_)
+        | WorkflowItem::Explanation(_) => None,
+    }?;
+    Some(RetrievalTrace {
+        record_type,
+        record_id: record_id.to_owned(),
+        revision_id: revision_id.to_owned(),
+        content_witness: content_witness.to_owned(),
+    })
+}
+
+fn derived_retrieval_trace(item: &WorkflowItem) -> Option<RetrievalTrace> {
+    match item {
+        WorkflowItem::ElementChange(value) => {
+            let bytes = serde_json::to_vec(value).ok()?;
+            Some(RetrievalTrace {
+                record_type: "element_change_ledger_record",
+                record_id: value.native_id().to_owned(),
+                revision_id: value.native_id().to_owned(),
+                content_witness: domain_witness(b"elements.workflow.change-record/v1\0", &bytes),
+            })
+        }
+        WorkflowItem::ChangeContractEntry(
+            ChangeContractEntry::RequiredAssertion(value)
+            | ChangeContractEntry::ProhibitedAssertion(value),
+        ) => Some(RetrievalTrace {
+            record_type: "planned_architecture_assertion",
+            record_id: value.assertion_id.clone(),
+            revision_id: value.revision_id.clone(),
+            content_witness: value.content_witness.clone(),
+        }),
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedAnchor(value)) => {
+            Some(RetrievalTrace {
+                record_type: "observed_element",
+                record_id: value.id.to_string(),
+                revision_id: value.revision_id.to_string(),
+                content_witness: value.content_witness.to_string(),
+            })
+        }
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedNeighborhood(value)) => {
+            Some(RetrievalTrace {
+                record_type: "observed_relationship",
+                record_id: value.id.to_string(),
+                revision_id: value.revision_id.to_string(),
+                content_witness: value.content_witness.to_string(),
+            })
+        }
+        WorkflowItem::ChangeContractEntry(ChangeContractEntry::StaleContextWitness(value)) => {
+            Some(RetrievalTrace {
+                record_type: "stale_context_witness",
+                record_id: value.clone(),
+                revision_id: value.clone(),
+                content_witness: value.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn domain_witness(domain: &[u8], bytes: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(domain);
+    digest.update(bytes);
+    format!("sha256:{:x}", digest.finalize())
+}
+
+fn item_sort_key(item: &WorkflowItem) -> (u8, String, String) {
+    match item {
+        WorkflowItem::ArchitectureProjection(value) => {
+            (0, value.id.clone(), value.display_name.clone())
+        }
+        WorkflowItem::ChangeContract(value) => (1, value.task.clone(), String::new()),
+        WorkflowItem::ChangeContractEntry(value) => (
+            2,
+            serde_json::to_string(value).unwrap_or_default(),
+            String::new(),
+        ),
+        WorkflowItem::PlannedAssertion(value) => {
+            (3, value.assertion_id.to_string(), value.id.to_string())
+        }
+        WorkflowItem::ArchitectureProposalPreview(value) => (
+            4,
+            value.proposal.assertion_id.to_string(),
+            value.proposal.id.to_string(),
+        ),
+        WorkflowItem::Correspondence(value) => (
+            5,
+            value.correspondence_id.to_string(),
+            value.revision_id.to_string(),
+        ),
+        WorkflowItem::Reconciliation(value) => (
+            6,
+            value.reconciliation_id.to_string(),
+            value.revision_id.to_string(),
+        ),
+        WorkflowItem::ReconciliationProjection(value) => (
+            6,
+            value.record.reconciliation_id.to_string(),
+            value.record.revision_id.to_string(),
+        ),
+        WorkflowItem::ProposedConformanceEffect(value) => (
+            7,
+            value.planned_assertion_revision_id.clone(),
+            value.likely_effect.into(),
+        ),
+        WorkflowItem::ObservedElement(value) => {
+            (8, value.id.to_string(), value.revision_id.to_string())
+        }
+        WorkflowItem::ObservedRelationship(value) => {
+            (9, value.id.to_string(), value.revision_id.to_string())
+        }
+        WorkflowItem::RelationshipDefinition(value) => (
+            10,
+            value.relationship_type_id.to_string(),
+            value.id.to_string(),
+        ),
+        WorkflowItem::Coverage(value) => (
+            11,
+            value.coverage_id.to_string(),
+            value.revision_id.to_string(),
+        ),
+        WorkflowItem::LensDefinition(value) => {
+            (12, value.lens_id.to_string(), value.id.to_string())
+        }
+        WorkflowItem::ElementChange(value) => (13, value.native_id().to_owned(), String::new()),
+        WorkflowItem::Explanation(value) => (14, value.clone(), String::new()),
+    }
+}
+
+fn current_assertions(records: &[V6Record]) -> Vec<&PlannedArchitectureAssertion> {
+    let maximum = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::PlannedAssertion(value) => {
+                Some((value.assertion_id.as_str(), value.revision))
+            }
+            _ => None,
+        })
+        .fold(
+            BTreeMap::<&str, u64>::new(),
+            |mut result, (id, revision)| {
+                result
+                    .entry(id)
+                    .and_modify(|current| *current = (*current).max(revision))
+                    .or_insert(revision);
+                result
+            },
+        );
+    let mut current = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::PlannedAssertion(value)
+                if maximum.get(value.assertion_id.as_str()) == Some(&value.revision) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    current.sort_by(|left, right| {
+        left.assertion_id
+            .cmp(&right.assertion_id)
+            .then_with(|| left.id.cmp(&right.id))
+            .then_with(|| left.content_witness.cmp(&right.content_witness))
+    });
+    current
+}
+
+fn current_observed_elements(records: &[V6Record]) -> Vec<&ObservedElementRecord> {
+    let mut by_id = BTreeMap::<&str, &ObservedElementRecord>::new();
+    for value in records.iter().filter_map(|record| match record {
+        V6Record::ObservedElement(value) => Some(value),
+        _ => None,
+    }) {
+        by_id
+            .entry(value.id.as_str())
+            .and_modify(|current| {
+                if (
+                    value.recorded_at.as_str(),
+                    value.revision_id.as_str(),
+                    value.content_witness.as_str(),
+                ) > (
+                    current.recorded_at.as_str(),
+                    current.revision_id.as_str(),
+                    current.content_witness.as_str(),
+                ) {
+                    *current = value;
+                }
+            })
+            .or_insert(value);
+    }
+    by_id.into_values().collect()
+}
+
+fn current_observed_relationships(records: &[V6Record]) -> Vec<&ObservedRelationshipRecord> {
+    let mut by_id = BTreeMap::<&str, &ObservedRelationshipRecord>::new();
+    for value in records.iter().filter_map(|record| match record {
+        V6Record::ObservedRelationship(value) => Some(value),
+        _ => None,
+    }) {
+        by_id
+            .entry(value.id.as_str())
+            .and_modify(|current| {
+                if (
+                    value.recorded_at.as_str(),
+                    value.revision_id.as_str(),
+                    value.content_witness.as_str(),
+                ) > (
+                    current.recorded_at.as_str(),
+                    current.revision_id.as_str(),
+                    current.content_witness.as_str(),
+                ) {
+                    *current = value;
+                }
+            })
+            .or_insert(value);
+    }
+    by_id.into_values().collect()
+}
+
+fn current_coverages(records: &[V6Record]) -> Vec<&ObservationCoverageRecord> {
+    let mut by_id = BTreeMap::<&str, &ObservationCoverageRecord>::new();
+    for value in records.iter().filter_map(|record| match record {
+        V6Record::ObservationCoverage(value) => Some(value),
+        _ => None,
+    }) {
+        by_id
+            .entry(value.coverage_id.as_str())
+            .and_modify(|current| {
+                if (
+                    value.revision,
+                    value.revision_id.as_str(),
+                    value.content_witness.as_str(),
+                ) > (
+                    current.revision,
+                    current.revision_id.as_str(),
+                    current.content_witness.as_str(),
+                ) {
+                    *current = value;
+                }
+            })
+            .or_insert(value);
+    }
+    by_id.into_values().collect()
+}
+
+fn latest_reconciliations(records: &[V6Record]) -> BTreeMap<&str, &ReconciliationRecord> {
+    let mut latest = BTreeMap::<&str, &ReconciliationRecord>::new();
+    for value in records.iter().filter_map(|record| match record {
+        V6Record::Reconciliation(value) => Some(value),
+        _ => None,
+    }) {
+        latest
+            .entry(value.planned_assertion_revision_id.as_str())
+            .and_modify(|current| {
+                if (
+                    value.evaluated_at.as_str(),
+                    value.revision,
+                    value.revision_id.as_str(),
+                ) > (
+                    current.evaluated_at.as_str(),
+                    current.revision,
+                    current.revision_id.as_str(),
+                ) {
+                    *current = value;
+                }
+            })
+            .or_insert(value);
+    }
+    latest
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApplicabilityMatch {
+    Applicable,
+    Indeterminate,
+    Incompatible,
+}
+
+fn applicability_match(
+    expected: &ApplicabilityContext,
+    actual: &ApplicabilityContext,
+) -> ApplicabilityMatch {
+    if expected.project_id != actual.project_id {
+        return ApplicabilityMatch::Incompatible;
+    }
+    let mut indeterminate = false;
+    macro_rules! exact_axis {
+        ($field:ident) => {
+            match (&expected.$field, &actual.$field) {
+                (Some(left), Some(right)) if left != right => {
+                    return ApplicabilityMatch::Incompatible;
+                }
+                (Some(_), None) => indeterminate = true,
+                (None, _) | (Some(_), Some(_)) => {}
+            }
+        };
+    }
+    exact_axis!(semantic_plane);
+    exact_axis!(repository);
+    exact_axis!(revision);
+    exact_axis!(branch);
+    exact_axis!(language);
+    exact_axis!(analyzer_id);
+    exact_axis!(analyzer_version);
+    exact_axis!(build_profile);
+    exact_axis!(build_target);
+    exact_axis!(environment);
+    exact_axis!(deployment_target);
+    if !expected.scope_element_ids.is_empty() && actual.scope_element_ids.is_empty() {
+        indeterminate = true;
+    } else if !expected.scope_element_ids.is_empty()
+        && !expected
+            .scope_element_ids
+            .iter()
+            .all(|id| actual.scope_element_ids.contains(id))
+    {
+        return ApplicabilityMatch::Incompatible;
+    }
+    if indeterminate {
+        ApplicabilityMatch::Indeterminate
+    } else {
+        ApplicabilityMatch::Applicable
+    }
+}
+
+fn assertion_is_attributable(assertion: &PlannedArchitectureAssertion) -> bool {
+    matches!(
+        assertion.provenance.kind,
+        elements_schema::V6ProvenanceKind::Declared | elements_schema::V6ProvenanceKind::Imported
+    ) && assertion
+        .lifecycle_decision
+        .as_ref()
+        .is_some_and(|decision| {
+            decision.kind == elements_schema::AssertionLifecycleDecisionKind::Acceptance
+        })
+}
+
+fn assertion_is_required(assertion: &PlannedArchitectureAssertion) -> bool {
+    match &assertion.target {
+        PlannedAssertionTarget::Node {
+            direct_realization, ..
+        } => *direct_realization == elements_schema::DirectRealization::Required,
+        PlannedAssertionTarget::Relationship { strength, .. } => {
+            *strength == AssertionStrength::Required
+        }
+        PlannedAssertionTarget::Placement { .. } => true,
+        PlannedAssertionTarget::Cardinality { minimum, .. } => *minimum > 0,
+    }
+}
+
+fn assertion_is_prohibited(assertion: &PlannedArchitectureAssertion) -> bool {
+    matches!(
+        assertion.target,
+        PlannedAssertionTarget::Relationship {
+            strength: AssertionStrength::Prohibited,
+            ..
+        }
+    )
+}
+
+fn assertion_reference(assertion: &PlannedArchitectureAssertion) -> AssertionReference {
+    AssertionReference {
+        assertion_id: assertion.assertion_id.to_string(),
+        revision_id: assertion.id.to_string(),
+        content_witness: assertion.content_witness.to_string(),
+        rationale: assertion.rationale.clone(),
+    }
+}
+
+fn assertion_relationship_type(assertion: &PlannedArchitectureAssertion) -> Option<&str> {
+    match &assertion.target {
+        PlannedAssertionTarget::Relationship {
+            relationship_type_id,
+            ..
+        }
+        | PlannedAssertionTarget::Cardinality {
+            relationship_type_id,
+            ..
+        } => relationship_type_id
+            .as_ref()
+            .map(elements_schema::RelationshipTypeId::as_str),
+        PlannedAssertionTarget::Node { .. } | PlannedAssertionTarget::Placement { .. } => None,
+    }
+}
+
+fn assertion_matches_scope(
+    assertion: &PlannedArchitectureAssertion,
+    scope: &BTreeSet<&str>,
+    records: &[V6Record],
+) -> bool {
+    if scope.is_empty()
+        || assertion
+            .applicability
+            .scope_element_ids
+            .iter()
+            .any(|id| scope.contains(id.as_str()))
+    {
+        return true;
+    }
+    records.iter().any(|record| match record {
+        V6Record::Correspondence(value)
+            if value.planned_assertion_id == assertion.assertion_id
+                || value.planned_assertion_revision_id == assertion.id =>
+        {
+            value
+                .selected_primary_element_id
+                .as_ref()
+                .is_some_and(|id| scope.contains(id.as_str()))
+                || value
+                    .candidates
+                    .iter()
+                    .any(|candidate| scope.contains(candidate.observed_element_id.as_str()))
+        }
+        _ => false,
+    })
+}
+
+fn assertion_matches_change_scope(
+    assertion: &PlannedArchitectureAssertion,
+    scope: &BTreeSet<&str>,
+    change_records: &[ElementChangeLedgerRecord],
+) -> bool {
+    change_records.iter().any(|record| match record {
+        ElementChangeLedgerRecord::Change(change)
+            if change
+                .element_ids()
+                .iter()
+                .any(|id| scope.contains(id.as_str())) =>
+        {
+            change.planned_assertion_anchors().iter().any(|anchor| {
+                anchor.assertion_id == assertion.assertion_id
+                    && anchor.assertion_revision_id == assertion.id
+                    && anchor.assertion_content_witness == assertion.content_witness
+            })
+        }
+        ElementChangeLedgerRecord::Change(_) | ElementChangeLedgerRecord::Amendment(_) => false,
+    })
+}
+
+fn contract_anchor_ids(records: &[V6Record], scope: &BTreeSet<&str>) -> BTreeSet<String> {
+    let mut ids = scope
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect::<BTreeSet<_>>();
+    for correspondence in records.iter().filter_map(|record| match record {
+        V6Record::Correspondence(value) => Some(value),
+        _ => None,
+    }) {
+        if scope.is_empty()
+            || correspondence
+                .candidates
+                .iter()
+                .any(|candidate| scope.contains(candidate.observed_element_id.as_str()))
+        {
+            ids.extend(
+                correspondence
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.observed_element_id.to_string()),
+            );
+        }
+    }
+    ids
+}
+
+fn affected_assertion_revisions(
+    records: &[V6Record],
+    touched: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::Correspondence(value)
+                if value
+                    .candidates
+                    .iter()
+                    .any(|candidate| touched.contains(candidate.observed_element_id.as_str())) =>
+            {
+                Some(value.planned_assertion_revision_id.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn freshness_report(records: &[V6Record]) -> WorkflowFreshnessReport {
+    let mut snapshot_ids = BTreeSet::new();
+    let mut snapshot_witnesses = BTreeSet::new();
+    let mut stale = false;
+    for record in records {
+        let snapshot = match record {
+            V6Record::ObservedElement(value) => Some(&value.snapshot),
+            V6Record::ObservedRelationship(value) => Some(&value.snapshot),
+            V6Record::ObservationCoverage(value) => Some(&value.snapshot),
+            V6Record::Correspondence(value) => Some(&value.snapshot),
+            V6Record::Reconciliation(value) => {
+                stale |= value.state == ReconciliationState::Stale;
+                Some(&value.snapshot)
+            }
+            V6Record::PlannedAssertion(_)
+            | V6Record::RelationshipType(_)
+            | V6Record::LensDefinition(_) => None,
+        };
+        if let Some(snapshot) = snapshot {
+            snapshot_ids.insert(snapshot.snapshot_id.to_string());
+            snapshot_witnesses.insert(snapshot.content_witness.to_string());
+        }
+    }
+    let status = if snapshot_ids.len() > 1 || snapshot_witnesses.len() > 1 {
+        WorkflowFreshness::Incompatible
+    } else if stale {
+        WorkflowFreshness::Stale
+    } else if snapshot_ids.is_empty() {
+        WorkflowFreshness::Indeterminate
+    } else {
+        WorkflowFreshness::Current
+    };
+    WorkflowFreshnessReport {
+        status,
+        snapshot_ids: snapshot_ids.into_iter().collect(),
+        snapshot_witnesses: snapshot_witnesses.into_iter().collect(),
+    }
+}
+
+fn authority() -> WorkflowAuthority {
+    WorkflowAuthority {
+        provider: "elements",
+        authoritative_record_families: vec![
+            "planned_architecture_assertion",
+            "relationship_type_definition",
+            "lens_definition",
+            "observed_element",
+            "observed_relationship",
+            "observation_coverage",
+            "correspondence_revision",
+            "reconciliation",
+            "element_change",
+        ],
+        unsupported_authority_claims: vec![
+            "goal_fulfillment",
+            "bead_state",
+            "work_execution",
+            "authorization",
+        ],
+    }
+}
+
+fn role_projection(role: WorkflowRole) -> RoleProjection {
+    let emphasizes = match role {
+        WorkflowRole::Planner => vec![
+            "accepted_and_proposed_assertions",
+            "correspondence",
+            "design_space",
+        ],
+        WorkflowRole::Implementer => vec![
+            "normative_assertions",
+            "observed_anchors",
+            "validation_expectations",
+        ],
+        WorkflowRole::Reviewer => vec!["proposal_lifecycle", "exact_evidence", "change_anchors"],
+        WorkflowRole::Repair => vec![
+            "violations",
+            "stale_or_indeterminate_evidence",
+            "change_anchors",
+        ],
+    };
+    RoleProjection {
+        role,
+        emphasizes,
+        does_not_claim: vec![
+            "work_execution",
+            "goal_fulfillment",
+            "bead_state",
+            "authorization",
+        ],
+    }
+}
+
+const fn expert_item_count(items: &[WorkflowItem], operation: WorkflowOperation) -> usize {
+    if matches!(
+        operation,
+        WorkflowOperation::ShowLens | WorkflowOperation::ExplainViolation
+    ) {
+        items.len()
+    } else {
+        0
+    }
+}
+
+fn invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message, false)
+}
+
+fn internal(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::Internal, message, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use elements_schema::{ELEMENT_CHANGE_V3_SCHEMA_VERSION, V6Record, compute_v6_content_witness};
+
+    use super::*;
+
+    const GOLDEN: &str = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl");
+    const CHANGE: &str = r#"{"schema_version":"elements.change/3.0","record_type":"element_change","change_id":"change:api:v3","revision":1,"action":"modify","reason":"Implement exact relationship assertion","element_ids":["el:api"],"affected_observed_targets":[{"target_kind":"element","observed_element_id":"el:api","before_state_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","after_state_witness":"sha256:2222222222222222222222222222222222222222222222222222222222222222"}],"planned_assertion_anchors":[{"assertion_id":"assertion:no-bypass","assertion_revision_id":"assertion-revision:no-bypass:1","assertion_kind":"relationship","assertion_content_witness":"sha256:75d686d0f62c7ea6df27a551a1496973daf231937d5ab38a11d35201f23a0877"}],"correspondence_anchors":[],"reconciliation_anchors":[],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work:api"}],"provenance":"managed","producer":"agent:codex","recorded_at":"2026-07-27T10:01:00Z","applicability":{"project_id":"project:test","repository":"widgets","commit":"def456"},"outcome":"completed"}"#;
+    const AMENDMENT: &str = r#"{"schema_version":"elements.change_amendment/1.0","record_type":"change_amendment","amendment_id":"amendment:api-stale","target_change_id":"change:api:v3","revision":1,"action":{"kind":"staleness"},"reason":"Observation superseded","producer":"human:reviewer","recorded_at":"2026-07-28T01:00:00Z"}"#;
+
+    fn records() -> Vec<V6Record> {
+        GOLDEN
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn context() -> ApplicabilityContext {
+        serde_json::from_value(serde_json::json!({
+            "project_id": "project:test",
+            "semantic_plane": "semantic",
+            "scope_element_ids": ["el:api"]
+        }))
+        .unwrap()
+    }
+
+    fn page() -> WorkflowPageRequest {
+        WorkflowPageRequest {
+            continuation: None,
+            limit: MAX_WORKFLOW_PAGE_SIZE,
+            max_bytes: MAX_WORKFLOW_PAGE_BYTES,
+            max_tokens: MAX_WORKFLOW_PAGE_TOKENS,
+        }
+    }
+
+    fn request(operation: WorkflowOperationRequest) -> WorkflowRequest {
+        WorkflowRequest {
+            schema_version: WORKFLOW_SCHEMA_VERSION.into(),
+            role: WorkflowRole::Reviewer,
+            detail: WorkflowDetail::Expert,
+            page: page(),
+            operation,
+        }
+    }
+
+    fn proposed_assertion() -> PlannedArchitectureAssertion {
+        let V6Record::PlannedAssertion(mut proposal) = records().remove(0) else {
+            unreachable!()
+        };
+        proposal.id = V6Identity::new("assertion-revision:proposal:1").unwrap();
+        proposal.assertion_id = V6Identity::new("assertion:proposal").unwrap();
+        proposal.lifecycle = AssertionLifecycle::Proposed;
+        proposal.lifecycle_decision = None;
+        proposal.content_witness =
+            ContentWitness::new(format!("sha256:{}", "0".repeat(64))).unwrap();
+        proposal.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(proposal.clone())).unwrap();
+        proposal
+    }
+
+    fn changes() -> Vec<ElementChangeLedgerRecord> {
+        vec![
+            serde_json::from_str(CHANGE).unwrap(),
+            serde_json::from_str(AMENDMENT).unwrap(),
+        ]
+    }
+
+    fn zero_content_witness() -> ContentWitness {
+        ContentWitness::new(format!("sha256:{}", "0".repeat(64))).unwrap()
+    }
+
+    fn finalize_assertion(
+        mut assertion: PlannedArchitectureAssertion,
+    ) -> PlannedArchitectureAssertion {
+        assertion.content_witness = zero_content_witness();
+        assertion.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(assertion.clone())).unwrap();
+        assertion
+    }
+
+    fn finalize_observed(mut observed: ObservedElementRecord) -> ObservedElementRecord {
+        observed.content_witness = zero_content_witness();
+        observed.content_witness =
+            compute_v6_content_witness(&V6Record::ObservedElement(observed.clone())).unwrap();
+        observed
+    }
+
+    fn finalize_reconciliation(mut reconciliation: ReconciliationRecord) -> ReconciliationRecord {
+        reconciliation.content_witness = zero_content_witness();
+        reconciliation.content_witness =
+            compute_v6_content_witness(&V6Record::Reconciliation(reconciliation.clone())).unwrap();
+        reconciliation
+    }
+
+    fn architecture_matrix_records() -> Vec<V6Record> {
+        let mut values = records();
+        let prohibited = values
+            .iter()
+            .find_map(|record| match record {
+                V6Record::PlannedAssertion(value)
+                    if value.assertion_id.as_str() == "assertion:no-bypass" =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let mut required = prohibited.clone();
+        required.id = V6Identity::new("assertion-revision:required-storage:1").unwrap();
+        required.assertion_id = V6Identity::new("assertion:required-storage").unwrap();
+        required.rationale = "API requires storage".into();
+        let PlannedAssertionTarget::Relationship { strength, .. } = &mut required.target else {
+            unreachable!()
+        };
+        *strength = AssertionStrength::Required;
+        required = finalize_assertion(required);
+
+        let mut proposed = proposed_assertion();
+        proposed.rationale = "Proposed cache constituent".into();
+        proposed = finalize_assertion(proposed);
+
+        let mut orphan = values
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        orphan.id = V6Identity::new("el:unplanned").unwrap();
+        orphan.revision_id = V6Identity::new("observed-element:unplanned:1").unwrap();
+        orphan.name = Some("Unplanned worker".into());
+        orphan.applicability.scope_element_ids = vec![orphan.id.clone()];
+        orphan = finalize_observed(orphan);
+
+        let system_local = values
+            .iter()
+            .find_map(|record| match record {
+                V6Record::Reconciliation(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mut system_aggregate = system_local.clone();
+        system_aggregate.reconciliation_id =
+            V6Identity::new("reconciliation:system-aggregate").unwrap();
+        system_aggregate.revision_id =
+            V6Identity::new("reconciliation-revision:system-aggregate:1").unwrap();
+        system_aggregate.aspect = ReconciliationAspect::Aggregate;
+        system_aggregate.state = ReconciliationState::Indeterminate;
+        system_aggregate.subcode =
+            V6Identity::new("elements.reconciliation/aggregate_indeterminate").unwrap();
+        system_aggregate.message = "Aggregate evidence is incomplete".into();
+        system_aggregate = finalize_reconciliation(system_aggregate);
+
+        let coverage_revision_id = values
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservationCoverage(value) => Some(value.revision_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mut prohibited_absence = system_local.clone();
+        prohibited_absence.reconciliation_id =
+            V6Identity::new("reconciliation:no-bypass-local").unwrap();
+        prohibited_absence.revision_id =
+            V6Identity::new("reconciliation-revision:no-bypass-local:1").unwrap();
+        prohibited_absence.planned_assertion_revision_id = prohibited.id.clone();
+        prohibited_absence.state = ReconciliationState::Satisfied;
+        prohibited_absence.subcode =
+            V6Identity::new("elements.reconciliation/prohibited_absent").unwrap();
+        prohibited_absence
+            .endpoint_correspondence_revision_ids
+            .clear();
+        prohibited_absence.observed_record_revision_ids.clear();
+        prohibited_absence.coverage_revision_ids = vec![coverage_revision_id.clone()];
+        prohibited_absence.applicability = prohibited.applicability.clone();
+        prohibited_absence.message = "Complete coverage confirms absence".into();
+        prohibited_absence = finalize_reconciliation(prohibited_absence);
+
+        let mut required_missing = prohibited_absence.clone();
+        required_missing.reconciliation_id =
+            V6Identity::new("reconciliation:required-storage-local").unwrap();
+        required_missing.revision_id =
+            V6Identity::new("reconciliation-revision:required-storage-local:1").unwrap();
+        required_missing.planned_assertion_revision_id = required.id.clone();
+        required_missing.state = ReconciliationState::Missing;
+        required_missing.subcode =
+            V6Identity::new("elements.reconciliation/required_missing").unwrap();
+        required_missing.message = "Complete coverage confirms the required edge is missing".into();
+        required_missing = finalize_reconciliation(required_missing);
+
+        values.extend([
+            V6Record::PlannedAssertion(required),
+            V6Record::PlannedAssertion(proposed),
+            V6Record::ObservedElement(orphan),
+            V6Record::Reconciliation(system_aggregate),
+            V6Record::Reconciliation(prohibited_absence),
+            V6Record::Reconciliation(required_missing),
+        ]);
+        values
+    }
+
+    fn concise_orient_request() -> WorkflowRequest {
+        WorkflowRequest {
+            schema_version: WORKFLOW_SCHEMA_VERSION.into(),
+            role: WorkflowRole::Implementer,
+            detail: WorkflowDetail::Concise,
+            page: page(),
+            operation: WorkflowOperationRequest::Orient {
+                focus_element_ids: Vec::new(),
+                applicability: Some(context()),
+            },
+        }
+    }
+
+    fn all_workflow_requests() -> Vec<WorkflowRequest> {
+        let records = records();
+        let proposal = proposed_assertion();
+        let proposal_digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&proposal).unwrap())
+        );
+        let snapshot = records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.snapshot.clone()),
+                _ => None,
+            })
+            .unwrap();
+        vec![
+            request(WorkflowOperationRequest::Orient {
+                focus_element_ids: vec!["el:api".into()],
+                applicability: Some(context()),
+            }),
+            request(WorkflowOperationRequest::ProposeArchitecture {
+                proposal: proposal.clone(),
+            }),
+            request(WorkflowOperationRequest::ReviewArchitectureProposal {
+                assertion_id: proposal.assertion_id.to_string(),
+                expected_preview_digest: proposal_digest.clone(),
+                review: ReviewPreviewRequest {
+                    decision: ReviewDecision::Accept,
+                    revision_id: V6Identity::new("assertion-revision:proposal:2").unwrap(),
+                    recorded_at: V6Identity::new("2026-07-28T02:00:00Z").unwrap(),
+                    provenance: V6Provenance {
+                        kind: elements_schema::V6ProvenanceKind::Declared,
+                        actor: V6Identity::new("user:reviewer").unwrap(),
+                        authority_witness: Some(
+                            ContentWitness::new(proposal_digest.clone()).unwrap(),
+                        ),
+                    },
+                    actor: V6Identity::new("user:reviewer").unwrap(),
+                    authority_witness: ContentWitness::new(proposal_digest).unwrap(),
+                    rationale: V6Identity::new("reviewed exact proposal").unwrap(),
+                },
+            }),
+            request(WorkflowOperationRequest::GetChangeContract {
+                task: "modify API".into(),
+                scope_element_ids: vec!["el:api".into()],
+                applicability: context(),
+            }),
+            request(WorkflowOperationRequest::CheckProposedChange {
+                proposal: ProposedChange {
+                    proposal_id: "change-preview:round-trip".into(),
+                    touched_element_ids: vec!["el:api".into()],
+                    added_relationship_type_ids: vec!["elements.core/depends_on".into()],
+                    removed_relationship_type_ids: Vec::new(),
+                    artifact_paths: vec!["src/api.rs".into()],
+                    input_bytes: 256,
+                    estimated_tokens: 64,
+                },
+                applicability: context(),
+            }),
+            request(WorkflowOperationRequest::Reconcile {
+                applicability: context(),
+                snapshot,
+                producer_version: V6Identity::new("elements.reconciliation/2.0").unwrap(),
+                evaluated_at: V6Identity::new("2026-07-28T02:00:00Z").unwrap(),
+            }),
+            request(WorkflowOperationRequest::ExplainViolation {
+                reconciliation_revision_id: "reconciliation-revision:system-local:1".into(),
+            }),
+            request(WorkflowOperationRequest::ShowLens {
+                lens_id: "elements.lens/dependency".into(),
+            }),
+        ]
+    }
+
+    #[test]
+    fn all_workflow_requests_round_trip_and_reject_unknown_fields() {
+        for workflow in all_workflow_requests() {
+            let value = serde_json::to_value(&workflow).unwrap();
+            let decoded: WorkflowRequest =
+                serde_json::from_value(value.clone()).unwrap_or_else(|error| {
+                    panic!(
+                        "{:?} did not deserialize: {error}",
+                        workflow.operation.operation()
+                    )
+                });
+            assert_eq!(decoded, workflow);
+
+            let mut unknown = value;
+            unknown
+                .as_object_mut()
+                .unwrap()
+                .insert("unknown_operation_field".into(), serde_json::json!(true));
+            assert!(
+                serde_json::from_value::<WorkflowRequest>(unknown).is_err(),
+                "{:?} accepted an unknown flattened operation field",
+                workflow.operation.operation()
+            );
+        }
+    }
+
+    #[test]
+    fn advertises_and_executes_all_eight_versioned_operations() {
+        let records = records();
+        let advertised = capabilities();
+        assert_eq!(advertised.capabilities.len(), 8);
+        assert!(advertised.capabilities.iter().all(|item| item.read_only));
+
+        let proposal = proposed_assertion();
+        let proposal_digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&proposal).unwrap())
+        );
+        let snapshot = records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.snapshot.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let operations = vec![
+            request(WorkflowOperationRequest::Orient {
+                focus_element_ids: vec!["el:api".into()],
+                applicability: Some(context()),
+            }),
+            request(WorkflowOperationRequest::ProposeArchitecture {
+                proposal: proposal.clone(),
+            }),
+            request(WorkflowOperationRequest::ReviewArchitectureProposal {
+                assertion_id: proposal.assertion_id.to_string(),
+                expected_preview_digest: proposal_digest.clone(),
+                review: ReviewPreviewRequest {
+                    decision: ReviewDecision::Accept,
+                    revision_id: V6Identity::new("assertion-revision:proposal:2").unwrap(),
+                    recorded_at: V6Identity::new("2026-07-28T02:00:00Z").unwrap(),
+                    provenance: V6Provenance {
+                        kind: elements_schema::V6ProvenanceKind::Declared,
+                        actor: V6Identity::new("user:reviewer").unwrap(),
+                        authority_witness: Some(ContentWitness::new(&proposal_digest).unwrap()),
+                    },
+                    actor: V6Identity::new("user:reviewer").unwrap(),
+                    authority_witness: ContentWitness::new(&proposal_digest).unwrap(),
+                    rationale: V6Identity::new("reviewed exact proposal").unwrap(),
+                },
+            }),
+            request(WorkflowOperationRequest::GetChangeContract {
+                task: "modify API without bypassing storage".into(),
+                scope_element_ids: vec!["el:api".into()],
+                applicability: context(),
+            }),
+            request(WorkflowOperationRequest::CheckProposedChange {
+                proposal: ProposedChange {
+                    proposal_id: "change-preview:1".into(),
+                    touched_element_ids: vec!["el:api".into()],
+                    added_relationship_type_ids: vec!["elements.core/depends_on".into()],
+                    removed_relationship_type_ids: Vec::new(),
+                    artifact_paths: vec!["src/api.rs".into()],
+                    input_bytes: 256,
+                    estimated_tokens: 64,
+                },
+                applicability: context(),
+            }),
+            request(WorkflowOperationRequest::Reconcile {
+                applicability: context(),
+                snapshot,
+                producer_version: V6Identity::new("elements.reconciliation/2.0").unwrap(),
+                evaluated_at: V6Identity::new("2026-07-28T02:00:00Z").unwrap(),
+            }),
+            request(WorkflowOperationRequest::ExplainViolation {
+                reconciliation_revision_id: "reconciliation-revision:system-local:1".into(),
+            }),
+            request(WorkflowOperationRequest::ShowLens {
+                lens_id: "elements.lens/dependency".into(),
+            }),
+        ];
+        for workflow in operations {
+            let input_records = if matches!(
+                workflow.operation,
+                WorkflowOperationRequest::ReviewArchitectureProposal { .. }
+            ) {
+                vec![V6Record::PlannedAssertion(proposal.clone())]
+            } else {
+                records.clone()
+            };
+            let response = execute(&input_records, &workflow).unwrap_or_else(|error| {
+                panic!(
+                    "{:?} failed: {}",
+                    workflow.operation.operation(),
+                    error.message
+                )
+            });
+            assert_eq!(response.schema_version, WORKFLOW_SCHEMA_VERSION);
+            assert_eq!(response.operation, workflow.operation.operation());
+            assert!(
+                response
+                    .authority
+                    .unsupported_authority_claims
+                    .contains(&"goal_fulfillment")
+            );
+        }
+    }
+
+    #[test]
+    fn review_requires_the_exact_proposal_digest_as_authority_witness() {
+        let proposal = proposed_assertion();
+        let proposal_record = V6Record::PlannedAssertion(proposal.clone());
+        let digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&proposal).unwrap())
+        );
+        let mut review = request(WorkflowOperationRequest::ReviewArchitectureProposal {
+            assertion_id: proposal.assertion_id.to_string(),
+            expected_preview_digest: digest,
+            review: ReviewPreviewRequest {
+                decision: ReviewDecision::Accept,
+                revision_id: V6Identity::new("assertion-revision:proposal:2").unwrap(),
+                recorded_at: V6Identity::new("2026-07-28T02:00:00Z").unwrap(),
+                provenance: V6Provenance {
+                    kind: elements_schema::V6ProvenanceKind::Declared,
+                    actor: V6Identity::new("user:reviewer").unwrap(),
+                    authority_witness: None,
+                },
+                actor: V6Identity::new("user:reviewer").unwrap(),
+                authority_witness: ContentWitness::new(format!("sha256:{}", "f".repeat(64)))
+                    .unwrap(),
+                rationale: V6Identity::new("reviewed").unwrap(),
+            },
+        });
+        let error = execute(std::slice::from_ref(&proposal_record), &review).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        if let WorkflowOperationRequest::ReviewArchitectureProposal {
+            expected_preview_digest,
+            ..
+        } = &mut review.operation
+        {
+            *expected_preview_digest = format!("sha256:{}", "e".repeat(64));
+        }
+        let error = execute(&[proposal_record], &review).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
+    }
+
+    #[test]
+    fn pages_are_hard_bounded_deterministic_and_stale_safe() {
+        let records = records();
+        let mut workflow = request(WorkflowOperationRequest::Orient {
+            focus_element_ids: Vec::new(),
+            applicability: Some(context()),
+        });
+        workflow.role = WorkflowRole::Planner;
+        workflow.page.limit = 2;
+        workflow.page.max_bytes = 8 * 1024;
+        workflow.page.max_tokens = 2 * 1024;
+        let first = execute(&records, &workflow).unwrap();
+        assert!(serde_json::to_vec(&first).unwrap().len() <= workflow.page.max_bytes);
+        assert!(first.page.approximate_tokens <= workflow.page.max_tokens);
+        assert!(first.page.has_more);
+
+        workflow.page.continuation = first.page.continuation.clone();
+        let second = execute(&records, &workflow).unwrap();
+        let first_keys = first
+            .items
+            .iter()
+            .map(item_sort_key)
+            .collect::<BTreeSet<_>>();
+        let second_keys = second
+            .items
+            .iter()
+            .map(item_sort_key)
+            .collect::<BTreeSet<_>>();
+        assert!(first_keys.is_disjoint(&second_keys));
+
+        let mut reordered = records.clone();
+        reordered.reverse();
+        assert_eq!(
+            execute(&reordered, &workflow)
+                .unwrap()
+                .source_content_witness,
+            second.source_content_witness
+        );
+        let mut mutated = records;
+        mutated.push(V6Record::PlannedAssertion(proposed_assertion()));
+        assert_eq!(
+            execute(&mutated, &workflow).unwrap_err().kind,
+            ErrorKind::StaleState
+        );
+    }
+
+    #[test]
+    fn change_contract_pages_nested_sections_and_retains_v3_amendments() {
+        let records = records();
+        let changes = changes();
+        assert_eq!(
+            match &changes[0] {
+                ElementChangeLedgerRecord::Change(value) => value.schema_version(),
+                ElementChangeLedgerRecord::Amendment(_) => "",
+            },
+            ELEMENT_CHANGE_V3_SCHEMA_VERSION
+        );
+        let workflow = request(WorkflowOperationRequest::GetChangeContract {
+            task: "change API".into(),
+            scope_element_ids: vec!["el:api".into()],
+            applicability: context(),
+        });
+        let response = execute_dataset(
+            WorkflowDataset {
+                v6_records: &records,
+                change_records: &changes,
+            },
+            &workflow,
+        )
+        .unwrap();
+        assert!(response.items.iter().any(|item| {
+            matches!(
+                item,
+                WorkflowItem::ChangeContract(contract)
+                    if contract.unavailable_authorities.contains(&"goals")
+            )
+        }));
+        assert!(response.items.iter().any(|item| {
+            matches!(
+                item,
+                WorkflowItem::ElementChange(ElementChangeLedgerRecord::Amendment(_))
+            )
+        }));
+        assert!(response.items.iter().any(|item| {
+            matches!(
+                item,
+                WorkflowItem::ChangeContractEntry(ChangeContractEntry::ProhibitedAssertion(_))
+            )
+        }));
+        assert!(response.retrieval_trace.iter().any(|trace| {
+            trace.record_type == "element_change_ledger_record"
+                && trace.content_witness.starts_with("sha256:")
+        }));
+        assert!(response.retrieval_trace.iter().any(|trace| {
+            trace.record_type == "planned_architecture_assertion"
+                && trace.revision_id == "assertion-revision:no-bypass:1"
+        }));
+    }
+
+    #[test]
+    fn proposed_change_check_is_byte_for_byte_read_only_and_never_hard_gates() {
+        let records = records();
+        let changes = changes();
+        let before_records = serde_json::to_vec(&records).unwrap();
+        let before_changes = serde_json::to_vec(&changes).unwrap();
+        let workflow = request(WorkflowOperationRequest::CheckProposedChange {
+            proposal: ProposedChange {
+                proposal_id: "preview:read-only".into(),
+                touched_element_ids: vec!["el:api".into()],
+                added_relationship_type_ids: vec!["elements.core/depends_on".into()],
+                removed_relationship_type_ids: Vec::new(),
+                artifact_paths: Vec::new(),
+                input_bytes: 128,
+                estimated_tokens: 32,
+            },
+            applicability: context(),
+        });
+        let response = execute_dataset(
+            WorkflowDataset {
+                v6_records: &records,
+                change_records: &changes,
+            },
+            &workflow,
+        )
+        .unwrap();
+        assert_eq!(before_records, serde_json::to_vec(&records).unwrap());
+        assert_eq!(before_changes, serde_json::to_vec(&changes).unwrap());
+        assert!(response.items.iter().all(|item| {
+            !matches!(
+                item,
+                WorkflowItem::ProposedConformanceEffect(effect) if effect.hard_failure_claimed
+            )
+        }));
+    }
+
+    #[test]
+    fn concise_and_expert_roles_share_authority_but_expert_preserves_trace() {
+        let records = records();
+        let mut workflow = request(WorkflowOperationRequest::ExplainViolation {
+            reconciliation_revision_id: "reconciliation-revision:system-local:1".into(),
+        });
+        workflow.detail = WorkflowDetail::Concise;
+        let concise = execute(&records, &workflow).unwrap();
+        workflow.detail = WorkflowDetail::Expert;
+        let expert = execute(&records, &workflow).unwrap();
+        assert_eq!(concise.authority, expert.authority);
+        assert!(concise.retrieval_trace.is_empty());
+        assert!(!expert.retrieval_trace.is_empty());
+        assert!(expert.items.iter().any(|item| {
+            matches!(item, WorkflowItem::Correspondence(value)
+                if !value.candidates.is_empty() && !value.input_witnesses.is_empty())
+        }));
+    }
+
+    fn assert_concise_conformance_matrix(rows: &[&ArchitectureProjectionRow]) {
+        let system = rows
+            .iter()
+            .find(|row| {
+                row.assertion
+                    .as_ref()
+                    .is_some_and(|value| value.assertion_id == "plan:system")
+                    && row.presentation_kind == ArchitecturePresentationKind::PlannedConstituent
+            })
+            .unwrap();
+        assert_eq!(system.lifecycle, Some(AssertionLifecycle::Accepted));
+        assert!(system.normative);
+        assert_eq!(
+            system.relationship_constraint,
+            ArchitectureRelationshipConstraint::Unconstrained
+        );
+        assert_eq!(
+            system.direct_conformance.state,
+            Some(ReconciliationState::Satisfied)
+        );
+        assert_eq!(
+            system.direct_conformance.evidence_state,
+            ArchitectureEvidenceState::ConfirmedPresent
+        );
+        assert_eq!(
+            system.aggregate_conformance.state,
+            Some(ReconciliationState::Indeterminate)
+        );
+        assert_eq!(
+            system.aggregate_conformance.evidence_state,
+            ArchitectureEvidenceState::Indeterminate
+        );
+
+        let proposed = rows
+            .iter()
+            .find(|row| row.lifecycle == Some(AssertionLifecycle::Proposed))
+            .unwrap();
+        assert!(!proposed.normative);
+        assert_eq!(
+            proposed.direct_conformance.evidence_state,
+            ArchitectureEvidenceState::NotEvaluated
+        );
+        let prohibited = rows
+            .iter()
+            .find(|row| {
+                row.relationship_constraint == ArchitectureRelationshipConstraint::Prohibited
+            })
+            .unwrap();
+        assert_eq!(
+            prohibited.direct_conformance.evidence_state,
+            ArchitectureEvidenceState::ConfirmedAbsence
+        );
+        let required = rows
+            .iter()
+            .find(|row| row.relationship_constraint == ArchitectureRelationshipConstraint::Required)
+            .unwrap();
+        assert_eq!(
+            required.direct_conformance.evidence_state,
+            ArchitectureEvidenceState::Missing
+        );
+    }
+
+    fn assert_concise_constituent_kinds(records: &[V6Record], rows: &[&ArchitectureProjectionRow]) {
+        let unplanned = rows
+            .iter()
+            .find(|row| row.presentation_kind == ArchitecturePresentationKind::UnplannedConstituent)
+            .unwrap();
+        assert!(unplanned.assertion.is_none());
+        assert_eq!(
+            unplanned.observed.as_ref().unwrap().element_id,
+            "el:unplanned"
+        );
+        let ellipsis = rows
+            .iter()
+            .find(|row| row.presentation_kind == ArchitecturePresentationKind::LevelSkipEllipsis)
+            .unwrap();
+        assert!(ellipsis.presentation_only);
+        assert_eq!(ellipsis.parent_id.as_deref(), Some("plan:system"));
+        assert_eq!(ellipsis.descendant_id.as_deref(), Some("plan:function"));
+        assert!(ellipsis.observed.is_none());
+        assert!(
+            records
+                .iter()
+                .filter(|record| matches!(record, V6Record::ObservedElement(_)))
+                .all(|record| {
+                    let V6Record::ObservedElement(value) = record else {
+                        unreachable!()
+                    };
+                    value.id.as_str() != ellipsis.id
+                })
+        );
+    }
+
+    #[test]
+    fn concise_architecture_projection_preserves_every_open_world_distinction() {
+        let records = architecture_matrix_records();
+        let before = serde_json::to_vec(&records).unwrap();
+        let workflow = concise_orient_request();
+        let response = execute(&records, &workflow).unwrap();
+        assert_eq!(before, serde_json::to_vec(&records).unwrap());
+        assert!(response.retrieval_trace.is_empty());
+        assert!(
+            response
+                .items
+                .iter()
+                .all(|item| { matches!(item, WorkflowItem::ArchitectureProjection(_)) })
+        );
+        let rows = response
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                WorkflowItem::ArchitectureProjection(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_concise_conformance_matrix(&rows);
+        assert_concise_constituent_kinds(&records, &rows);
+
+        let mut reversed = records.clone();
+        reversed.reverse();
+        let reordered = execute(&reversed, &workflow).unwrap();
+        assert_eq!(response.items, reordered.items);
+        assert_eq!(
+            response.source_content_witness,
+            reordered.source_content_witness
+        );
+    }
+
+    #[test]
+    fn concise_architecture_projection_remains_bounded_and_resumable() {
+        let records = architecture_matrix_records();
+        let mut workflow = concise_orient_request();
+        workflow.page.limit = 2;
+        workflow.page.max_bytes = 7 * 1024;
+        workflow.page.max_tokens = 7 * 1024 / 4;
+        let mut returned_ids = BTreeSet::new();
+        let mut total = None;
+        loop {
+            let response = execute(&records, &workflow).unwrap();
+            assert!(response.page.returned_bytes <= workflow.page.max_bytes);
+            assert!(response.page.approximate_tokens <= workflow.page.max_tokens);
+            total.get_or_insert(response.page.total);
+            for item in &response.items {
+                let WorkflowItem::ArchitectureProjection(row) = item else {
+                    panic!("concise orient emitted a non-projection item")
+                };
+                assert!(returned_ids.insert(row.id.clone()));
+            }
+            let Some(continuation) = response.page.continuation else {
+                break;
+            };
+            workflow.page.continuation = Some(continuation);
+        }
+        assert_eq!(returned_ids.len(), total.unwrap());
+
+        workflow.page.continuation = None;
+        workflow.detail = WorkflowDetail::Expert;
+        let expert = execute(&records, &workflow).unwrap();
+        assert!(
+            expert
+                .items
+                .iter()
+                .any(|item| matches!(item, WorkflowItem::PlannedAssertion(_)))
+        );
+        assert!(!expert.retrieval_trace.is_empty());
+    }
+}

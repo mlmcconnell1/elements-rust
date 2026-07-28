@@ -23,6 +23,7 @@ use elements_app::{
         search_cancellable,
     },
     robot_reconcile::{IntentEvaluationOptions, policy, reconciliation},
+    workflow_v6::{self, WorkflowDataset, WorkflowRequest},
 };
 use elements_schema::{
     ELEMENT_CHANGE_V2_SCHEMA_VERSION, ElementChangeId, ElementKind, IntentRecord,
@@ -30,8 +31,9 @@ use elements_schema::{
 use elements_session_protocol::{
     self as protocol, AnalysisParams, CancelParams, HierarchyParams, InitializeParams,
     InitializeResult, Message, NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent,
-    RefreshCompleteEvent, RequestId, ResponseError, SearchParams, ServerCapabilities, Version,
-    VersionRange, ViewParams, error_code, event, method,
+    RefreshCompleteEvent, RequestId, ResponseError, SearchParams, ServerCapabilities,
+    V6WorkflowCapabilities, V6WorkflowParams, V6WorkflowResult, Version, VersionRange, ViewParams,
+    error_code, event, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -46,6 +48,52 @@ fn v11_only_method_capability(name: &str) -> Option<&'static str> {
         method::PLAN_MIGRATION_AUDIT => Some("plan_migration_audit"),
         _ => None,
     }
+}
+
+fn v12_workflow_method(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        method::V6_ORIENT => Some(("orient", "workflows_v6.orient")),
+        method::V6_PROPOSE_ARCHITECTURE => {
+            Some(("propose_architecture", "workflows_v6.propose_architecture"))
+        }
+        method::V6_REVIEW_ARCHITECTURE_PROPOSAL => Some((
+            "review_architecture_proposal",
+            "workflows_v6.review_architecture_proposal",
+        )),
+        method::V6_GET_CHANGE_CONTRACT => {
+            Some(("get_change_contract", "workflows_v6.get_change_contract"))
+        }
+        method::V6_CHECK_PROPOSED_CHANGE => Some((
+            "check_proposed_change",
+            "workflows_v6.check_proposed_change",
+        )),
+        method::V6_RECONCILE => Some(("reconcile", "workflows_v6.reconcile")),
+        method::V6_EXPLAIN_VIOLATION => {
+            Some(("explain_violation", "workflows_v6.explain_violation"))
+        }
+        method::V6_SHOW_LENS => Some(("show_lens", "workflows_v6.show_lens")),
+        _ => None,
+    }
+}
+
+fn decode_v6_workflow_request(value: Value) -> Result<WorkflowRequest, MachineError> {
+    serde_json::from_value(value).map_err(|error| {
+        MachineError::new(
+            elements_app::ErrorKind::InvalidInput,
+            format!("invalid v6 workflow request: {error}"),
+            false,
+        )
+        .with_detail("input_category", "workflow_request")
+    })
+}
+
+fn missing_v6_workflow_authority(authority: &str) -> MachineError {
+    MachineError::new(
+        elements_app::ErrorKind::NotFound,
+        format!("v6 workflow authority {authority:?} was not supplied"),
+        true,
+    )
+    .with_detail("input_category", authority)
 }
 
 /// Reads one bounded Content-Length frame, returning `None` at clean EOF.
@@ -354,6 +402,24 @@ impl<W: Write> Server<W> {
             )?;
             return Ok(false);
         }
+        if let Some((_, capability)) = v12_workflow_method(name)
+            && !self.supports_v12()
+        {
+            self.error(
+                message.id,
+                error_code::METHOD_NOT_FOUND,
+                "session method is unavailable for the negotiated protocol version",
+                "unsupported_protocol_method",
+                false,
+                Some(json!({
+                    "method": name,
+                    "capability": capability,
+                    "required_version": {"major": 1, "minor": 2},
+                    "negotiated_version": self.negotiated_version,
+                })),
+            )?;
+            return Ok(false);
+        }
         if message
             .id
             .as_ref()
@@ -372,6 +438,17 @@ impl<W: Write> Server<W> {
         let request_id = message.id.clone();
         match name {
             method::OPEN => self.open(message)?,
+            method::V6_ORIENT
+            | method::V6_PROPOSE_ARCHITECTURE
+            | method::V6_REVIEW_ARCHITECTURE_PROPOSAL
+            | method::V6_GET_CHANGE_CONTRACT
+            | method::V6_CHECK_PROPOSED_CHANGE
+            | method::V6_RECONCILE
+            | method::V6_EXPLAIN_VIOLATION
+            | method::V6_SHOW_LENS => {
+                let method_name = name.to_owned();
+                self.v6_workflow(message, &method_name)?;
+            }
             method::HIERARCHY => {
                 let p: HierarchyParams = parse(message.params)?;
                 self.require_session(&p.view.session_id)?;
@@ -1224,6 +1301,7 @@ impl<W: Write> Server<W> {
             )?;
         }
         let v11 = self.supports_v11();
+        let v12 = self.supports_v12();
         self.result(
             message.id,
             serde_json::to_value(InitializeResult {
@@ -1246,6 +1324,25 @@ impl<W: Write> Server<W> {
                     planned_architecture_v5: v11,
                     element_change_history: v11,
                     plan_migration_audit: v11,
+                    native_v6_records: v12,
+                    relationship_registry_v6: v12,
+                    observation_coverage_v6: v12,
+                    correspondence_v6: v12,
+                    reconciliation_v6: v12,
+                    migration_v6: v12,
+                    change_anchors_v3: v12,
+                    lenses_v6: v12,
+                    change_contracts_v6: v12,
+                    workflows_v6: V6WorkflowCapabilities {
+                        orient: v12,
+                        propose_architecture: v12,
+                        review_architecture_proposal: v12,
+                        get_change_contract: v12,
+                        check_proposed_change: v12,
+                        reconcile: v12,
+                        explain_violation: v12,
+                        show_lens: v12,
+                    },
                 },
             })
             .map_err(io::Error::other)?,
@@ -1266,6 +1363,68 @@ impl<W: Write> Server<W> {
     fn supports_v11(&self) -> bool {
         self.negotiated_version
             .is_some_and(|version| version.major == 1 && version.minor >= 1)
+    }
+
+    fn supports_v12(&self) -> bool {
+        self.negotiated_version
+            .is_some_and(|version| version.major == 1 && version.minor >= 2)
+    }
+
+    fn v6_workflow(&mut self, message: Message, method_name: &str) -> io::Result<()> {
+        let params: V6WorkflowParams = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        let (expected_operation, _) = v12_workflow_method(method_name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "unknown v6 workflow method")
+        })?;
+        let actual_operation = params
+            .request
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if actual_operation != expected_operation {
+            return Err(machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::InvalidInput,
+                    "workflow method does not match request operation",
+                    false,
+                )
+                .with_detail("method", method_name)
+                .with_detail("expected_operation", expected_operation)
+                .with_detail("actual_operation", actual_operation),
+            ));
+        }
+        let request = decode_v6_workflow_request(params.request).map_err(machine_io)?;
+        let architecture_values = params
+            .v6_records
+            .ok_or_else(|| missing_v6_workflow_authority("v6_records"))
+            .map_err(machine_io)?;
+        let change_values = params
+            .change_records
+            .ok_or_else(|| missing_v6_workflow_authority("change_records"))
+            .map_err(machine_io)?;
+        let dataset = elements_app::change_provider::decode_v6_workflow_dataset(
+            &architecture_values,
+            &change_values,
+        )
+        .map_err(machine_io)?;
+        let response = workflow_v6::execute_dataset(
+            WorkflowDataset {
+                v6_records: &dataset.v6_records,
+                change_records: &dataset.change_records,
+            },
+            &request,
+        )
+        .map_err(machine_io)?;
+        self.cancel_checkpoint(message.id.as_ref())?;
+        self.result(
+            message.id,
+            serde_json::to_value(V6WorkflowResult {
+                revision: self.revision,
+                data: serde_json::to_value(response).map_err(io::Error::other)?,
+            })
+            .map_err(io::Error::other)?,
+        )
     }
 
     fn open(&mut self, message: Message) -> io::Result<()> {
@@ -1809,6 +1968,370 @@ mod tests {
             write_frame(&mut bytes, message).unwrap();
         }
         bytes
+    }
+
+    fn replies(messages: &[Message]) -> Vec<Message> {
+        replies_in(messages, PathBuf::from("."))
+    }
+
+    fn replies_in(messages: &[Message], working_directory: PathBuf) -> Vec<Message> {
+        let mut output = Vec::new();
+        Server::new(&mut output, working_directory)
+            .run(&mut BufReader::new(Cursor::new(input(messages))))
+            .unwrap();
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        replies
+    }
+
+    fn assert_session_machine_error(response: &Message, expected: &MachineError) {
+        let error = response.error.as_ref().unwrap();
+        assert_eq!(error.code, expected.code);
+        assert_eq!(error.message, expected.message);
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data.kind, expected.kind.as_str());
+        assert_eq!(data.retryable, expected.recoverable);
+        assert_eq!(
+            data.details.as_ref().unwrap(),
+            &serde_json::to_value(&expected.details).unwrap()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn protocol_v12_gates_and_delegates_all_v6_workflows_without_external_writes() {
+        let workflow_methods = [
+            method::V6_ORIENT,
+            method::V6_PROPOSE_ARCHITECTURE,
+            method::V6_REVIEW_ARCHITECTURE_PROPOSAL,
+            method::V6_GET_CHANGE_CONTRACT,
+            method::V6_CHECK_PROPOSED_CHANGE,
+            method::V6_RECONCILE,
+            method::V6_EXPLAIN_VIOLATION,
+            method::V6_SHOW_LENS,
+        ];
+        for minor in [0, 1] {
+            let mut messages = vec![request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {
+                        "min": {"major": 1, "minor": minor},
+                        "max": {"major": 1, "minor": minor}
+                    },
+                    "client": {"name": "legacy", "version": "1"},
+                    "capabilities": {}
+                }),
+            )];
+            messages.extend(
+                workflow_methods
+                    .iter()
+                    .zip(2_i64..)
+                    .map(|(method, id)| request(id, method, Value::Null)),
+            );
+            let output = replies(&messages);
+            let initialized = output[0].result.as_ref().unwrap();
+            assert_eq!(
+                initialized["negotiated_version"],
+                json!({"major": 1, "minor": minor})
+            );
+            assert_eq!(
+                initialized["capabilities"],
+                json!({
+                    "cancellation": true,
+                    "pagination": true,
+                    "refresh": true,
+                    "impact": true,
+                    "freshness": true,
+                    "policy": true,
+                    "reconciliation": true,
+                    "progressive_hierarchy": true,
+                    "planned_architecture": true,
+                    "planned_architecture_v5": minor == 1,
+                    "element_change_history": minor == 1,
+                    "plan_migration_audit": minor == 1
+                })
+            );
+            for response in &output[1..] {
+                let error = response.error.as_ref().unwrap();
+                assert_eq!(error.code, error_code::METHOD_NOT_FOUND);
+                assert_eq!(
+                    error.data.as_ref().unwrap().kind,
+                    "unsupported_protocol_method"
+                );
+                assert_eq!(
+                    error.data.as_ref().unwrap().details.as_ref().unwrap()["required_version"],
+                    json!({"major": 1, "minor": 2})
+                );
+            }
+        }
+
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/selfhost-slice.jsonl");
+        let directory = tempfile::tempdir().unwrap();
+        let provider_files = [
+            (".goals-provider", "goals"),
+            (".beads-provider", "beads"),
+            (".rosetta-provider", "rosetta"),
+        ];
+        for (path, authority) in provider_files {
+            fs::write(
+                directory.path().join(path),
+                format!("{{\"authority\":\"{authority}\",\"unchanged\":true}}\n"),
+            )
+            .unwrap();
+        }
+        let before_provider_files = provider_files.map(|(path, _)| {
+            (
+                directory.path().join(path),
+                fs::read(directory.path().join(path)).unwrap(),
+            )
+        });
+        let before_entries = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>();
+        let workflow_request = json!({
+            "schema_version": workflow_v6::WORKFLOW_SCHEMA_VERSION,
+            "operation": "orient"
+        });
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {
+                        "min": {"major": 1, "minor": 2},
+                        "max": {"major": 1, "minor": 2}
+                    },
+                    "client": {"name": "v6-viewer", "version": "1"},
+                    "capabilities": {}
+                }),
+            ),
+            request(2, method::OPEN, json!({"input": dataset})),
+            request(
+                3,
+                method::V6_ORIENT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": workflow_request,
+                    "v6_records": [],
+                    "change_records": []
+                }),
+            ),
+            request(
+                4,
+                method::V6_SHOW_LENS,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": workflow_request,
+                    "v6_records": [],
+                    "change_records": []
+                }),
+            ),
+        ];
+        let output = replies_in(&messages, directory.path().to_path_buf());
+        let initialized = output[0].result.as_ref().unwrap();
+        assert_eq!(
+            initialized["negotiated_version"],
+            json!({"major": 1, "minor": 2})
+        );
+        for capability in [
+            "native_v6_records",
+            "relationship_registry_v6",
+            "observation_coverage_v6",
+            "correspondence_v6",
+            "reconciliation_v6",
+            "migration_v6",
+            "change_anchors_v3",
+            "lenses_v6",
+            "change_contracts_v6",
+        ] {
+            assert_eq!(initialized["capabilities"][capability], true);
+        }
+        assert_eq!(
+            initialized["capabilities"]["workflows_v6"]
+                .as_object()
+                .unwrap()
+                .len(),
+            8
+        );
+
+        let request: WorkflowRequest = serde_json::from_value(workflow_request.clone()).unwrap();
+        let direct =
+            workflow_v6::execute_dataset(WorkflowDataset::records_only(&[]), &request).unwrap();
+        assert_eq!(
+            output[2].result.as_ref().unwrap()["data"],
+            serde_json::to_value(direct).unwrap()
+        );
+        let mismatch = output[3].error.as_ref().unwrap();
+        assert_eq!(mismatch.data.as_ref().unwrap().kind, "invalid_input");
+        assert_eq!(
+            mismatch.data.as_ref().unwrap().details.as_ref().unwrap()["expected_operation"],
+            "show_lens"
+        );
+        for (path, before) in before_provider_files {
+            assert_eq!(fs::read(path).unwrap(), before);
+        }
+        let after_entries = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(after_entries, before_entries);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn protocol_v12_workflow_errors_match_the_shared_machine_contract() {
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/selfhost-slice.jsonl");
+        let valid_request = json!({
+            "schema_version": workflow_v6::WORKFLOW_SCHEMA_VERSION,
+            "operation": "orient"
+        });
+        let unknown_request = json!({
+            "schema_version": workflow_v6::WORKFLOW_SCHEMA_VERSION,
+            "operation": "orient",
+            "unknown_operation_field": true
+        });
+        let unsupported_record = json!({
+            "schema_version": "vendor.architecture/1.0",
+            "record_type": "vendor_record"
+        });
+        let malformed_record = json!({
+            "schema_version": "elements.intent/4.0",
+            "record_type": "planned_architecture_assertion"
+        });
+        let change: Value = serde_json::from_str(
+            include_str!("../../../testdata/specification-v6/change-anchors.jsonl")
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let invalid_change_history = vec![change.clone(), change];
+
+        let expected_unknown = decode_v6_workflow_request(unknown_request.clone()).unwrap_err();
+        let expected_unsupported = elements_app::change_provider::decode_v6_workflow_dataset(
+            std::slice::from_ref(&unsupported_record),
+            &[],
+        )
+        .unwrap_err();
+        let expected_malformed = elements_app::change_provider::decode_v6_workflow_dataset(
+            std::slice::from_ref(&malformed_record),
+            &[],
+        )
+        .unwrap_err();
+        let expected_change =
+            elements_app::change_provider::decode_v6_workflow_dataset(&[], &invalid_change_history)
+                .unwrap_err();
+        let expected_missing_records = missing_v6_workflow_authority("v6_records");
+        let expected_missing_changes = missing_v6_workflow_authority("change_records");
+
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {
+                        "min": {"major": 1, "minor": 2},
+                        "max": {"major": 1, "minor": 2}
+                    },
+                    "client": {"name": "v6-viewer", "version": "1"},
+                    "capabilities": {}
+                }),
+            ),
+            request(2, method::OPEN, json!({"input": dataset})),
+            request(
+                3,
+                method::V6_ORIENT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": unknown_request,
+                    "v6_records": [],
+                    "change_records": []
+                }),
+            ),
+            request(
+                4,
+                method::V6_ORIENT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": valid_request,
+                    "v6_records": [unsupported_record],
+                    "change_records": []
+                }),
+            ),
+            request(
+                5,
+                method::V6_ORIENT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": valid_request,
+                    "v6_records": [malformed_record],
+                    "change_records": []
+                }),
+            ),
+            request(
+                6,
+                method::V6_ORIENT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": valid_request,
+                    "v6_records": [],
+                    "change_records": invalid_change_history
+                }),
+            ),
+            request(
+                7,
+                method::V6_ORIENT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": valid_request,
+                    "change_records": []
+                }),
+            ),
+            request(
+                8,
+                method::V6_ORIENT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": valid_request,
+                    "v6_records": []
+                }),
+            ),
+        ];
+        let output = replies(&messages);
+        let reply = |id| {
+            output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+        for (id, expected) in [
+            (3, &expected_unknown),
+            (4, &expected_unsupported),
+            (5, &expected_malformed),
+            (6, &expected_change),
+            (7, &expected_missing_records),
+            (8, &expected_missing_changes),
+        ] {
+            assert_session_machine_error(reply(id), expected);
+        }
     }
 
     #[test]
@@ -2760,7 +3283,15 @@ mod tests {
             request(
                 1,
                 method::INITIALIZE,
-                json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":protocol::SUPPORTED_VERSIONS,"client":{"name":"viewer","version":"1"},"capabilities":{}}),
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {
+                        "min": {"major": 1, "minor": 1},
+                        "max": {"major": 1, "minor": 1}
+                    },
+                    "client": {"name":"viewer","version":"1"},
+                    "capabilities": {}
+                }),
             ),
             request(2, method::OPEN, json!({"input":dataset})),
             request(

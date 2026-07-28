@@ -2,7 +2,7 @@
 
 The Go viewer and Rust engine communicate over stdin/stdout using JSON-RPC 2.0 messages. Each UTF-8 JSON message is framed as `Content-Length: N\r\n\r\n` followed by exactly `N` bytes. Frames larger than 16 MiB are rejected. Stdout is reserved for frames; diagnostics use stderr.
 
-The supported range is protocol 1.0 through 1.1. The language-neutral manifest
+The supported range is protocol 1.0 through 1.2. The language-neutral manifest
 is [`protocol/viewer-session-v1.json`](../../protocol/viewer-session-v1.json).
 Rust bindings live in `elements-session-protocol`; the Go viewer validates its
 bindings against the same manifest.
@@ -62,6 +62,45 @@ planning/work references, or agent completion claims as realization inputs.
 Legacy `planned_architecture` remains separate and does not gain v5 semantics
 merely because the peer negotiated protocol 1.1.
 
+Protocol 1.2 adds a read-only Specification 6 workflow surface. Each underlying
+record-family capability is advertised independently:
+`native_v6_records`, `relationship_registry_v6`,
+`observation_coverage_v6`, `correspondence_v6`, `reconciliation_v6`,
+`migration_v6`, `change_anchors_v3`, `lenses_v6`, and
+`change_contracts_v6`. The nested `workflows_v6` capability independently
+names the eight available operations:
+
+| Capability | Method | Request operation |
+|---|---|---|
+| `workflows_v6.orient` | `workflow/orient` | `orient` |
+| `workflows_v6.propose_architecture` | `workflow/proposeArchitecture` | `propose_architecture` |
+| `workflows_v6.review_architecture_proposal` | `workflow/reviewArchitectureProposal` | `review_architecture_proposal` |
+| `workflows_v6.get_change_contract` | `workflow/getChangeContract` | `get_change_contract` |
+| `workflows_v6.check_proposed_change` | `workflow/checkProposedChange` | `check_proposed_change` |
+| `workflows_v6.reconcile` | `workflow/reconcile` | `reconcile` |
+| `workflows_v6.explain_violation` | `workflow/explainViolation` | `explain_violation` |
+| `workflows_v6.show_lens` | `workflow/showLens` | `show_lens` |
+
+The server omits all 1.2-only capability fields after a 1.0 or 1.1
+negotiation, preserving the exact legacy initialization result shape. It
+rejects every 1.2-only method with `-32601` and
+`data.kind=unsupported_protocol_method` before parsing parameters, resolving a
+session, or reading repository/provider state.
+
+Every workflow method uses `V6WorkflowParams`. The caller supplies the typed
+`elements.workflow/1.0` request and its exact read-only v6 and Element-change
+record sets inline. Each authority collection must be present; an explicit
+empty array is authoritative empty input, while an omitted collection is a
+structured, retryable `not_found` degradation rather than inferred absence.
+The request's `operation` must match the method; a mismatch is a structured
+`invalid_input` error. Inline records use the same strict decoder as the CLI
+loader, including `unsupported` schema and invalid change-history errors. The
+adapter delegates directly to the transport-independent Elements workflow
+service, so continuation tokens, bounds, freshness, evidence, and authority
+labels are identical to CLI/service execution. Supplied records are never
+persisted, and workflow execution does not write to Goals, Beads, Rosetta, or
+any other provider.
+
 After initialization, `session/open` loads an input and returns an opaque session ID and monotonically increasing revision. Read responses include the revision that produced them. Refresh and other mutations publish `session/revision`; `session/invalidated` tells the viewer to discard cached data. A request that requires a current view may carry a revision and receives `revision_conflict` when stale.
 
 Long lists use `page_size` and an opaque `page_token`, returning `items`, `revision`, and optional `next_page_token`. Tokens are scoped to the request, session, and revision and become invalid after revision changes.
@@ -100,6 +139,11 @@ the v5 projections described above. Planned architecture reconciliation remains
 Elements-owned and reports architecture realization, conformance, applicability,
 and freshness only. It never imports Goal fulfillment or Bead status as an
 authoritative realization input.
+
+Version 1.2 retains both legacy surfaces and adds the capability-gated
+Specification 6 workflows described above. Negotiating 1.2 does not combine
+otherwise independent record, migration, change-anchor, lens, contract, or
+workflow capabilities.
 
 Every failure is a JSON-RPC error with stable numeric `code`, a human-readable
 `message`, and optional structured `data` containing a stable `kind`,

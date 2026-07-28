@@ -3,8 +3,9 @@
 use std::{
     collections::BTreeSet,
     ffi::OsString,
+    fs,
     io::{self, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
 };
 
@@ -324,6 +325,45 @@ struct CapabilitiesCli {
         default_value = arch_app::change_provider::DEFAULT_PROJECT_METADATA
     )]
     project_metadata: PathBuf,
+    /// Provider discovery contract. The default remains the retained v1 wire shape.
+    #[arg(long = "contract-version", default_value = "1.0")]
+    contract_version: String,
+}
+
+#[derive(Clone, Debug, clap::Args)]
+struct MigrationV6InputsCli {
+    #[arg(long = "intent-source", required = true)]
+    intent_sources: Vec<PathBuf>,
+    #[arg(long = "change-source")]
+    change_sources: Vec<PathBuf>,
+    #[arg(long = "goal-source")]
+    goal_sources: Vec<PathBuf>,
+    #[arg(long = "consumer-capability-source")]
+    consumer_capability_sources: Vec<PathBuf>,
+    #[arg(long)]
+    target: PathBuf,
+    #[arg(long = "migration-ledger")]
+    migration_ledger: PathBuf,
+    #[arg(long = "review-decisions")]
+    review_decisions: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust intent migration-v6-audit")]
+struct MigrationV6AuditCli {
+    #[command(flatten)]
+    inputs: MigrationV6InputsCli,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust intent migration-v6-apply")]
+struct MigrationV6ApplyCli {
+    #[command(flatten)]
+    inputs: MigrationV6InputsCli,
+    #[arg(long = "reviewed-audit")]
+    reviewed_audit: PathBuf,
+    #[arg(long = "audit-witness")]
+    audit_witness: String,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -586,7 +626,8 @@ impl std::str::FromStr for KindSet {
     "robot_help", "robot_summary", "robot_node", "robot_graph", "robot_cycles",
     "robot_hotspots", "robot_layers", "robot_violations", "robot_search",
     "robot_topo_sort", "robot_shortest_path", "robot_diff", "robot_progress",
-    "robot_rollup", "robot_context", "robot_impact", "robot_plan", "robot_plan_node", "robot_reconcile"
+    "robot_rollup", "robot_context", "robot_impact", "robot_plan", "robot_plan_node", "robot_reconcile",
+    "robot_v6_workflow"
 ])))]
 #[allow(clippy::struct_excessive_bools)] // mirrors the established Go flag surface
 struct Cli {
@@ -636,6 +677,18 @@ struct Cli {
     robot_plan_node: Option<String>,
     #[arg(long)]
     robot_reconcile: bool,
+    /// Execute one typed Specification 6 workflow request from this JSON file.
+    #[arg(long, value_name = "REQUEST_JSON")]
+    robot_v6_workflow: Option<PathBuf>,
+    /// Mixed retained/native v6 architecture JSONL used by --robot-v6-workflow.
+    #[arg(long, default_value = arch_app::change_provider::DEFAULT_V6_RECORDS)]
+    v6_records: PathBuf,
+    /// Immutable Element-change ledger used by --robot-v6-workflow.
+    #[arg(
+        long = "change-ledger",
+        default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER
+    )]
+    workflow_change_ledger: PathBuf,
 
     #[arg(long, value_enum, default_value_t = Scope::All)]
     scope: Scope,
@@ -750,6 +803,11 @@ enum RobotCommand {
         evaluation: IntentEvaluationOptions,
     },
     Reconcile(IntentEvaluationOptions),
+    V6Workflow {
+        request: PathBuf,
+        records: PathBuf,
+        change_ledger: PathBuf,
+    },
     Impact {
         mode: ChangeMode,
         max_depth: Option<usize>,
@@ -849,6 +907,12 @@ impl Cli {
             }
         } else if self.robot_reconcile {
             RobotCommand::Reconcile(self.intent_evaluation())
+        } else if let Some(request) = &self.robot_v6_workflow {
+            RobotCommand::V6Workflow {
+                request: request.clone(),
+                records: self.v6_records.clone(),
+                change_ledger: self.workflow_change_ledger.clone(),
+            }
         } else {
             if self.staged && self.base_ref.is_some() {
                 return Err(invalid("--staged conflicts with --base-ref"));
@@ -903,7 +967,17 @@ fn invalid(message: &str) -> MachineError {
 }
 
 fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocation, MachineError> {
-    let command = cli.command()?;
+    let mut command = cli.command()?;
+    if let RobotCommand::V6Workflow {
+        request,
+        records,
+        change_ledger,
+    } = &mut command
+    {
+        *request = resolve_cli_path(request, working_directory);
+        *records = resolve_cli_path(records, working_directory);
+        *change_ledger = resolve_cli_path(change_ledger, working_directory);
+    }
     if (cli.byte_budget.is_some() || cli.token_budget.is_some() || cli.continuation_token.is_some())
         && !matches!(
             command,
@@ -920,7 +994,7 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
         ));
     }
     let dataset = match command {
-        RobotCommand::Help | RobotCommand::Diff { .. } => None,
+        RobotCommand::Help | RobotCommand::Diff { .. } | RobotCommand::V6Workflow { .. } => None,
         _ => Some(DatasetContext::load_with_repository(
             cli.dataset.as_deref(),
             working_directory,
@@ -1090,6 +1164,24 @@ fn dispatch(
             }
             Some(serde_json::to_value(response))
         }
+        RobotCommand::V6Workflow {
+            ref request,
+            ref records,
+            ref change_ledger,
+        } => {
+            let request = read_v6_workflow_request(request)?;
+            let dataset =
+                arch_app::change_provider::load_v6_workflow_dataset(records, change_ledger)?;
+            Some(serde_json::to_value(
+                arch_app::workflow_v6::execute_dataset(
+                    arch_app::workflow_v6::WorkflowDataset {
+                        v6_records: &dataset.v6_records,
+                        change_records: &dataset.change_records,
+                    },
+                    &request,
+                )?,
+            ))
+        }
         RobotCommand::Impact {
             ref mode,
             max_depth,
@@ -1123,6 +1215,39 @@ fn dispatch(
         write_output(&value, invocation.options.format, stdout, stderr)?;
     }
     Ok(())
+}
+
+fn resolve_cli_path(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn read_v6_workflow_request(
+    path: &Path,
+) -> Result<arch_app::workflow_v6::WorkflowRequest, MachineError> {
+    let bytes = fs::read(path).map_err(|error| {
+        MachineError::new(
+            if error.kind() == io::ErrorKind::NotFound {
+                arch_app::ErrorKind::NotFound
+            } else {
+                arch_app::ErrorKind::Internal
+            },
+            format!("read v6 workflow request {}: {error}", path.display()),
+            error.kind() != io::ErrorKind::InvalidData,
+        )
+        .with_detail("path", path.display().to_string())
+    })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::InvalidInput,
+            format!("invalid v6 workflow request {}: {error}", path.display()),
+            false,
+        )
+        .with_detail("path", path.display().to_string())
+    })
 }
 
 fn write_output(
@@ -1292,6 +1417,7 @@ fn output_error(error: &io::Error) -> MachineError {
     )
 }
 
+#[allow(clippy::too_many_lines)] // one stable public discovery document remains reviewable together
 fn capability_manifest() -> serde_json::Value {
     let commands = robot_commands();
     serde_json::json!({
@@ -1330,7 +1456,11 @@ fn capability_manifest() -> serde_json::Value {
             {"name":"--environment","type":"string"},
             {"name":"--changed-id","type":"string","repeatable":true}
         ],
-        "schemas":{"robot.context":context_response_schema()},
+        "schemas":{
+            "robot.context":context_response_schema(),
+            "elements.workflow":arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION,
+            "elements.capabilities.v6":arch_schema::V6_CAPABILITIES_SCHEMA_VERSION
+        },
         "robot_context_capabilities":{
             "query_normalization":{"supported":true,"version":"1.1"},
             "weighted_resolution":{"supported":true,"version":"1.2","decision_evidence":true},
@@ -1354,6 +1484,14 @@ fn capability_manifest() -> serde_json::Value {
                 "freshness_states":["current","stale","indeterminate"],
                 "resolution_states":["missing","realized","ambiguous","overlap","composed","stale","indeterminate","not_applicable"]
             }
+        },
+        "native_v6_capabilities":{
+            "discovery":{"command":"elements-rust capabilities --contract-version 6.0","schema_version":arch_schema::V6_CAPABILITIES_SCHEMA_VERSION},
+            "workflow_adapter":{"command":"elements-rust --robot-v6-workflow <request.json> --v6-records <records.jsonl> --change-ledger <changes.jsonl>","contract_version":arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION},
+            "migration_audit":{"command":"elements-rust intent migration-v6-audit","read_only":true},
+            "migration_apply":{"command":"elements-rust intent migration-v6-apply","append_only":true},
+            "reference_version":"4.0",
+            "legacy_default_unchanged":true
         },
         "migration_capabilities":{
             "specification_5_audit":{
@@ -1385,7 +1523,7 @@ fn capability_manifest() -> serde_json::Value {
     })
 }
 
-fn robot_commands() -> [(&'static str, &'static str); 18] {
+fn robot_commands() -> [(&'static str, &'static str); 19] {
     [
         ("--robot-help", "capability.manifest"),
         ("--robot-summary", "robot.summary"),
@@ -1405,6 +1543,10 @@ fn robot_commands() -> [(&'static str, &'static str); 18] {
         ("--robot-plan", "robot.plan"),
         ("--robot-plan-node", "robot.plan_node"),
         ("--robot-reconcile", "robot.reconciliation"),
+        (
+            "--robot-v6-workflow",
+            arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION,
+        ),
     ]
 }
 
@@ -1769,6 +1911,8 @@ fn run_intent(
         "migrate-v4" => run_intent_migrate_v4(arguments, cwd, stdout, stderr),
         "migration-check" => run_intent_migration_check(arguments, cwd, stdout, stderr),
         "migration-audit-v5" => run_intent_migration_audit_v5(arguments, cwd, stdout, stderr),
+        "migration-v6-audit" => run_intent_migration_v6_audit(arguments, cwd, stdout, stderr),
+        "migration-v6-apply" => run_intent_migration_v6_apply(arguments, cwd, stdout, stderr),
         _ => mutation_error(stderr, &format!("unknown intent command {command:?}")),
     }
 }
@@ -1822,12 +1966,21 @@ fn run_capabilities(
         Ok(cli) => cli,
         Err(error) => return clap_status(&error, stdout, stderr),
     };
-    match arch_app::change_provider::capabilities(
-        &intent_path(&cli.project_metadata, cwd),
-        &intent_path(&cli.change_ledger, cwd),
-    ) {
-        Ok(response) => write_json_stdout(stdout, stderr, &response),
-        Err(error) => mutation_error(stderr, &error.message),
+    let metadata = intent_path(&cli.project_metadata, cwd);
+    let ledger = intent_path(&cli.change_ledger, cwd);
+    match cli.contract_version.as_str() {
+        "1.0" => match arch_app::change_provider::capabilities(&metadata, &ledger) {
+            Ok(response) => write_json_stdout(stdout, stderr, &response),
+            Err(error) => mutation_error(stderr, &error.message),
+        },
+        "6.0" => match arch_app::change_provider::native_v6_capabilities(&metadata, &ledger) {
+            Ok(response) => write_json_stdout(stdout, stderr, &response),
+            Err(error) => mutation_error(stderr, &error.message),
+        },
+        version => mutation_error(
+            stderr,
+            &format!("unsupported Elements capabilities contract version {version:?}"),
+        ),
     }
 }
 
@@ -1941,7 +2094,7 @@ fn write_change_mutation_response(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate            Validate an intent file or input stream\n  resolve             Resolve one stable planned Element through the read-only provider contract\n  view                Inspect filtered intent records\n  import              Atomically merge an intent batch\n  upsert              Atomically insert or replace one intent record\n  mapping             Suggest a deterministic mapping from an observed element\n  promotion           Generate a read-only proposed-to-accepted review proposal\n  promote             Apply an explicitly approved, digest-bound proposal\n  migrate-v4          Validate and migrate legacy intent with retained recovery bytes\n  migration-check     Verify the deterministic v4 migration and report\n  migration-audit-v5  Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate an intent file or input stream\n  resolve              Resolve one stable planned Element through the read-only provider contract\n  view                 Inspect filtered intent records\n  import               Atomically merge an intent batch\n  upsert               Atomically insert or replace one intent record\n  mapping              Suggest a deterministic mapping from an observed element\n  promotion            Generate a read-only proposed-to-accepted review proposal\n  promote              Apply an explicitly approved, digest-bound proposal\n  migrate-v4           Validate and migrate legacy intent with retained recovery bytes\n  migration-check      Verify the deterministic v4 migration and report\n  migration-audit-v5   Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n  migration-v6-audit   Audit exact retained v5 sources against explicit v6 destinations\n  migration-v6-apply   Apply one exact reviewed audit to append-only v6 destinations\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn run_intent_resolve(
@@ -2300,6 +2453,208 @@ fn run_intent_migration_audit_v5(
         Err(error) => return mutation_error(stderr, &error.message),
     };
     match arch_app::intent_migration::audit_v5(&context.model, &records) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+struct OwnedMigrationSource {
+    name: String,
+    kind: arch_app::v6_migration::MigrationSourceKind,
+    bytes: Vec<u8>,
+}
+
+fn read_migration_sources(
+    cli: &MigrationV6InputsCli,
+    cwd: &Path,
+) -> Result<Vec<OwnedMigrationSource>, String> {
+    let groups = [
+        (
+            &cli.intent_sources,
+            arch_app::v6_migration::MigrationSourceKind::Intent,
+        ),
+        (
+            &cli.change_sources,
+            arch_app::v6_migration::MigrationSourceKind::ElementChange,
+        ),
+        (
+            &cli.goal_sources,
+            arch_app::v6_migration::MigrationSourceKind::GoalReference,
+        ),
+        (
+            &cli.consumer_capability_sources,
+            arch_app::v6_migration::MigrationSourceKind::ConsumerCapability,
+        ),
+    ];
+    let mut sources = Vec::new();
+    for (paths, kind) in groups {
+        for path in paths {
+            let path = resolve_cli_path(path, cwd);
+            let bytes = fs::read(&path)
+                .map_err(|error| format!("read migration source {}: {error}", path.display()))?;
+            sources.push(OwnedMigrationSource {
+                name: path.display().to_string(),
+                kind,
+                bytes,
+            });
+        }
+    }
+    Ok(sources)
+}
+
+fn migration_source_views(
+    sources: &[OwnedMigrationSource],
+) -> Vec<arch_app::v6_migration::MigrationSource<'_>> {
+    sources
+        .iter()
+        .map(|source| arch_app::v6_migration::MigrationSource {
+            source_name: &source.name,
+            kind: source.kind,
+            bytes: &source.bytes,
+        })
+        .collect()
+}
+
+fn read_optional_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!(
+            "read migration destination {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn read_review_decisions(
+    path: Option<&PathBuf>,
+    cwd: &Path,
+) -> Result<arch_app::v6_migration::MigrationReviewDecisions, String> {
+    let Some(path) = path else {
+        return Ok(arch_app::v6_migration::MigrationReviewDecisions::default());
+    };
+    let path = resolve_cli_path(path, cwd);
+    let bytes = fs::read(&path).map_err(|error| {
+        format!(
+            "read migration review decisions {}: {error}",
+            path.display()
+        )
+    })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "invalid migration review decisions {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn run_intent_migration_v6_audit(
+    arguments: Vec<OsString>,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match MigrationV6AuditCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let sources = match read_migration_sources(&cli.inputs, cwd) {
+        Ok(sources) => sources,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    let decisions = match read_review_decisions(cli.inputs.review_decisions.as_ref(), cwd) {
+        Ok(decisions) => decisions,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    let target = resolve_cli_path(&cli.inputs.target, cwd);
+    let ledger = resolve_cli_path(&cli.inputs.migration_ledger, cwd);
+    let target_bytes = match read_optional_bytes(&target) {
+        Ok(bytes) => bytes,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    let ledger_bytes = match read_optional_bytes(&ledger) {
+        Ok(bytes) => bytes,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    let provider = match arch_app::change_provider::native_v6_migration_provider_contract() {
+        Ok(provider) => provider,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    match arch_app::v6_migration::audit_v5_to_v6(
+        &migration_source_views(&sources),
+        &provider,
+        &decisions,
+        &target_bytes,
+        &ledger_bytes,
+    ) {
+        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_intent_migration_v6_apply(
+    arguments: Vec<OsString>,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match MigrationV6ApplyCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    let audit_path = resolve_cli_path(&cli.reviewed_audit, cwd);
+    let audit_bytes = match fs::read(&audit_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return mutation_error(
+                stderr,
+                &format!(
+                    "read reviewed migration audit {}: {error}",
+                    audit_path.display()
+                ),
+            );
+        }
+    };
+    let reviewed: arch_app::v6_migration::MigrationAudit =
+        match serde_json::from_slice(&audit_bytes) {
+            Ok(reviewed) => reviewed,
+            Err(error) => {
+                return mutation_error(
+                    stderr,
+                    &format!(
+                        "invalid reviewed migration audit {}: {error}",
+                        audit_path.display()
+                    ),
+                );
+            }
+        };
+    let sources = match read_migration_sources(&cli.inputs, cwd) {
+        Ok(sources) => sources,
+        Err(error) => return mutation_error(stderr, &error),
+    };
+    let decisions = if cli.inputs.review_decisions.is_some() {
+        match read_review_decisions(cli.inputs.review_decisions.as_ref(), cwd) {
+            Ok(decisions) => decisions,
+            Err(error) => return mutation_error(stderr, &error),
+        }
+    } else {
+        reviewed.review_decisions.clone()
+    };
+    let provider = match arch_app::change_provider::native_v6_migration_provider_contract() {
+        Ok(provider) => provider,
+        Err(error) => return mutation_error(stderr, &error.message),
+    };
+    let target = resolve_cli_path(&cli.inputs.target, cwd);
+    let ledger = resolve_cli_path(&cli.inputs.migration_ledger, cwd);
+    match arch_app::v6_migration::apply_v5_to_v6(
+        &migration_source_views(&sources),
+        &provider,
+        &decisions,
+        &reviewed,
+        &cli.audit_witness,
+        &target,
+        &ledger,
+    ) {
         Ok(response) => write_json_stdout(stdout, stderr, &response),
         Err(error) => mutation_error(stderr, &error.message),
     }
@@ -2881,6 +3236,7 @@ fn prepare_scaffold(
         || cli.robot_help
         || cli.robot_diff
         || cli.robot_impact
+        || cli.robot_v6_workflow.is_some()
     {
         return Ok(());
     }
@@ -3359,6 +3715,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // legacy and native discovery compatibility are one matrix
     fn capabilities_discover_the_exact_read_command_and_resolution_is_write_free() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join(".elements")).unwrap();
@@ -3433,6 +3790,50 @@ mod tests {
         stdout.clear();
         assert_eq!(
             run_from(
+                ["x", "capabilities", "--contract-version", "6.0"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let native: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(native["schema_version"], "elements.capabilities/2.0");
+        assert_eq!(native["reference_versions"], serde_json::json!(["4.0"]));
+        let operations = native["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|capability| capability["operation"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        for operation in [
+            "planned_assertion.records",
+            "relationship_registry.records",
+            "observation_coverage.records",
+            "correspondence.records",
+            "reconciliation.records",
+            "migration.audit",
+            "migration.apply",
+            "change_anchor.records",
+            "lens_registry.records",
+            "workflow.orient",
+            "workflow.get_change_contract",
+        ] {
+            assert!(operations.contains(operation), "missing {operation}");
+        }
+        assert_eq!(
+            native["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|capability| capability["operation"] == "migration.apply")
+                .unwrap()["command"],
+            serde_json::json!(["intent", "migration-v6-apply"])
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
                 ["x", "change", "resolve", "--freshness", "stale"],
                 root.path(),
                 &mut stdout,
@@ -3454,6 +3855,244 @@ mod tests {
         );
         assert_eq!(fs::read(ledger_path).unwrap(), original);
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // complete typed pagination and authority-boundary proof
+    fn robot_v6_workflow_is_typed_deterministic_bounded_and_foreign_write_free() {
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join("records.jsonl");
+        let changes = root.path().join("changes.jsonl");
+        let request = root.path().join("request.json");
+        let goals = root.path().join("goals.jsonl");
+        let beads = root.path().join("beads.jsonl");
+        fs::write(
+            &records,
+            include_bytes!("../../../testdata/specification-v6/wire-contracts.jsonl"),
+        )
+        .unwrap();
+        fs::write(
+            &changes,
+            include_bytes!("../../../testdata/specification-v6/change-anchors.jsonl"),
+        )
+        .unwrap();
+        fs::write(&goals, b"foreign-goals-authority\n").unwrap();
+        fs::write(&beads, b"foreign-beads-authority\n").unwrap();
+        fs::write(
+            &request,
+            br#"{"schema_version":"elements.workflow/1.0","role":"planner","detail":"expert","page":{"limit":1,"max_bytes":32768,"max_tokens":8192},"operation":"orient","focus_element_ids":[]}"#,
+        )
+        .unwrap();
+        let before = [
+            fs::read(&records).unwrap(),
+            fs::read(&changes).unwrap(),
+            fs::read(&goals).unwrap(),
+            fs::read(&beads).unwrap(),
+        ];
+        let run = || {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let status = run_from(
+                [
+                    "x",
+                    "--robot-v6-workflow",
+                    "request.json",
+                    "--v6-records",
+                    "records.jsonl",
+                    "--change-ledger",
+                    "changes.jsonl",
+                    "--scaffold-check",
+                    "off",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(
+                status,
+                ExitStatus::Success,
+                "{}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert!(stderr.is_empty());
+            stdout
+        };
+        let first = run();
+        let second = run();
+        assert_eq!(first, second);
+        let response: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(response["schema_version"], "elements.workflow/1.0");
+        assert_eq!(response["operation"], "orient");
+        assert_eq!(response["page"]["returned"], 1);
+        assert_eq!(response["page"]["has_more"], true);
+        assert!(response["page"]["continuation"].is_string());
+        let continuation = response["page"]["continuation"].as_str().unwrap();
+        let mut next_request = serde_json::json!({
+            "schema_version": "elements.workflow/1.0",
+            "role": "planner",
+            "detail": "expert",
+            "page": {
+                "continuation": continuation,
+                "limit": 1,
+                "max_bytes": 32768,
+                "max_tokens": 8192
+            },
+            "operation": "orient",
+            "focus_element_ids": []
+        });
+        fs::write(&request, serde_json::to_vec(&next_request).unwrap()).unwrap();
+        let next = run();
+        let next_response: serde_json::Value = serde_json::from_slice(&next).unwrap();
+        assert_eq!(next_response["page"]["offset"], 1);
+        assert_eq!(
+            next_response["source_content_witness"],
+            response["source_content_witness"]
+        );
+        assert_eq!(next_response["authority"], response["authority"]);
+        assert_eq!(fs::read(records).unwrap(), before[0]);
+        assert_eq!(fs::read(changes).unwrap(), before[1]);
+        assert_eq!(fs::read(&goals).unwrap(), before[2]);
+        assert_eq!(fs::read(&beads).unwrap(), before[3]);
+
+        next_request["schema_version"] = serde_json::json!("elements.workflow/99.0");
+        next_request["page"]["continuation"] = serde_json::Value::Null;
+        fs::write(&request, serde_json::to_vec(&next_request).unwrap()).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "--robot-v6-workflow",
+                    "request.json",
+                    "--v6-records",
+                    "records.jsonl",
+                    "--change-ledger",
+                    "changes.jsonl",
+                    "--scaffold-check",
+                    "off",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "invalid_input");
+        assert_eq!(fs::read(&goals).unwrap(), before[2]);
+        assert_eq!(fs::read(&beads).unwrap(), before[3]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // complete audit/apply/idempotency transport proof
+    fn v6_migration_cli_requires_reviewed_witness_and_only_appends_explicit_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.jsonl");
+        let target = root.path().join("target.jsonl");
+        let links = root.path().join("links.jsonl");
+        let audit_path = root.path().join("audit.json");
+        let goals = root.path().join("goals.jsonl");
+        let beads = root.path().join("beads.jsonl");
+        let retained =
+            include_bytes!("../../../testdata/specification-v6/migration-v5-intent.jsonl");
+        fs::write(&source, retained).unwrap();
+        fs::write(&target, retained).unwrap();
+        fs::write(&goals, b"foreign-goals-authority\n").unwrap();
+        fs::write(&beads, b"foreign-beads-authority\n").unwrap();
+        let original_source = fs::read(&source).unwrap();
+        let original_goals = fs::read(&goals).unwrap();
+        let original_beads = fs::read(&beads).unwrap();
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "migration-v6-audit",
+                    "--intent-source",
+                    "source.jsonl",
+                    "--target",
+                    "target.jsonl",
+                    "--migration-ledger",
+                    "links.jsonl",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+        let audit: arch_app::v6_migration::MigrationAudit =
+            serde_json::from_slice(&stdout).unwrap();
+        assert!(!audit.blocked);
+        assert_eq!(audit.total_source_records, audit.accounted_source_records);
+        fs::write(&audit_path, &stdout).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original_source);
+        assert_eq!(fs::read(&target).unwrap(), retained);
+        assert!(!links.exists());
+
+        let apply = |witness: &str| {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let status = run_from(
+                [
+                    "x",
+                    "intent",
+                    "migration-v6-apply",
+                    "--intent-source",
+                    "source.jsonl",
+                    "--target",
+                    "target.jsonl",
+                    "--migration-ledger",
+                    "links.jsonl",
+                    "--reviewed-audit",
+                    "audit.json",
+                    "--audit-witness",
+                    witness,
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            );
+            (status, stdout, stderr)
+        };
+        let (status, bad_stdout, _bad_stderr) = apply(&format!("sha256:{}", "0".repeat(64)));
+        assert_eq!(status, ExitStatus::Failure);
+        assert!(bad_stdout.is_empty());
+        assert_eq!(fs::read(&target).unwrap(), retained);
+        assert!(!links.exists());
+
+        let (status, stdout, stderr) = apply(&audit.audit_witness);
+        assert_eq!(
+            status,
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let applied: arch_app::v6_migration::MigrationApplyResult =
+            serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(applied.status, "applied");
+        assert!(fs::read(&target).unwrap().starts_with(retained));
+        assert!(links.exists());
+
+        let (status, stdout, stderr) = apply(&audit.audit_witness);
+        assert_eq!(
+            status,
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let retried: arch_app::v6_migration::MigrationApplyResult =
+            serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(retried.status, "already_applied");
+        assert_eq!(fs::read(source).unwrap(), original_source);
+        assert_eq!(fs::read(goals).unwrap(), original_goals);
+        assert_eq!(fs::read(beads).unwrap(), original_beads);
     }
 
     #[test]

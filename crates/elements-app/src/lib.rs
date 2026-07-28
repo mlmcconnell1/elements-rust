@@ -36,6 +36,8 @@ pub mod robot_plan;
 pub mod robot_read;
 pub mod robot_reconcile;
 pub mod scaffold;
+pub mod v6_migration;
+pub mod workflow_v6;
 
 pub const DEFAULT_SCAFFOLD: &str = ".elements/elements.scaffold.jsonl";
 
@@ -228,6 +230,7 @@ pub enum ErrorKind {
     NotFound,
     Conflict,
     StaleState,
+    Unsupported,
     Internal,
 }
 
@@ -240,6 +243,7 @@ impl ErrorKind {
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
             Self::StaleState => "stale_state",
+            Self::Unsupported => "unsupported",
             Self::Internal => "internal",
         }
     }
@@ -252,6 +256,7 @@ impl ErrorKind {
             Self::NotFound => 10_002,
             Self::Conflict => 10_003,
             Self::StaleState => 10_004,
+            Self::Unsupported => 10_005,
             Self::Internal => 10_500,
         }
     }
@@ -342,6 +347,14 @@ mod tests {
             machine.details.get("id").map(String::as_str),
             Some("file:x.go")
         );
+    }
+
+    #[test]
+    fn unsupported_errors_have_a_stable_transport_identity() {
+        assert_eq!(ErrorKind::Unsupported.as_str(), "unsupported");
+        assert_eq!(ErrorKind::Unsupported.code(), 10_005);
+        let machine = MachineError::new(ErrorKind::Unsupported, "future schema", false);
+        assert_eq!(machine.code, 10_005);
     }
 
     #[test]

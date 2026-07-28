@@ -1,29 +1,72 @@
 //! Read-only capability discovery and exact Element-change resolution snapshots.
 
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
-use elements_core::change_ledger::EffectiveElementChange;
+use elements_core::change_ledger::{EffectiveElementChange, ElementChangeLedger};
 use elements_schema::{
-    ChangeApplicabilityStatus, ChangeResolutionFreshness, ElementChangeOutcome,
-    ElementChangeResolutionDocument, ElementId, ElementsCapabilitiesDocument, IntentLifecycle,
-    NonBlankText, PlannedElementApplicability, PlannedElementAvailability, PlannedElementFreshness,
-    PlannedElementRealizationState, PlannedElementResolutionDocument,
-    PlannedElementResolutionStatus, ProjectId, ProjectMetadata, ResolvedChangeApplicability,
-    ResolvedChangeLifecycle, ResolvedElementChange, ResolvedPlannedElement,
-    ResolvedPlannedElementRevision, V5_INTENT_SCHEMA_VERSION,
+    ChangeApplicabilityStatus, ChangeResolutionFreshness, ElementChangeLedgerRecord,
+    ElementChangeOutcome, ElementChangeResolutionDocument, ElementId, ElementsCapabilitiesDocument,
+    IntentLifecycle, NonBlankText, PlannedElementApplicability, PlannedElementAvailability,
+    PlannedElementFreshness, PlannedElementRealizationState, PlannedElementResolutionDocument,
+    PlannedElementResolutionStatus, ProjectId, ProjectMetadata, ProviderOperationAvailability,
+    ResolvedChangeApplicability, ResolvedChangeLifecycle, ResolvedElementChange,
+    ResolvedPlannedElement, ResolvedPlannedElementRevision, V5_INTENT_SCHEMA_VERSION,
+    V6_CAPABILITIES_SCHEMA_VERSION, V6DecodeError, V6DecodeErrorCode, V6Record, decode_v6_record,
+    v6_schema_manifest,
 };
+use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
     DatasetContext, ErrorKind, MachineError, change_ledger, robot_plan,
     robot_reconcile::IntentEvaluationOptions,
+    v6_migration::MigrationProviderContract,
+    workflow_v6::{self, WORKFLOW_SCHEMA_VERSION},
 };
 
 /// Default stable project metadata artifact.
 pub const DEFAULT_PROJECT_METADATA: &str = ".elements/elements.project.json";
+/// Default mixed retained/native v6 architecture record stream.
+pub const DEFAULT_V6_RECORDS: &str = ".elements/elements.v6.jsonl";
 
 /// Provider version witnessed by capability and resolution clients.
 pub const PROVIDER_VERSION: &str = concat!("elements-rust/", env!("CARGO_PKG_VERSION"));
+
+/// One independently negotiable Specification 6 capability.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NativeV6ProviderCapability {
+    pub operation: String,
+    pub contract_version: String,
+    pub availability: ProviderOperationAvailability,
+    pub read_only: bool,
+    pub append_only: bool,
+    pub command: Vec<String>,
+    pub authority: String,
+}
+
+/// Native v6 provider discovery, intentionally separate from the retained v1
+/// capability document returned by the default `capabilities` command.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NativeV6CapabilitiesDocument {
+    pub schema_version: &'static str,
+    pub system_spec_version: &'static str,
+    pub provider: &'static str,
+    pub provider_version: String,
+    pub project_id: ProjectId,
+    pub reference_versions: Vec<&'static str>,
+    pub retained_compatibility_versions: Vec<&'static str>,
+    pub record_schema_versions: BTreeMap<&'static str, &'static str>,
+    pub capabilities: Vec<NativeV6ProviderCapability>,
+    pub capability_witness: String,
+}
+
+/// Owned authoritative inputs for one CLI/session-neutral v6 workflow call.
+#[derive(Clone, Debug)]
+pub struct LoadedV6WorkflowDataset {
+    pub v6_records: Vec<V6Record>,
+    pub change_records: Vec<ElementChangeLedgerRecord>,
+}
 
 fn provider_version() -> Result<NonBlankText, MachineError> {
     NonBlankText::new(PROVIDER_VERSION).map_err(|error| {
@@ -81,6 +124,374 @@ pub fn capabilities(
         provider_version()?,
         metadata.project_id().clone(),
     ))
+}
+
+/// Advertises native Specification 6 contracts without changing the retained
+/// default provider-discovery response.
+///
+/// # Errors
+///
+/// Returns a typed failure when project metadata or the durable change ledger
+/// is unavailable or invalid.
+pub fn native_v6_capabilities(
+    project_metadata_path: &Path,
+    ledger_path: &Path,
+) -> Result<NativeV6CapabilitiesDocument, MachineError> {
+    let metadata = load_project_metadata(project_metadata_path)?;
+    change_ledger::load(ledger_path)?;
+    let manifest = v6_schema_manifest();
+    let capabilities = native_v6_capability_entries();
+    Ok(NativeV6CapabilitiesDocument {
+        schema_version: V6_CAPABILITIES_SCHEMA_VERSION,
+        system_spec_version: manifest.system_spec_version,
+        provider: "elements",
+        provider_version: PROVIDER_VERSION.into(),
+        project_id: metadata.project_id().clone(),
+        reference_versions: vec!["4.0"],
+        retained_compatibility_versions: manifest.retained_compatibility_versions,
+        record_schema_versions: v6_record_schema_versions(),
+        capability_witness: native_v6_capability_witness(&capabilities)?,
+        capabilities,
+    })
+}
+
+/// Exact installed-provider contract consumed by the audited migration CLI.
+///
+/// # Errors
+///
+/// Returns an internal typed failure only if the compile-time capability
+/// advertisement cannot be serialized.
+pub fn native_v6_migration_provider_contract() -> Result<MigrationProviderContract, MachineError> {
+    let capabilities = native_v6_capability_entries();
+    Ok(MigrationProviderContract {
+        provider_id: PROVIDER_VERSION.into(),
+        system_spec_version: "6.0".into(),
+        planned_assertion_schema_version: elements_schema::V6_PLANNED_ASSERTION_SCHEMA_VERSION
+            .into(),
+        retained_intent_v5_readable: true,
+        retained_change_v2_readable: true,
+        append_native_v6: true,
+        capability_witness: native_v6_capability_witness(&capabilities)?,
+    })
+}
+
+/// Loads a mixed retained/native architecture stream and an immutable change
+/// ledger for one read-only v6 workflow execution.
+///
+/// Retained v5 intent records are left uninterpreted. Unknown record schemas
+/// and malformed native v6 records fail deterministically with source location.
+///
+/// # Errors
+///
+/// Returns typed I/O, schema, validation, or change-ledger replay failures.
+pub fn load_v6_workflow_dataset(
+    records_path: &Path,
+    change_ledger_path: &Path,
+) -> Result<LoadedV6WorkflowDataset, MachineError> {
+    let bytes = fs::read(records_path).map_err(|error| {
+        MachineError::new(
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ErrorKind::NotFound
+            } else {
+                ErrorKind::Internal
+            },
+            format!(
+                "read v6 architecture records {}: {error}",
+                records_path.display()
+            ),
+            error.kind() != std::io::ErrorKind::InvalidData,
+        )
+        .with_detail("path", records_path.display().to_string())
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|error| {
+        MachineError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "v6 architecture records {} are not UTF-8: {error}",
+                records_path.display()
+            ),
+            false,
+        )
+        .with_detail("path", records_path.display().to_string())
+    })?;
+    let mut v6_records = Vec::new();
+    let mut record_index = 0;
+    for (line_index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let envelope = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}:{}: malformed architecture JSON: {error}",
+                    records_path.display(),
+                    line_index + 1
+                ),
+                false,
+            )
+        })?;
+        if let Some(record) = decode_v6_workflow_architecture_value(
+            &envelope,
+            record_index,
+            &format!("{}:{}", records_path.display(), line_index + 1),
+        )? {
+            v6_records.push(record);
+        }
+        record_index += 1;
+    }
+    let ledger = change_ledger::load(change_ledger_path)?;
+    Ok(LoadedV6WorkflowDataset {
+        v6_records,
+        change_records: ledger.records().to_vec(),
+    })
+}
+
+/// Strictly decodes caller-supplied workflow authority values without reading
+/// or persisting provider state.
+///
+/// Retained v5 intent values remain readable but are not promoted to native v6
+/// records. Native v6 records are strictly decoded and validated. Element
+/// change values are fully replayed so invalid amendment histories fail before
+/// workflow execution.
+///
+/// # Errors
+///
+/// Returns `Unsupported` for a well-formed but unsupported architecture schema
+/// or record kind, and `InvalidInput` for malformed known schemas or invalid
+/// Element-change records and histories.
+pub fn decode_v6_workflow_dataset(
+    architecture_records: &[Value],
+    change_records: &[Value],
+) -> Result<LoadedV6WorkflowDataset, MachineError> {
+    let v6_records = architecture_records
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            decode_v6_workflow_architecture_value(value, index, &format!("v6_records[{index}]"))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let decoded_changes = change_records
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            serde_json::from_value::<ElementChangeLedgerRecord>(value.clone()).map_err(|error| {
+                MachineError::new(
+                    ErrorKind::InvalidInput,
+                    format!("change_records[{index}]: invalid Element change record: {error}"),
+                    false,
+                )
+                .with_detail("record_family", "element_change")
+                .with_detail("record_index", index.to_string())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ledger = ElementChangeLedger::replay(decoded_changes).map_err(|error| {
+        MachineError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid Element change ledger: {error}"),
+            false,
+        )
+    })?;
+    Ok(LoadedV6WorkflowDataset {
+        v6_records,
+        change_records: ledger.records().to_vec(),
+    })
+}
+
+fn decode_v6_workflow_architecture_value(
+    value: &Value,
+    index: usize,
+    location: &str,
+) -> Result<Option<V6Record>, MachineError> {
+    let Some(schema) = value.get("schema_version").and_then(Value::as_str) else {
+        return Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            format!("{location}: architecture record requires a string schema_version"),
+            false,
+        )
+        .with_detail("record_family", "architecture")
+        .with_detail("record_index", index.to_string()));
+    };
+    if schema == V5_INTENT_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let native_schemas = v6_schema_manifest()
+        .record_schema_versions
+        .into_values()
+        .collect::<Vec<_>>();
+    if !native_schemas.contains(&schema) {
+        return Err(MachineError::new(
+            ErrorKind::Unsupported,
+            format!("{location}: unsupported architecture schema {schema:?}"),
+            false,
+        )
+        .with_detail("record_family", "architecture")
+        .with_detail("record_index", index.to_string())
+        .with_detail("schema_version", schema));
+    }
+    let encoded = serde_json::to_string(value).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("{location}: serialize architecture record: {error}"),
+            false,
+        )
+    })?;
+    decode_v6_record(&encoded)
+        .map(Some)
+        .map_err(|error| v6_decode_error(error, index, location))
+}
+
+fn v6_decode_error(error: V6DecodeError, index: usize, location: &str) -> MachineError {
+    let kind = if error.code == V6DecodeErrorCode::UnsupportedRecordType {
+        ErrorKind::Unsupported
+    } else {
+        ErrorKind::InvalidInput
+    };
+    let decode_code = serde_json::to_value(error.code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into());
+    let mut machine = MachineError::new(kind, format!("{location}: {error}"), false)
+        .with_detail("record_family", "architecture")
+        .with_detail("record_index", index.to_string())
+        .with_detail("decode_code", decode_code);
+    if let Some(record_type) = error.record_type {
+        machine = machine.with_detail("record_type", record_type);
+    }
+    if let Some(schema_version) = error.schema_version {
+        machine = machine.with_detail("schema_version", schema_version);
+    }
+    machine
+}
+
+fn v6_record_schema_versions() -> BTreeMap<&'static str, &'static str> {
+    let mut versions = v6_schema_manifest().record_schema_versions;
+    versions.insert(
+        "change_anchor",
+        elements_schema::ELEMENT_CHANGE_V3_SCHEMA_VERSION,
+    );
+    versions.insert(
+        "change_amendment",
+        elements_schema::CHANGE_AMENDMENT_SCHEMA_VERSION,
+    );
+    versions.insert(
+        "migration_audit",
+        crate::v6_migration::V6_MIGRATION_AUDIT_SCHEMA_VERSION,
+    );
+    versions.insert(
+        "migration_link",
+        crate::v6_migration::V6_MIGRATION_LINK_SCHEMA_VERSION,
+    );
+    versions.insert("workflow", WORKFLOW_SCHEMA_VERSION);
+    versions
+}
+
+fn native_v6_capability_entries() -> Vec<NativeV6ProviderCapability> {
+    let schema_contracts = [
+        ("planned_assertion.records", "planned_assertion"),
+        ("semantic_graph.records", "observed_graph"),
+        ("relationship_registry.records", "relationship_registry"),
+        ("observation_coverage.records", "observation_coverage"),
+        ("correspondence.records", "correspondence"),
+        ("reconciliation.records", "reconciliation"),
+        ("lens_registry.records", "lens_registry"),
+        ("change_anchor.records", "change_anchor"),
+    ];
+    let versions = v6_record_schema_versions();
+    let mut capabilities = schema_contracts
+        .into_iter()
+        .map(|(operation, schema)| NativeV6ProviderCapability {
+            operation: operation.into(),
+            contract_version: versions[schema].into(),
+            availability: ProviderOperationAvailability::Available,
+            read_only: true,
+            append_only: false,
+            command: vec![
+                "capabilities".into(),
+                "--contract-version".into(),
+                "6.0".into(),
+            ],
+            authority: "elements_architecture_records_only".into(),
+        })
+        .collect::<Vec<_>>();
+    capabilities.extend([
+        NativeV6ProviderCapability {
+            operation: "migration.audit".into(),
+            contract_version: crate::v6_migration::V6_MIGRATION_AUDIT_SCHEMA_VERSION.into(),
+            availability: ProviderOperationAvailability::Available,
+            read_only: true,
+            append_only: false,
+            command: vec!["intent".into(), "migration-v6-audit".into()],
+            authority: "elements_migration_projection_only".into(),
+        },
+        NativeV6ProviderCapability {
+            operation: "migration.apply".into(),
+            contract_version: crate::v6_migration::V6_MIGRATION_LINK_SCHEMA_VERSION.into(),
+            availability: ProviderOperationAvailability::Available,
+            read_only: false,
+            append_only: true,
+            command: vec!["intent".into(), "migration-v6-apply".into()],
+            authority: "elements_native_v6_and_migration_link_append_only".into(),
+        },
+        NativeV6ProviderCapability {
+            operation: "legacy.planned_element.resolve".into(),
+            contract_version: elements_schema::PLANNED_ELEMENT_RESOLUTION_CONTRACT.into(),
+            availability: ProviderOperationAvailability::Available,
+            read_only: true,
+            append_only: false,
+            command: vec!["intent".into(), "resolve".into()],
+            authority: "retained_v5_projection_only".into(),
+        },
+    ]);
+    capabilities.extend(
+        workflow_v6::capabilities()
+            .capabilities
+            .into_iter()
+            .map(|workflow| NativeV6ProviderCapability {
+                operation: format!(
+                    "workflow.{}",
+                    serde_json::to_value(workflow.operation)
+                        .expect("workflow operation serializes")
+                        .as_str()
+                        .expect("workflow operation is a string")
+                ),
+                contract_version: workflow.contract_version.into(),
+                availability: ProviderOperationAvailability::Available,
+                read_only: workflow.read_only,
+                append_only: false,
+                command: vec!["--robot-v6-workflow".into()],
+                authority: "elements_architecture_records_only".into(),
+            }),
+    );
+    capabilities.sort_by(|left, right| left.operation.cmp(&right.operation));
+    capabilities
+}
+
+fn native_v6_capability_witness(
+    capabilities: &[NativeV6ProviderCapability],
+) -> Result<String, MachineError> {
+    let bytes = serde_json::to_vec(&(
+        PROVIDER_VERSION,
+        v6_record_schema_versions(),
+        capabilities,
+        ["4.0"],
+    ))
+    .map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("serialize native v6 capability witness: {error}"),
+            false,
+        )
+    })?;
+    let mut digest = Sha256::new();
+    digest.update(b"elements.provider-capabilities.v6/1\0");
+    digest.update(bytes);
+    Ok(format!("sha256:{:x}", digest.finalize()))
 }
 
 /// Produces one deterministic immutable Goals-compatible exact-change snapshot.
@@ -446,6 +857,27 @@ mod tests {
 
     use super::*;
 
+    fn jsonl_values(input: &str) -> Vec<Value> {
+        input
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn assert_error_parity(
+        file_error: &MachineError,
+        inline_error: &MachineError,
+        expected_kind: ErrorKind,
+    ) {
+        assert_eq!(file_error.kind, expected_kind);
+        assert_eq!(inline_error.kind, expected_kind);
+        assert_eq!(file_error.code, inline_error.code);
+        assert_eq!(file_error.recoverable, inline_error.recoverable);
+        assert_eq!(file_error.details, inline_error.details);
+    }
+
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let metadata = root.path().join("elements.project.json");
@@ -589,6 +1021,183 @@ mod tests {
         );
         fs::write(&ledger, "{broken\n").unwrap();
         assert!(capabilities(&metadata, &ledger).is_err());
+    }
+
+    #[test]
+    fn native_v6_capabilities_are_independent_versioned_and_witnessed() {
+        let (_root, metadata, ledger) = fixture();
+        let legacy = serde_json::to_value(capabilities(&metadata, &ledger).unwrap()).unwrap();
+        let native = native_v6_capabilities(&metadata, &ledger).unwrap();
+        assert_eq!(legacy["schema_version"], "elements.capabilities/1.0");
+        assert_eq!(native.schema_version, V6_CAPABILITIES_SCHEMA_VERSION);
+        assert_eq!(native.reference_versions, ["4.0"]);
+        assert_eq!(
+            native.record_schema_versions["planned_assertion"],
+            "elements.intent/4.0"
+        );
+        assert_eq!(
+            native.record_schema_versions["change_anchor"],
+            "elements.change/3.0"
+        );
+        for operation in [
+            "planned_assertion.records",
+            "semantic_graph.records",
+            "relationship_registry.records",
+            "observation_coverage.records",
+            "correspondence.records",
+            "reconciliation.records",
+            "migration.audit",
+            "migration.apply",
+            "change_anchor.records",
+            "lens_registry.records",
+            "workflow.get_change_contract",
+            "workflow.show_lens",
+        ] {
+            assert!(
+                native
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability.operation == operation),
+                "missing independent capability {operation}"
+            );
+        }
+        let apply = native
+            .capabilities
+            .iter()
+            .find(|capability| capability.operation == "migration.apply")
+            .unwrap();
+        assert!(!apply.read_only);
+        assert!(apply.append_only);
+        assert_eq!(
+            apply.command,
+            ["intent", "migration-v6-apply"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+        assert!(native.capability_witness.starts_with("sha256:"));
+        assert_eq!(
+            native.capability_witness,
+            native_v6_migration_provider_contract()
+                .unwrap()
+                .capability_witness
+        );
+    }
+
+    #[test]
+    fn workflow_loader_reads_native_and_retained_inputs_without_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join("elements.v6.jsonl");
+        let changes = root.path().join("elements.changes.jsonl");
+        let retained = include_str!("../../../testdata/specification-v6/migration-v5-intent.jsonl");
+        let native = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl");
+        fs::write(&records, format!("{retained}{native}")).unwrap();
+        fs::write(
+            &changes,
+            include_bytes!("../../../testdata/specification-v6/change-anchors.jsonl"),
+        )
+        .unwrap();
+        let before_records = fs::read(&records).unwrap();
+        let before_changes = fs::read(&changes).unwrap();
+        let loaded = load_v6_workflow_dataset(&records, &changes).unwrap();
+        assert!(!loaded.v6_records.is_empty());
+        assert!(!loaded.change_records.is_empty());
+        assert_eq!(fs::read(records).unwrap(), before_records);
+        assert_eq!(fs::read(changes).unwrap(), before_changes);
+    }
+
+    #[test]
+    fn workflow_inline_decoder_matches_file_loader_for_valid_mixed_authorities() {
+        let root = tempfile::tempdir().unwrap();
+        let records_path = root.path().join("elements.v6.jsonl");
+        let changes_path = root.path().join("elements.changes.jsonl");
+        let retained = include_str!("../../../testdata/specification-v6/migration-v5-intent.jsonl");
+        let native = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl");
+        let changes = include_str!("../../../testdata/specification-v6/change-anchors.jsonl");
+        fs::write(&records_path, format!("{retained}{native}")).unwrap();
+        fs::write(&changes_path, changes).unwrap();
+
+        let file = load_v6_workflow_dataset(&records_path, &changes_path).unwrap();
+        let mut architecture_values = jsonl_values(retained);
+        architecture_values.extend(jsonl_values(native));
+        let inline =
+            decode_v6_workflow_dataset(&architecture_values, &jsonl_values(changes)).unwrap();
+
+        assert_eq!(
+            format!("{:?}", file.v6_records),
+            format!("{:?}", inline.v6_records)
+        );
+        assert_eq!(file.change_records, inline.change_records);
+    }
+
+    #[test]
+    fn workflow_decoders_classify_unknown_schema_as_unsupported_with_parity() {
+        let root = tempfile::tempdir().unwrap();
+        let records_path = root.path().join("elements.v6.jsonl");
+        let changes_path = root.path().join("elements.changes.jsonl");
+        let value = serde_json::json!({
+            "schema_version": "elements.future/1.0",
+            "record_type": "future_architecture"
+        });
+        fs::write(&records_path, format!("{value}\n")).unwrap();
+
+        let file_error = load_v6_workflow_dataset(&records_path, &changes_path).unwrap_err();
+        let inline_error = decode_v6_workflow_dataset(&[value], &[]).unwrap_err();
+
+        assert_error_parity(&file_error, &inline_error, ErrorKind::Unsupported);
+        assert_eq!(
+            inline_error
+                .details
+                .get("schema_version")
+                .map(String::as_str),
+            Some("elements.future/1.0")
+        );
+    }
+
+    #[test]
+    fn workflow_decoders_classify_malformed_native_record_as_invalid_with_parity() {
+        let root = tempfile::tempdir().unwrap();
+        let records_path = root.path().join("elements.v6.jsonl");
+        let changes_path = root.path().join("elements.changes.jsonl");
+        let value = serde_json::json!({
+            "schema_version": elements_schema::V6_PLANNED_ASSERTION_SCHEMA_VERSION,
+            "record_type": "planned_architecture_assertion"
+        });
+        fs::write(&records_path, format!("{value}\n")).unwrap();
+
+        let file_error = load_v6_workflow_dataset(&records_path, &changes_path).unwrap_err();
+        let inline_error = decode_v6_workflow_dataset(&[value], &[]).unwrap_err();
+
+        assert_error_parity(&file_error, &inline_error, ErrorKind::InvalidInput);
+        assert_eq!(
+            inline_error.details.get("decode_code").map(String::as_str),
+            Some("malformed_core_record")
+        );
+    }
+
+    #[test]
+    fn workflow_decoders_reject_invalid_change_history_with_parity() {
+        let root = tempfile::tempdir().unwrap();
+        let records_path = root.path().join("elements.v6.jsonl");
+        let changes_path = root.path().join("elements.changes.jsonl");
+        fs::write(&records_path, "").unwrap();
+        let amendment = serde_json::json!({
+            "schema_version": elements_schema::CHANGE_AMENDMENT_SCHEMA_VERSION,
+            "record_type": "change_amendment",
+            "amendment_id": "amendment:orphan",
+            "target_change_id": "change:missing",
+            "revision": 1,
+            "action": {"kind": "invalidation"},
+            "reason": "orphan history fixture",
+            "producer": "test",
+            "recorded_at": "2026-07-28T00:00:00Z"
+        });
+        fs::write(&changes_path, format!("{amendment}\n")).unwrap();
+
+        let file_error = load_v6_workflow_dataset(&records_path, &changes_path).unwrap_err();
+        let inline_error = decode_v6_workflow_dataset(&[], &[amendment]).unwrap_err();
+
+        assert_error_parity(&file_error, &inline_error, ErrorKind::InvalidInput);
     }
 
     #[test]
