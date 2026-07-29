@@ -1,0 +1,1176 @@
+//! Typed metadata for the retained Elements structural operation surface.
+//!
+//! This registry is transport-independent. It describes canonical application
+//! operations and their transport bindings, but does not parse transport
+//! arguments, frame requests, render responses, or dispatch handlers.
+
+use std::fmt;
+
+use serde::Serialize;
+
+/// Version of the registry discovery projection.
+pub const REGISTRY_SCHEMA_VERSION: &str = "elements.operation-registry/1.0";
+/// Default and hard collection bounds for retained structural reads.
+pub const DEFAULT_PAGE_ITEMS: usize = 32;
+pub const MAX_PAGE_ITEMS: usize = 128;
+/// Transport-neutral request and response ceilings.
+pub const MAX_OPERATION_INPUT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_OPERATION_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// A stable application-operation identity.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum OperationId {
+    ArchitectureAssertionList,
+    ArchitectureAssertionShow,
+    ArchitectureCorrespondenceList,
+    ArchitectureExplain,
+    ArchitectureLensList,
+    ArchitectureMutationApply,
+    ArchitectureMutationApprove,
+    ArchitectureMutationPlan,
+    ArchitectureObservationCoverageList,
+    ArchitectureReconcile,
+    ArchitectureReconciliationList,
+    ArchitectureRelationshipList,
+    ChangeAnchorList,
+    ChangeAppend,
+    ChangeCorrect,
+    ChangeInspect,
+    ChangeInvalidate,
+    ChangeResolve,
+    ChangeSupersede,
+    StructuralCycles,
+    StructuralFreshness,
+    StructuralGraph,
+    StructuralImpact,
+    StructuralLayers,
+    StructuralNode,
+    StructuralScaffoldCheck,
+    StructuralScaffoldRefresh,
+    StructuralSearch,
+    StructuralSnapshotList,
+    StructuralSummary,
+}
+
+impl OperationId {
+    /// Return the stable dotted identity used in capability negotiation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ArchitectureAssertionList => "architecture.assertion.list",
+            Self::ArchitectureAssertionShow => "architecture.assertion.show",
+            Self::ArchitectureCorrespondenceList => "architecture.correspondence.list",
+            Self::ArchitectureExplain => "architecture.explain",
+            Self::ArchitectureLensList => "architecture.lens.list",
+            Self::ArchitectureMutationApply => "architecture.mutation.apply",
+            Self::ArchitectureMutationApprove => "architecture.mutation.approve",
+            Self::ArchitectureMutationPlan => "architecture.mutation.plan",
+            Self::ArchitectureObservationCoverageList => "architecture.observation_coverage.list",
+            Self::ArchitectureReconcile => "architecture.reconcile",
+            Self::ArchitectureReconciliationList => "architecture.reconciliation.list",
+            Self::ArchitectureRelationshipList => "architecture.relationship.list",
+            Self::ChangeAnchorList => "change.anchor.list",
+            Self::ChangeAppend => "change.append",
+            Self::ChangeCorrect => "change.correct",
+            Self::ChangeInspect => "change.inspect",
+            Self::ChangeInvalidate => "change.invalidate",
+            Self::ChangeResolve => "change.resolve",
+            Self::ChangeSupersede => "change.supersede",
+            Self::StructuralCycles => "structural.cycles",
+            Self::StructuralFreshness => "structural.freshness",
+            Self::StructuralGraph => "structural.graph",
+            Self::StructuralImpact => "structural.impact",
+            Self::StructuralLayers => "structural.layers",
+            Self::StructuralNode => "structural.node",
+            Self::StructuralScaffoldCheck => "structural.scaffold.check",
+            Self::StructuralScaffoldRefresh => "structural.scaffold.refresh",
+            Self::StructuralSearch => "structural.search",
+            Self::StructuralSnapshotList => "structural.snapshot.list",
+            Self::StructuralSummary => "structural.summary",
+        }
+    }
+
+    const fn application_service(self) -> ApplicationService {
+        match self {
+            Self::ArchitectureAssertionList
+            | Self::ArchitectureAssertionShow
+            | Self::ArchitectureCorrespondenceList
+            | Self::ArchitectureExplain
+            | Self::ArchitectureLensList
+            | Self::ArchitectureObservationCoverageList
+            | Self::ArchitectureReconcile
+            | Self::ArchitectureReconciliationList
+            | Self::ArchitectureRelationshipList
+            | Self::StructuralSnapshotList => ApplicationService::WorkflowV6,
+            Self::ArchitectureMutationApply
+            | Self::ArchitectureMutationApprove
+            | Self::ArchitectureMutationPlan => ApplicationService::PlannedAssertionWorkflow,
+            Self::ChangeAnchorList | Self::ChangeResolve => ApplicationService::ChangeProvider,
+            Self::ChangeAppend
+            | Self::ChangeCorrect
+            | Self::ChangeInspect
+            | Self::ChangeInvalidate
+            | Self::ChangeSupersede => ApplicationService::ChangeLedger,
+            Self::StructuralCycles | Self::StructuralGraph => ApplicationService::RobotGraph,
+            Self::StructuralFreshness => ApplicationService::Freshness,
+            Self::StructuralImpact => ApplicationService::RobotImpact,
+            Self::StructuralLayers => ApplicationService::RobotLayers,
+            Self::StructuralNode | Self::StructuralSearch | Self::StructuralSummary => {
+                ApplicationService::RobotRead
+            }
+            Self::StructuralScaffoldCheck | Self::StructuralScaffoldRefresh => {
+                ApplicationService::Scaffold
+            }
+        }
+    }
+}
+
+impl fmt::Display for OperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for OperationId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// A versioned request or response contract identity.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct ContractId(&'static str);
+
+impl ContractId {
+    #[must_use]
+    pub const fn new(value: &'static str) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+/// How an operation may change Elements-owned state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutabilityClass {
+    ReadOnly,
+    Preview,
+    AppendOnly,
+    PersistentRefresh,
+    GuardedMutation,
+}
+
+/// Shared application service that owns canonical operation behavior.
+///
+/// Transports use this as dispatch metadata; they do not own a second
+/// implementation of the operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationService {
+    ChangeLedger,
+    ChangeProvider,
+    Freshness,
+    PlannedAssertionWorkflow,
+    RobotGraph,
+    RobotImpact,
+    RobotLayers,
+    RobotRead,
+    Scaffold,
+    WorkflowV6,
+}
+
+impl ApplicationService {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChangeLedger => "change_ledger",
+            Self::ChangeProvider => "change_provider",
+            Self::Freshness => "freshness",
+            Self::PlannedAssertionWorkflow => "planned_assertion_workflow",
+            Self::RobotGraph => "robot_graph",
+            Self::RobotImpact => "robot_impact",
+            Self::RobotLayers => "robot_layers",
+            Self::RobotRead => "robot_read",
+            Self::Scaffold => "scaffold",
+            Self::WorkflowV6 => "workflow_v6",
+        }
+    }
+}
+
+impl MutabilityClass {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Preview => "preview",
+            Self::AppendOnly => "append_only",
+            Self::PersistentRefresh => "persistent_refresh",
+            Self::GuardedMutation => "guarded_mutation",
+        }
+    }
+}
+
+/// Deterministic bounds advertised for one operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct OperationBounds {
+    pub default_items: usize,
+    pub maximum_items: usize,
+    pub maximum_input_bytes: usize,
+    pub maximum_output_bytes: usize,
+    pub supports_continuation: bool,
+}
+
+impl OperationBounds {
+    const fn single() -> Self {
+        Self {
+            default_items: 1,
+            maximum_items: 1,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: false,
+        }
+    }
+
+    const fn collection() -> Self {
+        Self {
+            default_items: DEFAULT_PAGE_ITEMS,
+            maximum_items: MAX_PAGE_ITEMS,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: true,
+        }
+    }
+}
+
+/// How current repository state affects the operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreshnessPolicy {
+    /// Detect current, stale, or unknown inputs and report the result.
+    DetectAndReport,
+    /// Interpret immutable history using the exact witnesses it retained.
+    RecordedWitness,
+    /// Reject a write unless its plan and source witnesses are current.
+    RequireCurrent,
+    /// Rebuild and persist observed facts only when separately invoked.
+    ExplicitRefresh,
+}
+
+impl FreshnessPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DetectAndReport => "detect_and_report",
+            Self::RecordedWitness => "recorded_witness",
+            Self::RequireCurrent => "require_current",
+            Self::ExplicitRefresh => "explicit_refresh",
+        }
+    }
+}
+
+/// Evidence projection supported by an operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceCapability {
+    /// The same result identities support an optional expert projection.
+    Optional,
+    /// Evidence is an inseparable part of the operation's answer or decision.
+    Intrinsic,
+}
+
+impl EvidenceCapability {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Optional => "optional",
+            Self::Intrinsic => "intrinsic",
+        }
+    }
+}
+
+/// A consumer surface that can bind a canonical operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    DirectCli,
+    Session,
+    Provider,
+}
+
+impl Transport {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectCli => "direct_cli",
+            Self::Session => "session",
+            Self::Provider => "provider",
+        }
+    }
+}
+
+/// A canonical transport route and optional typed selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct TransportBinding {
+    pub transport: Transport,
+    pub route: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<&'static str>,
+}
+
+/// A temporary compatibility spelling for a canonical operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct CompatibilityAlias {
+    pub transport: Transport,
+    pub spelling: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argument_profile: Option<&'static str>,
+    pub hidden: bool,
+    pub deprecated: bool,
+    pub retirement: &'static str,
+}
+
+/// Complete transport-independent metadata for one retained operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct OperationDescriptor {
+    pub id: OperationId,
+    pub application_service: ApplicationService,
+    pub input_contract: ContractId,
+    pub output_contract: ContractId,
+    pub mutability: MutabilityClass,
+    pub bounds: OperationBounds,
+    pub freshness: FreshnessPolicy,
+    pub evidence: EvidenceCapability,
+    pub transports: &'static [TransportBinding],
+    pub compatibility_aliases: &'static [CompatibilityAlias],
+}
+
+const fn binding(
+    transport: Transport,
+    route: &'static str,
+    selector: Option<&'static str>,
+) -> TransportBinding {
+    TransportBinding {
+        transport,
+        route,
+        selector,
+    }
+}
+
+const fn alias(
+    transport: Transport,
+    spelling: &'static str,
+    argument_profile: Option<&'static str>,
+) -> CompatibilityAlias {
+    CompatibilityAlias {
+        transport,
+        spelling,
+        argument_profile,
+        hidden: true,
+        deprecated: true,
+        retirement: "remove after replacement parity in the final retirement bead",
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // Each audited registry property stays explicit at the call site.
+const fn descriptor(
+    id: OperationId,
+    input_contract: &'static str,
+    output_contract: &'static str,
+    mutability: MutabilityClass,
+    bounds: OperationBounds,
+    freshness: FreshnessPolicy,
+    evidence: EvidenceCapability,
+    transports: &'static [TransportBinding],
+    compatibility_aliases: &'static [CompatibilityAlias],
+) -> OperationDescriptor {
+    OperationDescriptor {
+        id,
+        application_service: id.application_service(),
+        input_contract: ContractId::new(input_contract),
+        output_contract: ContractId::new(output_contract),
+        mutability,
+        bounds,
+        freshness,
+        evidence,
+        transports,
+        compatibility_aliases,
+    }
+}
+
+/// Canonical retained operations in stable operation-ID order.
+static OPERATIONS: &[OperationDescriptor] = &[
+    descriptor(
+        OperationId::ArchitectureAssertionList,
+        "elements.architecture.assertion-list.request/1.0",
+        "elements.architecture.assertion-list.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "plan", Some("list")),
+            binding(Transport::Session, "architecture.assertion.list", None),
+            binding(Transport::Provider, "planned_assertion.records", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-plan", None),
+            alias(Transport::Session, "view/planHierarchy", None),
+        ],
+    ),
+    descriptor(
+        OperationId::ArchitectureAssertionShow,
+        "elements.architecture.assertion-show.request/1.0",
+        "elements.architecture.assertion-show.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "plan", Some("show")),
+            binding(Transport::Session, "architecture.assertion.show", None),
+            binding(Transport::Provider, "planned_assertion.show", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-plan-node", None),
+            alias(Transport::Session, "view/planNode", None),
+        ],
+    ),
+    descriptor(
+        OperationId::ArchitectureCorrespondenceList,
+        "elements.architecture.correspondence-list.request/1.0",
+        "elements.architecture.correspondence-list.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::Session, "architecture.correspondence.list", None),
+            binding(Transport::Provider, "correspondence.records", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureExplain,
+        "elements.architecture.explain.request/1.0",
+        "elements.architecture.explain.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "explain", None),
+            binding(Transport::Session, "architecture.explain", None),
+            binding(Transport::Provider, "architecture.explain", None),
+        ],
+        &[alias(Transport::Session, "workflow/explainViolation", None)],
+    ),
+    descriptor(
+        OperationId::ArchitectureLensList,
+        "elements.architecture.lens-list.request/1.0",
+        "elements.architecture.lens-list.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::Session, "architecture.lens.list", None),
+            binding(Transport::Provider, "lens_registry.records", None),
+        ],
+        &[alias(Transport::Session, "workflow/showLens", None)],
+    ),
+    descriptor(
+        OperationId::ArchitectureMutationApply,
+        "elements.architecture.mutation-apply.request/1.0",
+        "elements.architecture.mutation-apply.response/1.0",
+        MutabilityClass::GuardedMutation,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "apply", None),
+            binding(Transport::Session, "architecture.mutation.apply", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureMutationApprove,
+        "elements.architecture.mutation-approve.request/1.0",
+        "elements.architecture.mutation-approve.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "approve", None),
+            binding(Transport::Session, "architecture.mutation.approve", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureMutationPlan,
+        "elements.architecture.mutation-plan.request/1.0",
+        "elements.architecture.mutation-plan.response/1.0",
+        MutabilityClass::Preview,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "plan", Some("mutation")),
+            binding(Transport::Session, "architecture.mutation.plan", None),
+        ],
+        &[alias(
+            Transport::Session,
+            "workflow/proposeArchitecture",
+            Some("assertion_preview"),
+        )],
+    ),
+    descriptor(
+        OperationId::ArchitectureObservationCoverageList,
+        "elements.architecture.observation-coverage-list.request/1.0",
+        "elements.architecture.observation-coverage-list.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(
+                Transport::Session,
+                "architecture.observation_coverage.list",
+                None,
+            ),
+            binding(Transport::Provider, "observation_coverage.records", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureReconcile,
+        "elements.architecture.reconcile.request/1.0",
+        "elements.architecture.reconcile.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "reconcile", None),
+            binding(Transport::Session, "architecture.reconcile", None),
+            binding(Transport::Provider, "architecture.reconcile", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-reconcile", None),
+            alias(Transport::Session, "analysis/reconcile", None),
+            alias(Transport::Session, "workflow/reconcile", None),
+        ],
+    ),
+    descriptor(
+        OperationId::ArchitectureReconciliationList,
+        "elements.architecture.reconciliation-list.request/1.0",
+        "elements.architecture.reconciliation-list.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::Session, "architecture.reconciliation.list", None),
+            binding(Transport::Provider, "reconciliation.records", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureRelationshipList,
+        "elements.architecture.relationship-list.request/1.0",
+        "elements.architecture.relationship-list.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::Session, "architecture.relationship.list", None),
+            binding(Transport::Provider, "relationship_registry.records", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ChangeAnchorList,
+        "elements.change.anchor-list.request/1.0",
+        "elements.change.anchor-list.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::Session, "change.anchor.list", None),
+            binding(Transport::Provider, "change_anchor.records", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ChangeAppend,
+        "elements.change.append.request/1.0",
+        "elements.change.append.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "change", Some("append")),
+            binding(Transport::Session, "change.append", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ChangeCorrect,
+        "elements.change.correct.request/1.0",
+        "elements.change.correct.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "change", Some("correct")),
+            binding(Transport::Session, "change.correct", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ChangeInspect,
+        "elements.change.inspect.request/1.0",
+        "elements.change.inspect.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "change", Some("inspect")),
+            binding(Transport::Session, "change.inspect", None),
+            binding(Transport::Provider, "change.inspect", None),
+        ],
+        &[
+            alias(Transport::Session, "view/elementChange", None),
+            alias(Transport::Session, "view/provenance", None),
+        ],
+    ),
+    descriptor(
+        OperationId::ChangeInvalidate,
+        "elements.change.invalidate.request/1.0",
+        "elements.change.invalidate.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "change", Some("invalidate")),
+            binding(Transport::Session, "change.invalidate", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ChangeResolve,
+        "elements.change.resolve.request/1.0",
+        "elements.change.resolve.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "change", Some("resolve")),
+            binding(Transport::Session, "change.resolve", None),
+            binding(Transport::Provider, "change.resolve", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ChangeSupersede,
+        "elements.change.supersede.request/1.0",
+        "elements.change.supersede.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "change", Some("supersede")),
+            binding(Transport::Session, "change.supersede", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::StructuralCycles,
+        "elements.structural.cycles.request/1.0",
+        "elements.structural.cycles.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "cycles", None),
+            binding(Transport::Session, "structural.cycles", None),
+            binding(Transport::Provider, "structural.cycles", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-cycles", None),
+            alias(Transport::Session, "analysis/cycles", None),
+        ],
+    ),
+    descriptor(
+        OperationId::StructuralFreshness,
+        "elements.structural.freshness.request/1.0",
+        "elements.structural.freshness.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "scaffold", Some("status")),
+            binding(Transport::Session, "structural.freshness", None),
+            binding(Transport::Provider, "structural.freshness", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::StructuralGraph,
+        "elements.structural.graph.request/1.0",
+        "elements.structural.graph.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "graph", None),
+            binding(Transport::Session, "structural.graph", None),
+            binding(Transport::Provider, "structural.graph", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-graph", Some("neighborhood")),
+            alias(Transport::DirectCli, "--robot-hotspots", Some("hotspots")),
+            alias(
+                Transport::DirectCli,
+                "--robot-shortest-path",
+                Some("shortest_path"),
+            ),
+            alias(
+                Transport::DirectCli,
+                "--robot-topo-sort",
+                Some("topological_sort"),
+            ),
+            alias(Transport::Session, "view/graph", Some("neighborhood")),
+            alias(Transport::Session, "view/graphPath", Some("shortest_path")),
+            alias(Transport::Session, "analysis/hotspots", Some("hotspots")),
+        ],
+    ),
+    descriptor(
+        OperationId::StructuralImpact,
+        "elements.structural.impact.request/1.0",
+        "elements.structural.impact.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "impact", None),
+            binding(Transport::Session, "structural.impact", None),
+            binding(Transport::Provider, "structural.impact", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-impact", None),
+            alias(Transport::DirectCli, "--robot-diff", Some("dataset_diff")),
+            alias(Transport::Session, "analysis/impact", None),
+        ],
+    ),
+    descriptor(
+        OperationId::StructuralLayers,
+        "elements.structural.layers.request/1.0",
+        "elements.structural.layers.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "layers", None),
+            binding(Transport::Session, "structural.layers", None),
+            binding(Transport::Provider, "structural.layers", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-layers", None),
+            alias(
+                Transport::DirectCli,
+                "--robot-violations",
+                Some("violations"),
+            ),
+            alias(Transport::Session, "analysis/layers", None),
+        ],
+    ),
+    descriptor(
+        OperationId::StructuralNode,
+        "elements.structural.node.request/1.0",
+        "elements.structural.node.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "node", None),
+            binding(Transport::Session, "structural.node", None),
+            binding(Transport::Provider, "structural.node", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-node", None),
+            alias(Transport::Session, "view/node", None),
+        ],
+    ),
+    descriptor(
+        OperationId::StructuralScaffoldCheck,
+        "elements.structural.scaffold-check.request/1.0",
+        "elements.structural.scaffold-check.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[binding(Transport::DirectCli, "scaffold", Some("check"))],
+        &[],
+    ),
+    descriptor(
+        OperationId::StructuralScaffoldRefresh,
+        "elements.structural.scaffold-refresh.request/1.0",
+        "elements.structural.scaffold-refresh.response/1.0",
+        MutabilityClass::PersistentRefresh,
+        OperationBounds::single(),
+        FreshnessPolicy::ExplicitRefresh,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "scaffold", Some("refresh")),
+            binding(Transport::Session, "structural.scaffold.refresh", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::StructuralSearch,
+        "elements.structural.search.request/1.0",
+        "elements.structural.search.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "search", None),
+            binding(Transport::Session, "structural.search", None),
+            binding(Transport::Provider, "structural.search", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-search", None),
+            alias(Transport::Session, "view/search", None),
+        ],
+    ),
+    descriptor(
+        OperationId::StructuralSnapshotList,
+        "elements.structural.snapshot-list.request/1.0",
+        "elements.structural.snapshot-list.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::Session, "structural.snapshot.list", None),
+            binding(Transport::Provider, "semantic_graph.records", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::StructuralSummary,
+        "elements.structural.summary.request/1.0",
+        "elements.structural.summary.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[
+            binding(Transport::DirectCli, "summary", None),
+            binding(Transport::Session, "structural.summary", None),
+            binding(Transport::Provider, "structural.summary", None),
+        ],
+        &[
+            alias(Transport::DirectCli, "--robot-summary", None),
+            alias(Transport::DirectCli, "--robot-rollup", Some("rollup")),
+            alias(Transport::DirectCli, "--robot-progress", Some("progress")),
+            alias(Transport::Session, "view/hierarchy", Some("hierarchy")),
+            alias(Transport::Session, "view/filters", Some("filters")),
+        ],
+    ),
+];
+
+/// Return the complete immutable registry in stable operation-ID order.
+#[must_use]
+pub const fn operations() -> &'static [OperationDescriptor] {
+    OPERATIONS
+}
+
+/// Resolve a canonical operation identity.
+#[must_use]
+pub fn operation(id: &str) -> Option<&'static OperationDescriptor> {
+    OPERATIONS
+        .binary_search_by_key(&id, |descriptor| descriptor.id.as_str())
+        .ok()
+        .map(|index| &OPERATIONS[index])
+}
+
+/// Resolve a hidden compatibility spelling to its canonical descriptor.
+#[must_use]
+pub fn compatibility_alias(
+    transport: Transport,
+    spelling: &str,
+) -> Option<(&'static OperationDescriptor, &'static CompatibilityAlias)> {
+    OPERATIONS.iter().find_map(|descriptor| {
+        descriptor
+            .compatibility_aliases
+            .iter()
+            .find(|candidate| candidate.transport == transport && candidate.spelling == spelling)
+            .map(|candidate| (descriptor, candidate))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    const EXPECTED_IDS: &[&str] = &[
+        "architecture.assertion.list",
+        "architecture.assertion.show",
+        "architecture.correspondence.list",
+        "architecture.explain",
+        "architecture.lens.list",
+        "architecture.mutation.apply",
+        "architecture.mutation.approve",
+        "architecture.mutation.plan",
+        "architecture.observation_coverage.list",
+        "architecture.reconcile",
+        "architecture.reconciliation.list",
+        "architecture.relationship.list",
+        "change.anchor.list",
+        "change.append",
+        "change.correct",
+        "change.inspect",
+        "change.invalidate",
+        "change.resolve",
+        "change.supersede",
+        "structural.cycles",
+        "structural.freshness",
+        "structural.graph",
+        "structural.impact",
+        "structural.layers",
+        "structural.node",
+        "structural.scaffold.check",
+        "structural.scaffold.refresh",
+        "structural.search",
+        "structural.snapshot.list",
+        "structural.summary",
+    ];
+
+    #[test]
+    fn registry_is_complete_unique_sorted_and_resolvable() {
+        let ids = operations()
+            .iter()
+            .map(|descriptor| descriptor.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, EXPECTED_IDS);
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
+        for descriptor in operations() {
+            assert_eq!(operation(descriptor.id.as_str()), Some(descriptor));
+        }
+        assert!(operation("structural.missing").is_none());
+    }
+
+    #[test]
+    fn every_descriptor_has_versioned_contracts_valid_bounds_and_bindings() {
+        for descriptor in operations() {
+            assert!(!descriptor.application_service.as_str().is_empty());
+            for contract in [descriptor.input_contract, descriptor.output_contract] {
+                assert!(
+                    contract.as_str().starts_with("elements."),
+                    "{} has non-Elements contract {}",
+                    descriptor.id,
+                    contract.as_str()
+                );
+                assert!(
+                    contract.as_str().ends_with("/1.0"),
+                    "{} has unversioned contract {}",
+                    descriptor.id,
+                    contract.as_str()
+                );
+            }
+            assert_ne!(descriptor.input_contract, descriptor.output_contract);
+            assert!(descriptor.bounds.default_items > 0, "{}", descriptor.id);
+            assert!(
+                descriptor.bounds.default_items <= descriptor.bounds.maximum_items,
+                "{}",
+                descriptor.id
+            );
+            assert!(
+                descriptor.bounds.maximum_input_bytes > 0
+                    && descriptor.bounds.maximum_output_bytes > 0,
+                "{}",
+                descriptor.id
+            );
+            if descriptor.bounds.supports_continuation {
+                assert!(descriptor.bounds.maximum_items > 1, "{}", descriptor.id);
+            }
+            assert!(!descriptor.transports.is_empty(), "{}", descriptor.id);
+            let mut bindings = BTreeSet::new();
+            for binding in descriptor.transports {
+                assert!(!binding.route.is_empty(), "{}", descriptor.id);
+                assert!(
+                    bindings.insert((binding.transport, binding.route, binding.selector)),
+                    "{} repeats binding {:?}",
+                    descriptor.id,
+                    binding
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compatibility_aliases_are_hidden_deprecated_unique_and_exact() {
+        let mut aliases = BTreeSet::new();
+        for descriptor in operations() {
+            for candidate in descriptor.compatibility_aliases {
+                assert!(candidate.hidden, "{candidate:?}");
+                assert!(candidate.deprecated, "{candidate:?}");
+                assert!(!candidate.retirement.is_empty(), "{candidate:?}");
+                assert!(
+                    aliases.insert((candidate.transport, candidate.spelling)),
+                    "duplicate compatibility alias {candidate:?}"
+                );
+                let (resolved, alias) =
+                    compatibility_alias(candidate.transport, candidate.spelling)
+                        .expect("registered alias resolves");
+                assert_eq!(resolved.id, descriptor.id);
+                assert_eq!(alias, candidate);
+            }
+        }
+        assert!(
+            compatibility_alias(Transport::DirectCli, "--robot-context").is_none(),
+            "task-resolution context must not become a compatibility operation"
+        );
+    }
+
+    #[test]
+    fn mutation_and_freshness_classes_preserve_read_only_boundary() {
+        for descriptor in operations() {
+            match descriptor.mutability {
+                MutabilityClass::ReadOnly | MutabilityClass::Preview => assert!(
+                    matches!(
+                        descriptor.freshness,
+                        FreshnessPolicy::DetectAndReport | FreshnessPolicy::RecordedWitness
+                    ),
+                    "{} may not silently refresh or require a write",
+                    descriptor.id
+                ),
+                MutabilityClass::AppendOnly => assert!(
+                    matches!(
+                        descriptor.freshness,
+                        FreshnessPolicy::RecordedWitness | FreshnessPolicy::RequireCurrent
+                    ),
+                    "{} has an invalid append freshness policy",
+                    descriptor.id
+                ),
+                MutabilityClass::PersistentRefresh => assert_eq!(
+                    descriptor.freshness,
+                    FreshnessPolicy::ExplicitRefresh,
+                    "{}",
+                    descriptor.id
+                ),
+                MutabilityClass::GuardedMutation => assert_eq!(
+                    descriptor.freshness,
+                    FreshnessPolicy::RequireCurrent,
+                    "{}",
+                    descriptor.id
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn registry_excludes_foreign_authority_and_task_resolution_operations() {
+        const FORBIDDEN: &[&str] = &[
+            "automation",
+            "context",
+            "delegation",
+            "execute",
+            "get_change_contract",
+            "goal",
+            "orient",
+            "policy",
+            "profile",
+            "risk",
+            "schedule",
+            "task",
+        ];
+        for descriptor in operations() {
+            let mut names = vec![
+                descriptor.id.as_str(),
+                descriptor.input_contract.as_str(),
+                descriptor.output_contract.as_str(),
+            ];
+            names.extend(
+                descriptor
+                    .transports
+                    .iter()
+                    .flat_map(|binding| [binding.route, binding.selector.unwrap_or_default()]),
+            );
+            names.extend(
+                descriptor
+                    .compatibility_aliases
+                    .iter()
+                    .flat_map(|alias| [alias.spelling, alias.argument_profile.unwrap_or_default()]),
+            );
+            for name in names {
+                let normalized = name.to_ascii_lowercase();
+                for forbidden in FORBIDDEN {
+                    assert!(
+                        !normalized.contains(forbidden),
+                        "{} contains forbidden operation concept {forbidden:?} in {name:?}",
+                        descriptor.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_consumer_transports_and_required_operation_classes_are_present() {
+        let transports = operations()
+            .iter()
+            .flat_map(|descriptor| descriptor.transports)
+            .map(|binding| binding.transport)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            transports,
+            BTreeSet::from([
+                Transport::DirectCli,
+                Transport::Session,
+                Transport::Provider
+            ])
+        );
+        for required in [
+            OperationId::StructuralNode,
+            OperationId::StructuralGraph,
+            OperationId::ArchitectureAssertionList,
+            OperationId::ArchitectureReconcile,
+            OperationId::StructuralFreshness,
+            OperationId::ChangeInspect,
+            OperationId::ArchitectureMutationPlan,
+            OperationId::ArchitectureMutationApprove,
+            OperationId::ArchitectureMutationApply,
+        ] {
+            assert!(operation(required.as_str()).is_some(), "{required}");
+        }
+    }
+}

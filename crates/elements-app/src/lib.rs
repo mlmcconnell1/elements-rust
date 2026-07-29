@@ -32,6 +32,7 @@ pub mod governance_contracts;
 pub mod intent_migration;
 pub mod intent_mutation;
 pub mod merge;
+pub mod operation_registry;
 pub mod planned_assertion_workflow;
 pub mod policy_catalog;
 pub mod policy_catalog_store;

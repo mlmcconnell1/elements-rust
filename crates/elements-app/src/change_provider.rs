@@ -19,7 +19,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    DatasetContext, ErrorKind, MachineError, change_ledger, robot_plan,
+    DatasetContext, ErrorKind, MachineError, change_ledger,
+    operation_registry::{self, OperationDescriptor, Transport},
+    robot_plan,
     robot_reconcile::IntentEvaluationOptions,
     v6_migration::MigrationProviderContract,
     workflow_v6::{self, WORKFLOW_SCHEMA_VERSION},
@@ -58,6 +60,8 @@ pub struct NativeV6CapabilitiesDocument {
     pub retained_compatibility_versions: Vec<&'static str>,
     pub record_schema_versions: BTreeMap<&'static str, &'static str>,
     pub capabilities: Vec<NativeV6ProviderCapability>,
+    pub structural_registry_version: &'static str,
+    pub structural_operations: Vec<OperationDescriptor>,
     pub capability_witness: String,
 }
 
@@ -141,6 +145,8 @@ pub fn native_v6_capabilities(
     change_ledger::load(ledger_path)?;
     let manifest = v6_schema_manifest();
     let capabilities = native_v6_capability_entries();
+    let structural_operations = provider_operation_entries();
+    let capability_witness = native_v6_capability_witness(&capabilities, &structural_operations)?;
     Ok(NativeV6CapabilitiesDocument {
         schema_version: V6_CAPABILITIES_SCHEMA_VERSION,
         system_spec_version: manifest.system_spec_version,
@@ -150,7 +156,9 @@ pub fn native_v6_capabilities(
         reference_versions: vec!["4.0"],
         retained_compatibility_versions: manifest.retained_compatibility_versions,
         record_schema_versions: v6_record_schema_versions(),
-        capability_witness: native_v6_capability_witness(&capabilities)?,
+        structural_registry_version: operation_registry::REGISTRY_SCHEMA_VERSION,
+        structural_operations,
+        capability_witness,
         capabilities,
     })
 }
@@ -163,6 +171,7 @@ pub fn native_v6_capabilities(
 /// advertisement cannot be serialized.
 pub fn native_v6_migration_provider_contract() -> Result<MigrationProviderContract, MachineError> {
     let capabilities = native_v6_capability_entries();
+    let structural_operations = provider_operation_entries();
     Ok(MigrationProviderContract {
         provider_id: PROVIDER_VERSION.into(),
         system_spec_version: "6.0".into(),
@@ -171,7 +180,7 @@ pub fn native_v6_migration_provider_contract() -> Result<MigrationProviderContra
         retained_intent_v5_readable: true,
         retained_change_v2_readable: true,
         append_native_v6: true,
-        capability_witness: native_v6_capability_witness(&capabilities)?,
+        capability_witness: native_v6_capability_witness(&capabilities, &structural_operations)?,
     })
 }
 
@@ -472,13 +481,29 @@ fn native_v6_capability_entries() -> Vec<NativeV6ProviderCapability> {
     capabilities
 }
 
+fn provider_operation_entries() -> Vec<OperationDescriptor> {
+    operation_registry::operations()
+        .iter()
+        .filter(|operation| {
+            operation
+                .transports
+                .iter()
+                .any(|binding| binding.transport == Transport::Provider)
+        })
+        .copied()
+        .collect()
+}
+
 fn native_v6_capability_witness(
     capabilities: &[NativeV6ProviderCapability],
+    structural_operations: &[OperationDescriptor],
 ) -> Result<String, MachineError> {
     let bytes = serde_json::to_vec(&(
         PROVIDER_VERSION,
         v6_record_schema_versions(),
         capabilities,
+        operation_registry::REGISTRY_SCHEMA_VERSION,
+        structural_operations,
         ["4.0"],
     ))
     .map_err(|error| {
@@ -1039,6 +1064,42 @@ mod tests {
             native.record_schema_versions["change_anchor"],
             "elements.change/3.0"
         );
+        assert_eq!(
+            native.structural_registry_version,
+            operation_registry::REGISTRY_SCHEMA_VERSION
+        );
+        assert!(!native.structural_operations.is_empty());
+        assert!(
+            native
+                .structural_operations
+                .windows(2)
+                .all(|pair| pair[0].id.as_str() < pair[1].id.as_str())
+        );
+        for operation in &native.structural_operations {
+            assert!(
+                operation
+                    .transports
+                    .iter()
+                    .any(|binding| binding.transport == Transport::Provider)
+            );
+            let id = operation.id.as_str();
+            assert!(!id.contains("context") && !id.contains("task") && !id.contains("automation"));
+        }
+        for operation in [
+            "structural.node",
+            "structural.graph",
+            "structural.impact",
+            "architecture.assertion.list",
+            "architecture.reconcile",
+            "change.inspect",
+        ] {
+            assert!(
+                native
+                    .structural_operations
+                    .iter()
+                    .any(|candidate| candidate.id.as_str() == operation)
+            );
+        }
         for operation in [
             "planned_assertion.records",
             "semantic_graph.records",

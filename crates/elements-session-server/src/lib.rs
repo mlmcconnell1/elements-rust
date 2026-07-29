@@ -13,6 +13,7 @@ use elements_app::{
     change_ledger::{self, DEFAULT_CHANGE_LEDGER},
     freshness::{FreshnessOptions, assess},
     intent_migration,
+    operation_registry::{self, Transport},
     robot_analysis::shortest_path_response,
     robot_graph::{GraphFilter, cycles_response, graph_page, hotspots_response},
     robot_impact::{ChangeMode, ImpactService},
@@ -32,8 +33,9 @@ use elements_session_protocol::{
     self as protocol, AnalysisParams, AutomationExecuteParams, AutomationExecuteResult,
     CancelParams, HierarchyParams, InitializeParams, InitializeResult, Message, NodeParams,
     OpenParams, OpenResult, PeerInfo, ProgressEvent, RefreshCompleteEvent, RequestId,
-    ResponseError, SearchParams, ServerCapabilities, V6WorkflowCapabilities, V6WorkflowParams,
-    V6WorkflowResult, Version, VersionRange, ViewParams, error_code, event, method,
+    ResponseError, SearchParams, ServerCapabilities, StructuralOperationAlias,
+    StructuralOperationCapability, V6WorkflowCapabilities, V6WorkflowParams, V6WorkflowResult,
+    Version, VersionRange, ViewParams, error_code, event, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -111,6 +113,41 @@ fn automation_capabilities() -> protocol::AutomationCapabilities {
             })
             .collect(),
     }
+}
+
+fn structural_operation_capabilities() -> Vec<StructuralOperationCapability> {
+    operation_registry::operations()
+        .iter()
+        .filter_map(|operation| {
+            let binding = operation
+                .transports
+                .iter()
+                .find(|binding| binding.transport == Transport::Session)?;
+            Some(StructuralOperationCapability {
+                operation_id: operation.id.as_str().to_owned(),
+                application_service: operation.application_service.as_str().to_owned(),
+                input_contract: operation.input_contract.as_str().to_owned(),
+                output_contract: operation.output_contract.as_str().to_owned(),
+                mutability: operation.mutability.as_str().to_owned(),
+                maximum_items: Some(operation.bounds.maximum_items),
+                maximum_bytes: Some(operation.bounds.maximum_output_bytes),
+                supports_continuation: operation.bounds.supports_continuation,
+                freshness: operation.freshness.as_str().to_owned(),
+                evidence: operation.evidence.as_str().to_owned(),
+                canonical_transport: format!("session:{}", binding.route),
+                aliases: operation
+                    .compatibility_aliases
+                    .iter()
+                    .filter(|alias| alias.transport == Transport::Session)
+                    .map(|alias| StructuralOperationAlias {
+                        name: alias.spelling.to_owned(),
+                        hidden: alias.hidden,
+                        deprecated: alias.deprecated,
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 fn decode_v6_workflow_request(value: Value) -> Result<WorkflowRequest, MachineError> {
@@ -1411,6 +1448,16 @@ impl<W: Write> Server<W> {
                     } else {
                         protocol::AutomationCapabilities::default()
                     },
+                    structural_registry_version: if v12 {
+                        operation_registry::REGISTRY_SCHEMA_VERSION.to_owned()
+                    } else {
+                        String::new()
+                    },
+                    structural_operations: if v12 {
+                        structural_operation_capabilities()
+                    } else {
+                        Vec::new()
+                    },
                 },
             })
             .map_err(io::Error::other)?,
@@ -2451,6 +2498,37 @@ mod tests {
                 .len(),
             8
         );
+        assert_eq!(
+            initialized["capabilities"]["structural_registry_version"],
+            operation_registry::REGISTRY_SCHEMA_VERSION
+        );
+        let structural_operations = initialized["capabilities"]["structural_operations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            structural_operations.len(),
+            operation_registry::operations()
+                .iter()
+                .filter(|operation| operation
+                    .transports
+                    .iter()
+                    .any(|binding| binding.transport == Transport::Session))
+                .count()
+        );
+        let node = structural_operations
+            .iter()
+            .find(|operation| operation["operation_id"] == "structural.node")
+            .unwrap();
+        assert_eq!(node["application_service"], "robot_read");
+        assert_eq!(node["canonical_transport"], "session:structural.node");
+        assert_eq!(
+            node["aliases"],
+            json!([{"name":"view/node","hidden":true,"deprecated":true}])
+        );
+        assert!(structural_operations.iter().all(|operation| {
+            let id = operation["operation_id"].as_str().unwrap();
+            !id.contains("context") && !id.contains("task") && !id.contains("automation")
+        }));
 
         let request: WorkflowRequest = serde_json::from_value(workflow_request.clone()).unwrap();
         let direct =

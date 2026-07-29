@@ -203,6 +203,59 @@ pub struct ServerCapabilities {
     pub workflows_v6: V6WorkflowCapabilities,
     #[serde(default, skip_serializing_if = "AutomationCapabilities::is_empty")]
     pub automation: AutomationCapabilities,
+    /// Version of the application-owned structural operation registry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub structural_registry_version: String,
+    /// Registry-derived structural operations negotiated independently from
+    /// the retained legacy capability booleans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_operations: Vec<StructuralOperationCapability>,
+}
+
+/// One transport-neutral projection of a registered structural operation.
+///
+/// String-valued contracts and behaviors remain owned by the application
+/// registry. The session protocol preserves them without coupling to registry
+/// implementation enums.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralOperationCapability {
+    /// Stable registry operation identity.
+    pub operation_id: String,
+    /// Shared application service that owns behavior for every transport.
+    pub application_service: String,
+    /// Versioned input contract identity.
+    pub input_contract: String,
+    /// Versioned output contract identity.
+    pub output_contract: String,
+    /// Registry-defined mutability class.
+    pub mutability: String,
+    /// Maximum items returned or accepted by one operation call, when bounded
+    /// by an item count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_items: Option<usize>,
+    /// Maximum serialized bytes returned or accepted by one operation call,
+    /// when bounded by a byte count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_bytes: Option<usize>,
+    /// Whether the operation supports a registry-defined continuation cursor.
+    pub supports_continuation: bool,
+    /// Registry-defined freshness behavior.
+    pub freshness: String,
+    /// Registry-defined evidence capability.
+    pub evidence: String,
+    /// Canonical transport binding for this negotiated session operation.
+    pub canonical_transport: String,
+    /// Compatibility spellings that preserve the canonical operation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<StructuralOperationAlias>,
+}
+
+/// One compatibility spelling for a canonical structural operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralOperationAlias {
+    pub name: String,
+    pub hidden: bool,
+    pub deprecated: bool,
 }
 
 /// Independently discoverable Specification 6 workflow operations.
@@ -1296,6 +1349,77 @@ mod tests {
             "client": {"name": "archv", "version": "test"}, "capabilities": {}});
         let init: InitializeParams = serde_json::from_value(value).unwrap();
         assert_eq!(init.capabilities, ClientCapabilities::default());
+    }
+
+    #[test]
+    fn structural_operations_are_additive_bounded_and_round_trip() {
+        let legacy: ServerCapabilities = serde_json::from_value(serde_json::json!({
+            "pagination": true,
+            "planned_architecture_v5": true
+        }))
+        .unwrap();
+        assert!(legacy.structural_operations.is_empty());
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy.structural_registry_version.is_empty());
+        assert!(legacy_wire.get("structural_registry_version").is_none());
+        assert!(legacy_wire.get("structural_operations").is_none());
+        assert_eq!(legacy_wire["pagination"], true);
+        assert_eq!(legacy_wire["planned_architecture_v5"], true);
+
+        let capability = StructuralOperationCapability {
+            operation_id: "structural.node".into(),
+            application_service: "robot_read".into(),
+            input_contract: "elements.structural-node-request/1.0".into(),
+            output_contract: "elements.structural-node-response/1.0".into(),
+            mutability: "read_only".into(),
+            maximum_items: Some(1),
+            maximum_bytes: Some(65_536),
+            supports_continuation: false,
+            freshness: "reported".into(),
+            evidence: "optional".into(),
+            canonical_transport: "session:view/node".into(),
+            aliases: vec![StructuralOperationAlias {
+                name: "view/node".into(),
+                hidden: true,
+                deprecated: true,
+            }],
+        };
+        let capabilities = ServerCapabilities {
+            pagination: true,
+            freshness: true,
+            structural_registry_version: "elements.operation-registry/1.0".into(),
+            structural_operations: vec![capability.clone()],
+            ..ServerCapabilities::default()
+        };
+        let wire = serde_json::to_value(&capabilities).unwrap();
+        assert_eq!(
+            wire["structural_registry_version"],
+            "elements.operation-registry/1.0"
+        );
+        assert_eq!(
+            wire["structural_operations"][0],
+            serde_json::json!({
+                "operation_id": "structural.node",
+                "application_service": "robot_read",
+                "input_contract": "elements.structural-node-request/1.0",
+                "output_contract": "elements.structural-node-response/1.0",
+                "mutability": "read_only",
+                "maximum_items": 1,
+                "maximum_bytes": 65_536,
+                "supports_continuation": false,
+                "freshness": "reported",
+                "evidence": "optional",
+                "canonical_transport": "session:view/node",
+                "aliases": [{
+                    "name": "view/node",
+                    "hidden": true,
+                    "deprecated": true
+                }]
+            })
+        );
+        let decoded: ServerCapabilities = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, capabilities);
+        assert_eq!(decoded.structural_operations, [capability]);
     }
 
     #[test]

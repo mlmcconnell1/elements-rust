@@ -1493,7 +1493,12 @@ fn capability_manifest() -> serde_json::Value {
         "schemas":{
             "robot.context":context_response_schema(),
             "elements.workflow":arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION,
-            "elements.capabilities.v6":arch_schema::V6_CAPABILITIES_SCHEMA_VERSION
+            "elements.capabilities.v6":arch_schema::V6_CAPABILITIES_SCHEMA_VERSION,
+            "elements.operation_registry":arch_app::operation_registry::REGISTRY_SCHEMA_VERSION
+        },
+        "structural_operation_registry":{
+            "schema_version":arch_app::operation_registry::REGISTRY_SCHEMA_VERSION,
+            "operations":arch_app::operation_registry::operations()
         },
         "robot_context_capabilities":{
             "query_normalization":{"supported":true,"version":"1.1"},
@@ -3699,6 +3704,36 @@ mod tests {
             manifest["migration_capabilities"]["specification_5_audit"]["invents_decomposition"],
             false
         );
+    }
+
+    #[test]
+    fn robot_manifest_projects_the_canonical_structural_registry() {
+        let manifest = capability_manifest();
+        let registry = &manifest["structural_operation_registry"];
+        assert_eq!(
+            registry["schema_version"],
+            arch_app::operation_registry::REGISTRY_SCHEMA_VERSION
+        );
+        assert_eq!(
+            registry["operations"],
+            serde_json::to_value(arch_app::operation_registry::operations()).unwrap()
+        );
+        let operations = registry["operations"].as_array().unwrap();
+        assert_eq!(
+            operations.len(),
+            arch_app::operation_registry::operations().len()
+        );
+        assert!(operations.iter().all(|operation| {
+            let id = operation["id"].as_str().unwrap();
+            !id.contains("context")
+                && !id.contains("task")
+                && !id.contains("automation")
+                && operation["compatibility_aliases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|alias| alias["hidden"] == true && alias["deprecated"] == true)
+        }));
     }
 
     #[test]
