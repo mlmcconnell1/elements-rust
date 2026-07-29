@@ -824,7 +824,7 @@ fn validate_records(records: &[V6Record]) -> Result<(), MachineError> {
     Ok(())
 }
 
-fn source_witness(
+pub(crate) fn source_witness(
     records: &[V6Record],
     change_records: &[ElementChangeLedgerRecord],
 ) -> Result<String, MachineError> {

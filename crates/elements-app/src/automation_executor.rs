@@ -295,7 +295,7 @@ pub enum ExecutorDecisionPlan {
 }
 
 impl ExecutorDecisionPlan {
-    fn witness(&self) -> &DecisionLedgerRecordWitness {
+    pub(crate) fn witness(&self) -> &DecisionLedgerRecordWitness {
         match self {
             Self::Pending { preview } => &preview.primary,
             Self::Retained { witness } => witness,
@@ -1859,6 +1859,10 @@ fn verify_plan(plan: &PreparedExecutorRun) -> Result<(), MachineError> {
     Ok(())
 }
 
+pub(crate) fn verify_prepared_executor_run(plan: &PreparedExecutorRun) -> Result<(), MachineError> {
+    verify_plan(plan)
+}
+
 fn plan_witness(plan: &PreparedExecutorRun) -> Result<ContentWitness, MachineError> {
     content_witness(
         b"elements.automation-executor.plan/1\0",
@@ -1961,7 +1965,7 @@ fn validate_after_mutation(
     repository_root: &Path,
     plan: &PreparedExecutorRun,
 ) -> Result<(Vec<RecordedValidationObservation>, ContentWitness), MachineError> {
-    let current_assertions = crate::planned_assertion_workflow::current(
+    let retained_assertions = crate::planned_assertion_workflow::retained(
         &repository_root.join(DEFAULT_PLANNED_ASSERTION_STORE),
     )?
     .records;
@@ -1977,7 +1981,7 @@ fn validate_after_mutation(
             .cloned()
             .collect::<Vec<_>>();
         records.extend(
-            current_assertions
+            retained_assertions
                 .iter()
                 .cloned()
                 .map(V6Record::PlannedAssertion),
@@ -2164,7 +2168,9 @@ fn executor_io_error(operation: &str, path: &Path, error: &io::Error) -> Machine
 mod tests {
     use std::collections::BTreeSet;
 
-    use elements_core::planned_assertions::{AssertionProposal, RevisionAttribution};
+    use elements_core::planned_assertions::{
+        AssertionProposal, AssertionTransition, ReviewAttribution, RevisionAttribution,
+    };
     use elements_schema::{
         AUTOMATION_DELEGATION_SCHEMA_VERSION, AUTOMATION_POLICY_SCHEMA_VERSION, AutomationActor,
         AutomationActorKind, AutomationDefinitionLifecycle, AutomationDelegationRevision,
@@ -2172,18 +2178,22 @@ mod tests {
         AutomationEvidenceKind, AutomationGovernanceRecord, AutomationHandling,
         AutomationImpactMetric, AutomationOperation, AutomationPolicyRevision,
         AutomationPolicyRule, AutomationPolicyWitness, AutomationProducer,
-        AutomationRelationshipVocabularyAuthority, AutomationReviewMode, AutomationReviewTiming,
-        AutomationRevision, AutomationRiskSeverity, AutomationRoleSeparation, AutomationScope,
-        DelegationAuthorityKind, DelegationValidationOutcome, ElementsDelegationValidation,
-        ExternalDelegationAssertion, ProjectId, V6Provenance, V6ProvenanceKind,
-        compute_automation_content_witness,
+        AutomationRelationshipVocabularyAuthority, AutomationReview, AutomationReviewDecision,
+        AutomationReviewMode, AutomationReviewTiming, AutomationRevision, AutomationRiskSeverity,
+        AutomationRoleSeparation, AutomationScope, DelegationAuthorityKind,
+        DelegationValidationOutcome, ElementsDelegationValidation, ExternalDelegationAssertion,
+        ProjectId, V6Provenance, V6ProvenanceKind, compute_automation_content_witness,
     };
     use tempfile::TempDir;
 
     use super::*;
     use crate::{
+        decision_reversal::{
+            ReversalApplyRequest, ReversalGitAdvisory, ReversalPrepareRequest,
+            ReversalReceiptRevision, ReversalState, apply_reversal, prepare_reversal,
+        },
         delegation_validation::{DelegatedRole, DelegationValidationRequest, validate_delegation},
-        planned_assertion_workflow::preview_proposal,
+        planned_assertion_workflow::{preview_proposal, preview_transition},
         policy_catalog::AutomationProfile,
         policy_catalog_store::{apply_policy_preview, preview_custom_policy},
         profile_selection::{
@@ -2829,7 +2839,7 @@ mod tests {
         let action = ActionRiskInput {
             operation,
             facts,
-            evidence_ids,
+            evidence_ids: evidence_ids.clone(),
             delegated_role: DelegatedRole::Proposer,
             delegation: DelegationAssessment::authorized(&validated).unwrap(),
         };
@@ -3211,5 +3221,642 @@ mod tests {
         assert_eq!(fs::read(&decision_ledger).unwrap(), decisions_before_retry);
         assert_eq!(fs::read(&journal).unwrap(), journal_before_retry);
         assert_eq!(fs::read(&intent_store).unwrap(), target_before_retry);
+
+        let original_decision_bundle = complete.decision_bundle.clone().unwrap();
+        let original_receipt = complete.receipt.clone().unwrap();
+        assert!(
+            crate::planned_assertion_workflow::revision_for_source_witness(
+                &intent_store,
+                &complete.reversal.as_ref().unwrap().after_witness,
+                &witness("unrelated-original-payload"),
+            )
+            .unwrap()
+            .is_none(),
+            "a retained source prefix alone cannot select a reversal target"
+        );
+        let accepted_preview = preview_transition(
+            &intent_store,
+            "assertion:automatic",
+            RevisionAttribution {
+                revision_id: id("assertion-revision:automatic:2"),
+                recorded_at: id("2026-07-29T00:03:00Z"),
+                provenance: V6Provenance {
+                    kind: V6ProvenanceKind::Declared,
+                    actor: id("human:reversal-reviewer"),
+                    authority_witness: Some(witness("acceptance-authority")),
+                },
+            },
+            AssertionTransition::Accept(ReviewAttribution {
+                actor: id("human:reversal-reviewer"),
+                authority_witness: witness("acceptance-authority"),
+                rationale: id("rationale:accepted-before-reversal"),
+            }),
+        )
+        .unwrap();
+        apply_preview_with_options(&intent_store, &accepted_preview, false).unwrap();
+        let withdrawal_preview = preview_transition(
+            &intent_store,
+            "assertion:automatic",
+            RevisionAttribution {
+                revision_id: id("assertion-revision:automatic:3"),
+                recorded_at: id("2026-07-29T00:04:00Z"),
+                provenance: V6Provenance {
+                    kind: V6ProvenanceKind::Declared,
+                    actor: id("human:reversal-reviewer"),
+                    authority_witness: Some(witness("withdrawal-authority")),
+                },
+            },
+            AssertionTransition::Withdraw(ReviewAttribution {
+                actor: id("human:reversal-reviewer"),
+                authority_witness: witness("withdrawal-authority"),
+                rationale: id("rationale:reviewed-reversal"),
+            }),
+        )
+        .unwrap();
+        let withdrawal_dry_run =
+            apply_preview_with_options(&intent_store, &withdrawal_preview, true).unwrap();
+        let compensation_operation = AutomationOperation {
+            action_id: id("action:automatic-planned-architecture"),
+            action_class: AutomationActionClass::PlannedArchitecture,
+            scopes: vec![AutomationScope::Project {
+                project_id: project_id.clone(),
+            }],
+            payload_witness: parse_content_witness(
+                "withdrawal",
+                &withdrawal_preview.proposal_digest,
+            )
+            .unwrap(),
+            before_witness: Some(
+                parse_content_witness(
+                    "withdrawal_before",
+                    &withdrawal_dry_run.source_content_witness_before,
+                )
+                .unwrap(),
+            ),
+            after_witness: Some(
+                parse_content_witness(
+                    "withdrawal_after",
+                    &withdrawal_dry_run.source_content_witness_after,
+                )
+                .unwrap(),
+            ),
+        };
+        let compensation_facts = actions[0].facts.clone();
+        let compensation_preflight = preflight_action(
+            &catalog,
+            &RiskPreflightRequest {
+                project_id: &project_id,
+                evaluated_at: &evaluated_at,
+                effective_selection: &selection,
+                selection_store_path: &profile_store,
+                invocation_override: Some(&selected_target),
+                delegation_lifetime_seconds: 60,
+                evidence: &evidence,
+                operation: &compensation_operation,
+                facts: &compensation_facts,
+                evidence_ids: &evidence_ids,
+                delegated_role: DelegatedRole::Proposer,
+            },
+        )
+        .unwrap();
+        let compensation_validated = validate_delegation(&DelegationValidationRequest {
+            delegation: &delegation,
+            current_delegation_head: &delegation_witness,
+            expected_delegation: &delegation_witness,
+            expected_authority: &delegation.authority,
+            trusted_validation: &delegation.validation,
+            expected_subject: &executor_actor,
+            project_id: &project_id,
+            policy: &policy,
+            current_policy_head: &current_policy,
+            expected_policy: &current_policy,
+            policy_rule_id: &policy.rules[0].rule_id,
+            action_class: AutomationActionClass::PlannedArchitecture,
+            scopes: &compensation_operation.scopes,
+            risk: compensation_preflight.risk,
+            impact: compensation_preflight.impact,
+            proposer: &executor_actor,
+            reviewers: &[],
+            applier: Some(&application_actor),
+            delegated_role: DelegatedRole::Proposer,
+            canonical_scope_state: &[],
+            resolved_scope_projects: &[],
+            evaluated_at: &evaluated_at,
+            operation_witness: &compensation_preflight.operation_witness,
+            risk_preflight_witness: &compensation_preflight.preflight_witness,
+            consumed_replay_witnesses: &BTreeSet::new(),
+        })
+        .unwrap();
+        let compensation_revalidation = compensation_validated.clone();
+        let compensation_revalidator = std::sync::Arc::new(
+            move |action_id: &V6Identity,
+                  revalidated_at: &V6Identity|
+                  -> Result<ValidatedDelegation, MachineError> {
+                if action_id != &id("action:automatic-planned-architecture")
+                    || revalidated_at != &id(EVALUATED_AT)
+                {
+                    return Err(executor_error(
+                        ErrorKind::StaleState,
+                        "test_reversal_revalidation_context_changed",
+                        "test reversal authority context changed",
+                        true,
+                    ));
+                }
+                Ok(compensation_revalidation.clone())
+            },
+        );
+        let compensation_actions = [ActionRiskInput {
+            operation: compensation_operation,
+            facts: compensation_facts,
+            evidence_ids: evidence_ids.clone(),
+            delegated_role: DelegatedRole::Proposer,
+            delegation: DelegationAssessment::authorized(&compensation_validated).unwrap(),
+        }];
+        let compensation_classification_request = RiskClassificationRequest {
+            project_id: &project_id,
+            evaluated_at: &evaluated_at,
+            effective_selection: &selection,
+            selection_store_path: &profile_store,
+            invocation_override: Some(&selected_target),
+            delegation_lifetime_seconds: 60,
+            evidence: &evidence,
+            actions: &compensation_actions,
+        };
+        let compensation_receipt_plan = ExecutorReceiptPlan {
+            mutation: DecisionLedgerMutation {
+                stable_id: id("receipt:reviewed-reversal"),
+                revision_id: id("receipt-revision:reviewed-reversal:1"),
+                expected_current: None,
+                recorded_at: id("2026-07-29T00:06:00Z"),
+                recorded_by: executor_actor.clone(),
+                producer: producer(),
+            },
+            relation: ReceiptRelation::Initial,
+            idempotency_key: witness("reviewed-reversal-idempotency"),
+            rationale_code: id("rationale:reviewed-reversal"),
+            rationale: "reviewed compensation completed".into(),
+        };
+        let compensation_workflow = crate::workflow_v6::WorkflowRequest {
+            schema_version: crate::workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
+            role: crate::workflow_v6::WorkflowRole::Reviewer,
+            detail: crate::workflow_v6::WorkflowDetail::Expert,
+            page: crate::workflow_v6::WorkflowPageRequest::default(),
+            operation: crate::workflow_v6::WorkflowOperationRequest::CheckProposedChange {
+                proposal: crate::workflow_v6::ProposedChange {
+                    proposal_id: "action:automatic-planned-architecture".into(),
+                    touched_element_ids: vec!["assertion:automatic".into()],
+                    added_relationship_type_ids: Vec::new(),
+                    removed_relationship_type_ids: Vec::new(),
+                    artifact_paths: vec![".elements/elements.intent.jsonl".into()],
+                    input_bytes: 256,
+                    estimated_tokens: 64,
+                },
+                applicability: serde_json::from_value(serde_json::json!({
+                    "project_id": project_id.as_str(),
+                    "semantic_plane": "semantic"
+                }))
+                .unwrap(),
+            },
+        };
+        let compensation_validation = validate_executor_workflow(
+            WorkflowDataset::records_only(&[]),
+            &compensation_workflow,
+            id("validation:reviewed-reversal"),
+            id("source:workflow-v6"),
+            id("2026-07-29T00:04:30Z"),
+            producer(),
+        )
+        .unwrap();
+        let compensation_context = compensation_validation.architecture_context_witness.clone();
+        let compensation_decision_mutation = DecisionLedgerMutation {
+            stable_id: id("decision:reviewed-reversal"),
+            revision_id: id("decision-revision:reviewed-reversal:1"),
+            expected_current: None,
+            recorded_at: id("2026-07-29T00:05:00Z"),
+            recorded_by: actor("actor:recorder"),
+            producer: producer(),
+        };
+        let compensation_mutation = CanonicalExecutorMutation::PlannedArchitecture {
+            action_id: id("action:automatic-planned-architecture"),
+            preview: Box::new(withdrawal_preview),
+        };
+        let unreviewed_compensation_plan = prepare_executor_run(
+            &decision_ledger,
+            &ExecutorPrepareRequest {
+                run_id: &id("run:reviewed-reversal"),
+                repository_root: root.path(),
+                catalog: &catalog,
+                classification: &compensation_classification_request,
+                mutation: compensation_mutation.clone(),
+                decision_mutation: &compensation_decision_mutation,
+                receipt: Some(&compensation_receipt_plan),
+                proposer: &proposer,
+                reviews: &[],
+                applier: Some(&applier),
+                queue_group_id: None,
+                architecture_context_witness: &compensation_context,
+                validations: std::slice::from_ref(&compensation_validation),
+                focus: ExecutorFocus::Audit,
+                interaction: ExecutorInteraction::PolicyOnly,
+                interaction_confirmation: None,
+                rationale_code: &id("rationale:reviewed-reversal"),
+                rationale: "append reviewed compensating lifecycle revision",
+            },
+        )
+        .unwrap();
+        let compensation_proposal_witness = match &unreviewed_compensation_plan.decision {
+            ExecutorDecisionPlan::Pending { preview } => match &preview.record {
+                DecisionLedgerRecord::DecisionBundle(bundle) => bundle.proposal_witness.clone(),
+                DecisionLedgerRecord::ExecutionReceipt(_) => unreachable!(),
+            },
+            ExecutorDecisionPlan::Retained { .. } => unreachable!(),
+        };
+        let compensation_review = RecordedReview {
+            review: AutomationReview {
+                review_id: id("review:reviewed-reversal"),
+                reviewer: actor("human:reversal-reviewer"),
+                decision: AutomationReviewDecision::Approved,
+                reviewed_at: id("2026-07-29T00:04:45Z"),
+                rationale: "approved exact compensating withdrawal".into(),
+                decision_witness: compensation_proposal_witness,
+            },
+            producer: producer(),
+        };
+        let compensation_plan = prepare_executor_run(
+            &decision_ledger,
+            &ExecutorPrepareRequest {
+                run_id: &id("run:reviewed-reversal"),
+                repository_root: root.path(),
+                catalog: &catalog,
+                classification: &compensation_classification_request,
+                mutation: compensation_mutation,
+                decision_mutation: &compensation_decision_mutation,
+                receipt: Some(&compensation_receipt_plan),
+                proposer: &proposer,
+                reviews: &[compensation_review],
+                applier: Some(&applier),
+                queue_group_id: None,
+                architecture_context_witness: &compensation_context,
+                validations: std::slice::from_ref(&compensation_validation),
+                focus: ExecutorFocus::Audit,
+                interaction: ExecutorInteraction::PolicyOnly,
+                interaction_confirmation: None,
+                rationale_code: &id("rationale:reviewed-reversal"),
+                rationale: "append reviewed compensating lifecycle revision",
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            compensation_plan.state,
+            ExecutorState::AutomaticAction,
+            "the exact reviewed compensation remains governed by current policy"
+        );
+        let reversal_ledger = root.path().join(".elements/reversals.jsonl");
+        let reversal_journal = root.path().join(".elements/reversal-executor.jsonl");
+        let architecture_authority = root.path().join(crate::change_provider::DEFAULT_V6_RECORDS);
+        fs::write(&architecture_authority, b"").unwrap();
+        let reversal_id = id("reversal:automatic-planned-architecture");
+        let reversal_applicability = serde_json::from_value(serde_json::json!({
+            "project_id": project_id.as_str(),
+            "semantic_plane": "semantic"
+        }))
+        .unwrap();
+        let git_advisory = ReversalGitAdvisory {
+            repository: Some("elements-rust".into()),
+            commit: Some("advisory-only".into()),
+            artifact_paths: vec![".elements/elements.intent.jsonl".into()],
+            note: "Git handoff is advisory; no command is authorized".into(),
+        };
+        let decisions_before_reversal_preview = fs::read(&decision_ledger).unwrap();
+        let intent_before_reversal_preview = fs::read(&intent_store).unwrap();
+        let missing_review = prepare_reversal(&ReversalPrepareRequest {
+            reversal_id: &reversal_id,
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            original_decision_bundle: &original_decision_bundle,
+            original_receipt: &original_receipt,
+            compensation: &unreviewed_compensation_plan,
+            applicability: &reversal_applicability,
+            rationale_code: &id("rationale:reviewed-reversal"),
+            rationale: "unreviewed compensation must fail closed",
+            git_advisory: Some(&git_advisory),
+        })
+        .unwrap_err();
+        assert_eq!(
+            missing_review.details["reversal_code"],
+            "approved_reversal_review_missing"
+        );
+        let reversal_preview = prepare_reversal(&ReversalPrepareRequest {
+            reversal_id: &reversal_id,
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            original_decision_bundle: &original_decision_bundle,
+            original_receipt: &original_receipt,
+            compensation: &compensation_plan,
+            applicability: &reversal_applicability,
+            rationale_code: &id("rationale:reviewed-reversal"),
+            rationale: "reviewed withdrawal compensates the exact original decision",
+            git_advisory: Some(&git_advisory),
+        })
+        .unwrap();
+        let collision_preview = prepare_reversal(&ReversalPrepareRequest {
+            reversal_id: &reversal_id,
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            original_decision_bundle: &original_decision_bundle,
+            original_receipt: &original_receipt,
+            compensation: &compensation_plan,
+            applicability: &reversal_applicability,
+            rationale_code: &id("rationale:reviewed-reversal"),
+            rationale: "different sealed rationale under the same reversal identity",
+            git_advisory: Some(&git_advisory),
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(&decision_ledger).unwrap(),
+            decisions_before_reversal_preview
+        );
+        assert_eq!(
+            fs::read(&intent_store).unwrap(),
+            intent_before_reversal_preview
+        );
+        assert!(!reversal_ledger.exists());
+        assert_eq!(
+            reversal_preview.target.original_revision_id,
+            "assertion-revision:automatic:1"
+        );
+        assert_eq!(
+            reversal_preview.target.current_revision_id,
+            "assertion-revision:automatic:2"
+        );
+        assert!(
+            reversal_preview
+                .conflicts
+                .contains(&"newer_current_assertion_revision".into())
+        );
+        let reversal_dry_run = apply_reversal(&ReversalApplyRequest {
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            executor_journal_path: &reversal_journal,
+            reversal_ledger_path: &reversal_ledger,
+            preview: &reversal_preview,
+            applicability: &reversal_applicability,
+            revalidator: Some(compensation_revalidator.as_ref()),
+            dry_run: true,
+        })
+        .unwrap();
+        assert_eq!(reversal_dry_run.state, ReversalState::Approved);
+        assert!(!reversal_ledger.exists());
+        assert!(!reversal_journal.exists());
+        assert_eq!(
+            fs::read(&decision_ledger).unwrap(),
+            decisions_before_reversal_preview
+        );
+        assert_eq!(
+            fs::read(&intent_store).unwrap(),
+            intent_before_reversal_preview
+        );
+        let changed_applicability = serde_json::from_value(serde_json::json!({
+            "project_id": project_id.as_str(),
+            "semantic_plane": "physical"
+        }))
+        .unwrap();
+        let drift = apply_reversal(&ReversalApplyRequest {
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            executor_journal_path: &reversal_journal,
+            reversal_ledger_path: &reversal_ledger,
+            preview: &reversal_preview,
+            applicability: &changed_applicability,
+            revalidator: Some(compensation_revalidator.as_ref()),
+            dry_run: false,
+        })
+        .unwrap_err();
+        assert_eq!(drift.kind, ErrorKind::StaleState);
+        assert!(intent_store.exists());
+        assert_eq!(
+            fs::read(&intent_store).unwrap(),
+            intent_before_reversal_preview
+        );
+        let retained_compensation_bundle = compensation_plan
+            .decision
+            .apply(&decision_ledger, false)
+            .unwrap();
+        assert_eq!(
+            retained_compensation_bundle,
+            compensation_plan.decision.witness().clone()
+        );
+        let recoverable = apply_reversal(&ReversalApplyRequest {
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            executor_journal_path: &reversal_journal,
+            reversal_ledger_path: &reversal_ledger,
+            preview: &reversal_preview,
+            applicability: &reversal_applicability,
+            revalidator: None,
+            dry_run: false,
+        })
+        .unwrap();
+        assert_eq!(recoverable.state, ReversalState::Recoverable);
+        assert!(recoverable.record.is_some());
+        assert_eq!(
+            fs::read(&intent_store).unwrap(),
+            intent_before_reversal_preview
+        );
+        let concurrent_architecture_path = architecture_authority.clone();
+        let concurrent_intent_path = intent_store.clone();
+        let concurrent_validation = compensation_validated.clone();
+        let drift_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drift_flag = std::sync::Arc::clone(&drift_once);
+        let drifting_revalidator = move |_action_id: &V6Identity,
+                                         _revalidated_at: &V6Identity|
+              -> Result<ValidatedDelegation, MachineError> {
+            if !drift_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let retained = fs::read_to_string(&concurrent_intent_path).unwrap();
+                let record = retained.lines().next().unwrap();
+                fs::write(&concurrent_architecture_path, format!("{record}\n")).unwrap();
+            }
+            Ok(concurrent_validation.clone())
+        };
+        let post_mutation_drift = apply_reversal(&ReversalApplyRequest {
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            executor_journal_path: &reversal_journal,
+            reversal_ledger_path: &reversal_ledger,
+            preview: &reversal_preview,
+            applicability: &reversal_applicability,
+            revalidator: Some(&drifting_revalidator),
+            dry_run: false,
+        })
+        .unwrap();
+        assert_eq!(post_mutation_drift.state, ReversalState::Recoverable);
+        assert_eq!(
+            post_mutation_drift.reason_code,
+            "settlement_dependency_context_mismatch"
+        );
+        fs::write(&architecture_authority, b"").unwrap();
+        let post_compensation_preview = preview_proposal(
+            &intent_store,
+            RevisionAttribution {
+                revision_id: id("assertion-revision:post-compensation:1"),
+                recorded_at: id("2026-07-29T00:07:00Z"),
+                provenance: V6Provenance {
+                    kind: V6ProvenanceKind::Declared,
+                    actor: id("agent:post-compensation"),
+                    authority_witness: None,
+                },
+            },
+            AssertionProposal {
+                assertion_id: id("assertion:post-compensation"),
+                project_id: ProjectId::new(project_id.to_string()).unwrap(),
+                applicability: reversal_applicability.clone(),
+                rationale: "independent append after compensation settled".into(),
+                target: serde_json::from_value(serde_json::json!({
+                    "kind": "node",
+                    "name": "Post-compensation target",
+                    "element_kind": "semantic/package",
+                    "direct_realization": "required"
+                }))
+                .unwrap(),
+                realization_work_refs: Vec::new(),
+            },
+        )
+        .unwrap();
+        apply_preview_with_options(&intent_store, &post_compensation_preview, false).unwrap();
+        let stale_settlement = apply_reversal(&ReversalApplyRequest {
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            executor_journal_path: &reversal_journal,
+            reversal_ledger_path: &reversal_ledger,
+            preview: &reversal_preview,
+            applicability: &reversal_applicability,
+            revalidator: Some(compensation_revalidator.as_ref()),
+            dry_run: false,
+        })
+        .unwrap_err();
+        assert_eq!(stale_settlement.kind, ErrorKind::StaleState);
+        let recovery_preview = prepare_reversal(&ReversalPrepareRequest {
+            reversal_id: &reversal_id,
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            original_decision_bundle: &original_decision_bundle,
+            original_receipt: &original_receipt,
+            compensation: &compensation_plan,
+            applicability: &reversal_applicability,
+            rationale_code: &id("rationale:reviewed-reversal"),
+            rationale: "reviewed withdrawal compensates the exact original decision",
+            git_advisory: Some(&git_advisory),
+        })
+        .unwrap();
+        let applied_reversal = apply_reversal(&ReversalApplyRequest {
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            executor_journal_path: &reversal_journal,
+            reversal_ledger_path: &reversal_ledger,
+            preview: &recovery_preview,
+            applicability: &reversal_applicability,
+            revalidator: Some(compensation_revalidator.as_ref()),
+            dry_run: false,
+        })
+        .unwrap();
+        let post_reversal_validation = if applied_reversal.state == ReversalState::Failed {
+            Some(validate_after_mutation(root.path(), &compensation_plan))
+        } else {
+            None
+        };
+        assert_eq!(
+            applied_reversal.state,
+            ReversalState::Applied,
+            "{applied_reversal:#?}\n{post_reversal_validation:#?}"
+        );
+        assert!(applied_reversal.compensating_decision_bundle.is_some());
+        assert!(applied_reversal.compensating_receipt.is_some());
+        let reversal_records = fs::read_to_string(&reversal_ledger)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<ReversalReceiptRevision>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(reversal_records.len(), 3);
+        assert_eq!(reversal_records[0].state, ReversalState::Recoverable);
+        assert_eq!(reversal_records[1].state, ReversalState::Recoverable);
+        assert_eq!(reversal_records[2].state, ReversalState::Applied);
+        assert_eq!(
+            reversal_records[2].original_decision_bundle,
+            original_decision_bundle
+        );
+        assert_eq!(reversal_records[2].original_receipt, original_receipt);
+        assert_eq!(reversal_records[2].git_advisory, Some(git_advisory));
+        assert!(
+            !reversal_records[2].validations.is_empty(),
+            "post-write validation evidence is retained"
+        );
+        let reversal_bytes_before_retry = fs::read(&reversal_ledger).unwrap();
+        let decision_bytes_before_retry = fs::read(&decision_ledger).unwrap();
+        let intent_bytes_before_retry = fs::read(&intent_store).unwrap();
+        let identity_collision = apply_reversal(&ReversalApplyRequest {
+            repository_root: root.path(),
+            decision_ledger_path: &decision_ledger,
+            executor_journal_path: &reversal_journal,
+            reversal_ledger_path: &reversal_ledger,
+            preview: &collision_preview,
+            applicability: &reversal_applicability,
+            revalidator: Some(compensation_revalidator.as_ref()),
+            dry_run: false,
+        })
+        .unwrap_err();
+        assert_eq!(
+            identity_collision.details["reversal_code"],
+            "reversal_identity_collision"
+        );
+        let retry_preview = std::sync::Arc::new(recovery_preview);
+        let first_root = root.path().to_path_buf();
+        let first_decisions = decision_ledger.clone();
+        let first_journal = reversal_journal.clone();
+        let first_ledger = reversal_ledger.clone();
+        let first_preview = std::sync::Arc::clone(&retry_preview);
+        let first_applicability = reversal_applicability.clone();
+        let first_revalidator = std::sync::Arc::clone(&compensation_revalidator);
+        let first_retry = std::thread::spawn(move || {
+            apply_reversal(&ReversalApplyRequest {
+                repository_root: &first_root,
+                decision_ledger_path: &first_decisions,
+                executor_journal_path: &first_journal,
+                reversal_ledger_path: &first_ledger,
+                preview: &first_preview,
+                applicability: &first_applicability,
+                revalidator: Some(first_revalidator.as_ref()),
+                dry_run: false,
+            })
+        });
+        let second_root = root.path().to_path_buf();
+        let second_decisions = decision_ledger.clone();
+        let second_journal = reversal_journal.clone();
+        let second_ledger = reversal_ledger.clone();
+        let second_preview = std::sync::Arc::clone(&retry_preview);
+        let second_applicability = reversal_applicability;
+        let second_revalidator = std::sync::Arc::clone(&compensation_revalidator);
+        let second_retry = std::thread::spawn(move || {
+            apply_reversal(&ReversalApplyRequest {
+                repository_root: &second_root,
+                decision_ledger_path: &second_decisions,
+                executor_journal_path: &second_journal,
+                reversal_ledger_path: &second_ledger,
+                preview: &second_preview,
+                applicability: &second_applicability,
+                revalidator: Some(second_revalidator.as_ref()),
+                dry_run: false,
+            })
+        });
+        assert_eq!(first_retry.join().unwrap().unwrap(), applied_reversal);
+        assert_eq!(second_retry.join().unwrap().unwrap(), applied_reversal);
+        assert_eq!(
+            fs::read(&reversal_ledger).unwrap(),
+            reversal_bytes_before_retry
+        );
+        assert_eq!(
+            fs::read(&decision_ledger).unwrap(),
+            decision_bytes_before_retry
+        );
+        assert_eq!(fs::read(&intent_store).unwrap(), intent_bytes_before_retry);
     }
 }

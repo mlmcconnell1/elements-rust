@@ -12,7 +12,7 @@ use elements_core::planned_assertions::{
     AssertionProposal, AssertionTransition, RetainedAssertions, RevisionAttribution,
 };
 use elements_schema::{
-    ApplicabilityContext, PlannedArchitectureAssertion, V6Record, decode_v6_record,
+    ApplicabilityContext, ContentWitness, PlannedArchitectureAssertion, V6Record, decode_v6_record,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -220,6 +220,122 @@ pub fn current(path: &Path) -> Result<CurrentAssertions, MachineError> {
     Ok(CurrentAssertions {
         records: histories.current_revisions().cloned().collect(),
     })
+}
+
+/// Returns every retained immutable v6 assertion revision in source order.
+///
+/// This is used by validators that must reconstruct complete living-assertion
+/// histories rather than evaluating only their current heads.
+///
+/// # Errors
+/// Rejects malformed retained v6 assertion records or histories.
+pub fn retained(path: &Path) -> Result<CurrentAssertions, MachineError> {
+    let loaded = LoadedIntent::read(path)?;
+    loaded.histories()?;
+    Ok(CurrentAssertions {
+        records: loaded.assertions,
+    })
+}
+
+/// Resolves the exact planned-assertion revision whose canonical mutation
+/// produced both a retained source-content witness and operation payload.
+///
+/// Later appends do not obscure the historical prefix witness, so execution
+/// receipts can identify the exact assertion revision they introduced.
+///
+/// # Errors
+///
+/// Rejects malformed retained intent using the same validation as [`current`].
+pub fn revision_for_source_witness(
+    path: &Path,
+    source_after: &ContentWitness,
+    payload_witness: &ContentWitness,
+) -> Result<Option<PlannedArchitectureAssertion>, MachineError> {
+    let loaded = LoadedIntent::read(path)?;
+    let mut offset = 0usize;
+    for line in loaded.bytes.split_inclusive(|byte| *byte == b'\n') {
+        offset = offset.saturating_add(line.len());
+        if content_witness(&loaded.bytes[..offset]) != source_after.as_str() {
+            continue;
+        }
+        let trimmed = std::str::from_utf8(line)
+            .map_err(|error| {
+                MachineError::new(
+                    ErrorKind::InvalidInput,
+                    format!("planned assertion store line is not UTF-8: {error}"),
+                    false,
+                )
+            })?
+            .trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            return Ok(None);
+        }
+        let envelope = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                format!("malformed retained intent JSON: {error}"),
+                false,
+            )
+        })?;
+        let is_planned_v6 = envelope.get("schema_version").and_then(Value::as_str)
+            == Some(elements_schema::V6_PLANNED_ASSERTION_SCHEMA_VERSION)
+            && envelope.get("record_type").and_then(Value::as_str)
+                == Some("planned_architecture_assertion");
+        if !is_planned_v6 {
+            return Ok(None);
+        }
+        let V6Record::PlannedAssertion(record) = decode_v6_record(trimmed).map_err(|error| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid retained planned assertion: {error}"),
+                false,
+            )
+        })?
+        else {
+            unreachable!("planned assertion discriminator decoded another v6 record");
+        };
+        let previous = if record.revision == 1 {
+            None
+        } else {
+            loaded
+                .assertions
+                .iter()
+                .find(|candidate| {
+                    candidate.assertion_id == record.assertion_id
+                        && candidate.revision + 1 == record.revision
+                })
+                .map(|candidate| {
+                    (
+                        candidate.id.to_string(),
+                        candidate.content_witness.to_string(),
+                    )
+                })
+        };
+        let source_before = &loaded.bytes[..offset.saturating_sub(line.len())];
+        let operations: &[&str] = if record.revision == 1 {
+            &["propose"]
+        } else {
+            &[
+                "revise",
+                "accept",
+                "defer",
+                "reject",
+                "withdraw",
+                "not_applicable",
+                "replace",
+                "supersede",
+            ]
+        };
+        for operation in operations {
+            let candidate =
+                build_preview(operation, source_before, previous.clone(), record.clone())?;
+            if candidate.proposal_digest == payload_witness.as_str() {
+                return Ok(Some(record));
+            }
+        }
+        return Ok(None);
+    }
+    Ok(None)
 }
 
 /// Returns only attributable accepted assertions applicable to the exact context.
