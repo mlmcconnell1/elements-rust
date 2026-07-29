@@ -97,7 +97,7 @@ fn v5_behavior_conformance_projects_composition_and_singular_realization() {
         .iter()
         .find(|node| node.id == "plan:api")
         .unwrap();
-    assert_eq!(application.conformance, PlanConformance::Conforming);
+    assert_eq!(application.conformance, PlanConformance::Underspecified);
     assert_eq!(application.plan_kind, Some(PlannedElementKind::Composed));
     assert_eq!(
         application
@@ -105,13 +105,13 @@ fn v5_behavior_conformance_projects_composition_and_singular_realization() {
             .as_ref()
             .unwrap()
             .satisfied_child_ids,
-        ["plan:api", "plan:storage"]
+        Vec::<String>::new()
     );
     assert_eq!(api.current_revision.as_ref().unwrap().revision, 2);
-    assert_eq!(api.resolution_status, "matched");
+    assert_eq!(api.resolution_status, "indeterminate");
     let primary = api.primary_realization.as_ref().unwrap();
-    assert_eq!(primary.status, "realized");
-    assert_eq!(primary.observed_id, "file:api");
+    assert_eq!(primary.status, "indeterminate");
+    assert!(primary.observed_id.is_empty());
     assert!(primary.overlap_plan_ids.is_empty());
     assert_eq!(api.supporting_evidence[0].observed_id, "file:storage");
 }
@@ -332,6 +332,6 @@ fn v5_shared_fixture_conformance_is_mixed_stable_and_reusable() {
     }));
     assert!(first.relationships.iter().any(|relationship| {
         relationship.id == "plan-rel:api-storage"
-            && relationship.conformance == PlanConformance::Conforming
+            && relationship.conformance == PlanConformance::Underspecified
     }));
 }

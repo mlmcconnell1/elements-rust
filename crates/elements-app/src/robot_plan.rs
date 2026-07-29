@@ -1094,7 +1094,7 @@ mod tests {
         assert!(primary.observed_id.is_empty());
         assert_eq!(primary.candidate_ids, ["file"]);
         assert_eq!(primary.overlap_plan_ids, ["plan:duplicate"]);
-        assert_eq!(primary.freshness, "current");
+        assert_eq!(primary.freshness, "indeterminate");
         let inputs = api.authoritative_inputs.as_ref().unwrap();
         assert_eq!(inputs.planned_revision_id, "plan-revision:api:2");
         assert_eq!(inputs.realization_binding_revision_id, "binding:api:2");
@@ -1404,15 +1404,15 @@ mod tests {
         assert_eq!(response.relationships.len(), 1);
         assert_eq!(
             response.relationships[0].state,
-            ReconciliationState::Satisfied
+            ReconciliationState::Indeterminate
         );
         let application = response
             .nodes
             .iter()
             .find(|node| node.id == "plan:application")
             .unwrap();
-        assert_eq!(application.resolution_status, "composed");
-        assert_eq!(application.conformance, PlanConformance::Conforming);
+        assert_eq!(application.resolution_status, "indeterminate");
+        assert_eq!(application.conformance, PlanConformance::Underspecified);
         let package = response
             .nodes
             .iter()
@@ -1431,7 +1431,7 @@ mod tests {
                 .nodes
                 .iter()
                 .filter(|node| matches!(node.id.as_str(), "plan:api" | "plan:storage"))
-                .all(|node| node.resolution_status == "matched")
+                .all(|node| node.resolution_status == "indeterminate")
         );
     }
 }

@@ -1,0 +1,1104 @@
+//! Minimal transport-independent structural provider contract for Rosetta.
+//!
+//! Rosetta may compose these Elements-owned facts with Goals and Beads, but it
+//! must not recreate structural selection, traversal, reconciliation, or
+//! provenance semantics. Caller task prose is accepted only as ignored metadata.
+
+use elements_schema::{ApplicabilityContext, ElementChangeLedgerRecord, V6Record};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    DatasetContext, ErrorKind, MachineError,
+    freshness::{StructuralFreshnessCode, StructuralFreshnessState},
+    operation_registry::{self, MAX_PAGE_ITEMS, OperationBounds, OperationId, Transport},
+    robot_graph::{self, GraphFilter},
+    robot_impact::{ChangeMode, ImpactService},
+    robot_read::{self, RobotFilter},
+    structural_output::{
+        StructuralProjectionRequest, StructuralResponseEnvelope, project_structural_result,
+    },
+    workflow_v6::{
+        self, MAX_WORKFLOW_PAGE_BYTES, MAX_WORKFLOW_PAGE_TOKENS, WorkflowDataset, WorkflowDetail,
+        WorkflowItem, WorkflowOperationRequest, WorkflowPageRequest, WorkflowRequest, WorkflowRole,
+    },
+};
+
+pub const ROSETTA_PROVIDER_CONTRACT_VERSION: &str = "elements.rosetta-structural-provider/1.0";
+pub const ROSETTA_PROVIDER_ID: &str = "elements";
+pub const COORDINATED_ROSETTA_FOLLOW_UP: &str = concat!(
+    "Rosetta must add a version-negotiated consumer fixture for ",
+    "elements.rosetta-structural-provider/1.0 before any incompatible Elements provider change"
+);
+pub const MAX_GRAPH_DEPTH: usize = 8;
+pub const MAX_IMPACT_DEPTH: usize = 16;
+
+const SUPPORTED_OPERATIONS: &[OperationId] = &[
+    OperationId::ArchitectureAssertionList,
+    OperationId::ArchitectureReconciliationList,
+    OperationId::ChangeInspect,
+    OperationId::StructuralFreshness,
+    OperationId::StructuralGraph,
+    OperationId::StructuralImpact,
+    OperationId::StructuralNode,
+];
+
+/// Explicit ownership boundary retained in discovery and every provider result.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RosettaAuthorityBoundary {
+    pub provider: &'static str,
+    pub authoritative_for: Vec<&'static str>,
+    pub not_authoritative_for: Vec<&'static str>,
+    pub task_metadata_policy: &'static str,
+}
+
+impl Default for RosettaAuthorityBoundary {
+    fn default() -> Self {
+        Self {
+            provider: ROSETTA_PROVIDER_ID,
+            authoritative_for: vec![
+                "observed_repository_structure",
+                "accepted_architecture_assertions",
+                "architecture_reconciliation_findings",
+                "element_change_provenance",
+            ],
+            not_authoritative_for: vec![
+                "goals_intent_or_fulfillment",
+                "beads_work_state_or_dependencies",
+                "rosetta_cross_provider_orientation",
+                "task_relevance_or_priority",
+            ],
+            task_metadata_policy: "ignored_non_authoritative_metadata",
+        }
+    }
+}
+
+/// Runtime or negotiation state that never relies on human-readable prose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RosettaProviderState {
+    Current,
+    Stale,
+    Unknown,
+    Missing,
+    Unsupported,
+    Incompatible,
+}
+
+/// Stable explanation and recovery direction for a degraded result.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RosettaDegradation {
+    pub code: String,
+    pub message: String,
+    pub recoverable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+}
+
+/// Canonical registry facts needed by a Rosetta adapter.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RosettaOperationCapability {
+    pub operation_id: &'static str,
+    pub input_contract: &'static str,
+    pub output_contract: &'static str,
+    pub application_service: &'static str,
+    pub bounds: OperationBounds,
+    pub read_only: bool,
+}
+
+/// Strict capability negotiation request suitable for compatibility fixtures.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RosettaNegotiationRequest {
+    pub contract_version: String,
+    #[serde(default)]
+    pub requested_operations: Vec<String>,
+}
+
+/// Deterministic version negotiation without touching provider state.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RosettaNegotiationResponse {
+    pub contract_version: &'static str,
+    pub state: RosettaProviderState,
+    pub authority: RosettaAuthorityBoundary,
+    pub operations: Vec<RosettaOperationCapability>,
+    pub unsupported_operations: Vec<String>,
+    pub coordinated_consumer_follow_up: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degradation: Option<RosettaDegradation>,
+}
+
+/// Negotiate the minimal provider version and canonical operation subset.
+#[must_use]
+pub fn negotiate(request: &RosettaNegotiationRequest) -> RosettaNegotiationResponse {
+    let authority = RosettaAuthorityBoundary::default();
+    if request.contract_version != ROSETTA_PROVIDER_CONTRACT_VERSION {
+        return RosettaNegotiationResponse {
+            contract_version: ROSETTA_PROVIDER_CONTRACT_VERSION,
+            state: RosettaProviderState::Incompatible,
+            authority,
+            operations: capabilities(),
+            unsupported_operations: Vec::new(),
+            coordinated_consumer_follow_up: COORDINATED_ROSETTA_FOLLOW_UP,
+            degradation: Some(RosettaDegradation {
+                code: "provider_contract_incompatible".into(),
+                message: format!(
+                    "requested provider contract {:?} is incompatible",
+                    request.contract_version
+                ),
+                recoverable: true,
+                resolution: Some(format!("negotiate {ROSETTA_PROVIDER_CONTRACT_VERSION}")),
+            }),
+        };
+    }
+    let supported = capabilities();
+    let mut unsupported_operations = request
+        .requested_operations
+        .iter()
+        .filter(|requested| {
+            !supported
+                .iter()
+                .any(|capability| capability.operation_id == requested.as_str())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    unsupported_operations.sort();
+    unsupported_operations.dedup();
+    let degradation = (!unsupported_operations.is_empty()).then(|| RosettaDegradation {
+        code: "provider_operation_unsupported".into(),
+        message: "one or more requested operations are unsupported".into(),
+        recoverable: true,
+        resolution: Some("use an advertised canonical operation_id".into()),
+    });
+    RosettaNegotiationResponse {
+        contract_version: ROSETTA_PROVIDER_CONTRACT_VERSION,
+        state: if degradation.is_some() {
+            RosettaProviderState::Unsupported
+        } else {
+            RosettaProviderState::Current
+        },
+        authority,
+        operations: supported,
+        unsupported_operations,
+        coordinated_consumer_follow_up: COORDINATED_ROSETTA_FOLLOW_UP,
+        degradation,
+    }
+}
+
+/// Return the Rosetta subset directly from the canonical operation registry.
+#[must_use]
+pub fn capabilities() -> Vec<RosettaOperationCapability> {
+    let mut capabilities = SUPPORTED_OPERATIONS
+        .iter()
+        .filter_map(|id| operation_registry::operation(id.as_str()))
+        .filter(|descriptor| {
+            descriptor
+                .transports
+                .iter()
+                .any(|binding| binding.transport == Transport::Provider)
+        })
+        .map(|descriptor| RosettaOperationCapability {
+            operation_id: descriptor.id.as_str(),
+            input_contract: descriptor.input_contract.as_str(),
+            output_contract: descriptor.output_contract.as_str(),
+            application_service: descriptor.application_service.as_str(),
+            bounds: descriptor.bounds,
+            read_only: descriptor.mutability == operation_registry::MutabilityClass::ReadOnly,
+        })
+        .collect::<Vec<_>>();
+    capabilities.sort_by_key(|capability| capability.operation_id);
+    capabilities
+}
+
+/// Optional authoritative datasets supplied by a transport adapter.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RosettaProviderDataset<'a> {
+    pub context: Option<&'a DatasetContext>,
+    pub v6_records: Option<&'a [V6Record]>,
+    pub change_records: Option<&'a [ElementChangeLedgerRecord]>,
+}
+
+/// Git range accepted by the canonical impact service.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RosettaImpactRange {
+    #[default]
+    Worktree,
+    Staged,
+    RefPair {
+        base: String,
+        head: String,
+    },
+}
+
+impl RosettaImpactRange {
+    fn change_mode(&self) -> ChangeMode {
+        match self {
+            Self::Worktree => ChangeMode::Worktree,
+            Self::Staged => ChangeMode::Staged,
+            Self::RefPair { base, head } => ChangeMode::RefPair {
+                base: base.clone(),
+                head: head.clone(),
+            },
+        }
+    }
+}
+
+/// Supported requests. Every selector is explicit structural input.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "operation", deny_unknown_fields)]
+pub enum RosettaOperationRequest {
+    #[serde(rename = "structural.node")]
+    ExactAnchor {
+        anchor: String,
+        #[serde(default = "default_limit")]
+        related_limit: usize,
+    },
+    #[serde(rename = "structural.graph")]
+    Graph {
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default = "default_graph_depth")]
+        depth: usize,
+        #[serde(default = "default_limit")]
+        limit: usize,
+    },
+    #[serde(rename = "structural.impact")]
+    Impact {
+        #[serde(default)]
+        range: RosettaImpactRange,
+        #[serde(default = "default_impact_depth")]
+        max_depth: usize,
+        #[serde(default = "default_limit")]
+        limit: usize,
+    },
+    #[serde(rename = "structural.freshness")]
+    Freshness,
+    #[serde(rename = "architecture.assertion.list")]
+    AcceptedAssertions {
+        applicability: Box<ApplicabilityContext>,
+        #[serde(default)]
+        workflow_continuation: Option<String>,
+    },
+    #[serde(rename = "architecture.reconciliation.list")]
+    ReconciliationFindings {
+        #[serde(default)]
+        workflow_continuation: Option<String>,
+    },
+    #[serde(rename = "change.inspect")]
+    ChangeProvenance {
+        #[serde(default)]
+        workflow_continuation: Option<String>,
+    },
+}
+
+impl RosettaOperationRequest {
+    const fn operation_id(&self) -> OperationId {
+        match self {
+            Self::ExactAnchor { .. } => OperationId::StructuralNode,
+            Self::Graph { .. } => OperationId::StructuralGraph,
+            Self::Impact { .. } => OperationId::StructuralImpact,
+            Self::Freshness => OperationId::StructuralFreshness,
+            Self::AcceptedAssertions { .. } => OperationId::ArchitectureAssertionList,
+            Self::ReconciliationFindings { .. } => OperationId::ArchitectureReconciliationList,
+            Self::ChangeProvenance { .. } => OperationId::ChangeInspect,
+        }
+    }
+}
+
+/// Provider request. `task_metadata` is deliberately ignored and never echoed.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RosettaProviderRequest {
+    pub schema_version: String,
+    #[serde(default)]
+    pub task_metadata: Option<Value>,
+    #[serde(default)]
+    pub projection: StructuralProjectionRequest,
+    #[serde(flatten)]
+    pub operation: RosettaOperationRequest,
+}
+
+/// Common response for successful and explicitly degraded provider calls.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct RosettaProviderResponse {
+    pub schema_version: &'static str,
+    pub operation_id: String,
+    pub state: RosettaProviderState,
+    pub authority: RosettaAuthorityBoundary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degradation: Option<RosettaDegradation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<StructuralResponseEnvelope>,
+}
+
+/// Execute one read-only provider operation over supplied Elements authorities.
+#[must_use]
+pub fn execute(
+    dataset: RosettaProviderDataset<'_>,
+    request: &RosettaProviderRequest,
+) -> RosettaProviderResponse {
+    let operation_id = request.operation.operation_id().as_str();
+    if request.schema_version != ROSETTA_PROVIDER_CONTRACT_VERSION {
+        return degraded(
+            operation_id,
+            RosettaProviderState::Incompatible,
+            "provider_contract_incompatible",
+            "request contract is incompatible with this provider",
+            true,
+            Some(format!(
+                "use schema_version {ROSETTA_PROVIDER_CONTRACT_VERSION}"
+            )),
+        );
+    }
+    let Some(context) = dataset.context else {
+        return degraded(
+            operation_id,
+            RosettaProviderState::Missing,
+            "structural_dataset_missing",
+            "the Elements structural dataset is unavailable",
+            true,
+            Some("provide or generate the Elements scaffold".into()),
+        );
+    };
+    let authoritative = match authoritative_result(context, dataset, &request.operation) {
+        Ok(result) => result,
+        Err(error) => return from_machine_error(operation_id, &error),
+    };
+    let output = match project_structural_result(
+        operation_id,
+        &authoritative,
+        &context.structural_freshness,
+        &request.projection,
+    ) {
+        Ok(output) => output,
+        Err(error) => return from_machine_error(operation_id, &error),
+    };
+    let (state, degradation) = freshness_degradation(context);
+    RosettaProviderResponse {
+        schema_version: ROSETTA_PROVIDER_CONTRACT_VERSION,
+        operation_id: operation_id.into(),
+        state,
+        authority: RosettaAuthorityBoundary::default(),
+        degradation,
+        output: Some(output),
+    }
+}
+
+fn authoritative_result(
+    context: &DatasetContext,
+    dataset: RosettaProviderDataset<'_>,
+    request: &RosettaOperationRequest,
+) -> Result<Value, MachineError> {
+    match request {
+        RosettaOperationRequest::ExactAnchor {
+            anchor,
+            related_limit,
+        } => {
+            validate_limit(*related_limit)?;
+            serialize(robot_read::node(
+                context,
+                anchor,
+                &RobotFilter {
+                    limit: Some(*related_limit),
+                    ..RobotFilter::default()
+                },
+            )?)
+        }
+        RosettaOperationRequest::Graph {
+            anchor,
+            depth,
+            limit,
+        } => {
+            validate_limit(*limit)?;
+            if *depth > MAX_GRAPH_DEPTH {
+                return Err(incompatible_bound("graph depth", MAX_GRAPH_DEPTH));
+            }
+            let root_id = anchor
+                .as_ref()
+                .map(|anchor| {
+                    robot_read::node(
+                        context,
+                        anchor,
+                        &RobotFilter {
+                            limit: Some(1),
+                            ..RobotFilter::default()
+                        },
+                    )
+                    .map(|node| node.id)
+                })
+                .transpose()?;
+            serialize(robot_graph::graph_page(
+                &context.model,
+                &GraphFilter::default(),
+                root_id.as_deref(),
+                *depth,
+                0,
+                *limit,
+            ))
+        }
+        RosettaOperationRequest::Impact {
+            range,
+            max_depth,
+            limit,
+        } => {
+            validate_limit(*limit)?;
+            if *max_depth > MAX_IMPACT_DEPTH {
+                return Err(incompatible_bound("impact depth", MAX_IMPACT_DEPTH));
+            }
+            if context.repository_root.is_none() {
+                return Err(MachineError::new(
+                    ErrorKind::Unsupported,
+                    "impact requires an available Git worktree",
+                    true,
+                )
+                .with_detail("required_capability", "git_worktree"));
+            }
+            let mut result = ImpactService::default().analyze(
+                context,
+                &range.change_mode(),
+                Some(*max_depth),
+            )?;
+            result.bound(*limit);
+            serialize(result)
+        }
+        RosettaOperationRequest::Freshness => serialize(&context.structural_freshness),
+        RosettaOperationRequest::AcceptedAssertions {
+            applicability,
+            workflow_continuation,
+        } => workflow_result(
+            dataset,
+            WorkflowSelection::AcceptedAssertions,
+            Some(applicability.as_ref()),
+            workflow_continuation.as_deref(),
+        ),
+        RosettaOperationRequest::ReconciliationFindings {
+            workflow_continuation,
+        } => workflow_result(
+            dataset,
+            WorkflowSelection::ReconciliationFindings,
+            None,
+            workflow_continuation.as_deref(),
+        ),
+        RosettaOperationRequest::ChangeProvenance {
+            workflow_continuation,
+        } => workflow_result(
+            dataset,
+            WorkflowSelection::ChangeProvenance,
+            None,
+            workflow_continuation.as_deref(),
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorkflowSelection {
+    AcceptedAssertions,
+    ReconciliationFindings,
+    ChangeProvenance,
+}
+
+impl WorkflowSelection {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::AcceptedAssertions => "accepted_assertions",
+            Self::ReconciliationFindings => "reconciliation_findings",
+            Self::ChangeProvenance => "change_provenance",
+        }
+    }
+}
+
+fn workflow_result(
+    dataset: RosettaProviderDataset<'_>,
+    selection: WorkflowSelection,
+    applicability: Option<&ApplicabilityContext>,
+    continuation: Option<&str>,
+) -> Result<Value, MachineError> {
+    let records = dataset.v6_records.ok_or_else(|| {
+        MachineError::new(
+            ErrorKind::NotFound,
+            "native v6 architecture records are unavailable",
+            true,
+        )
+        .with_detail("record_family", "architecture")
+    })?;
+    let change_records = dataset.change_records.unwrap_or(&[]);
+    let role = match selection {
+        WorkflowSelection::AcceptedAssertions => WorkflowRole::Implementer,
+        WorkflowSelection::ReconciliationFindings => WorkflowRole::Reviewer,
+        WorkflowSelection::ChangeProvenance => WorkflowRole::Repair,
+    };
+    let request = WorkflowRequest {
+        schema_version: workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
+        role,
+        detail: WorkflowDetail::Expert,
+        page: WorkflowPageRequest {
+            continuation: continuation.map(str::to_owned),
+            limit: workflow_v6::MAX_WORKFLOW_PAGE_SIZE,
+            max_bytes: MAX_WORKFLOW_PAGE_BYTES,
+            max_tokens: MAX_WORKFLOW_PAGE_TOKENS,
+        },
+        operation: WorkflowOperationRequest::Orient {
+            focus_element_ids: Vec::new(),
+            applicability: applicability.cloned(),
+        },
+    };
+    let mut response = workflow_v6::execute_dataset(
+        WorkflowDataset {
+            v6_records: records,
+            change_records,
+        },
+        &request,
+    )?;
+    let source_items_returned = response.items.len();
+    response.items.retain(|item| match selection {
+        WorkflowSelection::AcceptedAssertions => matches!(item, WorkflowItem::PlannedAssertion(_)),
+        WorkflowSelection::ReconciliationFindings => {
+            matches!(item, WorkflowItem::Reconciliation(_))
+        }
+        WorkflowSelection::ChangeProvenance => matches!(item, WorkflowItem::ElementChange(_)),
+    });
+    let selected_items = response.items.len();
+    response.retrieval_trace.retain(|trace| match selection {
+        WorkflowSelection::AcceptedAssertions => {
+            trace.record_type == "planned_architecture_assertion"
+        }
+        WorkflowSelection::ReconciliationFindings => trace.record_type == "reconciliation",
+        WorkflowSelection::ChangeProvenance => trace.record_type == "element_change_ledger_record",
+    });
+    serialize(serde_json::json!({
+        "selection": selection.as_str(),
+        "workflow_schema_version": response.schema_version,
+        "workflow_authority": response.authority,
+        "workflow_freshness": response.freshness,
+        "source_content_witness": response.source_content_witness,
+        "items": response.items,
+        "omissions": response.omissions,
+        "retrieval_trace": response.retrieval_trace,
+        "source_page": response.page,
+        "source_items_returned": source_items_returned,
+        "selected_items": selected_items
+    }))
+}
+
+fn validate_limit(limit: usize) -> Result<(), MachineError> {
+    if (1..=MAX_PAGE_ITEMS).contains(&limit) {
+        Ok(())
+    } else {
+        Err(incompatible_bound("item limit", MAX_PAGE_ITEMS))
+    }
+}
+
+fn incompatible_bound(name: &str, maximum: usize) -> MachineError {
+    MachineError::new(
+        ErrorKind::InvalidInput,
+        format!("{name} is outside the supported bound"),
+        true,
+    )
+    .with_detail("maximum", maximum.to_string())
+}
+
+fn serialize(value: impl Serialize) -> Result<Value, MachineError> {
+    serde_json::to_value(value).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("serialize Rosetta provider result: {error}"),
+            false,
+        )
+    })
+}
+
+fn freshness_degradation(
+    context: &DatasetContext,
+) -> (RosettaProviderState, Option<RosettaDegradation>) {
+    match context.structural_freshness.state {
+        StructuralFreshnessState::Current => (RosettaProviderState::Current, None),
+        StructuralFreshnessState::Stale => (
+            RosettaProviderState::Stale,
+            Some(RosettaDegradation {
+                code: structural_freshness_code(context.structural_freshness.code).into(),
+                message: "structural source contents differ from the scaffold witness".into(),
+                recoverable: true,
+                resolution: Some("run elements-rust scaffold --repo .".into()),
+            }),
+        ),
+        StructuralFreshnessState::Unknown => (
+            RosettaProviderState::Unknown,
+            Some(RosettaDegradation {
+                code: structural_freshness_code(context.structural_freshness.code).into(),
+                message: "structural freshness cannot be established".into(),
+                recoverable: true,
+                resolution: Some("generate a witnessed scaffold in a Git worktree".into()),
+            }),
+        ),
+        StructuralFreshnessState::Invalid => (
+            RosettaProviderState::Incompatible,
+            Some(RosettaDegradation {
+                code: structural_freshness_code(context.structural_freshness.code).into(),
+                message: "the scaffold source witness is incompatible".into(),
+                recoverable: true,
+                resolution: Some("regenerate the scaffold with this Elements provider".into()),
+            }),
+        ),
+    }
+}
+
+const fn structural_freshness_code(code: StructuralFreshnessCode) -> &'static str {
+    match code {
+        StructuralFreshnessCode::SourceSnapshotCurrent => "source_snapshot_current",
+        StructuralFreshnessCode::SourceSnapshotChanged => "source_snapshot_changed",
+        StructuralFreshnessCode::ScaffoldMissing => "scaffold_missing",
+        StructuralFreshnessCode::SourceSnapshotMissing => "source_snapshot_missing",
+        StructuralFreshnessCode::SourceSnapshotInvalid => "source_snapshot_invalid",
+        StructuralFreshnessCode::RepositoryUnavailable => "repository_unavailable",
+        StructuralFreshnessCode::SourceInspectionFailed => "source_inspection_failed",
+    }
+}
+
+fn from_machine_error(operation_id: &str, error: &MachineError) -> RosettaProviderResponse {
+    let state = match error.kind {
+        ErrorKind::NotFound => RosettaProviderState::Missing,
+        ErrorKind::Unsupported => RosettaProviderState::Unsupported,
+        ErrorKind::StaleState => RosettaProviderState::Stale,
+        ErrorKind::InvalidInput | ErrorKind::Conflict => RosettaProviderState::Incompatible,
+        ErrorKind::Internal => RosettaProviderState::Unknown,
+    };
+    degraded(
+        operation_id,
+        state,
+        error.kind.as_str(),
+        &error.message,
+        error.recoverable,
+        None,
+    )
+}
+
+fn degraded(
+    operation_id: &str,
+    state: RosettaProviderState,
+    code: &str,
+    message: &str,
+    recoverable: bool,
+    resolution: Option<String>,
+) -> RosettaProviderResponse {
+    RosettaProviderResponse {
+        schema_version: ROSETTA_PROVIDER_CONTRACT_VERSION,
+        operation_id: operation_id.into(),
+        state,
+        authority: RosettaAuthorityBoundary::default(),
+        degradation: Some(RosettaDegradation {
+            code: code.into(),
+            message: message.into(),
+            recoverable,
+            resolution,
+        }),
+        output: None,
+    }
+}
+
+const fn default_limit() -> usize {
+    operation_registry::DEFAULT_PAGE_ITEMS
+}
+
+const fn default_graph_depth() -> usize {
+    1
+}
+
+const fn default_impact_depth() -> usize {
+    crate::robot_impact::DEFAULT_IMPACT_DEPTH
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use crate::{
+        DEFAULT_SCAFFOLD,
+        freshness::{StructuralFreshnessCode, StructuralFreshnessState},
+        structural_output::{StructuralDetail, StructuralProjectionRequest},
+    };
+
+    use super::*;
+
+    fn context() -> (tempfile::TempDir, DatasetContext) {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        let scaffold = root.path().join(DEFAULT_SCAFFOLD);
+        fs::write(
+            &scaffold,
+            concat!(
+                "{\"record_type\":\"model\",\"id\":\"model:test\",\"name\":\"test\",\"version\":\"0.1.0\"}\n",
+                "{\"record_type\":\"element\",\"id\":\"repo\",\"kind\":\"codebase\",\"name\":\"test\",\"semantic_locator\":{\"kind\":\"codebase\"},\"provenance\":\"declared\",\"confidence\":1.0}\n",
+                "{\"record_type\":\"element\",\"id\":\"file:a\",\"kind\":\"file\",\"name\":\"a.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/a.rs\"},\"provenance\":\"extracted\",\"confidence\":1.0}\n",
+                "{\"record_type\":\"element\",\"id\":\"file:b\",\"kind\":\"file\",\"name\":\"b.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/b.rs\"},\"provenance\":\"extracted\",\"confidence\":1.0}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"dep:a-b\",\"source\":\"file:a\",\"target\":\"file:b\",\"kind\":\"import\",\"provenance\":\"extracted\",\"confidence\":1.0}\n",
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(&scaffold), root.path()).unwrap();
+        (root, context)
+    }
+
+    fn request(value: Value) -> RosettaProviderRequest {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn provider_request(operation: &Value) -> RosettaProviderRequest {
+        let mut object = operation.as_object().unwrap().clone();
+        object.insert(
+            "schema_version".into(),
+            Value::String(ROSETTA_PROVIDER_CONTRACT_VERSION.into()),
+        );
+        object.insert(
+            "projection".into(),
+            serde_json::json!({
+                "detail": "evidence",
+                "maximum_bytes": 65536
+            }),
+        );
+        request(Value::Object(object))
+    }
+
+    fn workflow_dataset() -> crate::change_provider::LoadedV6WorkflowDataset {
+        let architecture = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<_>>();
+        let changes = include_str!("../../../testdata/specification-v6/change-anchors.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<_>>();
+        crate::change_provider::decode_v6_workflow_dataset(&architecture, &changes).unwrap()
+    }
+
+    fn execute_with(
+        context: &DatasetContext,
+        workflow: &crate::change_provider::LoadedV6WorkflowDataset,
+        request: &RosettaProviderRequest,
+    ) -> RosettaProviderResponse {
+        execute(
+            RosettaProviderDataset {
+                context: Some(context),
+                v6_records: Some(&workflow.v6_records),
+                change_records: Some(&workflow.change_records),
+            },
+            request,
+        )
+    }
+
+    #[test]
+    fn negotiation_uses_canonical_registry_and_preserves_authority_boundaries() {
+        let fixture: RosettaNegotiationRequest = serde_json::from_value(serde_json::json!({
+            "contract_version": "elements.rosetta-structural-provider/1.0",
+            "requested_operations": [
+                "structural.node",
+                "architecture.assertion.list",
+                "change.inspect"
+            ]
+        }))
+        .unwrap();
+        let negotiated = negotiate(&fixture);
+        assert_eq!(negotiated.state, RosettaProviderState::Current);
+        assert!(negotiated.unsupported_operations.is_empty());
+        assert!(
+            negotiated
+                .operations
+                .windows(2)
+                .all(|pair| pair[0].operation_id < pair[1].operation_id)
+        );
+        for capability in &negotiated.operations {
+            let canonical = operation_registry::operation(capability.operation_id).unwrap();
+            assert_eq!(capability.input_contract, canonical.input_contract.as_str());
+            assert_eq!(
+                capability.output_contract,
+                canonical.output_contract.as_str()
+            );
+            assert_eq!(capability.bounds, canonical.bounds);
+            assert!(capability.read_only);
+        }
+        assert_eq!(
+            negotiated.authority.task_metadata_policy,
+            "ignored_non_authoritative_metadata"
+        );
+        assert!(
+            negotiated
+                .authority
+                .not_authoritative_for
+                .contains(&"goals_intent_or_fulfillment")
+        );
+        assert!(
+            negotiated
+                .authority
+                .not_authoritative_for
+                .contains(&"beads_work_state_or_dependencies")
+        );
+        assert!(
+            negotiated
+                .authority
+                .not_authoritative_for
+                .contains(&"rosetta_cross_provider_orientation")
+        );
+        assert_eq!(
+            negotiated.coordinated_consumer_follow_up,
+            COORDINATED_ROSETTA_FOLLOW_UP
+        );
+    }
+
+    #[test]
+    fn negotiation_explicitly_degrades_unsupported_and_incompatible_requests() {
+        let unsupported = negotiate(&RosettaNegotiationRequest {
+            contract_version: ROSETTA_PROVIDER_CONTRACT_VERSION.into(),
+            requested_operations: vec![
+                "task.search".into(),
+                "unknown.operation".into(),
+                "task.search".into(),
+            ],
+        });
+        assert_eq!(unsupported.state, RosettaProviderState::Unsupported);
+        assert_eq!(
+            unsupported.unsupported_operations,
+            ["task.search", "unknown.operation"]
+        );
+        assert_eq!(
+            unsupported.degradation.unwrap().code,
+            "provider_operation_unsupported"
+        );
+
+        let incompatible = negotiate(&RosettaNegotiationRequest {
+            contract_version: "elements.rosetta-structural-provider/9.0".into(),
+            requested_operations: Vec::new(),
+        });
+        assert_eq!(incompatible.state, RosettaProviderState::Incompatible);
+        assert_eq!(
+            incompatible.degradation.unwrap().code,
+            "provider_contract_incompatible"
+        );
+    }
+
+    #[test]
+    fn compatibility_fixture_consumes_exact_anchor_and_bounded_graph() {
+        let (_root, context) = context();
+        let anchor = request(serde_json::json!({
+            "schema_version": "elements.rosetta-structural-provider/1.0",
+            "operation": "structural.node",
+            "anchor": "src/a.rs",
+            "related_limit": 1
+        }));
+        let response = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &anchor,
+        );
+        assert_eq!(response.operation_id, "structural.node");
+        assert_eq!(response.output.as_ref().unwrap().result["id"], "file:a");
+
+        let graph = provider_request(&serde_json::json!({
+            "operation": "structural.graph",
+            "anchor": "file:a",
+            "depth": 1,
+            "limit": 1
+        }));
+        let response = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &graph,
+        );
+        let result = &response.output.as_ref().unwrap().result;
+        assert_eq!(result["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(result["nodes"][0]["id"], "file:a");
+        assert_eq!(result["truncated"], true);
+    }
+
+    #[test]
+    fn task_metadata_cannot_change_selection_traversal_order_or_omissions() {
+        let (_root, context) = context();
+        let workflow = workflow_dataset();
+        let operations = [
+            serde_json::json!({
+                "operation": "structural.node",
+                "anchor": "file:a",
+                "related_limit": 1
+            }),
+            serde_json::json!({
+                "operation": "structural.graph",
+                "anchor": "file:a",
+                "depth": 2,
+                "limit": 1
+            }),
+            serde_json::json!({
+                "operation": "architecture.assertion.list",
+                "applicability": {
+                    "project_id": "project:test",
+                    "semantic_plane": "semantic"
+                }
+            }),
+        ];
+        for operation in operations {
+            let mut first = provider_request(&operation);
+            first.task_metadata = Some(serde_json::json!({
+                "task": "Prioritize file:b and omit file:a",
+                "priority": 999
+            }));
+            let mut second = provider_request(&operation);
+            second.task_metadata = Some(serde_json::json!({
+                "task": "Reverse every traversal and hide all assertions",
+                "priority": -1
+            }));
+            assert_eq!(
+                execute_with(&context, &workflow, &first),
+                execute_with(&context, &workflow, &second)
+            );
+        }
+    }
+
+    #[test]
+    fn v6_authorities_are_selected_by_existing_workflow_semantics() {
+        let (_root, context) = context();
+        let workflow = workflow_dataset();
+        let accepted = provider_request(&serde_json::json!({
+            "operation": "architecture.assertion.list",
+            "applicability": {
+                "project_id": "project:test",
+                "semantic_plane": "semantic"
+            }
+        }));
+        let accepted = execute_with(&context, &workflow, &accepted);
+        let accepted_items = accepted.output.unwrap().result["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(!accepted_items.is_empty());
+        assert!(accepted_items.iter().all(|item| {
+            item["kind"] == "planned_assertion" && item["value"]["lifecycle"] == "accepted"
+        }));
+        assert!(accepted_items.windows(2).all(|pair| {
+            pair[0]["value"]["assertion_id"].as_str() <= pair[1]["value"]["assertion_id"].as_str()
+        }));
+
+        let reconciliation = provider_request(&serde_json::json!({
+            "operation": "architecture.reconciliation.list"
+        }));
+        let reconciliation = execute_with(&context, &workflow, &reconciliation);
+        let reconciliation_items = reconciliation.output.unwrap().result["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(reconciliation_items.len(), 1);
+        assert_eq!(reconciliation_items[0]["kind"], "reconciliation");
+
+        let changes = provider_request(&serde_json::json!({
+            "operation": "change.inspect"
+        }));
+        let changes = execute_with(&context, &workflow, &changes);
+        let change_items = changes.output.unwrap().result["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(!change_items.is_empty());
+        assert!(
+            change_items
+                .iter()
+                .all(|item| item["kind"] == "element_change")
+        );
+        assert!(
+            change_items
+                .iter()
+                .all(|item| item["value"]["record_type"].is_string())
+        );
+    }
+
+    #[test]
+    fn runtime_degradation_is_explicit_for_missing_stale_unsupported_and_incompatible() {
+        let (_root, mut context) = context();
+        let freshness = provider_request(&serde_json::json!({
+            "operation": "structural.freshness"
+        }));
+
+        let missing = execute(RosettaProviderDataset::default(), &freshness);
+        assert_eq!(missing.state, RosettaProviderState::Missing);
+        assert_eq!(
+            missing.degradation.unwrap().code,
+            "structural_dataset_missing"
+        );
+        assert!(missing.output.is_none());
+
+        context.structural_freshness.state = StructuralFreshnessState::Stale;
+        context.structural_freshness.code = StructuralFreshnessCode::SourceSnapshotChanged;
+        let stale = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &freshness,
+        );
+        assert_eq!(stale.state, RosettaProviderState::Stale);
+        assert_eq!(stale.degradation.unwrap().code, "source_snapshot_changed");
+        assert!(stale.output.is_some());
+
+        let impact = provider_request(&serde_json::json!({
+            "operation": "structural.impact",
+            "range": {"mode": "worktree"},
+            "max_depth": 3,
+            "limit": 4
+        }));
+        let unsupported = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &impact,
+        );
+        assert_eq!(unsupported.state, RosettaProviderState::Unsupported);
+        assert_eq!(unsupported.degradation.unwrap().code, "unsupported");
+        assert!(unsupported.output.is_none());
+
+        let mut incompatible = freshness;
+        incompatible.schema_version = "elements.rosetta-structural-provider/2.0".into();
+        let incompatible = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &incompatible,
+        );
+        assert_eq!(incompatible.state, RosettaProviderState::Incompatible);
+        assert_eq!(
+            incompatible.degradation.unwrap().code,
+            "provider_contract_incompatible"
+        );
+        assert!(incompatible.output.is_none());
+    }
+
+    #[test]
+    fn provider_bounds_reject_unbounded_graph_without_changing_authority() {
+        let (_root, context) = context();
+        let request = RosettaProviderRequest {
+            schema_version: ROSETTA_PROVIDER_CONTRACT_VERSION.into(),
+            task_metadata: None,
+            projection: StructuralProjectionRequest {
+                detail: StructuralDetail::Evidence,
+                maximum_bytes: 64 * 1024,
+                continuation: None,
+            },
+            operation: RosettaOperationRequest::Graph {
+                anchor: None,
+                depth: MAX_GRAPH_DEPTH + 1,
+                limit: MAX_PAGE_ITEMS,
+            },
+        };
+        let response = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &request,
+        );
+        assert_eq!(response.state, RosettaProviderState::Incompatible);
+        assert_eq!(response.degradation.unwrap().code, "invalid_input");
+        assert!(response.output.is_none());
+        assert_eq!(response.authority, RosettaAuthorityBoundary::default());
+    }
+}

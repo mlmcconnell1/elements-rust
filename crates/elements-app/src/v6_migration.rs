@@ -16,9 +16,10 @@ use elements_schema::{
     ElementChangeLedgerRecord, IntentLifecycle, IntentRecord, PlacementMatch,
     PlannedArchitectureAssertion, PlannedAssertionTarget, PlannedElement, PlannedElementEndpoint,
     PlannedElementKind, PlannedRelationship, ProjectId, RealizationExpectation, RelationshipMatch,
-    RelationshipTypeId, V5_INTENT_SCHEMA_VERSION, V6_PLANNED_ASSERTION_SCHEMA_VERSION, V6Identity,
-    V6Provenance, V6ProvenanceKind, V6RealizationWorkReference, V6Record,
-    compute_v6_content_witness, decode_v6_record, validate_intent_records, validate_v6_records,
+    RelationshipTypeId, V5_INTENT_SCHEMA_VERSION, V6_PLANNED_ASSERTION_SCHEMA_VERSION,
+    V6_RECONCILIATION_SCHEMA_VERSION, V6Identity, V6Provenance, V6ProvenanceKind,
+    V6RealizationWorkReference, V6Record, compute_v6_content_witness, decode_v6_record,
+    validate_intent_records, validate_v6_records,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,6 +31,44 @@ use crate::{ErrorKind, MachineError};
 pub const V6_MIGRATION_LINK_SCHEMA_VERSION: &str = "elements.migration/1.0";
 /// Dry-run audit schema.
 pub const V6_MIGRATION_AUDIT_SCHEMA_VERSION: &str = "elements.migration_audit/1.0";
+/// Exact consumer evidence accepted by the converged v6 migration audit.
+pub const V6_MIGRATION_CONSUMER_CAPABILITY_SCHEMA_VERSION: &str =
+    "elements.migration_consumer_capability/1.0";
+
+/// Projection identities a consumer must negotiate before compatibility
+/// retirement can use the converged migration path.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationConsumerProjection {
+    Plan,
+    Node,
+    Reconcile,
+    Explain,
+}
+
+/// Independently versioned evidence supplied by one migration consumer.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationConsumerCapabilityEvidence {
+    pub schema_version: String,
+    pub consumer_id: String,
+    pub evaluator_version: String,
+    pub planned_assertion_schema_version: String,
+    pub reconciliation_schema_version: String,
+    pub single_authoritative_evaluator: bool,
+    pub projections: Vec<MigrationConsumerProjection>,
+    pub capability_witness: String,
+}
+
+/// Whether an audit retains legacy optional negotiation or requires complete
+/// v6 consumer evidence before apply.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationConsumerCapabilityPolicy {
+    #[default]
+    LegacyOptional,
+    ConvergedV6Required,
+}
 
 /// Parser authority for one immutable source byte stream.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -127,6 +166,7 @@ pub enum MigrationDisposition {
     HistoricalRevisionRetained,
     NativeV6Retained,
     ChangeAnchorRetained,
+    ConsumerCapabilityVerified,
     ExternalProviderActionRequired,
     Unsupported,
     Collision,
@@ -220,6 +260,12 @@ pub struct MigrationAudit {
     pub migration_ledger_state_witness: String,
     pub migration_ledger_state_byte_count: usize,
     pub migration_plan_witness: String,
+    #[serde(default)]
+    pub consumer_capability_policy: MigrationConsumerCapabilityPolicy,
+    #[serde(default)]
+    pub verified_consumer_ids: Vec<String>,
+    #[serde(default)]
+    pub consumer_capability_findings: Vec<MigrationFinding>,
     pub provider_contract: MigrationProviderContract,
     pub review_decisions: MigrationReviewDecisions,
     pub total_source_records: usize,
@@ -255,7 +301,10 @@ enum ParsedSourceRecord {
     },
     Change(ElementChangeLedgerRecord),
     GoalReference,
-    ConsumerCapability,
+    ConsumerCapability {
+        consumer_id: Option<String>,
+        compatible: bool,
+    },
     Unsupported,
 }
 
@@ -284,6 +333,49 @@ pub fn audit_v5_to_v6(
     decisions: &MigrationReviewDecisions,
     existing_target_bytes: &[u8],
     existing_migration_ledger_bytes: &[u8],
+) -> Result<MigrationAudit, MachineError> {
+    audit_v5_to_v6_with_policy(
+        sources,
+        provider,
+        decisions,
+        existing_target_bytes,
+        existing_migration_ledger_bytes,
+        MigrationConsumerCapabilityPolicy::LegacyOptional,
+    )
+}
+
+/// Produces a deterministic migration audit that remains blocked until every
+/// declared consumer advertises plan, node, reconcile, and explain projections
+/// from the single authoritative v6 evaluator.
+///
+/// # Errors
+/// Returns the same structural errors as [`audit_v5_to_v6`]. Missing or
+/// incompatible consumer evidence is represented as a blocking audit finding.
+pub fn audit_converged_v5_to_v6(
+    sources: &[MigrationSource<'_>],
+    provider: &MigrationProviderContract,
+    decisions: &MigrationReviewDecisions,
+    existing_target_bytes: &[u8],
+    existing_migration_ledger_bytes: &[u8],
+) -> Result<MigrationAudit, MachineError> {
+    audit_v5_to_v6_with_policy(
+        sources,
+        provider,
+        decisions,
+        existing_target_bytes,
+        existing_migration_ledger_bytes,
+        MigrationConsumerCapabilityPolicy::ConvergedV6Required,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn audit_v5_to_v6_with_policy(
+    sources: &[MigrationSource<'_>],
+    provider: &MigrationProviderContract,
+    decisions: &MigrationReviewDecisions,
+    existing_target_bytes: &[u8],
+    existing_migration_ledger_bytes: &[u8],
+    consumer_capability_policy: MigrationConsumerCapabilityPolicy,
 ) -> Result<MigrationAudit, MachineError> {
     validate_provider(provider)?;
     validate_review_decisions(decisions)?;
@@ -318,6 +410,8 @@ pub fn audit_v5_to_v6(
     for source in ordered {
         parse_source(source, &mut items);
     }
+    let (verified_consumer_ids, consumer_capability_findings) =
+        evaluate_consumer_capabilities(&mut items, consumer_capability_policy);
     validate_retained_streams(&mut items);
 
     let mut current_plans = BTreeMap::<String, (u64, usize)>::new();
@@ -465,6 +559,9 @@ pub fn audit_v5_to_v6(
         .iter()
         .flat_map(|item| &item.findings)
         .any(|finding| finding.blocking)
+        || consumer_capability_findings
+            .iter()
+            .any(|finding| finding.blocking)
         || audit_items.iter().any(|item| {
             matches!(
                 item.disposition,
@@ -482,6 +579,9 @@ pub fn audit_v5_to_v6(
         migration_ledger_state_witness,
         migration_ledger_state_byte_count: existing_migration_ledger_bytes.len(),
         migration_plan_witness,
+        consumer_capability_policy,
+        verified_consumer_ids,
+        consumer_capability_findings,
         provider_contract: provider.clone(),
         review_decisions: decisions.clone(),
         total_source_records,
@@ -566,15 +666,7 @@ fn parse_source(source: &MigrationSource<'_>, items: &mut Vec<WorkingItem>) {
                     false,
                 )],
             ),
-            MigrationSourceKind::ConsumerCapability => (
-                ParsedSourceRecord::ConsumerCapability,
-                MigrationDisposition::ExternalProviderActionRequired,
-                vec![finding(
-                    "consumer_capability_independent",
-                    "viewer and Rosetta capabilities remain independently versioned and do not imply v6 graph or coverage support",
-                    false,
-                )],
-            ),
+            MigrationSourceKind::ConsumerCapability => parse_consumer_capability_record(&value),
         };
         let mut target_revision_ids = Vec::new();
         if matches!(parsed, ParsedSourceRecord::GoalReference)
@@ -596,6 +688,119 @@ fn parse_source(source: &MigrationSource<'_>, items: &mut Vec<WorkingItem>) {
             target_revision_ids,
         });
     }
+}
+
+fn parse_consumer_capability_record(
+    value: &Value,
+) -> (
+    ParsedSourceRecord,
+    MigrationDisposition,
+    Vec<MigrationFinding>,
+) {
+    let Ok(evidence) = serde_json::from_value::<MigrationConsumerCapabilityEvidence>(value.clone())
+    else {
+        return (
+            ParsedSourceRecord::ConsumerCapability {
+                consumer_id: value
+                    .get("consumer_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                compatible: false,
+            },
+            MigrationDisposition::ExternalProviderActionRequired,
+            vec![finding(
+                "consumer_capability_independent",
+                "legacy consumer capability evidence is independently versioned and does not establish the complete converged v6 evaluator contract",
+                false,
+            )],
+        );
+    };
+    let projections = evidence
+        .projections
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let required = [
+        MigrationConsumerProjection::Plan,
+        MigrationConsumerProjection::Node,
+        MigrationConsumerProjection::Reconcile,
+        MigrationConsumerProjection::Explain,
+    ]
+    .into_iter()
+    .collect::<BTreeSet<_>>();
+    let compatible = !evidence.consumer_id.trim().is_empty()
+        && evidence.schema_version == V6_MIGRATION_CONSUMER_CAPABILITY_SCHEMA_VERSION
+        && evidence.evaluator_version == crate::workflow_v6::V6_ARCHITECTURE_EVALUATOR_VERSION
+        && evidence.planned_assertion_schema_version == V6_PLANNED_ASSERTION_SCHEMA_VERSION
+        && evidence.reconciliation_schema_version == V6_RECONCILIATION_SCHEMA_VERSION
+        && evidence.single_authoritative_evaluator
+        && projections == required
+        && evidence.projections.len() == projections.len()
+        && validate_digest(&evidence.capability_witness, "consumer capability witness").is_ok();
+    (
+        ParsedSourceRecord::ConsumerCapability {
+            consumer_id: Some(evidence.consumer_id),
+            compatible,
+        },
+        MigrationDisposition::ExternalProviderActionRequired,
+        vec![finding(
+            if compatible {
+                "consumer_capability_v6_ready"
+            } else {
+                "consumer_capability_incomplete"
+            },
+            if compatible {
+                "consumer independently advertises plan, node, reconcile, and explain through the single authoritative v6 evaluator"
+            } else {
+                "consumer does not advertise the complete independently versioned v6 evaluator contract"
+            },
+            false,
+        )],
+    )
+}
+
+fn evaluate_consumer_capabilities(
+    items: &mut [WorkingItem],
+    policy: MigrationConsumerCapabilityPolicy,
+) -> (Vec<String>, Vec<MigrationFinding>) {
+    let mut verified = Vec::new();
+    let mut declared = 0usize;
+    for item in items {
+        let ParsedSourceRecord::ConsumerCapability {
+            consumer_id,
+            compatible,
+        } = &item.parsed
+        else {
+            continue;
+        };
+        declared += 1;
+        if *compatible {
+            if let Some(consumer_id) = consumer_id {
+                verified.push(consumer_id.clone());
+            }
+            if policy == MigrationConsumerCapabilityPolicy::ConvergedV6Required {
+                item.disposition = MigrationDisposition::ConsumerCapabilityVerified;
+            }
+        } else if policy == MigrationConsumerCapabilityPolicy::ConvergedV6Required {
+            item.disposition = MigrationDisposition::ReviewRequired;
+            item.findings.push(finding(
+                "consumer_capability_blocks_convergence",
+                "compatibility retirement requires complete independently witnessed v6 plan, node, reconcile, and explain support",
+                true,
+            ));
+        }
+    }
+    verified.sort();
+    verified.dedup();
+    let mut findings = Vec::new();
+    if policy == MigrationConsumerCapabilityPolicy::ConvergedV6Required && declared == 0 {
+        findings.push(finding(
+            "consumer_capability_evidence_missing",
+            "converged migration requires at least one exact consumer capability record",
+            true,
+        ));
+    }
+    (verified, findings)
 }
 
 fn parse_intent_record(
@@ -1226,12 +1431,13 @@ pub fn apply_v5_to_v6(
             true,
         ));
     }
-    let recomputed = audit_v5_to_v6(
+    let recomputed = audit_v5_to_v6_with_policy(
         sources,
         provider,
         decisions,
         reviewed_target_prefix,
         reviewed_ledger_prefix,
+        reviewed_audit.consumer_capability_policy,
     )?;
     if reviewed_audit_witness != reviewed_audit.audit_witness
         || reviewed_audit != &recomputed
@@ -2043,6 +2249,139 @@ mod tests {
             rationale: "reviewed-migration-evidence".into(),
             replacement_assertion_id: None,
         }
+    }
+
+    fn consumer_capability(consumer_id: &str) -> Vec<u8> {
+        let evidence = MigrationConsumerCapabilityEvidence {
+            schema_version: V6_MIGRATION_CONSUMER_CAPABILITY_SCHEMA_VERSION.into(),
+            consumer_id: consumer_id.into(),
+            evaluator_version: crate::workflow_v6::V6_ARCHITECTURE_EVALUATOR_VERSION.into(),
+            planned_assertion_schema_version: V6_PLANNED_ASSERTION_SCHEMA_VERSION.into(),
+            reconciliation_schema_version: V6_RECONCILIATION_SCHEMA_VERSION.into(),
+            single_authoritative_evaluator: true,
+            projections: vec![
+                MigrationConsumerProjection::Plan,
+                MigrationConsumerProjection::Node,
+                MigrationConsumerProjection::Reconcile,
+                MigrationConsumerProjection::Explain,
+            ],
+            capability_witness: format!("sha256:{}", "c".repeat(64)),
+        };
+        let mut bytes = serde_json::to_vec(&evidence).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn converged_audit_requires_exact_complete_consumer_capability_evidence() {
+        let missing = audit_converged_v5_to_v6(
+            &sources(V5),
+            &provider(),
+            &MigrationReviewDecisions::default(),
+            b"",
+            b"",
+        )
+        .unwrap();
+        assert!(missing.blocked);
+        assert_eq!(
+            missing.consumer_capability_policy,
+            MigrationConsumerCapabilityPolicy::ConvergedV6Required
+        );
+        assert!(missing.consumer_capability_findings.iter().any(|finding| {
+            finding.code == "consumer_capability_evidence_missing" && finding.blocking
+        }));
+
+        let capability = consumer_capability("consumer:primary-cli");
+        let exact_sources = [
+            MigrationSource {
+                source_name: "synthetic.intent.jsonl",
+                kind: MigrationSourceKind::Intent,
+                bytes: V5,
+            },
+            MigrationSource {
+                source_name: "primary.capability.jsonl",
+                kind: MigrationSourceKind::ConsumerCapability,
+                bytes: &capability,
+            },
+        ];
+        let audit = audit_converged_v5_to_v6(
+            &exact_sources,
+            &provider(),
+            &MigrationReviewDecisions::default(),
+            b"",
+            b"",
+        )
+        .unwrap();
+        assert!(!audit.blocked);
+        assert_eq!(audit.verified_consumer_ids, ["consumer:primary-cli"]);
+        assert_eq!(
+            audit,
+            audit_converged_v5_to_v6(
+                &exact_sources,
+                &provider(),
+                &MigrationReviewDecisions::default(),
+                b"",
+                b"",
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            V5,
+            include_bytes!("../../../testdata/specification-v6/migration-v5-intent.jsonl")
+        );
+
+        let root = tempdir().unwrap();
+        let target = root.path().join("native-v6.jsonl");
+        let links = root.path().join("migration-links.jsonl");
+        let mut altered_capability: MigrationConsumerCapabilityEvidence =
+            serde_json::from_slice(&capability).unwrap();
+        altered_capability.consumer_id = "consumer:altered".into();
+        let altered_capability = serde_json::to_vec(&altered_capability).unwrap();
+        let altered_sources = [
+            exact_sources[0],
+            MigrationSource {
+                source_name: "primary.capability.jsonl",
+                kind: MigrationSourceKind::ConsumerCapability,
+                bytes: &altered_capability,
+            },
+        ];
+        let stale = apply_v5_to_v6(
+            &altered_sources,
+            &provider(),
+            &MigrationReviewDecisions::default(),
+            &audit,
+            &audit.audit_witness,
+            &target,
+            &links,
+        )
+        .unwrap_err();
+        assert_eq!(stale.kind, ErrorKind::StaleState);
+        assert!(!target.exists());
+        assert!(!links.exists());
+
+        let applied = apply_v5_to_v6(
+            &exact_sources,
+            &provider(),
+            &MigrationReviewDecisions::default(),
+            &audit,
+            &audit.audit_witness,
+            &target,
+            &links,
+        )
+        .unwrap();
+        assert_eq!(applied.status, "applied");
+        let retry = apply_v5_to_v6(
+            &exact_sources,
+            &provider(),
+            &MigrationReviewDecisions::default(),
+            &audit,
+            &audit.audit_witness,
+            &target,
+            &links,
+        )
+        .unwrap();
+        assert_eq!(retry.status, "already_applied");
     }
 
     #[test]

@@ -7,10 +7,169 @@ use std::{
     time::SystemTime,
 };
 
-use elements_core::ArchitectureAssessmentRecord;
+use elements_core::{ArchitectureAssessmentRecord, ArchitectureModel};
 use serde::{Deserialize, Serialize};
 
-use crate::{DatasetContext, enrich_views, robot_reconcile::IntentEvaluationOptions};
+use crate::{
+    DatasetContext, enrich_views,
+    robot_reconcile::IntentEvaluationOptions,
+    scaffold::{SOURCE_SNAPSHOT_EXTENSION, ScaffoldError},
+};
+
+pub const STRUCTURAL_FRESHNESS_SCHEMA_VERSION: &str = "elements.structural-freshness/1.0";
+
+/// Stable state shared by structural CLI, session, and provider responses.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuralFreshnessState {
+    Current,
+    Stale,
+    Unknown,
+    Invalid,
+}
+
+/// Stable reason identity for a structural freshness state.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuralFreshnessCode {
+    SourceSnapshotCurrent,
+    SourceSnapshotChanged,
+    ScaffoldMissing,
+    SourceSnapshotMissing,
+    SourceSnapshotInvalid,
+    RepositoryUnavailable,
+    SourceInspectionFailed,
+}
+
+/// Content-derived freshness of a loaded structural scaffold.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StructuralFreshness {
+    pub schema_version: String,
+    pub state: StructuralFreshnessState,
+    pub code: StructuralFreshnessCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_witness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_witness: Option<String>,
+}
+
+impl StructuralFreshness {
+    /// Compatibility label for callers that have not yet adopted the typed envelope.
+    #[must_use]
+    pub const fn legacy_status(&self) -> &'static str {
+        match self.state {
+            StructuralFreshnessState::Current => "fresh",
+            StructuralFreshnessState::Stale => "stale",
+            StructuralFreshnessState::Unknown | StructuralFreshnessState::Invalid => "unknown",
+        }
+    }
+}
+
+/// Compare an embedded source snapshot with the current repository contents.
+///
+/// The comparison reads source inputs but never writes repository or provider state.
+#[must_use]
+pub fn structural_freshness(
+    repository_root: Option<&Path>,
+    model: Option<&ArchitectureModel>,
+) -> StructuralFreshness {
+    let Some(model) = model else {
+        return structural_result(
+            StructuralFreshnessState::Unknown,
+            StructuralFreshnessCode::ScaffoldMissing,
+            None,
+            None,
+        );
+    };
+    let raw_witness = model
+        .model()
+        .and_then(|record| record.extensions.get(SOURCE_SNAPSHOT_EXTENSION))
+        .and_then(|value| value.get("content_witness"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let recorded = match crate::scaffold::source_snapshot_from_model(model) {
+        Ok(Some(recorded)) => recorded,
+        Ok(None) => {
+            return structural_result(
+                StructuralFreshnessState::Unknown,
+                StructuralFreshnessCode::SourceSnapshotMissing,
+                None,
+                None,
+            );
+        }
+        Err(_) => {
+            return structural_result(
+                StructuralFreshnessState::Invalid,
+                StructuralFreshnessCode::SourceSnapshotInvalid,
+                raw_witness,
+                None,
+            );
+        }
+    };
+    let recorded_witness = Some(recorded.content_witness.to_string());
+    let Some(repository_root) = repository_root else {
+        return structural_result(
+            StructuralFreshnessState::Unknown,
+            StructuralFreshnessCode::RepositoryUnavailable,
+            recorded_witness,
+            None,
+        );
+    };
+    let languages = recorded.languages.iter().cloned().collect::<BTreeSet<_>>();
+    let current = match crate::scaffold::source_snapshot_for_repository(repository_root, &languages)
+    {
+        Ok(current) => current,
+        Err(ScaffoldError::UnsupportedLanguages(_)) => {
+            return structural_result(
+                StructuralFreshnessState::Invalid,
+                StructuralFreshnessCode::SourceSnapshotInvalid,
+                recorded_witness,
+                None,
+            );
+        }
+        Err(_) => {
+            return structural_result(
+                StructuralFreshnessState::Unknown,
+                StructuralFreshnessCode::SourceInspectionFailed,
+                recorded_witness,
+                None,
+            );
+        }
+    };
+    let current_witness = Some(current.content_witness.to_string());
+    if current.content_witness == recorded.content_witness
+        && current.input_count == recorded.input_count
+    {
+        structural_result(
+            StructuralFreshnessState::Current,
+            StructuralFreshnessCode::SourceSnapshotCurrent,
+            recorded_witness,
+            current_witness,
+        )
+    } else {
+        structural_result(
+            StructuralFreshnessState::Stale,
+            StructuralFreshnessCode::SourceSnapshotChanged,
+            recorded_witness,
+            current_witness,
+        )
+    }
+}
+
+fn structural_result(
+    state: StructuralFreshnessState,
+    code: StructuralFreshnessCode,
+    recorded_witness: Option<String>,
+    current_witness: Option<String>,
+) -> StructuralFreshness {
+    StructuralFreshness {
+        schema_version: STRUCTURAL_FRESHNESS_SCHEMA_VERSION.into(),
+        state,
+        code,
+        recorded_witness,
+        current_witness,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +208,8 @@ pub enum FreshnessReasonCode {
     ArtifactMissing,
     ArtifactInvalid,
     SourceNewer,
+    SourceSnapshotChanged,
+    SourceSnapshotInvalid,
     UpstreamStale,
     NoFreshnessEvidence,
     AnnotationOrphan,
@@ -178,13 +339,11 @@ fn aggregate_applicability(artifacts: &[ArtifactAssessment]) -> ApplicabilitySta
 }
 
 fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
-    let state = match crate::scaffold::artifact_freshness_status(
-        context.repository_root.as_deref(),
-        &context.dataset_path,
-    ) {
-        "fresh" => FreshnessState::Current,
-        "stale" => FreshnessState::Stale,
-        _ => FreshnessState::Unknown,
+    let state = match context.structural_freshness.state {
+        StructuralFreshnessState::Current => FreshnessState::Current,
+        StructuralFreshnessState::Stale => FreshnessState::Stale,
+        StructuralFreshnessState::Unknown => FreshnessState::Unknown,
+        StructuralFreshnessState::Invalid => FreshnessState::Invalid,
     };
     let (reason, actions) = match state {
         FreshnessState::Current => (
@@ -196,13 +355,24 @@ fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
         ),
         FreshnessState::Stale => (
             reason(
-                FreshnessReasonCode::SourceNewer,
-                "repository inputs are newer than scaffold",
+                FreshnessReasonCode::SourceSnapshotChanged,
+                "repository source contents differ from the scaffold witness",
             ),
             vec![action(
                 RefreshActionCode::Scaffold,
                 "elements-rust scaffold --repo .",
-                FreshnessReasonCode::SourceNewer,
+                FreshnessReasonCode::SourceSnapshotChanged,
+            )],
+        ),
+        FreshnessState::Invalid => (
+            reason(
+                FreshnessReasonCode::SourceSnapshotInvalid,
+                "scaffold source witness is malformed or unsupported",
+            ),
+            vec![action(
+                RefreshActionCode::Scaffold,
+                "elements-rust scaffold --repo .",
+                FreshnessReasonCode::SourceSnapshotInvalid,
             )],
         ),
         _ => (
@@ -693,7 +863,217 @@ fn action(code: RefreshActionCode, command: &str, reason: FreshnessReasonCode) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{collections::BTreeMap, fs, process::Command};
+
+    use elements_core::ArchitectureModel;
+    use elements_schema::Record;
+
+    use crate::{
+        DEFAULT_SCAFFOLD,
+        scaffold::{self, DEFAULT_REGISTRY, SOURCE_SNAPSHOT_EXTENSION, ScaffoldOptions},
+    };
+
+    fn generated_model(root: &Path) -> ArchitectureModel {
+        fs::write(root.join("x.go"), "package x\n").unwrap();
+        let output = scaffold::generate_with_registry(
+            root,
+            &ScaffoldOptions::default(),
+            &root.join(DEFAULT_REGISTRY),
+        )
+        .unwrap();
+        ArchitectureModel::from_records(output.records).unwrap()
+    }
+
+    fn initialize_git_repository(root: &Path) {
+        let status = Command::new("git")
+            .args(["init", "--quiet", "--initial-branch=main"])
+            .arg(root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn write_default_scaffold(root: &Path) -> std::path::PathBuf {
+        let output = scaffold::generate_with_registry(
+            root,
+            &ScaffoldOptions::default(),
+            &root.join(DEFAULT_REGISTRY),
+        )
+        .unwrap();
+        let path = root.join(DEFAULT_SCAFFOLD);
+        scaffold::write_artifact(&output, &path).unwrap();
+        path
+    }
+
+    #[test]
+    fn structural_freshness_detects_changed_added_and_removed_sources() {
+        let recorded = tempfile::tempdir().unwrap();
+        fs::write(recorded.path().join("x.go"), "package x\n").unwrap();
+        fs::write(recorded.path().join("y.go"), "package y\n").unwrap();
+        let output = scaffold::generate_with_registry(
+            recorded.path(),
+            &ScaffoldOptions::default(),
+            &recorded.path().join(DEFAULT_REGISTRY),
+        )
+        .unwrap();
+        let model = ArchitectureModel::from_records(output.records).unwrap();
+
+        let unchanged = tempfile::tempdir().unwrap();
+        fs::write(unchanged.path().join("x.go"), "package x\n").unwrap();
+        fs::write(unchanged.path().join("y.go"), "package y\n").unwrap();
+        let current = structural_freshness(Some(unchanged.path()), Some(&model));
+        assert_eq!(current.state, StructuralFreshnessState::Current);
+        assert_eq!(current.code, StructuralFreshnessCode::SourceSnapshotCurrent);
+        assert_eq!(current.recorded_witness, current.current_witness);
+
+        let changed = tempfile::tempdir().unwrap();
+        fs::write(changed.path().join("x.go"), "package x\n// changed\n").unwrap();
+        fs::write(changed.path().join("y.go"), "package y\n").unwrap();
+        let changed = structural_freshness(Some(changed.path()), Some(&model));
+        assert_eq!(changed.state, StructuralFreshnessState::Stale);
+        assert_eq!(changed.code, StructuralFreshnessCode::SourceSnapshotChanged);
+
+        let added = tempfile::tempdir().unwrap();
+        fs::write(added.path().join("x.go"), "package x\n").unwrap();
+        fs::write(added.path().join("y.go"), "package y\n").unwrap();
+        fs::write(added.path().join("z.go"), "package z\n").unwrap();
+        let added = structural_freshness(Some(added.path()), Some(&model));
+        assert_eq!(added.state, StructuralFreshnessState::Stale);
+        assert_eq!(added.code, StructuralFreshnessCode::SourceSnapshotChanged);
+
+        let removed = tempfile::tempdir().unwrap();
+        fs::write(removed.path().join("x.go"), "package x\n").unwrap();
+        let removed = structural_freshness(Some(removed.path()), Some(&model));
+        assert_eq!(removed.state, StructuralFreshnessState::Stale);
+        assert_eq!(removed.code, StructuralFreshnessCode::SourceSnapshotChanged);
+    }
+
+    #[test]
+    fn missing_and_invalid_witnesses_have_stable_typed_results() {
+        let missing = structural_freshness(None, None);
+        assert_eq!(missing.state, StructuralFreshnessState::Unknown);
+        assert_eq!(missing.code, StructuralFreshnessCode::ScaffoldMissing);
+        assert_eq!(missing.recorded_witness, None);
+        assert_eq!(missing.current_witness, None);
+
+        let root = tempfile::tempdir().unwrap();
+        let mut records = generated_model(root.path())
+            .records()
+            .cloned()
+            .collect::<Vec<_>>();
+        let model_record = records
+            .iter_mut()
+            .find_map(|record| match record {
+                Record::Model(model) => Some(model),
+                _ => None,
+            })
+            .unwrap();
+        let witness = model_record
+            .extensions
+            .get_mut(SOURCE_SNAPSHOT_EXTENSION)
+            .unwrap();
+        witness["content_witness"] = serde_json::json!("not-a-content-witness");
+        let invalid_model = ArchitectureModel::from_records(records).unwrap();
+        let invalid = structural_freshness(Some(root.path()), Some(&invalid_model));
+        assert_eq!(invalid.state, StructuralFreshnessState::Invalid);
+        assert_eq!(invalid.code, StructuralFreshnessCode::SourceSnapshotInvalid);
+        assert_eq!(
+            invalid.recorded_witness.as_deref(),
+            Some("not-a-content-witness")
+        );
+        assert_eq!(invalid.current_witness, None);
+    }
+
+    #[test]
+    fn nested_context_loads_are_current_read_only_and_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        initialize_git_repository(root.path());
+        fs::write(root.path().join("x.go"), "package x\n").unwrap();
+        let scaffold_path = write_default_scaffold(root.path());
+        let artifact_root = root.path().join(".elements");
+        let protected_paths = [
+            scaffold_path,
+            root.path().join(DEFAULT_REGISTRY),
+            artifact_root.join("elements.annotations.jsonl"),
+            artifact_root.join("elements.intent.jsonl"),
+            artifact_root.join("elements.changes.jsonl"),
+        ];
+        fs::write(&protected_paths[2], b"").unwrap();
+        fs::write(&protected_paths[3], b"intent-sentinel\n").unwrap();
+        fs::write(&protected_paths[4], b"history-sentinel\n").unwrap();
+        let before = protected_paths
+            .iter()
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        let nested = root.path().join("nested/deeper");
+        fs::create_dir_all(&nested).unwrap();
+
+        let first = crate::DatasetContext::load(None, &nested).unwrap();
+        let second = crate::DatasetContext::load(None, &nested).unwrap();
+        assert_eq!(
+            first.structural_freshness.state,
+            StructuralFreshnessState::Current
+        );
+        assert_eq!(first.structural_freshness, second.structural_freshness);
+        assert_eq!(first.repository_root.as_deref(), Some(root.path()));
+
+        let after = protected_paths
+            .iter()
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            before, after,
+            "read contexts must not mutate provider state"
+        );
+    }
+
+    #[test]
+    fn invalid_embedded_witness_is_reported_by_a_loaded_context() {
+        let root = tempfile::tempdir().unwrap();
+        initialize_git_repository(root.path());
+        fs::write(root.path().join("x.go"), "package x\n").unwrap();
+        let mut output = scaffold::generate_with_registry(
+            root.path(),
+            &ScaffoldOptions::default(),
+            &root.path().join(DEFAULT_REGISTRY),
+        )
+        .unwrap();
+        let model_record = output
+            .records
+            .iter_mut()
+            .find_map(|record| match record {
+                Record::Model(model) => Some(model),
+                _ => None,
+            })
+            .unwrap();
+        model_record.extensions.insert(
+            SOURCE_SNAPSHOT_EXTENSION.into(),
+            serde_json::json!({
+                "schema_version": scaffold::SOURCE_SNAPSHOT_SCHEMA_VERSION,
+                "content_witness": "invalid",
+                "languages": [],
+                "input_count": 1
+            }),
+        );
+        let scaffold_path = root.path().join(DEFAULT_SCAFFOLD);
+        scaffold::write_artifact(&output, &scaffold_path).unwrap();
+
+        let context = crate::DatasetContext::load_with_repository(
+            Some(&scaffold_path),
+            root.path(),
+            Some(root.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            context.structural_freshness.state,
+            StructuralFreshnessState::Invalid
+        );
+        assert_eq!(
+            context.structural_freshness.code,
+            StructuralFreshnessCode::SourceSnapshotInvalid
+        );
+    }
+
     fn context(root: &Path) -> DatasetContext {
         fs::create_dir_all(root.join(".elements")).unwrap();
         let scaffold = root.join(".elements/elements.scaffold.jsonl");

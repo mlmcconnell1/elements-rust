@@ -217,9 +217,24 @@ No command may present the v5 and v6 evaluators as competing current answers.
 
 ## Current storage inventory
 
-The target has four authority roles: authored/retained architecture, persistent
-structural identity, regenerable observed facts, and append-only decision/change
-history.
+The canonical storage manifest (`elements.storage_manifest/1.0`) assigns every
+retained artifact exactly one of four authority roles. Provider discovery may
+publish the canonical paths from this manifest; it must not publish
+compatibility lineages as normal workflow inputs.
+
+| Canonical role | Authority and mutation rule |
+| --- | --- |
+| authored/retained architecture | Stable project identity and reviewed native v6 architecture. Authored annotations and layer constraints remain exact separate inputs until semantic and provenance migration is lossless. |
+| persistent structural identity | Registry IDs, current locators, fingerprints, and rename/move aliases. This role is persistent and cannot be regenerated from one observed snapshot. |
+| regenerable observed facts | Deterministic scaffold and replacement observed-fact projections. Only explicit refresh writes this role. |
+| append-only history | Element changes/amendments, local architecture decisions/receipts, and migration links. Later results append; they do not rewrite prior evidence. |
+
+The read-only `storage_roles::audit_storage` service witnesses every present
+artifact, validates canonical formats, reports annotations that must remain
+separate, checks registry alias continuity, and distinguishes canonical
+readiness from compatibility archival readiness. Archival remains blocked
+until all named consumers provide exact evidence for the same four-role
+manifest. The audit never moves, deletes, rewrites, or regenerates an artifact.
 
 | Artifact at baseline | Current purpose | Classification and target role | Child |
 | --- | --- | --- | --- |
@@ -234,6 +249,13 @@ history.
 | `.elements/elements.intent.migration.json` | v1/v4 migration audit report | **compatibility-only**, deterministic recovery/audit lineage | `.10`, `.12` |
 | `.elements/elements.intent.v1.jsonl` | exact legacy intent bytes | **compatibility-only**, recovery lineage | `.10`, `.12` |
 | `.elements/elements.intent.v4-v5-source.jsonl` | exact retained v4/v5 migration source | **compatibility-only**, recovery lineage | `.9`, `.10`, `.12` |
+
+The compatibility rows above remain migration-check readable and
+content-witnessed. Their presence does not create a second current architecture
+or reconciliation authority. Authored annotations, `layers.yaml`, and retained
+assessment provenance are not archive candidates merely because the canonical
+v6 store exists; their exact source bytes remain in the authored/history role
+until a lossless native mapping is independently proven.
 
 Runtime defaults not currently tracked in this repository are classified too:
 

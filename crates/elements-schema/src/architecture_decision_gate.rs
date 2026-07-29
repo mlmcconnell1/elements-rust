@@ -1,0 +1,262 @@
+//! Minimal contracts for reviewing exact Elements architecture mutations.
+//!
+//! These records intentionally model one accountable actor and one exact
+//! planned-architecture mutation. They do not represent organizational
+//! profiles, delegated authority, quorums, generalized risk, or execution.
+
+use core::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ContentWitness, PlannedArchitectureAssertion, V6Identity};
+
+/// Version of the complete, content-addressed architecture mutation plan.
+pub const ARCHITECTURE_MUTATION_PLAN_SCHEMA_VERSION: &str =
+    "elements.architecture_mutation_plan/1.0";
+/// Version of append-only architecture decision and application records.
+pub const ARCHITECTURE_DECISION_LEDGER_SCHEMA_VERSION: &str =
+    "elements.architecture_decision_ledger/1.0";
+/// Maximum encoded size of one complete reviewable mutation plan.
+pub const ARCHITECTURE_MUTATION_PLAN_MAX_BYTES: usize = 256 * 1024;
+/// Maximum encoded size of one append-only decision-ledger record.
+pub const ARCHITECTURE_DECISION_RECORD_MAX_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length of an attributable decision reason.
+pub const ARCHITECTURE_DECISION_REASON_MAX_BYTES: usize = 4096;
+
+/// The only data authority governed by the minimal architecture gate.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureMutationScope {
+    PlannedArchitectureAssertions,
+}
+
+/// Canonical retained-assertion mutation represented by an exact plan.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureMutationOperation {
+    Propose,
+    Revise,
+    Accept,
+    Defer,
+    Reject,
+    Withdraw,
+    NotApplicable,
+    Replace,
+    Supersede,
+}
+
+impl ArchitectureMutationOperation {
+    /// Returns the canonical operation spelling used by the assertion workflow.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Propose => "propose",
+            Self::Revise => "revise",
+            Self::Accept => "accept",
+            Self::Defer => "defer",
+            Self::Reject => "reject",
+            Self::Withdraw => "withdraw",
+            Self::NotApplicable => "not_applicable",
+            Self::Replace => "replace",
+            Self::Supersede => "supersede",
+        }
+    }
+}
+
+impl TryFrom<&str> for ArchitectureMutationOperation {
+    type Error = ArchitectureDecisionSchemaError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "propose" => Ok(Self::Propose),
+            "revise" => Ok(Self::Revise),
+            "accept" => Ok(Self::Accept),
+            "defer" => Ok(Self::Defer),
+            "reject" => Ok(Self::Reject),
+            "withdraw" => Ok(Self::Withdraw),
+            "not_applicable" => Ok(Self::NotApplicable),
+            "replace" => Ok(Self::Replace),
+            "supersede" => Ok(Self::Supersede),
+            _ => Err(ArchitectureDecisionSchemaError::new(format!(
+                "unsupported planned-architecture operation {value:?}"
+            ))),
+        }
+    }
+}
+
+/// Complete bounded plan submitted for review and later exact application.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureMutationPlan {
+    pub schema_version: String,
+    pub scope: ArchitectureMutationScope,
+    pub operation: ArchitectureMutationOperation,
+    pub assertion_id: V6Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_revision_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_content_witness: Option<ContentWitness>,
+    pub source_content_witness: ContentWitness,
+    pub plan_digest: ContentWitness,
+    pub record: PlannedArchitectureAssertion,
+    /// Exact canonical JSONL bytes applied by the retained assertion workflow.
+    pub append_jsonl: String,
+}
+
+impl ArchitectureMutationPlan {
+    /// Validates the fixed scope, complete mutation identity, and encoded bound.
+    ///
+    /// # Errors
+    /// Rejects a foreign schema, inconsistent record identity, malformed JSONL,
+    /// or a plan larger than the public deterministic bound.
+    pub fn validate(&self) -> Result<(), ArchitectureDecisionSchemaError> {
+        if self.schema_version != ARCHITECTURE_MUTATION_PLAN_SCHEMA_VERSION {
+            return Err(ArchitectureDecisionSchemaError::new(
+                "unsupported architecture mutation plan schema",
+            ));
+        }
+        if self.assertion_id.as_str() != self.record.assertion_id.as_str() {
+            return Err(ArchitectureDecisionSchemaError::new(
+                "plan assertion identity does not match its retained record",
+            ));
+        }
+        if !self.append_jsonl.ends_with('\n') || self.append_jsonl.lines().count() != 1 {
+            return Err(ArchitectureDecisionSchemaError::new(
+                "plan append payload must be exactly one canonical JSONL record",
+            ));
+        }
+        let encoded = serde_json::to_vec(self).map_err(|error| {
+            ArchitectureDecisionSchemaError::new(format!(
+                "serialize architecture mutation plan: {error}"
+            ))
+        })?;
+        if encoded.len() > ARCHITECTURE_MUTATION_PLAN_MAX_BYTES {
+            return Err(ArchitectureDecisionSchemaError::new(format!(
+                "architecture mutation plan exceeds {ARCHITECTURE_MUTATION_PLAN_MAX_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Attributable review outcome for one exact architecture plan.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureDecisionDisposition {
+    Accept,
+    Reject,
+    Defer,
+}
+
+/// One immutable append-only review decision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureDecisionRecord {
+    pub schema_version: String,
+    pub decision: ArchitectureDecisionDisposition,
+    pub actor: V6Identity,
+    pub reason: String,
+    pub decided_at: V6Identity,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness: ContentWitness,
+    pub record_witness: ContentWitness,
+}
+
+/// Whether a receipt was written immediately or reconstructed after the exact
+/// mutation had already committed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureApplicationOutcome {
+    Applied,
+    RecoveredReceipt,
+}
+
+/// Immutable evidence that one accepted plan consumed one exact approval.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureApplicationReceipt {
+    pub schema_version: String,
+    pub decision_witness: ContentWitness,
+    pub actor: V6Identity,
+    pub applied_at: V6Identity,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness_before: ContentWitness,
+    pub source_content_witness_after: ContentWitness,
+    pub assertion_id: V6Identity,
+    pub revision_id: V6Identity,
+    pub revision_content_witness: ContentWitness,
+    pub outcome: ArchitectureApplicationOutcome,
+    pub record_witness: ContentWitness,
+}
+
+/// Supported append-only architecture gate ledger records.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "record_type", rename_all = "snake_case")]
+pub enum ArchitectureDecisionLedgerRecord {
+    ArchitectureDecision(ArchitectureDecisionRecord),
+    ArchitectureApplicationReceipt(ArchitectureApplicationReceipt),
+}
+
+/// Validation failure for the minimal architecture decision schema.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchitectureDecisionSchemaError {
+    message: String,
+}
+
+impl ArchitectureDecisionSchemaError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ArchitectureDecisionSchemaError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ArchitectureDecisionSchemaError {}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn ledger_contract_is_strict_and_round_trips_all_solo_decisions() {
+        for decision in [
+            ArchitectureDecisionDisposition::Accept,
+            ArchitectureDecisionDisposition::Reject,
+            ArchitectureDecisionDisposition::Defer,
+        ] {
+            let value = json!({
+                "record_type": "architecture_decision",
+                "schema_version": ARCHITECTURE_DECISION_LEDGER_SCHEMA_VERSION,
+                "decision": decision,
+                "actor": "user:local",
+                "reason": "reviewed the complete plan",
+                "decided_at": "2026-07-29T17:00:00Z",
+                "plan_digest": format!("sha256:{}", "1".repeat(64)),
+                "source_content_witness": format!("sha256:{}", "2".repeat(64)),
+                "record_witness": format!("sha256:{}", "3".repeat(64))
+            });
+            let decoded: ArchitectureDecisionLedgerRecord =
+                serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn operation_spellings_are_closed_to_the_elements_allowlist() {
+        assert_eq!(
+            ArchitectureMutationOperation::try_from("not_applicable")
+                .unwrap()
+                .as_str(),
+            "not_applicable"
+        );
+        assert!(ArchitectureMutationOperation::try_from("write_source").is_err());
+    }
+}

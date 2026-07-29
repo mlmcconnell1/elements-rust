@@ -150,8 +150,8 @@ fn v5_paired_tree_session_conformance_is_exact_bounded_and_typed() {
     assert_eq!(api["schema_version"], "elements.intent/3.0");
     assert_eq!(api["id"], "plan:api");
     assert_eq!(api["current_revision"]["id"], "plan-revision:api:2");
-    assert_eq!(api["primary_realization"]["status"], "realized");
-    assert_eq!(api["primary_realization"]["observed_id"], "file:api");
+    assert_eq!(api["primary_realization"]["status"], "indeterminate");
+    assert!(api["primary_realization"]["observed_id"].is_null());
     assert_eq!(
         api["authoritative_inputs"]["realization_binding_revision_id"],
         "binding:api:2"

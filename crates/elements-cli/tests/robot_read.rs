@@ -708,8 +708,10 @@ fn parallel_selfhost_matches_twenty_pinned_go_projections() {
         "--kinds=file,package",
         "--compact",
     ]);
-    assert_eq!(actual_summary["scaffold_status"], "stale");
-    expected_summary["scaffold_status"] = serde_json::json!("stale");
+    // Retained scaffolds without a content witness are explicitly unknown;
+    // modification-time heuristics no longer manufacture a stale judgment.
+    assert_eq!(actual_summary["scaffold_status"], "unknown");
+    expected_summary["scaffold_status"] = serde_json::json!("unknown");
     let projections = [
         (&actual_summary, &expected_summary, "/hierarchy"),
         (&actual_summary, &expected_summary, "/total_nodes"),

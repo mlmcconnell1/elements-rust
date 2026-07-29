@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 elements-app = { path = "../elements-app" }
+elements-core = { path = "../elements-core" }
 elements-schema = { path = "../elements-schema" }
 elements-session-server = { path = "../elements-session-server" }
 clap = { version = "4.6.0", features = ["derive"] }

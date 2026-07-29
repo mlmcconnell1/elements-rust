@@ -26,7 +26,7 @@ use arch_app::robot_read::{RobotFilter, filtered_ids, node, search, summary};
 use arch_app::robot_reconcile::{IntentEvaluationOptions, reconciliation};
 use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
-use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use elements_app as arch_app;
 use elements_schema as arch_schema;
 use elements_session_server as arch_session_server;
@@ -654,6 +654,396 @@ impl std::str::FromStr for KindSet {
 #[command(
     name = "elements-rust",
     version,
+    about = "Inspect and govern canonical repository architecture",
+    subcommand_required = true,
+    arg_required_else_help = true
+)]
+struct PrimaryCli {
+    #[command(subcommand)]
+    command: PrimaryCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimaryCommand {
+    /// Summarize the current structural architecture.
+    Summary(PrimaryReadCli),
+    /// Resolve one exact Element ID or repository-relative path.
+    Node(PrimaryExactCli),
+    /// Find bounded literal matches without selecting a candidate.
+    Search(PrimarySearchCli),
+    /// Show the immediate structural neighborhood of one exact Element.
+    Graph(PrimaryExactCli),
+    /// List structural dependency cycles.
+    Cycles(PrimaryReadCli),
+    /// Summarize architectural layers.
+    Layers(PrimaryReadCli),
+    /// Analyze structural impact from repository changes.
+    Impact(PrimaryImpactCli),
+    /// Preview one exact architecture mutation without writing.
+    Plan(PrimaryGateCli),
+    /// Reconcile observed structure with accepted architecture intent.
+    Reconcile(PrimaryWorkflowCli),
+    /// Explain one exact retained v6 reconciliation revision.
+    Explain(PrimaryWorkflowCli),
+    /// Extract deterministic architecture facts from a repository.
+    Scaffold(ScaffoldCli),
+    /// Approve an exact, digest-bound architecture mutation proposal.
+    Approve(PrimaryGateCli),
+    /// Apply an exact, previously approved architecture mutation proposal.
+    Apply(PrimaryGateCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReadCli {
+    /// Architecture JSONL dataset. Defaults to the nearest project scaffold.
+    #[arg(long, value_name = "PATH")]
+    dataset: Option<PathBuf>,
+    /// Git worktree for repository-aware operations.
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = Scope::All)]
+    scope: Scope,
+    #[arg(long, default_value = "all")]
+    kinds: KindSet,
+    #[arg(long, value_parser = parse_primary_limit)]
+    limit: Option<usize>,
+    #[arg(long)]
+    compact: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
+    #[arg(long, default_value = "")]
+    path_prefix: String,
+    #[arg(long, default_value = "")]
+    language: String,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    is_test: Option<bool>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    is_generated: Option<bool>,
+    #[arg(long, default_value = "")]
+    layer: String,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    in_cycle: Option<bool>,
+    #[arg(long, default_value = "")]
+    package: String,
+    #[arg(long = "tag", value_delimiter = ',')]
+    tags: Vec<String>,
+    #[arg(long, value_enum, default_value_t = ScaffoldCheck::Warn)]
+    scaffold_check: ScaffoldCheck,
+    /// Include full supporting evidence instead of the concise projection.
+    #[arg(long)]
+    evidence: bool,
+    /// Hard maximum for the common structural response envelope.
+    #[arg(long, value_parser = parse_primary_byte_budget)]
+    byte_budget: Option<usize>,
+    /// Opaque continuation emitted by a previous response from this operation.
+    #[arg(long)]
+    continuation_token: Option<String>,
+}
+
+impl Default for PrimaryReadCli {
+    fn default() -> Self {
+        Self {
+            dataset: None,
+            repo: None,
+            scope: Scope::All,
+            kinds: KindSet(Vec::new()),
+            limit: None,
+            compact: false,
+            format: OutputFormat::Json,
+            path_prefix: String::new(),
+            language: String::new(),
+            is_test: None,
+            is_generated: None,
+            layer: String::new(),
+            in_cycle: None,
+            package: String::new(),
+            tags: Vec::new(),
+            scaffold_check: ScaffoldCheck::Warn,
+            evidence: false,
+            byte_budget: None,
+            continuation_token: None,
+        }
+    }
+}
+
+fn parse_primary_limit(value: &str) -> Result<usize, String> {
+    let limit = value
+        .parse::<usize>()
+        .map_err(|_| "limit must be a positive integer".to_owned())?;
+    if (1..=arch_app::operation_registry::MAX_PAGE_ITEMS).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(format!(
+            "limit must be between 1 and {}",
+            arch_app::operation_registry::MAX_PAGE_ITEMS
+        ))
+    }
+}
+
+fn parse_primary_byte_budget(value: &str) -> Result<usize, String> {
+    const MINIMUM: usize = 512;
+    let budget = value
+        .parse::<usize>()
+        .map_err(|_| "byte budget must be a positive integer".to_owned())?;
+    if (MINIMUM..=arch_app::operation_registry::MAX_OPERATION_OUTPUT_BYTES).contains(&budget) {
+        Ok(budget)
+    } else {
+        Err(format!(
+            "byte budget must be between {MINIMUM} and {}",
+            arch_app::operation_registry::MAX_OPERATION_OUTPUT_BYTES
+        ))
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryExactCli {
+    /// Exact canonical Element ID or exact repository-relative path.
+    #[arg(value_name = "ID_OR_PATH")]
+    id_or_path: String,
+    #[command(flatten)]
+    read: PrimaryReadCli,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimarySearchCli {
+    /// Literal substring to match against structural identity fields.
+    #[arg(value_name = "LITERAL")]
+    literal: String,
+    #[command(flatten)]
+    read: PrimaryReadCli,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryImpactCli {
+    #[command(flatten)]
+    read: PrimaryReadCli,
+    #[arg(long)]
+    staged: bool,
+    #[arg(long, conflicts_with = "staged")]
+    base_ref: Option<String>,
+    #[arg(long, requires = "base_ref")]
+    head_ref: Option<String>,
+    #[arg(long)]
+    max_depth: Option<usize>,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryWorkflowCli {
+    /// Strict elements.workflow/1.0 JSON request.
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    /// Read the strict workflow request from standard input.
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    /// Mixed retained/native v6 architecture JSONL.
+    #[arg(long, value_name = "PATH", required = true)]
+    v6_records: PathBuf,
+    /// Immutable Element-change ledger.
+    #[arg(long = "change-ledger", value_name = "PATH", required = true)]
+    change_ledger: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryGateCli {
+    /// Canonical JSON request containing the exact proposal and witness.
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    /// Read the canonical JSON request from standard input.
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum PrimaryArchitecturePlanRequest {
+    Proposal {
+        attribution: PrimaryRevisionAttribution,
+        proposal: Box<PrimaryAssertionProposal>,
+    },
+    Transition {
+        assertion_id: String,
+        attribution: PrimaryRevisionAttribution,
+        transition: PrimaryAssertionTransition,
+    },
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryRevisionAttribution {
+    revision_id: arch_schema::V6Identity,
+    recorded_at: arch_schema::V6Identity,
+    provenance: arch_schema::V6Provenance,
+}
+
+impl From<PrimaryRevisionAttribution> for elements_core::planned_assertions::RevisionAttribution {
+    fn from(value: PrimaryRevisionAttribution) -> Self {
+        Self {
+            revision_id: value.revision_id,
+            recorded_at: value.recorded_at,
+            provenance: value.provenance,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryAssertionProposal {
+    assertion_id: arch_schema::V6Identity,
+    project_id: arch_schema::ProjectId,
+    applicability: arch_schema::ApplicabilityContext,
+    rationale: String,
+    target: arch_schema::PlannedAssertionTarget,
+    #[serde(default)]
+    realization_work_refs: Vec<arch_schema::V6RealizationWorkReference>,
+}
+
+impl From<PrimaryAssertionProposal> for elements_core::planned_assertions::AssertionProposal {
+    fn from(value: PrimaryAssertionProposal) -> Self {
+        Self {
+            assertion_id: value.assertion_id,
+            project_id: value.project_id,
+            applicability: value.applicability,
+            rationale: value.rationale,
+            target: value.target,
+            realization_work_refs: value.realization_work_refs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryAssertionRevision {
+    applicability: arch_schema::ApplicabilityContext,
+    rationale: String,
+    target: arch_schema::PlannedAssertionTarget,
+    #[serde(default)]
+    realization_work_refs: Vec<arch_schema::V6RealizationWorkReference>,
+}
+
+impl From<PrimaryAssertionRevision> for elements_core::planned_assertions::AssertionRevision {
+    fn from(value: PrimaryAssertionRevision) -> Self {
+        Self {
+            applicability: value.applicability,
+            rationale: value.rationale,
+            target: value.target,
+            realization_work_refs: value.realization_work_refs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryReviewAttribution {
+    actor: arch_schema::V6Identity,
+    authority_witness: arch_schema::ContentWitness,
+    rationale: arch_schema::V6Identity,
+}
+
+impl From<PrimaryReviewAttribution> for elements_core::planned_assertions::ReviewAttribution {
+    fn from(value: PrimaryReviewAttribution) -> Self {
+        Self {
+            actor: value.actor,
+            authority_witness: value.authority_witness,
+            rationale: value.rationale,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum PrimaryAssertionTransition {
+    Revise {
+        revision: Box<PrimaryAssertionRevision>,
+    },
+    Accept {
+        review: PrimaryReviewAttribution,
+    },
+    Defer {
+        rationale: String,
+    },
+    Reject {
+        review: PrimaryReviewAttribution,
+    },
+    Withdraw {
+        review: PrimaryReviewAttribution,
+    },
+    NotApplicable {
+        review: PrimaryReviewAttribution,
+    },
+    Replace {
+        decision: PrimaryReviewAttribution,
+        replacement_assertion_id: arch_schema::V6Identity,
+    },
+    Supersede {
+        decision: PrimaryReviewAttribution,
+        replacement_assertion_id: arch_schema::V6Identity,
+    },
+}
+
+impl From<PrimaryAssertionTransition> for elements_core::planned_assertions::AssertionTransition {
+    fn from(value: PrimaryAssertionTransition) -> Self {
+        use elements_core::planned_assertions::AssertionTransition;
+        match value {
+            PrimaryAssertionTransition::Revise { revision } => {
+                AssertionTransition::Revise(Box::new((*revision).into()))
+            }
+            PrimaryAssertionTransition::Accept { review } => {
+                AssertionTransition::Accept(review.into())
+            }
+            PrimaryAssertionTransition::Defer { rationale } => {
+                AssertionTransition::Defer { rationale }
+            }
+            PrimaryAssertionTransition::Reject { review } => {
+                AssertionTransition::Reject(review.into())
+            }
+            PrimaryAssertionTransition::Withdraw { review } => {
+                AssertionTransition::Withdraw(review.into())
+            }
+            PrimaryAssertionTransition::NotApplicable { review } => {
+                AssertionTransition::NotApplicable(review.into())
+            }
+            PrimaryAssertionTransition::Replace {
+                decision,
+                replacement_assertion_id,
+            } => AssertionTransition::Replace {
+                decision: decision.into(),
+                replacement_assertion_id,
+            },
+            PrimaryAssertionTransition::Supersede {
+                decision,
+                replacement_assertion_id,
+            } => AssertionTransition::Supersede {
+                decision: decision.into(),
+                replacement_assertion_id,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryArchitectureDecisionRequest {
+    plan: arch_schema::ArchitectureMutationPlan,
+    decision: arch_schema::ArchitectureDecisionDisposition,
+    actor: arch_schema::V6Identity,
+    reason: String,
+    decided_at: arch_schema::V6Identity,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryArchitectureApplyRequest {
+    plan: arch_schema::ArchitectureMutationPlan,
+    actor: arch_schema::V6Identity,
+    applied_at: arch_schema::V6Identity,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "elements-rust",
+    version,
     about = "Architecture engine for agents and automation"
 )]
 #[command(group(ArgGroup::new("robot_command").required(true).multiple(false).args([
@@ -672,47 +1062,47 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     repo: Option<PathBuf>,
 
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_help: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_summary: bool,
-    #[arg(long, value_name = "ID_OR_PATH")]
+    #[arg(long, value_name = "ID_OR_PATH", hide = true)]
     robot_node: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_graph: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_cycles: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_hotspots: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_layers: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_violations: bool,
-    #[arg(long, value_name = "QUERY")]
+    #[arg(long, value_name = "QUERY", hide = true)]
     robot_search: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_topo_sort: bool,
-    #[arg(long, num_args = 2, value_names = ["FROM", "TO"])]
+    #[arg(long, num_args = 2, value_names = ["FROM", "TO"], hide = true)]
     robot_shortest_path: Option<Vec<String>>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_diff: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_progress: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_rollup: bool,
     /// Retrieve ranked architecture context for a task query, element ID, or path.
-    #[arg(long, value_name = "QUERY_OR_ELEMENT")]
+    #[arg(long, value_name = "QUERY_OR_ELEMENT", hide = true)]
     robot_context: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_impact: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_plan: bool,
-    #[arg(long, value_name = "PLANNED_ID")]
+    #[arg(long, value_name = "PLANNED_ID", hide = true)]
     robot_plan_node: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     robot_reconcile: bool,
     /// Execute one typed Specification 6 workflow request from this JSON file.
-    #[arg(long, value_name = "REQUEST_JSON")]
+    #[arg(long, value_name = "REQUEST_JSON", hide = true)]
     robot_v6_workflow: Option<PathBuf>,
     /// Mixed retained/native v6 architecture JSONL used by --robot-v6-workflow.
     #[arg(long, default_value = arch_app::change_provider::DEFAULT_V6_RECORDS)]
@@ -811,6 +1201,7 @@ enum RobotCommand {
     Summary,
     Node(String),
     Graph,
+    GraphAnchor(String),
     Cycles,
     Hotspots,
     Layers,
@@ -1063,14 +1454,9 @@ fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocatio
     })
 }
 
-/// Dispatch shell. Robot output implementations plug into this typed invocation.
-#[allow(clippy::unnecessary_wraps)] // implementations will return typed failures
+/// Execute one typed structural invocation without transport projection.
 #[allow(clippy::too_many_lines)] // exhaustive robot command routing stays in one transport boundary
-fn dispatch(
-    invocation: &Invocation,
-    stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> Result<(), MachineError> {
+fn execute(invocation: &Invocation) -> Result<Option<serde_json::Value>, MachineError> {
     let context = invocation.dataset.as_ref();
     let filter = graph_filter(&invocation.options, context);
     let value = match invocation.command {
@@ -1108,6 +1494,22 @@ fn dispatch(
                 &filter,
             ))
         }),
+        RobotCommand::GraphAnchor(ref query) => {
+            if invocation.options.continuation_token.is_some() {
+                return Err(invalid(
+                    "--continuation-token is reserved for the canonical structural response envelope",
+                ));
+            }
+            let mut anchored_filter =
+                graph_anchor_filter(context.expect("dataset initialized"), query, &filter)?;
+            if invocation.options.kinds.0.is_empty() {
+                anchored_filter.kinds.clear();
+            }
+            Some(serde_json::to_value(graph_response(
+                &context.expect("dataset initialized").model,
+                &anchored_filter,
+            )))
+        }
         RobotCommand::Cycles => Some(serde_json::to_value(cycles_response(
             &context.expect("dataset initialized").model,
             &filter,
@@ -1238,17 +1640,62 @@ fn dispatch(
         ))),
         RobotCommand::Diff { .. } => None,
     };
-    if let Some(value) = value {
-        let value = value.map_err(|e| {
-            MachineError::new(
-                arch_app::ErrorKind::Internal,
-                format!("serialize robot response: {e}"),
-                false,
-            )
-        })?;
+    value
+        .map(|value| {
+            value.map_err(|e| {
+                MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("serialize robot response: {e}"),
+                    false,
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Retained robot transport: preserve the historical unwrapped output shape.
+fn dispatch(
+    invocation: &Invocation,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    if let Some(value) = execute(invocation)? {
         write_output(&value, invocation.options.format, stdout, stderr)?;
     }
     Ok(())
+}
+
+fn graph_anchor_filter(
+    context: &DatasetContext,
+    query: &str,
+    base: &GraphFilter,
+) -> Result<GraphFilter, MachineError> {
+    let resolved = node(context, query, &RobotFilter::default())?;
+    let mut neighborhood = BTreeSet::from([resolved.id]);
+    neighborhood.extend(
+        resolved
+            .dependencies
+            .into_iter()
+            .map(|dependency| dependency.target_id),
+    );
+    neighborhood.extend(
+        resolved
+            .reverse_dependencies
+            .into_iter()
+            .map(|dependency| dependency.target_id),
+    );
+    neighborhood.extend(resolved.parents.into_iter().map(|parent| parent.related_id));
+    neighborhood.extend(resolved.children.into_iter().map(|child| child.related_id));
+    if let Some(allowed) = &base.allowed_ids {
+        neighborhood.retain(|id| allowed.contains(id));
+    }
+    Ok(GraphFilter {
+        production_only: base.production_only,
+        tests_only: base.tests_only,
+        kinds: base.kinds.clone(),
+        limit: base.limit,
+        allowed_ids: Some(neighborhood),
+    })
 }
 
 fn resolve_cli_path(path: &Path, cwd: &Path) -> PathBuf {
@@ -1795,7 +2242,550 @@ fn explicit_kinds(kinds: &KindSet) -> BTreeSet<ElementKind> {
     expanded
 }
 
-#[allow(clippy::too_many_lines)] // centralized top-level routing keeps command precedence explicit
+#[derive(Clone, Debug)]
+struct PrimaryProjection {
+    operation_id: &'static str,
+    evidence: bool,
+    maximum_bytes: Option<usize>,
+    continuation: Option<String>,
+}
+
+fn primary_common(read: &PrimaryReadCli) -> CommonOptions {
+    CommonOptions {
+        scope: read.scope,
+        kinds: read.kinds.clone(),
+        limit: read.limit,
+        compact: read.compact,
+        format: read.format,
+        path_prefix: read.path_prefix.clone(),
+        language: read.language.clone(),
+        is_test: read.is_test,
+        is_generated: read.is_generated,
+        layer: read.layer.clone(),
+        in_cycle: read.in_cycle,
+        package: read.package.clone(),
+        tags: read.tags.clone(),
+        // These are canonical projection controls, not legacy handler budgets.
+        byte_budget: None,
+        resolution_byte_budget: None,
+        continuation_token: None,
+        direction: Direction::Both,
+        depth: 1,
+    }
+}
+
+fn primary_projection(operation_id: &'static str, read: &PrimaryReadCli) -> PrimaryProjection {
+    PrimaryProjection {
+        operation_id,
+        evidence: read.evidence,
+        maximum_bytes: read.byte_budget,
+        continuation: read.continuation_token.clone(),
+    }
+}
+
+fn primary_invocation(
+    command: RobotCommand,
+    operation_id: &'static str,
+    read: &PrimaryReadCli,
+    working_directory: &Path,
+) -> Result<(Invocation, PrimaryProjection), MachineError> {
+    let dataset = DatasetContext::load_with_repository(
+        read.dataset.as_deref(),
+        working_directory,
+        read.repo.as_deref(),
+    )?;
+    Ok((
+        Invocation {
+            command,
+            options: primary_common(read),
+            dataset: Some(dataset),
+        },
+        primary_projection(operation_id, read),
+    ))
+}
+
+fn primary_dispatch(
+    invocation: &Invocation,
+    projection: &PrimaryProjection,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let Some(value) = execute(invocation)? else {
+        return Ok(());
+    };
+    let context = invocation
+        .dataset
+        .as_ref()
+        .ok_or_else(|| invalid("canonical structural operation requires a loaded dataset"))?;
+    let response = arch_app::structural_output::project_structural_result(
+        projection.operation_id,
+        &value,
+        &context.structural_freshness,
+        &arch_app::structural_output::StructuralProjectionRequest {
+            detail: if projection.evidence {
+                arch_app::structural_output::StructuralDetail::Evidence
+            } else {
+                arch_app::structural_output::StructuralDetail::Concise
+            },
+            maximum_bytes: projection
+                .maximum_bytes
+                .unwrap_or(arch_app::structural_output::DEFAULT_STRUCTURAL_OUTPUT_BYTES),
+            continuation: projection.continuation.clone(),
+        },
+    )?;
+    let response = serde_json::to_value(response).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize canonical structural response: {error}"),
+            false,
+        )
+    })?;
+    write_output(&response, invocation.options.format, stdout, stderr)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrimaryWorkflowOperation {
+    Reconcile,
+    ExplainViolation,
+}
+
+impl PrimaryWorkflowOperation {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reconcile => "reconcile",
+            Self::ExplainViolation => "explain_violation",
+        }
+    }
+}
+
+fn read_primary_workflow_request(
+    options: &PrimaryWorkflowCli,
+    working_directory: &Path,
+) -> Result<arch_app::workflow_v6::WorkflowRequest, MachineError> {
+    let maximum = arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES;
+    let mut bytes = Vec::new();
+    if options.stdin {
+        io::stdin()
+            .take((maximum + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("read primary v6 workflow request from stdin: {error}"),
+                    true,
+                )
+            })?;
+    } else {
+        let path = options
+            .input
+            .as_deref()
+            .ok_or_else(|| invalid("primary v6 workflow requires --input or --stdin"))?;
+        let path = resolve_cli_path(path, working_directory);
+        fs::File::open(&path)
+            .and_then(|file| file.take((maximum + 1) as u64).read_to_end(&mut bytes))
+            .map_err(|error| {
+                MachineError::new(
+                    if error.kind() == io::ErrorKind::NotFound {
+                        arch_app::ErrorKind::NotFound
+                    } else {
+                        arch_app::ErrorKind::Internal
+                    },
+                    format!(
+                        "read primary v6 workflow request {}: {error}",
+                        path.display()
+                    ),
+                    true,
+                )
+                .with_detail("path", path.display().to_string())
+            })?;
+    }
+    if bytes.len() > maximum {
+        return Err(
+            invalid("primary v6 workflow request exceeds the input bound")
+                .with_detail("maximum_bytes", maximum.to_string()),
+        );
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::InvalidInput,
+            format!("invalid primary v6 workflow request: {error}"),
+            false,
+        )
+    })
+}
+
+fn run_primary_workflow(
+    options: &PrimaryWorkflowCli,
+    expected: PrimaryWorkflowOperation,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request = read_primary_workflow_request(options, working_directory)?;
+    let actual = match &request.operation {
+        arch_app::workflow_v6::WorkflowOperationRequest::Reconcile { .. } => {
+            PrimaryWorkflowOperation::Reconcile
+        }
+        arch_app::workflow_v6::WorkflowOperationRequest::ExplainViolation { .. } => {
+            PrimaryWorkflowOperation::ExplainViolation
+        }
+        _ => {
+            return Err(invalid(
+                "primary reconciliation commands accept only reconcile or explain_violation workflows",
+            )
+            .with_detail("expected_operation", expected.as_str()));
+        }
+    };
+    if actual != expected {
+        return Err(
+            invalid("workflow operation does not match the primary command")
+                .with_detail("expected_operation", expected.as_str())
+                .with_detail("actual_operation", actual.as_str()),
+        );
+    }
+    let records = resolve_cli_path(&options.v6_records, working_directory);
+    let change_ledger = resolve_cli_path(&options.change_ledger, working_directory);
+    let dataset = arch_app::change_provider::load_v6_workflow_dataset(&records, &change_ledger)?;
+    let response = arch_app::workflow_v6::execute_dataset(
+        arch_app::workflow_v6::WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        },
+        &request,
+    )?;
+    serde_json::to_writer(&mut *stdout, &response).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize primary v6 workflow response: {error}"),
+            false,
+        )
+    })?;
+    writeln!(stdout).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("write primary v6 workflow response: {error}"),
+            true,
+        )
+    })
+}
+
+fn read_primary_gate_request<T: serde::de::DeserializeOwned>(
+    options: &PrimaryGateCli,
+    working_directory: &Path,
+) -> Result<T, MachineError> {
+    let mut bytes = Vec::new();
+    if options.stdin {
+        io::stdin().read_to_end(&mut bytes).map_err(|error| {
+            MachineError::new(
+                arch_app::ErrorKind::Internal,
+                format!("read architecture gate request from stdin: {error}"),
+                true,
+            )
+        })?;
+    } else {
+        let path = options
+            .input
+            .as_deref()
+            .ok_or_else(|| invalid("architecture gate request requires --input or --stdin"))?;
+        let path = resolve_cli_path(path, working_directory);
+        bytes = fs::read(&path).map_err(|error| {
+            MachineError::new(
+                if error.kind() == io::ErrorKind::NotFound {
+                    arch_app::ErrorKind::NotFound
+                } else {
+                    arch_app::ErrorKind::Internal
+                },
+                format!("read architecture gate request {}: {error}", path.display()),
+                true,
+            )
+            .with_detail("path", path.display().to_string())
+        })?;
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::InvalidInput,
+            format!("invalid canonical architecture gate request: {error}"),
+            false,
+        )
+    })
+}
+
+fn primary_gate_root(options: &PrimaryGateCli, working_directory: &Path) -> PathBuf {
+    resolve_cli_path(&options.repo, working_directory)
+}
+
+fn write_primary_json(
+    value: &impl serde::Serialize,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    serde_json::to_writer(&mut *stdout, value).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize canonical architecture gate response: {error}"),
+            false,
+        )
+    })?;
+    writeln!(stdout).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("write canonical architecture gate response: {error}"),
+            true,
+        )
+    })
+}
+
+fn run_primary_plan(
+    options: &PrimaryGateCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request: PrimaryArchitecturePlanRequest =
+        read_primary_gate_request(options, working_directory)?;
+    let root = primary_gate_root(options, working_directory);
+    let plan = match request {
+        PrimaryArchitecturePlanRequest::Proposal {
+            attribution,
+            proposal,
+        } => arch_app::architecture_decision_gate::plan_proposal(
+            &root,
+            attribution.into(),
+            (*proposal).into(),
+        )?,
+        PrimaryArchitecturePlanRequest::Transition {
+            assertion_id,
+            attribution,
+            transition,
+        } => arch_app::architecture_decision_gate::plan_transition(
+            &root,
+            &assertion_id,
+            attribution.into(),
+            transition.into(),
+        )?,
+    };
+    write_primary_json(&plan, stdout)
+}
+
+fn run_primary_approve(
+    options: &PrimaryGateCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request: PrimaryArchitectureDecisionRequest =
+        read_primary_gate_request(options, working_directory)?;
+    let response = arch_app::architecture_decision_gate::record_decision(
+        &primary_gate_root(options, working_directory),
+        &request.plan,
+        arch_app::architecture_decision_gate::ArchitectureDecisionInput {
+            decision: request.decision,
+            actor: request.actor,
+            reason: request.reason,
+            decided_at: request.decided_at,
+        },
+    )?;
+    write_primary_json(&response, stdout)
+}
+
+fn run_primary_apply(
+    options: &PrimaryGateCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request: PrimaryArchitectureApplyRequest =
+        read_primary_gate_request(options, working_directory)?;
+    let response = arch_app::architecture_decision_gate::apply_approved(
+        &primary_gate_root(options, working_directory),
+        &request.plan,
+        &arch_app::architecture_decision_gate::ArchitectureApplyInput {
+            actor: request.actor,
+            applied_at: request.applied_at,
+        },
+    )?;
+    write_primary_json(&response, stdout)
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_primary(
+    arguments: Vec<OsString>,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match PrimaryCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    match &cli.command {
+        PrimaryCommand::Plan(options) => {
+            return match run_primary_plan(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::Approve(options) => {
+            return match run_primary_approve(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::Apply(options) => {
+            return match run_primary_apply(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::Reconcile(options) => {
+            return match run_primary_workflow(
+                options,
+                PrimaryWorkflowOperation::Reconcile,
+                working_directory,
+                stdout,
+            ) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::Explain(options) => {
+            return match run_primary_workflow(
+                options,
+                PrimaryWorkflowOperation::ExplainViolation,
+                working_directory,
+                stdout,
+            ) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        _ => {}
+    }
+    let command = match cli.command {
+        PrimaryCommand::Scaffold(cli) => {
+            let mut scaffold_arguments = vec![OsString::from("elements-rust")];
+            scaffold_arguments.extend([
+                OsString::from("--repo"),
+                cli.repo.into_os_string(),
+                OsString::from("--out"),
+                cli.out.into_os_string(),
+                OsString::from("--registry"),
+                cli.registry.into_os_string(),
+            ]);
+            for language in cli.language {
+                scaffold_arguments.extend([OsString::from("--language"), OsString::from(language)]);
+            }
+            if cli.check {
+                scaffold_arguments.push(OsString::from("--check"));
+            }
+            scaffold_arguments.insert(1, OsString::from("scaffold"));
+            return run_scaffold(scaffold_arguments, working_directory, stdout, stderr);
+        }
+        command => command,
+    };
+    let initialized = match command {
+        PrimaryCommand::Summary(read) => primary_invocation(
+            RobotCommand::Summary,
+            "structural.summary",
+            &read,
+            working_directory,
+        ),
+        PrimaryCommand::Node(options) => primary_invocation(
+            RobotCommand::Node(options.id_or_path),
+            "structural.node",
+            &options.read,
+            working_directory,
+        ),
+        PrimaryCommand::Search(mut options) => {
+            if options.literal.is_empty() {
+                return machine_failure(stderr, invalid("search literal must not be empty"));
+            }
+            options
+                .read
+                .limit
+                .get_or_insert(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
+            primary_invocation(
+                RobotCommand::Search(options.literal),
+                "structural.search",
+                &options.read,
+                working_directory,
+            )
+        }
+        PrimaryCommand::Graph(options) => primary_invocation(
+            RobotCommand::GraphAnchor(options.id_or_path),
+            "structural.graph",
+            &options.read,
+            working_directory,
+        ),
+        PrimaryCommand::Cycles(mut read) => {
+            read.limit
+                .get_or_insert(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
+            primary_invocation(
+                RobotCommand::Cycles,
+                "structural.cycles",
+                &read,
+                working_directory,
+            )
+        }
+        PrimaryCommand::Layers(mut read) => {
+            read.limit
+                .get_or_insert(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
+            primary_invocation(
+                RobotCommand::Layers,
+                "structural.layers",
+                &read,
+                working_directory,
+            )
+        }
+        PrimaryCommand::Impact(options) => {
+            let mode = if options.staged {
+                ChangeMode::Staged
+            } else if let Some(base) = options.base_ref {
+                ChangeMode::RefPair {
+                    base,
+                    head: options.head_ref.unwrap_or_else(|| "HEAD".into()),
+                }
+            } else {
+                ChangeMode::Worktree
+            };
+            primary_invocation(
+                RobotCommand::Impact {
+                    mode,
+                    max_depth: options.max_depth,
+                },
+                "structural.impact",
+                &options.read,
+                working_directory,
+            )
+        }
+        PrimaryCommand::Plan(_)
+        | PrimaryCommand::Approve(_)
+        | PrimaryCommand::Apply(_)
+        | PrimaryCommand::Reconcile(_)
+        | PrimaryCommand::Explain(_) => {
+            unreachable!("architecture gate commands handled before structural dispatch")
+        }
+        PrimaryCommand::Scaffold(_) => unreachable!("scaffold handled before structural dispatch"),
+    };
+    match initialized.and_then(|(invocation, projection)| {
+        primary_dispatch(&invocation, &projection, stdout, stderr)
+    }) {
+        Ok(()) => ExitStatus::Success,
+        Err(error) => machine_failure(stderr, error),
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)] // Own the error at the terminal rendering boundary.
+fn machine_failure(stderr: &mut impl io::Write, error: MachineError) -> ExitStatus {
+    let value = serde_json::json!({
+        "error":{
+            "kind":error.kind.as_str(),
+            "code":error.code,
+            "message":error.message,
+            "recoverable":error.recoverable,
+            "details":error.details,
+        }
+    });
+    let _ = serde_json::to_writer(&mut *stderr, &value);
+    let _ = writeln!(stderr);
+    ExitStatus::Failure
+}
+
 fn run_from<I, T>(
     arguments: I,
     working_directory: &std::path::Path,
@@ -1807,85 +2797,57 @@ where
     T: Into<OsString> + Clone,
 {
     let arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
-    if arguments
-        .get(1)
-        .is_some_and(|argument| argument == "--help" || argument == "-h")
-    {
-        let _ = write!(stdout, "{}", top_level_help());
-        return ExitStatus::Success;
+    let first = arguments.get(1).and_then(|value| value.to_str());
+    let robot_compat = arguments.iter().skip(1).any(|value| {
+        value
+            .to_str()
+            .is_some_and(|value| value.starts_with("--robot-"))
+    });
+    if !robot_compat {
+        match first {
+            Some("merge") => return run_merge(arguments, working_directory, stdout, stderr),
+            Some("automation") => {
+                return run_automation(arguments, working_directory, stdout, stderr);
+            }
+            Some("change") => return run_change(arguments, working_directory, stdout, stderr),
+            Some("capabilities") => {
+                return run_capabilities(arguments, working_directory, stdout, stderr);
+            }
+            Some("intent") => return run_intent(arguments, working_directory, stdout, stderr),
+            Some("enrich") => {
+                return run_enrich_compat(arguments, working_directory, stdout, stderr);
+            }
+            Some(_) | None => return run_primary(arguments, working_directory, stdout, stderr),
+        }
     }
-    if arguments
-        .get(1)
-        .is_some_and(|argument| argument == "scaffold")
-    {
-        return run_scaffold(arguments, working_directory, stdout, stderr);
+    run_robot_compat(arguments, working_directory, stdout, stderr)
+}
+
+fn run_enrich_compat(
+    arguments: Vec<OsString>,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    match arguments.get(2).and_then(|value| value.to_str()) {
+        Some("request") => run_enrich_request(arguments, working_directory, stdout, stderr),
+        Some("pending") => run_enrich_pending(arguments, working_directory, stdout, stderr),
+        Some("audit") => run_enrich_audit(arguments, working_directory, stdout, stderr),
+        Some("import") => run_enrich_import(arguments, working_directory, stderr),
+        Some("upsert") => run_enrich_upsert(arguments, working_directory, stdout, stderr),
+        Some("progress" | "reconciliation" | "policy" | "freshness") => {
+            run_enrich_view(arguments, working_directory, stdout, stderr)
+        }
+        _ => mutation_error(stderr, "unknown enrich compatibility command"),
     }
-    if arguments.get(1).is_some_and(|argument| argument == "merge") {
-        return run_merge(arguments, working_directory, stdout, stderr);
-    }
-    if arguments
-        .get(1)
-        .is_some_and(|argument| argument == "automation")
-    {
-        return run_automation(arguments, working_directory, stdout, stderr);
-    }
-    if arguments
-        .get(1)
-        .is_some_and(|argument| argument == "change")
-    {
-        return run_change(arguments, working_directory, stdout, stderr);
-    }
-    if arguments
-        .get(1)
-        .is_some_and(|argument| argument == "capabilities")
-    {
-        return run_capabilities(arguments, working_directory, stdout, stderr);
-    }
-    if arguments
-        .get(1)
-        .is_some_and(|argument| argument == "intent")
-    {
-        return run_intent(arguments, working_directory, stdout, stderr);
-    }
-    if arguments
-        .get(1)
-        .is_some_and(|argument| argument == "enrich")
-        && arguments
-            .get(2)
-            .is_some_and(|argument| argument == "request")
-    {
-        return run_enrich_request(arguments, working_directory, stdout, stderr);
-    }
-    if arguments.get(1).is_some_and(|value| value == "enrich")
-        && arguments.get(2).is_some_and(|value| value == "pending")
-    {
-        return run_enrich_pending(arguments, working_directory, stdout, stderr);
-    }
-    if arguments.get(1).is_some_and(|value| value == "enrich")
-        && arguments.get(2).is_some_and(|value| value == "audit")
-    {
-        return run_enrich_audit(arguments, working_directory, stdout, stderr);
-    }
-    if arguments.get(1).is_some_and(|value| value == "enrich")
-        && arguments.get(2).is_some_and(|value| value == "import")
-    {
-        return run_enrich_import(arguments, working_directory, stderr);
-    }
-    if arguments.get(1).is_some_and(|value| value == "enrich")
-        && arguments.get(2).is_some_and(|value| value == "upsert")
-    {
-        return run_enrich_upsert(arguments, working_directory, stdout, stderr);
-    }
-    if arguments.get(1).is_some_and(|value| value == "enrich")
-        && arguments.get(2).is_some_and(|value| {
-            matches!(
-                value.to_str(),
-                Some("progress" | "reconciliation" | "policy" | "freshness")
-            )
-        })
-    {
-        return run_enrich_view(arguments, working_directory, stdout, stderr);
-    }
+}
+
+fn run_robot_compat(
+    arguments: Vec<OsString>,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
     let cli = match Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error) => {
@@ -1908,20 +2870,7 @@ where
     }
     match initialize(cli, working_directory).and_then(|value| dispatch(&value, stdout, stderr)) {
         Ok(()) => ExitStatus::Success,
-        Err(error) => {
-            let value = serde_json::json!({
-                "error":{
-                    "kind":error.kind.as_str(),
-                    "code":error.code,
-                    "message":error.message,
-                    "recoverable":error.recoverable,
-                    "details":error.details,
-                }
-            });
-            let _ = serde_json::to_writer(&mut *stderr, &value);
-            let _ = writeln!(stderr);
-            ExitStatus::Failure
-        }
+        Err(error) => machine_failure(stderr, error),
     }
 }
 
@@ -2085,10 +3034,6 @@ fn run_intent(
         "migration-v6-apply" => run_intent_migration_v6_apply(arguments, cwd, stdout, stderr),
         _ => mutation_error(stderr, &format!("unknown intent command {command:?}")),
     }
-}
-
-const fn top_level_help() -> &'static str {
-    "Architecture engine for agents and automation\n\nUsage: elements-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold      Extract deterministic architecture facts from a repository\n  intent        Validate, inspect, import, and update planned architecture intent\n  change        Append, inspect, and resolve durable Element changes\n  automation    Execute policy-governed machine operations\n  capabilities  Discover read-only provider contracts and commands\n  merge         Export presentation-only JSONL from scaffold and annotations\n  enrich        Inspect and update enrichment, reconciliation, policy, and freshness\n  session       Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'elements-rust automation --help', 'elements-rust change --help',\n'elements-rust intent --help', 'elements-rust scaffold --help', or\n'elements-rust enrich <command> --help' for command-specific options.\n"
 }
 
 const fn change_help() -> &'static str {
@@ -3447,29 +4392,15 @@ fn prepare_scaffold(
     match cli.scaffold_check {
         ScaffoldCheck::Warn => writeln!(
             stderr,
-            "elements-rust: warning: scaffold {} looks stale; re-run with --scaffold-check refresh",
-            artifact.display()
+            "elements-rust: warning: scaffold {} is stale; run `elements-rust scaffold --repo {}` explicitly to refresh",
+            artifact.display(),
+            repo.display()
         )
         .map_err(|error| error.to_string()),
-        ScaffoldCheck::Refresh => {
-            writeln!(
-                stderr,
-                "elements-rust: refreshing stale scaffold {}",
-                artifact.display()
-            )
-            .map_err(|error| error.to_string())?;
-            let registry = repo.join(arch_app::scaffold::DEFAULT_REGISTRY);
-            let output = arch_app::scaffold::generate_with_registry(
-                &repo,
-                &arch_app::scaffold::ScaffoldOptions::default(),
-                &registry,
-            )
-            .map_err(|error| error.to_string())?;
-            arch_app::scaffold::write_artifact(&output, &artifact)
-                .map_err(|error| error.to_string())?;
-            writeln!(stderr, "elements-rust: refreshed {}", artifact.display())
-                .map_err(|error| error.to_string())
-        }
+        ScaffoldCheck::Refresh => Err(format!(
+            "--scaffold-check=refresh is no longer available on read commands; run `elements-rust scaffold --repo {}` explicitly",
+            repo.display()
+        )),
         ScaffoldCheck::Off => Ok(()),
     }
 }
@@ -5043,6 +5974,312 @@ mod tests {
     }
 
     #[test]
+    fn canonical_commands_use_subcommands_and_named_dataset_input() {
+        assert!(matches!(
+            PrimaryCli::try_parse_from([
+                "elements-rust",
+                "node",
+                "file:src/lib.rs",
+                "--dataset",
+                "data.jsonl"
+            ])
+            .unwrap()
+            .command,
+            PrimaryCommand::Node(PrimaryExactCli { id_or_path, .. })
+                if id_or_path == "file:src/lib.rs"
+        ));
+        assert!(matches!(
+            PrimaryCli::try_parse_from(["elements-rust", "search", "literal"])
+                .unwrap()
+                .command,
+            PrimaryCommand::Search(_)
+        ));
+        assert!(
+            PrimaryCli::try_parse_from(["elements-rust", "summary", "data.jsonl"]).is_err(),
+            "canonical commands must not accept a positional scaffold"
+        );
+    }
+
+    #[test]
+    fn canonical_collection_bounds_are_enforced_by_clap() {
+        assert!(
+            PrimaryCli::try_parse_from(["elements-rust", "search", "literal", "--limit", "0"])
+                .is_err()
+        );
+        assert!(
+            PrimaryCli::try_parse_from(["elements-rust", "search", "literal", "--limit", "129"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn canonical_reconcile_uses_only_the_strict_v6_evaluator_workflow() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("records.jsonl"),
+            include_bytes!("../../../testdata/specification-v6/wire-contracts.jsonl"),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("changes.jsonl"),
+            include_bytes!("../../../testdata/specification-v6/change-anchors.jsonl"),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("request.json"),
+            br#"{
+                "schema_version":"elements.workflow/1.0",
+                "role":"reviewer",
+                "detail":"expert",
+                "page":{"limit":32,"max_bytes":65536,"max_tokens":16384},
+                "operation":"reconcile",
+                "applicability":{"project_id":"project:test","semantic_plane":"semantic","scope_element_ids":["el:api"]},
+                "snapshot":{"snapshot_id":"snapshot:test","content_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","observed_at":"2026-07-27T12:05:00Z","provider_id":"elements","input_witnesses":["sha256:2222222222222222222222222222222222222222222222222222222222222222"]},
+                "producer_version":"elements.reconciliation/2.0",
+                "evaluated_at":"2026-07-29T12:00:00Z"
+            }"#,
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "reconcile",
+                    "--input",
+                    "request.json",
+                    "--v6-records",
+                    "records.jsonl",
+                    "--change-ledger",
+                    "changes.jsonl",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(response["schema_version"], "elements.workflow/1.0");
+        assert_eq!(response["operation"], "reconcile");
+        assert!(response["items"].is_array());
+        assert!(stderr.is_empty());
+
+        fs::write(
+            root.path().join("request.json"),
+            br#"{"schema_version":"elements.workflow/1.0","operation":"orient","focus_element_ids":[]}"#,
+        )
+        .unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "reconcile",
+                    "--input",
+                    "request.json",
+                    "--v6-records",
+                    "missing-records.jsonl",
+                    "--change-ledger",
+                    "missing-changes.jsonl",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "invalid_input");
+        assert_eq!(error["error"]["details"]["expected_operation"], "reconcile");
+    }
+
+    #[test]
+    fn canonical_reads_use_the_common_concise_freshness_envelope() {
+        let root = fixture();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "summary", "--byte-budget", "4096"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let concise: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            concise["schema_version"],
+            arch_app::structural_output::STRUCTURAL_RESPONSE_SCHEMA_VERSION
+        );
+        assert_eq!(concise["operation_id"], "structural.summary");
+        assert_eq!(concise["detail"], "concise");
+        assert!(concise["freshness"]["state"].is_string());
+        assert_eq!(concise["authority"], "elements_architecture");
+        assert!(stderr.is_empty());
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "summary", "--evidence", "--byte-budget", "4096"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let evidence: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(evidence["detail"], "evidence");
+        assert_eq!(evidence["result_witness"], concise["result_witness"]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn canonical_architecture_gate_plans_approves_applies_and_retries_exactly() {
+        let root = tempfile::tempdir().unwrap();
+        let request_path = root.path().join("plan.json");
+        fs::write(
+            &request_path,
+            serde_json::to_vec(&serde_json::json!({
+                "operation": "proposal",
+                "attribution": {
+                    "revision_id": "assertion-revision:cli-gate:1",
+                    "recorded_at": "2026-07-29T17:00:00Z",
+                    "provenance": {
+                        "kind": "declared",
+                        "actor": "user:local"
+                    }
+                },
+                "proposal": {
+                    "assertion_id": "assertion:cli-gate",
+                    "project_id": "project:test",
+                    "applicability": {
+                        "project_id": "project:test",
+                        "semantic_plane": "semantic"
+                    },
+                    "rationale": "Keep the canonical CLI exact and structural",
+                    "target": {
+                        "kind": "node",
+                        "name": "Canonical CLI",
+                        "element_kind": "semantic/package",
+                        "direct_realization": "required"
+                    },
+                    "realization_work_refs": [{
+                        "bead_ref": {
+                            "reference_version": "4.0",
+                            "provider": "beads",
+                            "record_kind": "issue",
+                            "native_id": "work:cli-gate"
+                        },
+                        "role": "realize",
+                        "rationale": "Implement the reviewed assertion",
+                        "provenance": {
+                            "kind": "declared",
+                            "actor": "user:local"
+                        },
+                        "recorded_at": "2026-07-29T16:59:00Z"
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "plan", "--input", "plan.json", "--repo", "."],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+        let plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(plan["scope"], "planned_architecture_assertions");
+        assert!(!root.path().join(".elements").exists());
+
+        let approval_path = root.path().join("approval.json");
+        fs::write(
+            &approval_path,
+            serde_json::to_vec(&serde_json::json!({
+                "plan": plan,
+                "decision": "accept",
+                "actor": "user:local",
+                "reason": "Reviewed the complete exact plan",
+                "decided_at": "2026-07-29T17:01:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "approve", "--input", "approval.json", "--repo", "."],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
+            "recorded"
+        );
+
+        let application_path = root.path().join("application.json");
+        let plan = serde_json::from_slice::<serde_json::Value>(&fs::read(&approval_path).unwrap())
+            .unwrap()["plan"]
+            .clone();
+        fs::write(
+            &application_path,
+            serde_json::to_vec(&serde_json::json!({
+                "plan": plan,
+                "actor": "user:local",
+                "applied_at": "2026-07-29T17:02:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "apply", "--input", "application.json", "--repo", "."],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let first = stdout.clone();
+        let response: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(response["status"], "applied");
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "apply", "--input", "application.json", "--repo", "."],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
+            "already_applied"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
     fn discovers_default_from_subdirectory_and_loads_adjacent_annotations() {
         let root = fixture();
         let nested = root.path().join("a/b");
@@ -5086,8 +6323,28 @@ mod tests {
             ExitStatus::Success
         );
         let help = String::from_utf8(stdout).unwrap();
-        for command in ["scaffold", "intent", "merge", "enrich", "session"] {
+        for command in [
+            "summary",
+            "node",
+            "search",
+            "graph",
+            "cycles",
+            "layers",
+            "impact",
+            "plan",
+            "reconcile",
+            "explain",
+            "scaffold",
+            "approve",
+            "apply",
+        ] {
             assert!(help.contains(command), "top-level help omitted {command}");
+        }
+        for retired in ["--robot-", "context", "hotspots", "rollup", "enrich"] {
+            assert!(
+                !help.contains(retired),
+                "primary help exposed compatibility surface {retired}"
+            );
         }
         assert!(stderr.is_empty());
 
@@ -5245,11 +6502,29 @@ mod tests {
                 &mut stdout,
                 &mut stderr
             ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("no longer available"));
+        assert_eq!(
+            arch_app::scaffold::freshness_status(
+                Some(root.path()),
+                &root.path().join(arch_app::DEFAULT_SCAFFOLD)
+            ),
+            "stale"
+        );
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "scaffold", "--repo", root.path().to_str().unwrap()],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
             ExitStatus::Success
         );
-        let refreshed_summary: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(refreshed_summary["scaffold_status"], "fresh");
-        assert!(String::from_utf8_lossy(&stderr).contains("refreshed"));
         assert_eq!(
             arch_app::scaffold::freshness_status(
                 Some(root.path()),

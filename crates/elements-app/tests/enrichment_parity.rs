@@ -119,11 +119,11 @@ fn conflicts_staleness_and_merged_exports_are_deterministic_and_safe() {
     let error = enrich_mutation::parse_annotation_input(conflict).unwrap_err();
     assert!(error.message.contains("conflicting"));
 
-    std::thread::sleep(std::time::Duration::from_millis(5));
     fs::write(root.path().join("src/a.rs"), "use crate::b; // changed\n").unwrap();
     assert_eq!(
         scaffold::freshness_status(Some(root.path()), &scaffold_path),
-        "stale"
+        "unknown",
+        "legacy scaffolds without a content witness have unknown freshness"
     );
 
     let (first, result) = merge::export(&scaffold_path, Some(&annotations_path)).unwrap();

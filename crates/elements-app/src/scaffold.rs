@@ -9,9 +9,11 @@ use std::{
 };
 
 use elements_core::{
+    ArchitectureModel,
     datasource::Walker,
     extraction::{Confidence, ExtractionResult, ExtractorRegistry, FileFacts, SymbolKind},
     goextract::GoExtractor,
+    jsonl,
     pyextract::PythonExtractor,
     registry::{Kind, Locator, Registry, RegistryError},
     rustextract::RustExtractor,
@@ -28,7 +30,7 @@ use elements_schema::{
     V6_RELATIONSHIP_REGISTRY_SCHEMA_VERSION, V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity,
     V6Provenance, V6ProvenanceKind, V6Record, compute_v6_content_witness,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Default, Deserialize)]
@@ -68,6 +70,8 @@ struct CargoTarget {
 pub const DEFAULT_OUTPUT: &str = ".elements/elements.scaffold.jsonl";
 pub const DEFAULT_SEMANTIC_OUTPUT: &str = ".elements/elements.semantic-scaffold.jsonl";
 pub const DEFAULT_REGISTRY: &str = ".elements/elements.registry.jsonl";
+pub const SOURCE_SNAPSHOT_SCHEMA_VERSION: &str = "elements.source-snapshot/1.0";
+pub const SOURCE_SNAPSHOT_EXTENSION: &str = "elements_source_snapshot";
 const FIXTURE_DIRECTORIES: &[&str] = &[
     "fixture",
     "fixtures",
@@ -133,11 +137,23 @@ impl From<serde_json::Error> for ScaffoldError {
 
 pub struct ScaffoldOutput {
     pub records: Vec<Record>,
+    /// Deterministic witness of every source input selected for this scaffold.
+    pub source_snapshot: SourceSnapshotMetadata,
     /// Specification 6 observations derived from the same extractor inputs.
     pub semantic_records: Vec<V6Record>,
     /// Discoverable lens definitions used to project `semantic_records`.
     pub lens_definitions: Vec<LensDefinition>,
     pub warnings: Vec<String>,
+}
+
+/// Versioned source-set witness embedded in the scaffold's existing model record.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSnapshotMetadata {
+    pub schema_version: String,
+    pub content_witness: ContentWitness,
+    pub languages: Vec<String>,
+    pub input_count: usize,
 }
 
 impl ScaffoldOutput {
@@ -299,9 +315,128 @@ pub fn generate(
         repo_root,
         &extracted,
         &input_witnesses,
+        &options.languages,
         warnings,
         identities,
     )
+}
+
+/// Compute the deterministic source-set witness for a repository without extracting a model.
+///
+/// This reads only the source and fixture inputs selected by scaffold generation. It never
+/// writes the scaffold, registry, annotations, intent, or history.
+///
+/// # Errors
+/// Returns an error when repository traversal or an input read fails, or when a requested
+/// language is unsupported.
+pub fn source_snapshot_for_repository(
+    repo_root: &Path,
+    languages: &BTreeSet<String>,
+) -> Result<SourceSnapshotMetadata, ScaffoldError> {
+    let extractors = default_extractors();
+    let available: BTreeSet<_> = extractors.names().into_iter().map(str::to_owned).collect();
+    let unsupported: Vec<_> = languages.difference(&available).cloned().collect();
+    if !unsupported.is_empty() {
+        return Err(ScaffoldError::UnsupportedLanguages(unsupported));
+    }
+    let files = Walker::default()
+        .include_generated(true)
+        .walk(repo_root)
+        .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
+    let mut input_witnesses = BTreeMap::new();
+    for file in files {
+        let candidates = extractors.candidates(&file.relative_path);
+        if candidates.is_empty() {
+            if !is_fixture_artifact(&file.relative_path) {
+                continue;
+            }
+        } else {
+            if !languages.is_empty()
+                && !candidates
+                    .iter()
+                    .any(|plugin| languages.contains(plugin.name()))
+            {
+                continue;
+            }
+            if candidates.iter().any(|plugin| plugin.name() == "rust")
+                && !workspace_allows_rust_file(repo_root, &file.relative_path)
+            {
+                continue;
+            }
+        }
+        let content = fs::read(&file.absolute_path).map_err(|source| ScaffoldError::Io {
+            path: file.absolute_path.clone(),
+            source,
+        })?;
+        input_witnesses.insert(
+            file.relative_path.to_string_lossy().replace('\\', "/"),
+            witness_bytes(b"elements.source-input/1\0", &content),
+        );
+    }
+    Ok(source_snapshot_metadata(&input_witnesses, languages))
+}
+
+/// Read and validate the source snapshot embedded in the scaffold model record.
+///
+/// # Errors
+/// Returns an error when the extension exists but is malformed, unsupported, or non-canonical.
+pub fn source_snapshot_from_model(
+    model: &ArchitectureModel,
+) -> Result<Option<SourceSnapshotMetadata>, String> {
+    let Some(value) = model
+        .model()
+        .and_then(|record| record.extensions.get(SOURCE_SNAPSHOT_EXTENSION))
+    else {
+        return Ok(None);
+    };
+    let metadata: SourceSnapshotMetadata = serde_json::from_value(value.clone())
+        .map_err(|error| format!("invalid {SOURCE_SNAPSHOT_EXTENSION}: {error}"))?;
+    if metadata.schema_version != SOURCE_SNAPSHOT_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported source snapshot schema {:?}",
+            metadata.schema_version
+        ));
+    }
+    let canonical_languages = metadata
+        .languages
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if canonical_languages != metadata.languages {
+        return Err("source snapshot languages must be sorted and unique".into());
+    }
+    Ok(Some(metadata))
+}
+
+fn source_snapshot_metadata(
+    input_witnesses: &BTreeMap<String, ContentWitness>,
+    languages: &BTreeSet<String>,
+) -> SourceSnapshotMetadata {
+    let mut digest = Sha256::new();
+    digest.update(b"elements.source-snapshot/1\0");
+    update_digest_chunk(&mut digest, b"languages");
+    for language in languages {
+        update_digest_chunk(&mut digest, language.as_bytes());
+    }
+    update_digest_chunk(&mut digest, b"inputs");
+    for (path, witness) in input_witnesses {
+        update_digest_chunk(&mut digest, path.as_bytes());
+        update_digest_chunk(&mut digest, witness.as_str().as_bytes());
+    }
+    SourceSnapshotMetadata {
+        schema_version: SOURCE_SNAPSHOT_SCHEMA_VERSION.into(),
+        content_witness: ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+            .expect("SHA-256 formatting is a valid content witness"),
+        languages: languages.iter().cloned().collect(),
+        input_count: input_witnesses.len(),
+    }
+}
+
+fn update_digest_chunk(digest: &mut Sha256, chunk: &[u8]) {
+    digest.update((chunk.len() as u64).to_be_bytes());
+    digest.update(chunk);
 }
 
 fn is_fixture_artifact(path: &Path) -> bool {
@@ -413,6 +548,7 @@ fn records_from_facts(
     repo_root: &Path,
     extracted: &[ExtractionResult],
     input_witnesses: &BTreeMap<String, ContentWitness>,
+    languages: &BTreeSet<String>,
     mut warnings: Vec<String>,
     identities: &mut Registry,
 ) -> Result<ScaffoldOutput, ScaffoldError> {
@@ -432,13 +568,17 @@ fn records_from_facts(
         || "repository".into(),
         |name| name.to_string_lossy().into_owned(),
     );
+    let source_snapshot = source_snapshot_metadata(input_witnesses, languages);
     let mut records = vec![
         Record::Model(Model {
             common: common(RecordType::Model, format!("model:{codebase_id}"), "", 1.0),
             name: repo_name.clone(),
             version: "0.1.0".into(),
             description: String::new(),
-            extensions: BTreeMap::new(),
+            extensions: BTreeMap::from([(
+                SOURCE_SNAPSHOT_EXTENSION.into(),
+                serde_json::to_value(&source_snapshot)?,
+            )]),
         }),
         Record::Element(Box::new(Element {
             common: common(RecordType::Element, codebase_id.clone(), "", 1.0),
@@ -679,6 +819,7 @@ fn records_from_facts(
         semantic_records_from_scaffold(&records, extracted, input_witnesses, &codebase_id)?;
     Ok(ScaffoldOutput {
         records,
+        source_snapshot,
         semantic_records,
         lens_definitions: core_lenses(),
         warnings,
@@ -2118,47 +2259,20 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {
     Ok(())
 }
 
-/// Inspect freshness using relevant source and manifest modification times.
-/// Returns `unknown` when the artifact or repository cannot be inspected.
+/// Inspect freshness by comparing the scaffold's embedded source witness with current content.
+/// Returns `unknown` when the artifact, witness, or repository cannot be inspected.
 #[must_use]
 pub fn freshness_status(repo_root: Option<&Path>, artifact: &Path) -> &'static str {
-    let Some(repo_root) = repo_root else {
+    let Ok(report) = jsonl::read_file(artifact) else {
         return "unknown";
     };
-    let Ok(artifact_time) = fs::metadata(artifact).and_then(|metadata| metadata.modified()) else {
+    if !report.diagnostics.is_empty() {
         return "unknown";
-    };
-    for manifest in [
-        "go.mod",
-        "go.sum",
-        "Cargo.toml",
-        "Cargo.lock",
-        "pyproject.toml",
-        "requirements.txt",
-        ".elements/layers.yaml",
-    ] {
-        if fs::metadata(repo_root.join(manifest))
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|modified| modified > artifact_time)
-        {
-            return "stale";
-        }
     }
-    let extractors = default_extractors();
-    let Ok(files) = Walker::default().include_generated(true).walk(repo_root) else {
+    let Ok(model) = ArchitectureModel::from_records(report.records) else {
         return "unknown";
     };
-    for file in files {
-        if extractors.candidates(&file.relative_path).is_empty() {
-            continue;
-        }
-        match fs::metadata(&file.absolute_path).and_then(|metadata| metadata.modified()) {
-            Ok(modified) if modified > artifact_time => return "stale",
-            Ok(_) => {}
-            Err(_) => return "unknown",
-        }
-    }
-    "fresh"
+    crate::freshness::structural_freshness(repo_root, Some(&model)).legacy_status()
 }
 
 /// Inspect an artifact using an explicit repository when available, otherwise
@@ -2232,14 +2346,27 @@ mod tests {
         )
         .expect("regenerate");
         assert_eq!(first_bytes, second.to_jsonl().expect("serialize"));
+        assert_eq!(first.source_snapshot, second.source_snapshot);
+        assert_eq!(
+            first.source_snapshot.languages,
+            ["go"],
+            "the witness records the exact source-selection policy"
+        );
+        assert_eq!(first.source_snapshot.input_count, 1);
+        let model = elements_core::ArchitectureModel::from_records(first.records.clone())
+            .expect("generated records form a valid architecture model");
+        assert_eq!(
+            source_snapshot_from_model(&model)
+                .expect("valid embedded witness")
+                .expect("embedded witness"),
+            first.source_snapshot
+        );
         assert!(
             first
                 .records
                 .iter()
                 .all(|record| !record.validate().has_errors())
         );
-        elements_core::ArchitectureModel::from_records(first.records.clone())
-            .expect("generated records form a valid architecture model");
         assert!(first.records.iter().any(|record| matches!(record, Record::Element(element) if element.kind == ElementKind::Package)));
         assert!(first.records.iter().any(|record| matches!(record, Record::Element(element) if element.kind == ElementKind::Function)));
     }

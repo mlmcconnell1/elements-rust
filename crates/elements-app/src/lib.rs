@@ -13,6 +13,7 @@ use elements_core::{
 };
 use elements_schema::Annotation;
 
+pub mod architecture_decision_gate;
 pub mod automation_executor;
 pub mod automation_machine;
 pub mod change_ledger;
@@ -46,7 +47,10 @@ pub mod robot_layers;
 pub mod robot_plan;
 pub mod robot_read;
 pub mod robot_reconcile;
+pub mod rosetta_provider;
 pub mod scaffold;
+pub mod storage_roles;
+pub mod structural_output;
 pub mod v6_migration;
 pub mod workflow_v6;
 
@@ -61,6 +65,8 @@ pub struct DatasetContext {
     pub repository_root: Option<PathBuf>,
     pub dataset_path: PathBuf,
     pub annotation_path: PathBuf,
+    /// Content-derived freshness computed when this read context was loaded.
+    pub structural_freshness: freshness::StructuralFreshness,
     pub model: ArchitectureModel,
     pub overlay: Overlay,
 }
@@ -132,11 +138,14 @@ impl DatasetContext {
             MachineError::new(ErrorKind::InvalidInput, error.to_string(), false)
                 .with_detail("path", annotation_path.display().to_string())
         })?;
+        let structural_freshness =
+            freshness::structural_freshness(repository_root.as_deref(), Some(&model));
         Ok(Self {
             artifact_root,
             repository_root,
             dataset_path,
             annotation_path,
+            structural_freshness,
             model,
             overlay,
         })

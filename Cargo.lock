@@ -219,6 +219,7 @@ version = "0.1.5"
 dependencies = [
  "clap",
  "elements-app",
+ "elements-core",
  "elements-schema",
  "elements-session-protocol",
  "elements-session-server",

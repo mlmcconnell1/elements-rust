@@ -40,6 +40,8 @@ pub const MAX_WORKFLOW_PAGE_TOKENS: usize = 64 * 1024;
 pub const MAX_PROPOSED_CHANGE_BYTES: usize = 64 * 1024;
 /// Maximum caller-declared token estimate accepted for a proposed change.
 pub const MAX_PROPOSED_CHANGE_TOKENS: usize = 16 * 1024;
+/// Semantic contract implemented by the single authoritative v6 evaluator.
+pub const V6_ARCHITECTURE_EVALUATOR_VERSION: &str = "elements.v6_architecture_evaluator/1.0";
 
 /// Stable workflow identities advertised through capability discovery.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -573,6 +575,124 @@ impl<'a> WorkflowDataset<'a> {
     }
 }
 
+/// The single validated evaluator for retained v6 plan, node,
+/// reconciliation, and explanation projections.
+///
+/// The evaluator accepts only native [`V6Record`] inputs. Retained v5 bytes
+/// remain migration/recovery evidence and therefore cannot produce a second
+/// current interpretation through this API.
+pub struct V6ArchitectureEvaluator<'a> {
+    dataset: WorkflowDataset<'a>,
+    source_content_witness: String,
+}
+
+impl<'a> V6ArchitectureEvaluator<'a> {
+    /// Validates one authoritative dataset and prepares deterministic queries.
+    ///
+    /// # Errors
+    /// Rejects malformed v6 histories or invalid immutable change-ledger replay.
+    pub fn new(dataset: WorkflowDataset<'a>) -> Result<Self, MachineError> {
+        validate_records(dataset.v6_records)?;
+        ElementChangeLedger::replay(dataset.change_records.iter().cloned())
+            .map_err(|error| invalid(format!("invalid authoritative change records: {error}")))?;
+        let source_content_witness = source_witness(dataset.v6_records, dataset.change_records)?;
+        Ok(Self {
+            dataset,
+            source_content_witness,
+        })
+    }
+
+    /// Returns the exact source-set witness shared by every evaluator projection.
+    #[must_use]
+    pub fn source_content_witness(&self) -> &str {
+        &self.source_content_witness
+    }
+
+    /// Projects current retained assertions for the `plan` surface.
+    ///
+    /// Stable assertion identities, exact revision identities, lifecycle, and
+    /// content witnesses remain present in each returned native record.
+    #[must_use]
+    pub fn plan(
+        &self,
+        assertion_ids: &[String],
+        applicability: Option<&ApplicabilityContext>,
+    ) -> Vec<WorkflowItem> {
+        let selected = assertion_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        current_assertions(self.dataset.v6_records)
+            .into_iter()
+            .filter(|assertion| {
+                (selected.is_empty()
+                    || selected.contains(assertion.assertion_id.as_str())
+                    || selected.contains(assertion.id.as_str()))
+                    && applicability.is_none_or(|context| {
+                        applicability_match(&assertion.applicability, context)
+                            != ApplicabilityMatch::Incompatible
+                    })
+            })
+            .cloned()
+            .map(WorkflowItem::PlannedAssertion)
+            .collect()
+    }
+
+    /// Projects the concise planned/observed architecture rows used by `node`.
+    #[must_use]
+    pub fn node(
+        &self,
+        focus_element_ids: &[String],
+        applicability: Option<&ApplicabilityContext>,
+    ) -> Vec<WorkflowItem> {
+        let mut items = architecture_projection_items(
+            self.dataset.v6_records,
+            focus_element_ids,
+            applicability,
+        );
+        items.sort_by_key(item_sort_key);
+        items
+    }
+
+    /// Evaluates current retained assertions against one exact observed snapshot.
+    ///
+    /// # Errors
+    /// Returns the native reconciliation service's validation failures.
+    pub fn reconcile(
+        &self,
+        applicability: &ApplicabilityContext,
+        snapshot: &SnapshotWitness,
+        producer_version: &V6Identity,
+        evaluated_at: &V6Identity,
+    ) -> Result<Vec<WorkflowItem>, MachineError> {
+        let mut items = reconcile_items(
+            self.dataset.v6_records,
+            applicability,
+            snapshot,
+            producer_version,
+            evaluated_at,
+        )?;
+        items.sort_by_key(item_sort_key);
+        Ok(items)
+    }
+
+    /// Explains one exact retained reconciliation revision using the same
+    /// records and semantics as [`Self::reconcile`].
+    ///
+    /// # Errors
+    /// Returns `not_found` for an unknown reconciliation revision.
+    pub fn explain(
+        &self,
+        reconciliation_revision_id: &str,
+        detail: WorkflowDetail,
+    ) -> Result<Vec<WorkflowItem>, MachineError> {
+        let mut items =
+            explanation_items(self.dataset.v6_records, reconciliation_revision_id, detail)?;
+        items.sort_by_key(item_sort_key);
+        Ok(items)
+    }
+}
+
 /// Executes one deterministic, read-only workflow over authoritative v6 records.
 ///
 /// # Errors
@@ -597,13 +717,11 @@ pub fn execute_dataset(
     dataset: WorkflowDataset<'_>,
     request: &WorkflowRequest,
 ) -> Result<WorkflowResponse, MachineError> {
-    let records = dataset.v6_records;
     validate_request(request)?;
-    validate_records(records)?;
-    ElementChangeLedger::replay(dataset.change_records.iter().cloned())
-        .map_err(|error| invalid(format!("invalid authoritative change records: {error}")))?;
+    let evaluator = V6ArchitectureEvaluator::new(dataset)?;
+    let records = dataset.v6_records;
     let operation = request.operation.operation();
-    let source_content_witness = source_witness(records, dataset.change_records)?;
+    let source_content_witness = evaluator.source_content_witness().to_owned();
     let mut omissions = Vec::new();
     let mut preview_digest = None;
     let mut items = match &request.operation {
@@ -612,7 +730,7 @@ pub fn execute_dataset(
             applicability,
         } => {
             if request.detail == WorkflowDetail::Concise {
-                architecture_projection_items(records, focus_element_ids, applicability.as_ref())
+                evaluator.node(focus_element_ids, applicability.as_ref())
             } else {
                 orient_items(
                     records,
@@ -659,16 +777,10 @@ pub fn execute_dataset(
             snapshot,
             producer_version,
             evaluated_at,
-        } => reconcile_items(
-            records,
-            applicability,
-            snapshot,
-            producer_version,
-            evaluated_at,
-        )?,
+        } => evaluator.reconcile(applicability, snapshot, producer_version, evaluated_at)?,
         WorkflowOperationRequest::ExplainViolation {
             reconciliation_revision_id,
-        } => explanation_items(records, reconciliation_revision_id, request.detail)?,
+        } => evaluator.explain(reconciliation_revision_id, request.detail)?,
         WorkflowOperationRequest::ShowLens { lens_id } => {
             lens_items(records, lens_id, request.detail)?
         }
@@ -3375,6 +3487,89 @@ mod tests {
                     .contains(&"goal_fulfillment")
             );
         }
+    }
+
+    #[test]
+    fn one_v6_evaluator_drives_plan_node_reconcile_and_explain() {
+        let records = records();
+        let changes = changes();
+        let dataset = WorkflowDataset {
+            v6_records: &records,
+            change_records: &changes,
+        };
+        let evaluator = V6ArchitectureEvaluator::new(dataset).unwrap();
+        assert_eq!(
+            V6_ARCHITECTURE_EVALUATOR_VERSION,
+            "elements.v6_architecture_evaluator/1.0"
+        );
+        assert_eq!(
+            evaluator.source_content_witness(),
+            source_witness(&records, &changes).unwrap()
+        );
+
+        let plans = evaluator.plan(&[], Some(&context()));
+        let living_ids = plans
+            .iter()
+            .filter_map(|item| match item {
+                WorkflowItem::PlannedAssertion(assertion) => {
+                    Some(assertion.assertion_id.to_string())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(living_ids.len(), plans.len());
+        assert!(plans.iter().all(|item| matches!(
+            item,
+            WorkflowItem::PlannedAssertion(assertion)
+                if assertion.schema_version == elements_schema::V6_PLANNED_ASSERTION_SCHEMA_VERSION
+        )));
+
+        let node_request = concise_orient_request();
+        let node_response = execute_dataset(dataset, &node_request).unwrap();
+        assert_eq!(
+            evaluator.node(&[], Some(&context())),
+            node_response.items,
+            "the workflow adapter must not compute a parallel node interpretation"
+        );
+
+        let snapshot = records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.snapshot.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let producer_version = V6Identity::new("elements.reconciliation/2.0").unwrap();
+        let evaluated_at = V6Identity::new("2026-07-28T02:00:00Z").unwrap();
+        let reconciliation = evaluator
+            .reconcile(&context(), &snapshot, &producer_version, &evaluated_at)
+            .unwrap();
+        let reconciliation_response = execute_dataset(
+            dataset,
+            &request(WorkflowOperationRequest::Reconcile {
+                applicability: context(),
+                snapshot,
+                producer_version,
+                evaluated_at,
+            }),
+        )
+        .unwrap();
+        assert_eq!(reconciliation, reconciliation_response.items);
+
+        let explanation = evaluator
+            .explain(
+                "reconciliation-revision:system-local:1",
+                WorkflowDetail::Expert,
+            )
+            .unwrap();
+        let explanation_response = execute_dataset(
+            dataset,
+            &request(WorkflowOperationRequest::ExplainViolation {
+                reconciliation_revision_id: "reconciliation-revision:system-local:1".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(explanation, explanation_response.items);
     }
 
     #[test]

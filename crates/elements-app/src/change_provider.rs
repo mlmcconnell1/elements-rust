@@ -62,6 +62,7 @@ pub struct NativeV6CapabilitiesDocument {
     pub capabilities: Vec<NativeV6ProviderCapability>,
     pub structural_registry_version: &'static str,
     pub structural_operations: Vec<OperationDescriptor>,
+    pub storage: crate::storage_roles::StorageDiscoveryMetadata,
     pub capability_witness: String,
 }
 
@@ -146,7 +147,9 @@ pub fn native_v6_capabilities(
     let manifest = v6_schema_manifest();
     let capabilities = native_v6_capability_entries();
     let structural_operations = provider_operation_entries();
-    let capability_witness = native_v6_capability_witness(&capabilities, &structural_operations)?;
+    let storage = crate::storage_roles::storage_discovery_metadata();
+    let capability_witness =
+        native_v6_capability_witness(&capabilities, &structural_operations, &storage)?;
     Ok(NativeV6CapabilitiesDocument {
         schema_version: V6_CAPABILITIES_SCHEMA_VERSION,
         system_spec_version: manifest.system_spec_version,
@@ -158,6 +161,7 @@ pub fn native_v6_capabilities(
         record_schema_versions: v6_record_schema_versions(),
         structural_registry_version: operation_registry::REGISTRY_SCHEMA_VERSION,
         structural_operations,
+        storage,
         capability_witness,
         capabilities,
     })
@@ -172,6 +176,7 @@ pub fn native_v6_capabilities(
 pub fn native_v6_migration_provider_contract() -> Result<MigrationProviderContract, MachineError> {
     let capabilities = native_v6_capability_entries();
     let structural_operations = provider_operation_entries();
+    let storage = crate::storage_roles::storage_discovery_metadata();
     Ok(MigrationProviderContract {
         provider_id: PROVIDER_VERSION.into(),
         system_spec_version: "6.0".into(),
@@ -180,7 +185,11 @@ pub fn native_v6_migration_provider_contract() -> Result<MigrationProviderContra
         retained_intent_v5_readable: true,
         retained_change_v2_readable: true,
         append_native_v6: true,
-        capability_witness: native_v6_capability_witness(&capabilities, &structural_operations)?,
+        capability_witness: native_v6_capability_witness(
+            &capabilities,
+            &structural_operations,
+            &storage,
+        )?,
     })
 }
 
@@ -497,6 +506,7 @@ fn provider_operation_entries() -> Vec<OperationDescriptor> {
 fn native_v6_capability_witness(
     capabilities: &[NativeV6ProviderCapability],
     structural_operations: &[OperationDescriptor],
+    storage: &crate::storage_roles::StorageDiscoveryMetadata,
 ) -> Result<String, MachineError> {
     let bytes = serde_json::to_vec(&(
         PROVIDER_VERSION,
@@ -504,6 +514,7 @@ fn native_v6_capability_witness(
         capabilities,
         operation_registry::REGISTRY_SCHEMA_VERSION,
         structural_operations,
+        storage,
         ["4.0"],
     ))
     .map_err(|error| {
@@ -1049,6 +1060,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn native_v6_capabilities_are_independent_versioned_and_witnessed() {
         let (_root, metadata, ledger) = fixture();
         let legacy = serde_json::to_value(capabilities(&metadata, &ledger).unwrap()).unwrap();
@@ -1067,6 +1079,15 @@ mod tests {
         assert_eq!(
             native.structural_registry_version,
             operation_registry::REGISTRY_SCHEMA_VERSION
+        );
+        assert_eq!(native.storage.roles.len(), 4);
+        assert!(
+            native
+                .storage
+                .canonical_artifacts
+                .values()
+                .flatten()
+                .all(|path| !path.contains("legacy") && !path.contains("v4-v5-source"))
         );
         assert!(!native.structural_operations.is_empty());
         assert!(

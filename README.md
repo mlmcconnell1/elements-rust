@@ -42,6 +42,33 @@ the conventional repository and artifacts automatically. Do not hand-edit
 `.elements/elements.scaffold.jsonl` or
 `.elements/elements.registry.jsonl`.
 
+## Canonical storage roles
+
+Elements assigns every retained artifact to exactly one authority role:
+
+- **authored/retained architecture** — project identity and native v6
+  architecture records; annotations and authored layer constraints remain
+  exact, separate compatibility inputs until their semantics and provenance
+  have a lossless native representation;
+- **persistent structural identity** — `elements.registry.jsonl`, including
+  current locators and rename/move aliases; it cannot be reconstructed from one
+  scaffold snapshot;
+- **regenerable observed facts** — `elements.scaffold.jsonl` and replacement
+  observed-fact projections, which explicit scaffold refresh may recreate; and
+- **append-only history** — Element changes, reviewed architecture
+  decisions/receipts, and migration links.
+
+`elements_app::storage_roles::storage_discovery_metadata()` exposes only
+canonical artifacts grouped by these roles.
+`elements_app::storage_roles::audit_storage()` is a deterministic, read-only
+cutover check over exact artifact bytes, annotation retention, registry rename
+continuity, and required consumer evidence.
+
+Legacy intent, migration source, presentation, assessment, and generalized
+automation lineages remain compatibility-only. They are readable for recovery
+and audit, but are not normal workflow inputs and are never moved or deleted by
+the storage audit.
+
 The sibling Go repository `../elements-viewer` owns interactive presentation
 and starts the typed long-lived Elements session. It may render Elements
 artifacts and responses, but it must not regenerate or reinterpret authoritative

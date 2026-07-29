@@ -392,7 +392,8 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
 /// Resolve a canonical ID or exact repository path.
 ///
 /// # Errors
-/// Returns `not_found` when the lookup is missing, ambiguous, or filtered out.
+/// Returns `not_found` for missing/filtered anchors and `conflict` with
+/// deterministic structured candidates for ambiguous anchors.
 #[allow(clippy::too_many_lines)]
 pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeResponse, MachineError> {
     let e = ctx
@@ -1282,7 +1283,24 @@ fn presentation_path(element: &Element) -> String {
         })
 }
 fn lookup_error(e: &LookupError) -> MachineError {
-    MachineError::new(ErrorKind::NotFound, e.to_string(), true)
+    match e {
+        LookupError::NotFound { lookup, value } => {
+            MachineError::new(ErrorKind::NotFound, e.to_string(), true)
+                .with_detail("lookup", *lookup)
+                .with_detail("value", value)
+        }
+        LookupError::Ambiguous {
+            lookup,
+            value,
+            candidates,
+        } => MachineError::new(ErrorKind::Conflict, e.to_string(), true)
+            .with_detail("lookup", *lookup)
+            .with_detail("value", value)
+            .with_detail(
+                "candidates",
+                serde_json::to_string(candidates).expect("string candidates serialize"),
+            ),
+    }
 }
 fn weak_components(g: &ArchitectureGraph) -> usize {
     let mut unseen: BTreeSet<String> = g.node_ids().map(str::to_owned).collect();
