@@ -456,27 +456,15 @@ impl ElementsCapabilitiesDocument {
                 text("elements.change/1.0"),
                 text("elements.change/2.0"),
                 text("elements.change_amendment/1.0"),
-                text("elements.intent/2.0"),
-                text("elements.intent/3.0"),
-                text("elements.intent-migration-report/1.0"),
                 text("elements.project/1.0"),
             ],
-            capabilities: vec![
-                ElementsProviderCapability {
-                    operation: text("change.resolve"),
-                    contract_version: text(CHANGE_RESOLUTION_CONTRACT),
-                    availability: ProviderOperationAvailability::Available,
-                    read_only: true,
-                    command: vec![text("change"), text("resolve")],
-                },
-                ElementsProviderCapability {
-                    operation: text("planned_element.resolve"),
-                    contract_version: text(PLANNED_ELEMENT_RESOLUTION_CONTRACT),
-                    availability: ProviderOperationAvailability::Available,
-                    read_only: true,
-                    command: vec![text("intent"), text("resolve")],
-                },
-            ],
+            capabilities: vec![ElementsProviderCapability {
+                operation: text("change.resolve"),
+                contract_version: text(CHANGE_RESOLUTION_CONTRACT),
+                availability: ProviderOperationAvailability::Available,
+                read_only: true,
+                command: vec![text("change"), text("resolve")],
+            }],
         }
     }
 
@@ -553,21 +541,12 @@ mod tests {
         let value = serde_json::to_value(&document).unwrap();
         assert_eq!(value["provider"], "elements");
         assert_eq!(value["capabilities"][0]["read_only"], true);
-        assert_eq!(value["capabilities"][1]["read_only"], true);
         assert_eq!(
             value["capabilities"][0]["contract_version"],
             CHANGE_RESOLUTION_CONTRACT
         );
-        assert_eq!(
-            value["capabilities"][1]["operation"],
-            "planned_element.resolve"
-        );
-        assert_eq!(
-            value["capabilities"][1]["contract_version"],
-            PLANNED_ELEMENT_RESOLUTION_CONTRACT
-        );
         assert!(
-            value["record_schema_versions"]
+            !value["record_schema_versions"]
                 .as_array()
                 .unwrap()
                 .contains(&serde_json::json!("elements.intent/3.0"))

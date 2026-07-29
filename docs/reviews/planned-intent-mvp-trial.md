@@ -2,6 +2,10 @@
 
 Date: 2026-07-14
 
+Historical note: this trial records the retired v5/robot command surface.
+Its observations remain evidence, but the commands are not current usage;
+native v6 architecture now uses the canonical `plan` and `reconcile` verbs.
+
 ## Project and scenario
 
 The MVP was exercised against a newly created Rust project outside this

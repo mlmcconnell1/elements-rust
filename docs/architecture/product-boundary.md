@@ -5,9 +5,10 @@ Status: implementation decision for
 
 Review provenance: the repository owner authored the epic boundary and on
 2026-07-29 authorized completion of every child except destructive retirement.
-Codex recorded this inventory from that accepted boundary. The owner explicitly
-withheld deletion/move authorization, so every retirement target remains subject
-to fresh exact written permission.
+Codex recorded this inventory from that accepted boundary. Later on 2026-07-29,
+the owner explicitly authorized the exact 21-file retirement set recorded
+below. That authorization did not extend to any other file, directory, or
+stored lineage.
 
 Baseline commit: `750cc38cd671e1d2ec7b77dbe12e307ce501dbf9`
 (`2026-07-29T15:50:30Z`).
@@ -106,7 +107,7 @@ not retain the current spelling or dispatch path.
 | top-level `enrich` | `request`, `pending`, `audit`, `import`, `upsert`, `progress`, `reconciliation`, `policy`, `freshness` | **migrate/replace** authored annotation semantics into retained architecture records; keep necessary read/audit compatibility during cutover | `.6`, `.9`, `.10`, `.12` |
 | top-level `merge` | presentation JSONL export | **compatibility-only**; not a primary structural or provider contract | `.12` |
 | top-level `session` | framed viewer server | **replace** its parallel method manifest and dispatch with registry-backed negotiation/handlers; retain the lifecycle transport | `.3`, `.7`, `.12` |
-| robot reads | `help`, `summary`, `node`, `search`, `graph`, `cycles`, `hotspots`, `layers`, `violations`, `topo-sort`, `shortest-path`, `diff`, `progress`, `rollup`, `impact` | **replace** retained structural behavior with primary verbs; keep `--robot-*` as hidden aliases during cutover | `.3`-`.6`, `.12` |
+| robot reads | `help`, `summary`, `node`, `search`, `graph`, `cycles`, `hotspots`, `layers`, `violations`, `topo-sort`, `shortest-path`, `diff`, `progress`, `rollup`, `impact` | **replace** retained structural behavior with primary verbs; callable `--robot-*` parsing is retired, while hidden deprecated registry mappings remain recovery metadata pending demonstrated consumer migration | `.3`-`.6`, `.12` |
 | robot planned reads | `plan`, `plan-node`, `reconcile` | **migrate/replace** with v6 projections from the single evaluator | `.3`, `.4`, `.9` |
 | robot workflow | `v6-workflow` and its `orient`, `propose_architecture`, `review_architecture_proposal`, `get_change_contract`, `check_proposed_change`, `reconcile`, `explain_violation`, `show_lens` operations | **replace** structural and architecture-review operations through the registry; retire task-bearing orientation/change-contract and general edit-check semantics | `.3`, `.7`-`.9`, `.12` |
 | robot context | ranked `context <QUERY_OR_ELEMENT>` | **retire** natural-language selection and relevance ranking; exact-anchor graph behavior moves to `graph` | `.4`, `.12` |
@@ -319,25 +320,17 @@ for `--robot-help`, which needs no dataset. The 34 non-robot leaves are
 20 callable modes; its baseline manifest accidentally omits callable
 `--robot-diff`, hence the advertised count of 19.
 
-No Rosetta client exists inside this repository. The sibling `rosetta-rust`
-consumer is concrete, however: `src/source_contracts.rs` requires
-`--robot-context` and `--robot-rollup`; `src/main.rs` turns supplied focus or
-anchors into context queries; `docs/source-contracts.md` teaches positional
-scaffold paths and task focus; and its CLI/source-contract fixtures pin those
-commands. Its captured Elements provider identity is still
-`elements-rust/0.1.4`, while this baseline is `0.1.5`. Therefore `.7` must add a
-committed Rosetta compatibility fixture and identify the coordinated sibling
-change before any incompatible provider artifact is retired.
+No Rosetta client exists inside this repository. At retirement time, the sibling
+`rosetta-rust` consumer still invoked `--robot-context` and `--robot-rollup` and
+pinned `elements-rust/0.1.4`. The owner explicitly waived compatibility with
+that current consumer and chose to migrate Rosetta after the simplified
+Elements surface lands. The retirement therefore records, but does not conceal,
+that coordinated follow-up.
 
-## Permission-gated retirement inventory
+## Completed retirement and retained recovery inventory
 
-Implementation may add or revise replacements without deletion permission.
-Every deletion or move listed here requires a fresh request naming exact targets
-and commands, followed by the user's explicit written approval. The final
-retirement bead remains the only place to perform them.
-
-Candidate whole-file deletions, subject to replacement and conformance
-verification, are exactly:
+After replacement and conformance verification, the owner explicitly
+authorized deletion of exactly these 21 tracked files:
 
 - natural-language context:
   `crates/elements-app/src/robot_context.rs`,
@@ -357,20 +350,28 @@ verification, are exactly:
   `crates/elements-app/src/profile_selection.rs`,
   `crates/elements-app/src/risk_classification.rs`,
   `crates/elements-app/tests/automation_dogfood_conformance.rs`,
-  `crates/elements-app/tests/governance_contract_conformance.rs`, and
-  `crates/elements-cli/tests/automation_commands.rs`;
+  `crates/elements-app/tests/governance_contract_conformance.rs`,
+  `crates/elements-cli/tests/automation_commands.rs`,
+  `testdata/automation-governance/invalid-contracts.json`, and
+  `testdata/automation-governance/wire-contracts.jsonl`;
 - parallel v5 conformance:
-  `crates/elements-app/tests/v5_system_conformance.rs`, only after `.9`
-  demonstrates that retained recovery fixtures cover every selected behavior.
+  `crates/elements-app/tests/v5_system_conformance.rs`.
 
-No whole-file deletion is anticipated for the multi-purpose CLI, library entry
+No whole-file deletion was authorized for the multi-purpose CLI, library entry
 points, session protocol/server, v6 workflow, or planned-intent modules.
-Superseded flags, declarations, and dispatch arms there will be retired with
-in-place edits. Candidate artifact deletions are exactly:
+Superseded flags, declarations, and dispatch arms there are retired with
+in-place edits.
+
+The following tracked legacy artifacts were deliberately retained because the
+live migration check did not establish safe retirement:
 
 - `.elements/elements.intent.migration.json`;
-- `.elements/elements.intent.v1.jsonl`;
-- `.elements/elements.intent.v4-v5-source.jsonl`;
+- `.elements/elements.intent.v1.jsonl`; and
+- `.elements/elements.intent.v4-v5-source.jsonl`.
+
+The six inventoried generalized-automation runtime artifacts were absent from
+the worktree and therefore were not deletion targets:
+
 - `.elements/elements.automation-policies.jsonl`;
 - `.elements/elements.automation-profile-selection.jsonl`;
 - `.elements/elements.automation-decisions.jsonl`;
@@ -378,15 +379,14 @@ in-place edits. Candidate artifact deletions are exactly:
 - `.elements/elements.automation-reversals.jsonl`; and
 - `.elements/elements.automation-reversal-executor.jsonl`.
 
-The artifact targets remain blocked until consumer migration, exact-byte
-recovery, and Git recovery evidence are demonstrated. Some automation defaults
-do not currently exist in this worktree; the final pre-retirement inventory must
-confirm exact existence and scope rather than assuming it.
+Compatibility-only storage discovery remains readable for installations that
+still possess those artifacts. Removing such discovery requires separate
+consumer-migration, exact-byte recovery, and Git recovery evidence.
 
 No documentation file deletion or move is anticipated. `README.md`, `AGENTS.md`,
 `templates/elr_drop_in.md`, `templates/agents_info.md`, and
 `docs/architecture/policy-governed-automation.md` receive only in-place edits or
 compatibility labeling. Historical decisions remain reachable.
 
-This decision does not authorize any deletion, move, overwrite, or lineage
-compaction.
+The completed authorization did not permit any additional deletion, move,
+overwrite, or lineage compaction.

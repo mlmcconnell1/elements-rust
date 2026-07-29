@@ -9,24 +9,14 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 
-use arch_app::enrich_views::robot_progress;
-use arch_app::robot_analysis::{
-    shortest_path_response, topological_sort_response, violations_response,
-};
-use arch_app::robot_context::{ContextDirection, ContextOptions, context as context_response};
-use arch_app::robot_graph::{
-    GraphFilter, budgeted_graph_response, cycles_response, graph_response, hotspots_response,
-};
+use arch_app::robot_graph::{GraphFilter, cycles_response, graph_response};
 use arch_app::robot_impact::{ChangeMode, ImpactService};
-use arch_app::robot_layers::{
-    LayersOptions, RollupOptions, layers as layers_response, rollup as rollup_response,
-};
-use arch_app::robot_plan::{PlanOptions, plan as plan_response, plan_node as plan_node_response};
+use arch_app::robot_layers::{LayersOptions, layers as layers_response};
 use arch_app::robot_read::{RobotFilter, filtered_ids, node, search, summary};
-use arch_app::robot_reconcile::{IntentEvaluationOptions, reconciliation};
+use arch_app::robot_reconcile::IntentEvaluationOptions;
 use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use elements_app as arch_app;
 use elements_schema as arch_schema;
 use elements_session_server as arch_session_server;
@@ -59,40 +49,6 @@ struct MergeCli {
     /// Output path, or `-` for stdout.
     #[arg(long)]
     out: PathBuf,
-}
-
-#[derive(Clone, Debug, Parser)]
-#[command(
-    name = "elements-rust automation",
-    about = "Execute versioned policy-governed machine operations"
-)]
-struct AutomationCli {
-    #[command(subcommand)]
-    command: AutomationCommand,
-}
-
-#[derive(Clone, Debug, Subcommand)]
-enum AutomationCommand {
-    /// Emit the complete policy-governed operation contract.
-    Capabilities,
-    /// Execute one strict JSON request without prompts or TTY interaction.
-    Execute(AutomationExecuteCli),
-}
-
-#[derive(Clone, Debug, Parser)]
-#[command(group(
-    ArgGroup::new("automation_input")
-        .required(true)
-        .multiple(false)
-        .args(["input", "stdin"])
-))]
-struct AutomationExecuteCli {
-    #[arg(long)]
-    input: Option<PathBuf>,
-    #[arg(long)]
-    stdin: bool,
-    #[arg(long, default_value = ".")]
-    repo: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -610,21 +566,6 @@ enum OutputFormat {
     Toon,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-enum ScaffoldCheck {
-    Warn,
-    Refresh,
-    Off,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-enum Direction {
-    Dependencies,
-    Reverse,
-    #[default]
-    Both,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct KindSet(Vec<String>);
 
@@ -727,8 +668,6 @@ struct PrimaryReadCli {
     package: String,
     #[arg(long = "tag", value_delimiter = ',')]
     tags: Vec<String>,
-    #[arg(long, value_enum, default_value_t = ScaffoldCheck::Warn)]
-    scaffold_check: ScaffoldCheck,
     /// Include full supporting evidence instead of the concise projection.
     #[arg(long)]
     evidence: bool,
@@ -758,7 +697,6 @@ impl Default for PrimaryReadCli {
             in_cycle: None,
             package: String::new(),
             tags: Vec::new(),
-            scaffold_check: ScaffoldCheck::Warn,
             evidence: false,
             byte_budget: None,
             continuation_token: None,
@@ -1040,199 +978,14 @@ struct PrimaryArchitectureApplyRequest {
     applied_at: arch_schema::V6Identity,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(
-    name = "elements-rust",
-    version,
-    about = "Architecture engine for agents and automation"
-)]
-#[command(group(ArgGroup::new("robot_command").required(true).multiple(false).args([
-    "robot_help", "robot_summary", "robot_node", "robot_graph", "robot_cycles",
-    "robot_hotspots", "robot_layers", "robot_violations", "robot_search",
-    "robot_topo_sort", "robot_shortest_path", "robot_diff", "robot_progress",
-    "robot_rollup", "robot_context", "robot_impact", "robot_plan", "robot_plan_node", "robot_reconcile",
-    "robot_v6_workflow"
-])))]
-#[allow(clippy::struct_excessive_bools)] // mirrors the established Go flag surface
-struct Cli {
-    /// Architecture JSONL dataset. Options may appear before or after this value.
-    dataset: Option<PathBuf>,
-
-    /// Git worktree for repository-aware commands such as impact analysis.
-    #[arg(long, value_name = "PATH")]
-    repo: Option<PathBuf>,
-
-    #[arg(long, hide = true)]
-    robot_help: bool,
-    #[arg(long, hide = true)]
-    robot_summary: bool,
-    #[arg(long, value_name = "ID_OR_PATH", hide = true)]
-    robot_node: Option<String>,
-    #[arg(long, hide = true)]
-    robot_graph: bool,
-    #[arg(long, hide = true)]
-    robot_cycles: bool,
-    #[arg(long, hide = true)]
-    robot_hotspots: bool,
-    #[arg(long, hide = true)]
-    robot_layers: bool,
-    #[arg(long, hide = true)]
-    robot_violations: bool,
-    #[arg(long, value_name = "QUERY", hide = true)]
-    robot_search: Option<String>,
-    #[arg(long, hide = true)]
-    robot_topo_sort: bool,
-    #[arg(long, num_args = 2, value_names = ["FROM", "TO"], hide = true)]
-    robot_shortest_path: Option<Vec<String>>,
-    #[arg(long, hide = true)]
-    robot_diff: bool,
-    #[arg(long, hide = true)]
-    robot_progress: bool,
-    #[arg(long, hide = true)]
-    robot_rollup: bool,
-    /// Retrieve ranked architecture context for a task query, element ID, or path.
-    #[arg(long, value_name = "QUERY_OR_ELEMENT", hide = true)]
-    robot_context: Option<String>,
-    #[arg(long, hide = true)]
-    robot_impact: bool,
-    #[arg(long, hide = true)]
-    robot_plan: bool,
-    #[arg(long, value_name = "PLANNED_ID", hide = true)]
-    robot_plan_node: Option<String>,
-    #[arg(long, hide = true)]
-    robot_reconcile: bool,
-    /// Execute one typed Specification 6 workflow request from this JSON file.
-    #[arg(long, value_name = "REQUEST_JSON", hide = true)]
-    robot_v6_workflow: Option<PathBuf>,
-    /// Mixed retained/native v6 architecture JSONL used by --robot-v6-workflow.
-    #[arg(long, default_value = arch_app::change_provider::DEFAULT_V6_RECORDS)]
-    v6_records: PathBuf,
-    /// Immutable Element-change ledger used by --robot-v6-workflow.
-    #[arg(
-        long = "change-ledger",
-        default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER
-    )]
-    workflow_change_ledger: PathBuf,
-
-    #[arg(long, value_enum, default_value_t = Scope::All)]
-    scope: Scope,
-    #[arg(long, default_value = "all")]
-    kinds: KindSet,
-    #[arg(long, value_parser = clap::value_parser!(usize))]
-    limit: Option<usize>,
-    #[arg(long)]
-    compact: bool,
-    /// Hard maximum for serialized graph and rollup output, including the trailing newline.
-    #[arg(long, value_parser = clap::value_parser!(usize))]
-    byte_budget: Option<usize>,
-    /// Hard maximum used only when context resolution selects no graph anchors.
-    #[arg(long, value_parser = clap::value_parser!(usize))]
-    resolution_byte_budget: Option<usize>,
-    /// Approximate token budget, conservatively enforced as four UTF-8 bytes per token.
-    #[arg(long, value_parser = clap::value_parser!(usize), conflicts_with = "byte_budget")]
-    token_budget: Option<usize>,
-    /// Opaque continuation returned by a budget-truncated graph or rollup response.
-    #[arg(long)]
-    continuation_token: Option<String>,
-    /// Dependency traversal direction for --robot-context.
-    #[arg(long, value_enum, default_value_t)]
-    direction: Direction,
-    /// Dependency traversal depth for --robot-context.
-    #[arg(long, default_value_t = 2)]
-    depth: usize,
-    #[arg(long, default_value = "")]
-    path_prefix: String,
-    #[arg(long, default_value = "")]
-    language: String,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    is_test: Option<bool>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    is_generated: Option<bool>,
-    #[arg(long, default_value = "")]
-    layer: String,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    in_cycle: Option<bool>,
-    #[arg(long, default_value = "")]
-    package: String,
-    #[arg(long = "tag", value_delimiter = ',')]
-    tags: Vec<String>,
-    #[arg(long, value_enum, default_value_t = ScaffoldCheck::Warn)]
-    scaffold_check: ScaffoldCheck,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
-    format: OutputFormat,
-    #[arg(long)]
-    old: Option<PathBuf>,
-    #[arg(long)]
-    new: Option<PathBuf>,
-    #[arg(long)]
-    staged: bool,
-    #[arg(long)]
-    base_ref: Option<String>,
-    #[arg(long)]
-    head_ref: Option<String>,
-    #[arg(long)]
-    max_depth: Option<usize>,
-    #[arg(long = "plan-parent-id")]
-    plan_parent_id: Option<String>,
-    #[arg(long = "lifecycle", value_delimiter = ',')]
-    lifecycle: Vec<String>,
-    #[arg(long = "specificity", value_delimiter = ',')]
-    specificity: Vec<String>,
-    #[arg(long)]
-    mismatches_only: bool,
-    #[arg(long)]
-    actionable_only: bool,
-    #[arg(long = "intent-repository", default_value = "")]
-    intent_repository: String,
-    #[arg(long, default_value = "")]
-    branch: String,
-    #[arg(long, default_value = "")]
-    profile: String,
-    #[arg(long, default_value = "")]
-    environment: String,
-    #[arg(long = "changed-id")]
-    changed_ids: Vec<String>,
-}
-
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Diff paths are consumed by the separate streaming dispatch.
-enum RobotCommand {
-    Help,
+enum StructuralCommand {
     Summary,
     Node(String),
-    Graph,
-    GraphAnchor(String),
-    Cycles,
-    Hotspots,
-    Layers,
-    Violations,
     Search(String),
-    TopoSort,
-    ShortestPath {
-        from: String,
-        to: String,
-    },
-    Diff {
-        old: PathBuf,
-        new: PathBuf,
-    },
-    Progress,
-    Rollup,
-    Context(String),
-    Plan {
-        options: PlanOptions,
-        evaluation: IntentEvaluationOptions,
-    },
-    PlanNode {
-        id: String,
-        evaluation: IntentEvaluationOptions,
-    },
-    Reconcile(IntentEvaluationOptions),
-    V6Workflow {
-        request: PathBuf,
-        records: PathBuf,
-        change_ledger: PathBuf,
-    },
+    Graph(String),
+    Cycles,
+    Layers,
     Impact {
         mode: ChangeMode,
         max_depth: Option<usize>,
@@ -1240,7 +993,7 @@ enum RobotCommand {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct CommonOptions {
+struct StructuralOptions {
     scope: Scope,
     kinds: KindSet,
     limit: Option<usize>,
@@ -1254,415 +1007,63 @@ struct CommonOptions {
     in_cycle: Option<bool>,
     package: String,
     tags: Vec<String>,
-    byte_budget: Option<usize>,
-    resolution_byte_budget: Option<usize>,
-    continuation_token: Option<String>,
-    direction: Direction,
-    depth: usize,
 }
 
-struct Invocation {
-    command: RobotCommand,
-    options: CommonOptions,
-    dataset: Option<DatasetContext>,
-}
-
-impl Cli {
-    fn command(&self) -> Result<RobotCommand, MachineError> {
-        let command = if self.robot_help {
-            RobotCommand::Help
-        } else if self.robot_summary {
-            RobotCommand::Summary
-        } else if let Some(value) = &self.robot_node {
-            RobotCommand::Node(value.clone())
-        } else if self.robot_graph {
-            RobotCommand::Graph
-        } else if self.robot_cycles {
-            RobotCommand::Cycles
-        } else if self.robot_hotspots {
-            RobotCommand::Hotspots
-        } else if self.robot_layers {
-            RobotCommand::Layers
-        } else if self.robot_violations {
-            RobotCommand::Violations
-        } else if let Some(value) = &self.robot_search {
-            RobotCommand::Search(value.clone())
-        } else if self.robot_topo_sort {
-            RobotCommand::TopoSort
-        } else if let Some(values) = &self.robot_shortest_path {
-            RobotCommand::ShortestPath {
-                from: values[0].clone(),
-                to: values[1].clone(),
-            }
-        } else if self.robot_diff {
-            let old = self
-                .old
-                .clone()
-                .ok_or_else(|| invalid("--robot-diff requires --old"))?;
-            let new = self
-                .new
-                .clone()
-                .ok_or_else(|| invalid("--robot-diff requires --new"))?;
-            RobotCommand::Diff { old, new }
-        } else if self.robot_progress {
-            RobotCommand::Progress
-        } else if self.robot_rollup {
-            RobotCommand::Rollup
-        } else if let Some(focus) = &self.robot_context {
-            RobotCommand::Context(focus.clone())
-        } else if self.robot_plan {
-            RobotCommand::Plan {
-                options: PlanOptions {
-                    limit: self
-                        .limit
-                        .unwrap_or(arch_app::robot_plan::DEFAULT_PLAN_LIMIT),
-                    parent_id: self.plan_parent_id.clone(),
-                    lifecycle: parse_intent_filter(&self.lifecycle, "lifecycle")?,
-                    specificity: parse_intent_filter(&self.specificity, "specificity")?,
-                    mismatches_only: self.mismatches_only,
-                    actionable_only: self.actionable_only,
-                    ..PlanOptions::default()
-                },
-                evaluation: self.intent_evaluation(),
-            }
-        } else if let Some(id) = &self.robot_plan_node {
-            RobotCommand::PlanNode {
-                id: id.clone(),
-                evaluation: self.intent_evaluation(),
-            }
-        } else if self.robot_reconcile {
-            RobotCommand::Reconcile(self.intent_evaluation())
-        } else if let Some(request) = &self.robot_v6_workflow {
-            RobotCommand::V6Workflow {
-                request: request.clone(),
-                records: self.v6_records.clone(),
-                change_ledger: self.workflow_change_ledger.clone(),
-            }
-        } else {
-            if self.staged && self.base_ref.is_some() {
-                return Err(invalid("--staged conflicts with --base-ref"));
-            }
-            if self.head_ref.is_some() && self.base_ref.is_none() {
-                return Err(invalid("--head-ref requires --base-ref"));
-            }
-            let mode = if self.staged {
-                ChangeMode::Staged
-            } else if let Some(base) = &self.base_ref {
-                ChangeMode::RefPair {
-                    base: base.clone(),
-                    head: self.head_ref.clone().unwrap_or_else(|| "HEAD".into()),
-                }
-            } else {
-                ChangeMode::Worktree
-            };
-            RobotCommand::Impact {
-                mode,
-                max_depth: self.max_depth,
-            }
-        };
-        Ok(command)
-    }
-
-    fn intent_evaluation(&self) -> IntentEvaluationOptions {
-        IntentEvaluationOptions {
-            repository: self.intent_repository.clone(),
-            branch: self.branch.clone(),
-            profile: self.profile.clone(),
-            environment: self.environment.clone(),
-            changed_ids: self.changed_ids.iter().cloned().collect(),
-        }
-    }
-}
-
-fn parse_intent_filter<T>(values: &[String], name: &str) -> Result<BTreeSet<T>, MachineError>
-where
-    T: serde::de::DeserializeOwned + Ord,
-{
-    values
-        .iter()
-        .map(|value| {
-            serde_json::from_value(serde_json::Value::String(value.clone()))
-                .map_err(|_| invalid(&format!("unknown {name} {value:?}")))
-        })
-        .collect()
+struct StructuralInvocation {
+    command: StructuralCommand,
+    options: StructuralOptions,
+    dataset: DatasetContext,
 }
 
 fn invalid(message: &str) -> MachineError {
     MachineError::new(arch_app::ErrorKind::InvalidInput, message, true)
 }
 
-fn initialize(cli: Cli, working_directory: &std::path::Path) -> Result<Invocation, MachineError> {
-    let mut command = cli.command()?;
-    if let RobotCommand::V6Workflow {
-        request,
-        records,
-        change_ledger,
-    } = &mut command
-    {
-        *request = resolve_cli_path(request, working_directory);
-        *records = resolve_cli_path(records, working_directory);
-        *change_ledger = resolve_cli_path(change_ledger, working_directory);
-    }
-    if (cli.byte_budget.is_some() || cli.token_budget.is_some() || cli.continuation_token.is_some())
-        && !matches!(
-            command,
-            RobotCommand::Graph | RobotCommand::Rollup | RobotCommand::Context(_)
-        )
-    {
-        return Err(invalid(
-            "--byte-budget and --continuation-token apply only to --robot-graph, --robot-rollup, and --robot-context",
-        ));
-    }
-    if cli.resolution_byte_budget.is_some() && !matches!(command, RobotCommand::Context(_)) {
-        return Err(invalid(
-            "--resolution-byte-budget applies only to --robot-context",
-        ));
-    }
-    let dataset = match command {
-        RobotCommand::Help | RobotCommand::Diff { .. } | RobotCommand::V6Workflow { .. } => None,
-        _ => Some(DatasetContext::load_with_repository(
-            cli.dataset.as_deref(),
-            working_directory,
-            cli.repo.as_deref(),
-        )?),
-    };
-    Ok(Invocation {
-        command,
-        options: CommonOptions {
-            scope: cli.scope,
-            kinds: cli.kinds,
-            limit: cli.limit,
-            compact: cli.compact,
-            format: cli.format,
-            path_prefix: cli.path_prefix,
-            language: cli.language,
-            is_test: cli.is_test,
-            is_generated: cli.is_generated,
-            layer: cli.layer,
-            in_cycle: cli.in_cycle,
-            package: cli.package,
-            byte_budget: cli
-                .byte_budget
-                .or_else(|| cli.token_budget.map(|tokens| tokens.saturating_mul(4))),
-            resolution_byte_budget: cli.resolution_byte_budget,
-            continuation_token: cli.continuation_token,
-            direction: cli.direction,
-            depth: cli.depth,
-            tags: cli.tags,
-        },
-        dataset,
-    })
-}
-
-/// Execute one typed structural invocation without transport projection.
-#[allow(clippy::too_many_lines)] // exhaustive robot command routing stays in one transport boundary
-fn execute(invocation: &Invocation) -> Result<Option<serde_json::Value>, MachineError> {
-    let context = invocation.dataset.as_ref();
+fn execute_structural(
+    invocation: &StructuralInvocation,
+) -> Result<serde_json::Value, MachineError> {
+    let context = &invocation.dataset;
     let filter = graph_filter(&invocation.options, context);
-    let value = match invocation.command {
-        RobotCommand::Help => Some(Ok(capability_manifest())),
-        RobotCommand::Summary => Some(serde_json::to_value(summary(
-            context.expect("dataset initialized"),
-            &read_filter(&invocation.options),
-        ))),
-        RobotCommand::Node(ref query) => Some(serde_json::to_value(node(
-            context.expect("dataset initialized"),
-            query,
-            &read_filter(&invocation.options),
-        )?)),
-        RobotCommand::Search(ref query) => Some(serde_json::to_value(search(
-            context.expect("dataset initialized"),
-            query,
-            &read_filter(&invocation.options),
-        ))),
-        RobotCommand::Graph => Some(if let Some(budget) = invocation.options.byte_budget {
-            serde_json::to_value(
-                budgeted_graph_response(
-                    &context.expect("dataset initialized").model,
-                    &filter,
-                    budget,
-                    invocation.options.continuation_token.as_deref(),
-                )
-                .map_err(|message| invalid(&message))?,
-            )
-        } else {
-            if invocation.options.continuation_token.is_some() {
-                return Err(invalid("--continuation-token requires --byte-budget"));
-            }
-            serde_json::to_value(graph_response(
-                &context.expect("dataset initialized").model,
-                &filter,
-            ))
-        }),
-        RobotCommand::GraphAnchor(ref query) => {
-            if invocation.options.continuation_token.is_some() {
-                return Err(invalid(
-                    "--continuation-token is reserved for the canonical structural response envelope",
-                ));
-            }
-            let mut anchored_filter =
-                graph_anchor_filter(context.expect("dataset initialized"), query, &filter)?;
+    let value = match &invocation.command {
+        StructuralCommand::Summary => {
+            serde_json::to_value(summary(context, &read_filter(&invocation.options)))
+        }
+        StructuralCommand::Node(query) => {
+            serde_json::to_value(node(context, query, &read_filter(&invocation.options))?)
+        }
+        StructuralCommand::Search(query) => {
+            serde_json::to_value(search(context, query, &read_filter(&invocation.options)))
+        }
+        StructuralCommand::Graph(query) => {
+            let mut anchored_filter = graph_anchor_filter(context, query, &filter)?;
             if invocation.options.kinds.0.is_empty() {
                 anchored_filter.kinds.clear();
             }
-            Some(serde_json::to_value(graph_response(
-                &context.expect("dataset initialized").model,
-                &anchored_filter,
-            )))
+            serde_json::to_value(graph_response(&context.model, &anchored_filter))
         }
-        RobotCommand::Cycles => Some(serde_json::to_value(cycles_response(
-            &context.expect("dataset initialized").model,
-            &filter,
-        ))),
-        RobotCommand::Hotspots => Some(serde_json::to_value(hotspots_response(
-            &context.expect("dataset initialized").model,
-            &filter,
-        ))),
-        RobotCommand::Layers => Some(serde_json::to_value(layers_response(
-            context.expect("dataset initialized"),
+        StructuralCommand::Cycles => serde_json::to_value(cycles_response(&context.model, &filter)),
+        StructuralCommand::Layers => serde_json::to_value(layers_response(
+            context,
             &LayersOptions {
                 scope: scope_name(invocation.options.scope).into(),
                 kind_names: invocation.options.kinds.0.clone(),
                 kinds: filter.kinds.clone(),
                 limit: invocation.options.limit,
                 compact: invocation.options.compact,
-                allowed_ids: Some(filtered_ids(
-                    context.expect("dataset initialized"),
-                    &read_filter(&invocation.options),
-                )),
+                allowed_ids: Some(filtered_ids(context, &read_filter(&invocation.options))),
             },
-        ))),
-        RobotCommand::Rollup => Some({
-            let value = serde_json::to_value(rollup_response(
-                context.expect("dataset initialized"),
-                &RollupOptions {
-                    scope: scope_name(invocation.options.scope).into(),
-                    kinds: explicit_kinds(&invocation.options.kinds),
-                    limit: invocation.options.limit,
-                    compact: invocation.options.compact,
-                    allowed_ids: Some(filtered_ids(
-                        context.expect("dataset initialized"),
-                        &read_filter(&invocation.options),
-                    )),
-                },
-            ));
-            match (value, invocation.options.byte_budget) {
-                (Ok(value), Some(budget)) => Ok(budget_rollup(
-                    &value,
-                    budget,
-                    invocation.options.continuation_token.as_deref(),
-                )?),
-                (Ok(value), None) => {
-                    if invocation.options.continuation_token.is_some() {
-                        return Err(invalid("--continuation-token requires --byte-budget"));
-                    }
-                    Ok(value)
-                }
-                (Err(error), _) => Err(error),
-            }
-        }),
-        RobotCommand::Context(ref focus) => Some(serde_json::to_value(context_response(
-            context.expect("dataset initialized"),
-            &ContextOptions {
-                focus: focus.clone(),
-                direction: match invocation.options.direction {
-                    Direction::Dependencies => ContextDirection::Dependencies,
-                    Direction::Reverse => ContextDirection::Reverse,
-                    Direction::Both => ContextDirection::Both,
-                },
-                depth: invocation.options.depth,
-                byte_budget: invocation.options.byte_budget.unwrap_or(16_000),
-                resolution_byte_budget: invocation.options.resolution_byte_budget,
-                continuation_token: invocation.options.continuation_token.clone(),
-                filter: read_filter(&invocation.options),
-            },
-        )?)),
-        RobotCommand::Plan {
-            ref options,
-            ref evaluation,
-        } => Some(serde_json::to_value(plan_response(
-            context.expect("dataset initialized"),
-            evaluation,
-            options,
-        )?)),
-        RobotCommand::PlanNode {
-            ref id,
-            ref evaluation,
-        } => Some(serde_json::to_value(plan_node_response(
-            context.expect("dataset initialized"),
-            evaluation,
-            id,
-        )?)),
-        RobotCommand::Reconcile(ref evaluation) => {
-            let mut response = reconciliation(context.expect("dataset initialized"), evaluation)?;
-            if let Some(limit) = invocation.options.limit {
-                response.result.findings.truncate(limit);
-            }
-            Some(serde_json::to_value(response))
-        }
-        RobotCommand::V6Workflow {
-            ref request,
-            ref records,
-            ref change_ledger,
-        } => {
-            let request = read_v6_workflow_request(request)?;
-            let dataset =
-                arch_app::change_provider::load_v6_workflow_dataset(records, change_ledger)?;
-            Some(serde_json::to_value(
-                arch_app::workflow_v6::execute_dataset(
-                    arch_app::workflow_v6::WorkflowDataset {
-                        v6_records: &dataset.v6_records,
-                        change_records: &dataset.change_records,
-                    },
-                    &request,
-                )?,
-            ))
-        }
-        RobotCommand::Impact {
-            ref mode,
-            max_depth,
-        } => Some(serde_json::to_value(ImpactService::default().analyze(
-            context.expect("dataset initialized"),
-            mode,
-            max_depth,
-        )?)),
-        RobotCommand::ShortestPath { ref from, ref to } => Some(serde_json::to_value(
-            shortest_path_response(context.expect("dataset initialized"), from, to),
         )),
-        RobotCommand::TopoSort => Some(serde_json::to_value(topological_sort_response(
-            context.expect("dataset initialized"),
-        ))),
-        RobotCommand::Violations => Some(serde_json::to_value(violations_response(
-            context.expect("dataset initialized"),
-        )?)),
-        RobotCommand::Progress => Some(serde_json::to_value(robot_progress(
-            context.expect("dataset initialized"),
-        ))),
-        RobotCommand::Diff { .. } => None,
+        StructuralCommand::Impact { mode, max_depth } => {
+            serde_json::to_value(ImpactService::default().analyze(context, mode, *max_depth)?)
+        }
     };
-    value
-        .map(|value| {
-            value.map_err(|e| {
-                MachineError::new(
-                    arch_app::ErrorKind::Internal,
-                    format!("serialize robot response: {e}"),
-                    false,
-                )
-            })
-        })
-        .transpose()
-}
-
-/// Retained robot transport: preserve the historical unwrapped output shape.
-fn dispatch(
-    invocation: &Invocation,
-    stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> Result<(), MachineError> {
-    if let Some(value) = execute(invocation)? {
-        write_output(&value, invocation.options.format, stdout, stderr)?;
-    }
-    Ok(())
+    value.map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize canonical structural response: {error}"),
+            false,
+        )
+    })
 }
 
 fn graph_anchor_filter(
@@ -1704,31 +1105,6 @@ fn resolve_cli_path(path: &Path, cwd: &Path) -> PathBuf {
     } else {
         cwd.join(path)
     }
-}
-
-fn read_v6_workflow_request(
-    path: &Path,
-) -> Result<arch_app::workflow_v6::WorkflowRequest, MachineError> {
-    let bytes = fs::read(path).map_err(|error| {
-        MachineError::new(
-            if error.kind() == io::ErrorKind::NotFound {
-                arch_app::ErrorKind::NotFound
-            } else {
-                arch_app::ErrorKind::Internal
-            },
-            format!("read v6 workflow request {}: {error}", path.display()),
-            error.kind() != io::ErrorKind::InvalidData,
-        )
-        .with_detail("path", path.display().to_string())
-    })?;
-    serde_json::from_slice(&bytes).map_err(|error| {
-        MachineError::new(
-            arch_app::ErrorKind::InvalidInput,
-            format!("invalid v6 workflow request {}: {error}", path.display()),
-            false,
-        )
-        .with_detail("path", path.display().to_string())
-    })
 }
 
 fn write_output(
@@ -1798,98 +1174,6 @@ fn write_output(
     Ok(())
 }
 
-fn budget_rollup(
-    complete: &serde_json::Value,
-    byte_budget: usize,
-    continuation_token: Option<&str>,
-) -> Result<serde_json::Value, MachineError> {
-    const SECTIONS: [&str; 5] = [
-        "hierarchy",
-        "subsystems",
-        "entrypoints",
-        "bridges",
-        "inspection_order",
-    ];
-    let offset = match continuation_token {
-        None => 0,
-        Some(token) => token
-            .strip_prefix("rollup-budget-v1:")
-            .and_then(|value| value.parse::<usize>().ok())
-            .ok_or_else(|| invalid("invalid rollup continuation token"))?,
-    };
-    let mut flat = Vec::new();
-    let mut totals = serde_json::Map::new();
-    for section in SECTIONS {
-        let values = complete
-            .get(section)
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        totals.insert(section.into(), serde_json::json!(values.len()));
-        flat.extend(values.into_iter().map(|value| (section, value)));
-    }
-    if offset > flat.len() {
-        return Err(invalid(
-            "rollup continuation token is beyond the available orientation entries",
-        ));
-    }
-    let mut best = None;
-    for count in 0..=flat.len() - offset {
-        let mut candidate = complete.clone();
-        for section in SECTIONS {
-            candidate[section] = serde_json::json!([]);
-        }
-        let mut returned = serde_json::Map::new();
-        for section in SECTIONS {
-            returned.insert(section.into(), serde_json::json!(0));
-        }
-        for (section, value) in flat.iter().skip(offset).take(count) {
-            candidate[*section]
-                .as_array_mut()
-                .expect("rollup section initialized as array")
-                .push(value.clone());
-            returned[*section] = serde_json::json!(returned[*section].as_u64().unwrap_or(0) + 1);
-        }
-        let end = offset + count;
-        let truncated = end < flat.len();
-        let omitted = SECTIONS
-            .into_iter()
-            .filter(|section| {
-                returned[*section].as_u64().unwrap_or(0) < totals[*section].as_u64().unwrap_or(0)
-            })
-            .collect::<Vec<_>>();
-        candidate["budget"] = serde_json::json!({
-            "byte_budget": byte_budget,
-            "total_entries": flat.len(),
-            "section_totals": totals,
-            "returned_entries": count,
-            "returned_by_section": returned,
-            "omitted_sections": omitted,
-        });
-        candidate["continuation_token"] = if truncated {
-            serde_json::json!(format!("rollup-budget-v1:{end}"))
-        } else {
-            serde_json::Value::Null
-        };
-        candidate["truncated"] = serde_json::json!(truncated);
-        let size = serde_json::to_vec_pretty(&candidate)
-            .map_err(|error| invalid(&format!("serialize rollup budget response: {error}")))?
-            .len()
-            + 1;
-        if size > byte_budget {
-            break;
-        }
-        if count > 0 || offset == flat.len() {
-            best = Some(candidate);
-        }
-    }
-    best.ok_or_else(|| {
-        invalid(&format!(
-            "byte budget {byte_budget} is too small for rollup response metadata"
-        ))
-    })
-}
-
 fn output_error(error: &io::Error) -> MachineError {
     MachineError::new(
         arch_app::ErrorKind::Internal,
@@ -1898,275 +1182,7 @@ fn output_error(error: &io::Error) -> MachineError {
     )
 }
 
-#[allow(clippy::too_many_lines)] // one stable public discovery document remains reviewable together
-fn capability_manifest() -> serde_json::Value {
-    let commands = robot_commands();
-    serde_json::json!({
-        "manifest_version":"1", "engine":{"name":"elements-rust","version":env!("CARGO_PKG_VERSION")},
-        "discovery_command":"elements-rust --robot-help",
-        "filter_semantics":"conjunctive",
-        "robot_shared_filters":[
-            {"name":"--scope","type":"string","values":["all","production","tests"]},
-            {"name":"--kinds","type":"string","values":["file,package,symbol,module,crate_target"]},
-            {"name":"--limit","type":"integer"}, {"name":"--compact","type":"boolean"},
-            {"name":"--byte-budget","type":"integer","commands":["--robot-graph","--robot-rollup","--robot-context"]},
-            {"name":"--resolution-byte-budget","type":"integer","commands":["--robot-context"]},
-            {"name":"--token-budget","type":"integer","commands":["--robot-graph","--robot-rollup","--robot-context"]},
-            {"name":"--continuation-token","type":"string","commands":["--robot-graph","--robot-rollup","--robot-context"]},
-            {"name":"--direction","type":"string","values":["dependencies","reverse","both"],"commands":["--robot-context"]},
-            {"name":"--depth","type":"integer","commands":["--robot-context"]},
-            {"name":"--format","type":"string","values":["json","toon"]}
-            ,{"name":"--path-prefix","type":"string"}
-            ,{"name":"--language","type":"string"}
-            ,{"name":"--is-test","type":"boolean"}
-            ,{"name":"--is-generated","type":"boolean"}
-            ,{"name":"--layer","type":"string"}
-            ,{"name":"--in-cycle","type":"boolean"}
-            ,{"name":"--package","type":"string"}
-            ,{"name":"--tag","type":"string","repeatable":true}
-        ],
-        "intent_filters":[
-            {"name":"--plan-parent-id","type":"string"},
-            {"name":"--lifecycle","type":"string"},
-            {"name":"--specificity","type":"string"},
-            {"name":"--mismatches-only","type":"boolean"},
-            {"name":"--actionable-only","type":"boolean"},
-            {"name":"--intent-repository","type":"string"},
-            {"name":"--branch","type":"string"},
-            {"name":"--profile","type":"string"},
-            {"name":"--environment","type":"string"},
-            {"name":"--changed-id","type":"string","repeatable":true}
-        ],
-        "schemas":{
-            "robot.context":context_response_schema(),
-            "elements.workflow":arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION,
-            "elements.capabilities.v6":arch_schema::V6_CAPABILITIES_SCHEMA_VERSION,
-            "elements.operation_registry":arch_app::operation_registry::REGISTRY_SCHEMA_VERSION
-        },
-        "structural_operation_registry":{
-            "schema_version":arch_app::operation_registry::REGISTRY_SCHEMA_VERSION,
-            "operations":arch_app::operation_registry::operations()
-        },
-        "robot_context_capabilities":{
-            "query_normalization":{"supported":true,"version":"1.1"},
-            "weighted_resolution":{"supported":true,"version":"1.2","decision_evidence":true},
-            "ambiguity_classes":["strong","ambiguous","weak"],
-            "selected_anchor_cardinality":{"minimum":0,"maximum":3},
-            "multi_anchor":{"supported":true,"policy":"evidence_distinct_union_coverage"},
-            "cursor":{"version":3,"prefix":"context-budget-v3"},
-            "resolution_only_budget":true
-        },
-        "planned_architecture_capabilities":{
-            "legacy_projection":{"supported":true,"schema_versions":["1.1","elements.intent/2.0"]},
-            "v5_projection":{
-                "supported":true,
-                "schema_version":"elements.intent/3.0",
-                "current_revision":true,
-                "singular_primary_realization":true,
-                "reverse_primary_uniqueness":true,
-                "supporting_evidence_is_non_primary":true,
-                "lifecycle_decisions":true,
-                "realization_work_refs":true,
-                "freshness_states":["current","stale","indeterminate"],
-                "resolution_states":["missing","realized","ambiguous","overlap","composed","stale","indeterminate","not_applicable"]
-            }
-        },
-        "native_v6_capabilities":{
-            "discovery":{"command":"elements-rust capabilities --contract-version 6.0","schema_version":arch_schema::V6_CAPABILITIES_SCHEMA_VERSION},
-            "workflow_adapter":{"command":"elements-rust --robot-v6-workflow <request.json> --v6-records <records.jsonl> --change-ledger <changes.jsonl>","contract_version":arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION},
-            "migration_audit":{"command":"elements-rust intent migration-v6-audit","read_only":true},
-            "migration_apply":{"command":"elements-rust intent migration-v6-apply","append_only":true},
-            "reference_version":"4.0",
-            "legacy_default_unchanged":true
-        },
-        "governed_automation": arch_app::automation_machine::capabilities(),
-        "migration_capabilities":{
-            "specification_5_audit":{
-                "supported":true,
-                "read_only":true,
-                "command":"elements-rust intent migration-audit-v5",
-                "source_schema_versions":["1.1","elements.intent/2.0"],
-                "target_schema_version":"elements.intent/3.0",
-                "invents_decomposition":false,
-                "dispositions":[
-                    "concrete_one_to_one_candidate",
-                    "missing_candidate",
-                    "multi_match_needing_decomposition",
-                    "overlap_needing_resolution",
-                    "unmapped_conceptual_record",
-                    "explicit_lifecycle_decision_needed",
-                    "composed_compatible"
-                ]
-            }
-        },
-        "commands":commands.into_iter().map(|(name,schema)| serde_json::json!({
-            "name":format!("elements-rust {name}"),"category":"robot","schema":schema,"formats":["json","toon"],
-            "capabilities": if name == "--robot-cycles" {
-                vec!["cycle_relation_kinds", "cycle_granularity", "cycle_interpretation"]
-            } else if matches!(name, "--robot-plan" | "--robot-plan-node" | "--robot-reconcile") {
-                vec!["planned_architecture_v5", "singular_primary_realization", "current_planned_revision"]
-            } else { Vec::<&str>::new() }
-        })).collect::<Vec<_>>()
-    })
-}
-
-fn robot_commands() -> [(&'static str, &'static str); 19] {
-    [
-        ("--robot-help", "capability.manifest"),
-        ("--robot-summary", "robot.summary"),
-        ("--robot-node", "robot.node"),
-        ("--robot-search", "robot.search"),
-        ("--robot-graph", "robot.graph"),
-        ("--robot-cycles", "robot.cycles"),
-        ("--robot-hotspots", "robot.hotspots"),
-        ("--robot-layers", "robot.layers"),
-        ("--robot-rollup", "robot.rollup"),
-        ("--robot-context", "robot.context"),
-        ("--robot-impact", "robot.impact"),
-        ("--robot-shortest-path", "robot.shortest_path"),
-        ("--robot-topo-sort", "robot.topo_sort"),
-        ("--robot-violations", "robot.violations"),
-        ("--robot-progress", "robot.progress"),
-        ("--robot-plan", "robot.plan"),
-        ("--robot-plan-node", "robot.plan_node"),
-        ("--robot-reconcile", "robot.reconciliation"),
-        (
-            "--robot-v6-workflow",
-            arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION,
-        ),
-    ]
-}
-
-#[allow(clippy::too_many_lines)] // complete public JSON Schema remains auditable in one value
-fn context_response_schema() -> serde_json::Value {
-    serde_json::json!({
-        "$schema":"https://json-schema.org/draft/2020-12/schema",
-        "$id":"https://elements-rust.dev/schemas/robot.context/1.2",
-        "title":"robot.context response",
-        "type":"object",
-        "additionalProperties":false,
-        "required":["schema","schema_version","focus","original_query","normalization","resolution","matched_nodes","context_nodes","boundaries","budget","continuation_token","truncated"],
-        "properties":{
-            "schema":{"const":"robot.context"},
-            "schema_version":{"const":"1.2"},
-            "focus":{"type":"string"},
-            "original_query":{"type":"string"},
-            "normalization":{"$ref":"#/$defs/normalization"},
-            "resolution":{"$ref":"#/$defs/resolution"},
-            "matched_nodes":{"type":"array","items":{"$ref":"#/$defs/context_node"}},
-            "context_nodes":{"type":"array","items":{"$ref":"#/$defs/context_node"}},
-            "boundaries":{"type":"array","items":{"$ref":"#/$defs/boundary"}},
-            "budget":{"$ref":"#/$defs/budget"},
-            "continuation_token":{
-                "type":["string","null"],
-                "description":"Opaque v3 cursor bound to input artifacts, normalization/resolver versions, candidate witnesses, conjunctive filters, direction, depth, and ranked witnesses."
-            },
-            "truncated":{"type":"boolean"}
-        },
-        "$defs":{
-            "ignored_term":{
-                "type":"object","additionalProperties":false,"required":["value","reason"],
-                "properties":{"value":{"type":"string"},"reason":{"type":"string"}}
-            },
-            "protected_term":{
-                "type":"object","additionalProperties":false,"required":["value","kind"],
-                "properties":{"value":{"type":"string"},"kind":{"enum":["exact_id","path","locator","namespaced_tag"]}}
-            },
-            "normalization":{
-                "type":"object","additionalProperties":false,
-                "required":["version","original","terms","phrases","protected_terms","ignored_terms","downweighted_terms"],
-                "properties":{
-                    "version":{"const":"1.1"},"original":{"type":"string"},
-                    "terms":{"type":"array","items":{"type":"string"}},
-                    "phrases":{"type":"array","items":{"type":"string"}},
-                    "protected_terms":{"type":"array","items":{"$ref":"#/$defs/protected_term"}},
-                    "ignored_terms":{"type":"array","items":{"$ref":"#/$defs/ignored_term"}},
-                    "downweighted_terms":{"type":"array","items":{"$ref":"#/$defs/ignored_term"}}
-                }
-            },
-            "anchor_evidence":{
-                "type":"object","additionalProperties":false,
-                "required":["total_score","matched_terms","unmatched_terms","matched_fields","exact_matches","protected_matches","term_rarity","tie_break_reason"],
-                "properties":{
-                    "total_score":{"type":"integer"},
-                    "matched_terms":{"type":"array","items":{"type":"string"}},
-                    "unmatched_terms":{"type":"array","items":{"type":"string"}},
-                    "matched_fields":{"type":"array","items":{"type":"string"}},
-                    "exact_matches":{"type":"array","items":{"type":"string"}},
-                    "protected_matches":{"type":"array","items":{"type":"string"}},
-                    "term_rarity":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["term","document_frequency","score_multiplier"],"properties":{"term":{"type":"string"},"document_frequency":{"type":"integer","minimum":1},"score_multiplier":{"type":"integer","minimum":1}}}},
-                    "tie_break_reason":{"type":"string"}
-                }
-            },
-            "resolution_candidate":{
-                "type":"object","additionalProperties":false,"required":["id","kind","path","summary","layer","evidence"],
-                "properties":{"id":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},"summary":{"type":"string","maxLength":240},"layer":{"type":"string"},"evidence":{"$ref":"#/$defs/anchor_evidence"}}
-            },
-            "resolution":{
-                "type":"object","additionalProperties":false,
-                "required":["resolver_version","confidence","ambiguous","selection_mode","selected_anchor_ids","candidates","decision_evidence","follow_up_guidance"],
-                "properties":{
-                    "resolver_version":{"const":"1.2"},
-                    "confidence":{"enum":["strong","ambiguous","weak"]},
-                    "ambiguous":{"type":"boolean"},
-                    "selection_mode":{"enum":["none","single","multi"]},
-                    "selected_anchor_ids":{"type":"array","maxItems":3,"items":{"type":"string"}},
-                    "candidates":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/resolution_candidate"}},
-                    "decision_evidence":{"type":"object","additionalProperties":false,"required":["matched_salient_terms","total_salient_terms","coverage_basis_points","top_score","runner_up_score","separation_basis_points","exact_locator_match","high_specificity_field","rare_specific_match","multi_anchor_union_coverage_basis_points","thresholds_met","thresholds_missed"],"properties":{"matched_salient_terms":{"type":"integer"},"total_salient_terms":{"type":"integer"},"coverage_basis_points":{"type":"integer","minimum":0,"maximum":10000},"top_score":{"type":"integer"},"runner_up_score":{"type":["integer","null"]},"separation_basis_points":{"type":"integer","minimum":0,"maximum":10000},"exact_locator_match":{"type":"boolean"},"high_specificity_field":{"type":"boolean"},"rare_specific_match":{"type":"boolean"},"multi_anchor_union_coverage_basis_points":{"type":"integer","minimum":0,"maximum":10000},"thresholds_met":{"type":"array","items":{"type":"string"}},"thresholds_missed":{"type":"array","items":{"type":"string"}}}},
-                    "follow_up_guidance":{"type":"array","items":{"type":"string"}}
-                }
-            },
-            "annotation_provenance":{
-                "type":"object",
-                "description":"Direct and structurally inherited annotation fields and their inheritance paths.",
-                "properties":{
-                    "direct_fields":{"type":"array","items":{"type":"string"}},
-                    "inherited_fields":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},
-                    "inheritance_paths":{"type":"object","additionalProperties":{"type":"array","items":{"type":"array","items":{"type":"string"}}}}
-                },
-                "additionalProperties":false
-            },
-            "dependency":{
-                "type":"object",
-                "additionalProperties":false,
-                "required":["id","path","kind","confidence"],
-                "properties":{
-                    "id":{"type":"string"},"path":{"type":"string"},"kind":{"type":"string"},
-                    "confidence":{"type":"number","minimum":0,"maximum":1}
-                }
-            },
-            "context_node":{
-                "type":"object",
-                "additionalProperties":false,
-                "required":["id","kind","path","display_name","tags","annotation_provenance","graph_distance","score","inclusion_reasons","anchor_evidence","strongest_dependencies","strongest_reverse_dependencies"],
-                "properties":{
-                    "id":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},"display_name":{"type":"string"},
-                    "summary":{"type":"string"},"layer":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},
-                    "annotation_provenance":{"$ref":"#/$defs/annotation_provenance"},
-                    "graph_distance":{"type":"integer","minimum":0},"score":{"type":"integer"},
-                    "inclusion_reasons":{"type":"array","items":{"type":"string"}},
-                    "anchor_evidence":{"oneOf":[{"$ref":"#/$defs/anchor_evidence"},{"type":"null"}]},
-                    "strongest_dependencies":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/dependency"}},
-                    "strongest_reverse_dependencies":{"type":"array","maxItems":3,"items":{"$ref":"#/$defs/dependency"}}
-                }
-            },
-            "boundary":{
-                "type":"object","additionalProperties":false,"required":["id","kind","path","reason"],
-                "properties":{"id":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},"reason":{"type":"string"}}
-            },
-            "budget":{
-                "type":"object","additionalProperties":false,"required":["byte_budget","total_ranked_nodes","returned_nodes"],
-                "properties":{
-                    "byte_budget":{"type":"integer","minimum":1},
-                    "total_ranked_nodes":{"type":"integer","minimum":0},
-                    "returned_nodes":{"type":"integer","minimum":0}
-                }
-            }
-        }
-    })
-}
-
-fn read_filter(options: &CommonOptions) -> RobotFilter {
+fn read_filter(options: &StructuralOptions) -> RobotFilter {
     RobotFilter {
         scope: match options.scope {
             Scope::All => "all",
@@ -2188,7 +1204,7 @@ fn read_filter(options: &CommonOptions) -> RobotFilter {
     }
 }
 
-fn graph_filter(options: &CommonOptions, context: Option<&DatasetContext>) -> GraphFilter {
+fn graph_filter(options: &StructuralOptions, context: &DatasetContext) -> GraphFilter {
     let mut kinds = explicit_kinds(&options.kinds);
     if kinds.is_empty() {
         kinds.extend([ElementKind::File, ElementKind::Package]);
@@ -2198,7 +1214,7 @@ fn graph_filter(options: &CommonOptions, context: Option<&DatasetContext>) -> Gr
         tests_only: options.scope == Scope::Tests,
         kinds,
         limit: options.limit,
-        allowed_ids: context.map(|ctx| filtered_ids(ctx, &read_filter(options))),
+        allowed_ids: Some(filtered_ids(context, &read_filter(options))),
     }
 }
 
@@ -2250,8 +1266,8 @@ struct PrimaryProjection {
     continuation: Option<String>,
 }
 
-fn primary_common(read: &PrimaryReadCli) -> CommonOptions {
-    CommonOptions {
+fn primary_common(read: &PrimaryReadCli) -> StructuralOptions {
+    StructuralOptions {
         scope: read.scope,
         kinds: read.kinds.clone(),
         limit: read.limit,
@@ -2265,12 +1281,6 @@ fn primary_common(read: &PrimaryReadCli) -> CommonOptions {
         in_cycle: read.in_cycle,
         package: read.package.clone(),
         tags: read.tags.clone(),
-        // These are canonical projection controls, not legacy handler budgets.
-        byte_budget: None,
-        resolution_byte_budget: None,
-        continuation_token: None,
-        direction: Direction::Both,
-        depth: 1,
     }
 }
 
@@ -2284,39 +1294,34 @@ fn primary_projection(operation_id: &'static str, read: &PrimaryReadCli) -> Prim
 }
 
 fn primary_invocation(
-    command: RobotCommand,
+    command: StructuralCommand,
     operation_id: &'static str,
     read: &PrimaryReadCli,
     working_directory: &Path,
-) -> Result<(Invocation, PrimaryProjection), MachineError> {
+) -> Result<(StructuralInvocation, PrimaryProjection), MachineError> {
     let dataset = DatasetContext::load_with_repository(
         read.dataset.as_deref(),
         working_directory,
         read.repo.as_deref(),
     )?;
     Ok((
-        Invocation {
+        StructuralInvocation {
             command,
             options: primary_common(read),
-            dataset: Some(dataset),
+            dataset,
         },
         primary_projection(operation_id, read),
     ))
 }
 
 fn primary_dispatch(
-    invocation: &Invocation,
+    invocation: &StructuralInvocation,
     projection: &PrimaryProjection,
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> Result<(), MachineError> {
-    let Some(value) = execute(invocation)? else {
-        return Ok(());
-    };
-    let context = invocation
-        .dataset
-        .as_ref()
-        .ok_or_else(|| invalid("canonical structural operation requires a loaded dataset"))?;
+    let value = execute_structural(invocation)?;
+    let context = &invocation.dataset;
     let response = arch_app::structural_output::project_structural_result(
         projection.operation_id,
         &value,
@@ -2680,13 +1685,13 @@ fn run_primary(
     };
     let initialized = match command {
         PrimaryCommand::Summary(read) => primary_invocation(
-            RobotCommand::Summary,
+            StructuralCommand::Summary,
             "structural.summary",
             &read,
             working_directory,
         ),
         PrimaryCommand::Node(options) => primary_invocation(
-            RobotCommand::Node(options.id_or_path),
+            StructuralCommand::Node(options.id_or_path),
             "structural.node",
             &options.read,
             working_directory,
@@ -2700,14 +1705,14 @@ fn run_primary(
                 .limit
                 .get_or_insert(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
             primary_invocation(
-                RobotCommand::Search(options.literal),
+                StructuralCommand::Search(options.literal),
                 "structural.search",
                 &options.read,
                 working_directory,
             )
         }
         PrimaryCommand::Graph(options) => primary_invocation(
-            RobotCommand::GraphAnchor(options.id_or_path),
+            StructuralCommand::Graph(options.id_or_path),
             "structural.graph",
             &options.read,
             working_directory,
@@ -2716,7 +1721,7 @@ fn run_primary(
             read.limit
                 .get_or_insert(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
             primary_invocation(
-                RobotCommand::Cycles,
+                StructuralCommand::Cycles,
                 "structural.cycles",
                 &read,
                 working_directory,
@@ -2726,7 +1731,7 @@ fn run_primary(
             read.limit
                 .get_or_insert(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
             primary_invocation(
-                RobotCommand::Layers,
+                StructuralCommand::Layers,
                 "structural.layers",
                 &read,
                 working_directory,
@@ -2744,7 +1749,7 @@ fn run_primary(
                 ChangeMode::Worktree
             };
             primary_invocation(
-                RobotCommand::Impact {
+                StructuralCommand::Impact {
                     mode,
                     max_depth: options.max_depth,
                 },
@@ -2798,29 +1803,14 @@ where
 {
     let arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
     let first = arguments.get(1).and_then(|value| value.to_str());
-    let robot_compat = arguments.iter().skip(1).any(|value| {
-        value
-            .to_str()
-            .is_some_and(|value| value.starts_with("--robot-"))
-    });
-    if !robot_compat {
-        match first {
-            Some("merge") => return run_merge(arguments, working_directory, stdout, stderr),
-            Some("automation") => {
-                return run_automation(arguments, working_directory, stdout, stderr);
-            }
-            Some("change") => return run_change(arguments, working_directory, stdout, stderr),
-            Some("capabilities") => {
-                return run_capabilities(arguments, working_directory, stdout, stderr);
-            }
-            Some("intent") => return run_intent(arguments, working_directory, stdout, stderr),
-            Some("enrich") => {
-                return run_enrich_compat(arguments, working_directory, stdout, stderr);
-            }
-            Some(_) | None => return run_primary(arguments, working_directory, stdout, stderr),
-        }
+    match first {
+        Some("merge") => run_merge(arguments, working_directory, stdout, stderr),
+        Some("change") => run_change(arguments, working_directory, stdout, stderr),
+        Some("capabilities") => run_capabilities(arguments, working_directory, stdout, stderr),
+        Some("intent") => run_intent(arguments, working_directory, stdout, stderr),
+        Some("enrich") => run_enrich_compat(arguments, working_directory, stdout, stderr),
+        Some(_) | None => run_primary(arguments, working_directory, stdout, stderr),
     }
-    run_robot_compat(arguments, working_directory, stdout, stderr)
 }
 
 fn run_enrich_compat(
@@ -2835,167 +1825,11 @@ fn run_enrich_compat(
         Some("audit") => run_enrich_audit(arguments, working_directory, stdout, stderr),
         Some("import") => run_enrich_import(arguments, working_directory, stderr),
         Some("upsert") => run_enrich_upsert(arguments, working_directory, stdout, stderr),
-        Some("progress" | "reconciliation" | "policy" | "freshness") => {
+        Some("progress" | "reconciliation" | "freshness") => {
             run_enrich_view(arguments, working_directory, stdout, stderr)
         }
         _ => mutation_error(stderr, "unknown enrich compatibility command"),
     }
-}
-
-fn run_robot_compat(
-    arguments: Vec<OsString>,
-    working_directory: &Path,
-    stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> ExitStatus {
-    let cli = match Cli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => {
-            let failed = error.use_stderr();
-            if failed {
-                let _ = write!(stderr, "{error}");
-            } else {
-                let _ = write!(stdout, "{error}");
-            }
-            return if failed {
-                ExitStatus::Failure
-            } else {
-                ExitStatus::Success
-            };
-        }
-    };
-    if let Err(error) = prepare_scaffold(&cli, working_directory, stderr) {
-        let _ = writeln!(stderr, "elements-rust: {error}");
-        return ExitStatus::Failure;
-    }
-    match initialize(cli, working_directory).and_then(|value| dispatch(&value, stdout, stderr)) {
-        Ok(()) => ExitStatus::Success,
-        Err(error) => machine_failure(stderr, error),
-    }
-}
-
-fn run_automation(
-    mut arguments: Vec<OsString>,
-    cwd: &Path,
-    stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> ExitStatus {
-    arguments.remove(1);
-    let cli = match AutomationCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => return clap_status(&error, stdout, stderr),
-    };
-    match cli.command {
-        AutomationCommand::Capabilities => write_json_stdout(
-            stdout,
-            stderr,
-            &arch_app::automation_machine::capabilities(),
-        ),
-        AutomationCommand::Execute(cli) => {
-            let bytes = if cli.stdin {
-                let mut bytes = Vec::new();
-                match io::stdin()
-                    .take((arch_app::automation_machine::MAX_AUTOMATION_REQUEST_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)
-                {
-                    Ok(_) => bytes,
-                    Err(error) => {
-                        return automation_error(
-                            stderr,
-                            &MachineError::new(
-                                arch_app::ErrorKind::Internal,
-                                format!("read automation request from stdin: {error}"),
-                                true,
-                            ),
-                        );
-                    }
-                }
-            } else {
-                let path = resolve_cli_path(
-                    cli.input
-                        .as_deref()
-                        .expect("clap requires one automation input"),
-                    cwd,
-                );
-                match fs::File::open(&path).and_then(|file| {
-                    let mut bytes = Vec::new();
-                    file.take(
-                        (arch_app::automation_machine::MAX_AUTOMATION_REQUEST_BYTES + 1) as u64,
-                    )
-                    .read_to_end(&mut bytes)?;
-                    Ok(bytes)
-                }) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        return automation_error(
-                            stderr,
-                            &MachineError::new(
-                                if error.kind() == io::ErrorKind::NotFound {
-                                    arch_app::ErrorKind::NotFound
-                                } else {
-                                    arch_app::ErrorKind::Internal
-                                },
-                                format!("read automation request {}: {error}", path.display()),
-                                true,
-                            )
-                            .with_detail("path", path.display().to_string()),
-                        );
-                    }
-                }
-            };
-            let request = match arch_app::automation_machine::decode_request(&bytes) {
-                Ok(request) => request,
-                Err(error) => return automation_error(stderr, &error),
-            };
-            let repository = resolve_cli_path(&cli.repo, cwd);
-            let repository = match fs::canonicalize(&repository) {
-                Ok(repository) if repository.is_dir() => repository,
-                Ok(repository) => {
-                    return automation_error(
-                        stderr,
-                        &MachineError::new(
-                            arch_app::ErrorKind::InvalidInput,
-                            "automation repository is not a directory",
-                            false,
-                        )
-                        .with_detail("path", repository.display().to_string()),
-                    );
-                }
-                Err(error) => {
-                    return automation_error(
-                        stderr,
-                        &MachineError::new(
-                            arch_app::ErrorKind::NotFound,
-                            format!("resolve automation repository: {error}"),
-                            true,
-                        )
-                        .with_detail("path", repository.display().to_string()),
-                    );
-                }
-            };
-            match arch_app::automation_machine::execute(&repository, &request) {
-                Ok(response) => write_json_stdout(stdout, stderr, &response),
-                Err(error) => automation_error(stderr, &error),
-            }
-        }
-    }
-}
-
-fn automation_error(stderr: &mut impl io::Write, error: &MachineError) -> ExitStatus {
-    let value = serde_json::json!({
-        "response_version": arch_app::automation_machine::AUTOMATION_MACHINE_RESPONSE_VERSION,
-        "contract_version": arch_app::automation_machine::AUTOMATION_MACHINE_CONTRACT_VERSION,
-        "error": {
-            "kind": error.kind.as_str(),
-            "code": error.code,
-            "message": error.message,
-            "recoverable": error.recoverable,
-            "details": error.details,
-        }
-    });
-    let _ = serde_json::to_writer(&mut *stderr, &value);
-    let _ = writeln!(stderr);
-    ExitStatus::Failure
 }
 
 fn run_intent(
@@ -4308,19 +3142,11 @@ fn run_enrich_view(
             cli.environment,
             cli.changed_ids.into_iter().collect(),
         );
-        if command == "policy" {
-            arch_app::enrich_views::policy(&context, &intent).and_then(|value| {
-                serde_json::to_value(value).map_err(|error| {
-                    MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false)
-                })
+        arch_app::enrich_views::reconciliation(&context, &intent).and_then(|value| {
+            serde_json::to_value(value).map_err(|error| {
+                MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false)
             })
-        } else {
-            arch_app::enrich_views::reconciliation(&context, &intent).and_then(|value| {
-                serde_json::to_value(value).map_err(|error| {
-                    MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false)
-                })
-            })
-        }
+        })
     };
     match value {
         Ok(value) => {
@@ -4339,69 +3165,6 @@ fn run_enrich_view(
             }
         }
         Err(error) => mutation_error(stderr, &error.message),
-    }
-}
-
-fn prepare_scaffold(
-    cli: &Cli,
-    working_directory: &std::path::Path,
-    stderr: &mut impl io::Write,
-) -> Result<(), String> {
-    if cli.scaffold_check == ScaffoldCheck::Off
-        || cli.robot_help
-        || cli.robot_diff
-        || cli.robot_impact
-        || cli.robot_v6_workflow.is_some()
-    {
-        return Ok(());
-    }
-    let artifact = if let Some(dataset) = &cli.dataset {
-        let path = if dataset.is_absolute() {
-            dataset.clone()
-        } else {
-            working_directory.join(dataset)
-        };
-        (path
-            .file_name()
-            .is_some_and(|name| name == "elements.scaffold.jsonl"))
-        .then_some(path)
-    } else {
-        working_directory
-            .ancestors()
-            .map(|directory| directory.join(arch_app::DEFAULT_SCAFFOLD))
-            .find(|path| path.is_file())
-    };
-    let Some(artifact) = artifact else {
-        return Ok(());
-    };
-    let repo = if let Some(repo) = &cli.repo {
-        if repo.is_absolute() {
-            repo.clone()
-        } else {
-            working_directory.join(repo)
-        }
-    } else {
-        let Ok(repo) = arch_app::scaffold::repository_root(&artifact) else {
-            return Ok(());
-        };
-        repo
-    };
-    if arch_app::scaffold::freshness_status(Some(&repo), &artifact) != "stale" {
-        return Ok(());
-    }
-    match cli.scaffold_check {
-        ScaffoldCheck::Warn => writeln!(
-            stderr,
-            "elements-rust: warning: scaffold {} is stale; run `elements-rust scaffold --repo {}` explicitly to refresh",
-            artifact.display(),
-            repo.display()
-        )
-        .map_err(|error| error.to_string()),
-        ScaffoldCheck::Refresh => Err(format!(
-            "--scaffold-check=refresh is no longer available on read commands; run `elements-rust scaffold --repo {}` explicitly",
-            repo.display()
-        )),
-        ScaffoldCheck::Off => Ok(()),
     }
 }
 
@@ -4600,71 +3363,6 @@ mod tests {
         format!(
             r#"{{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"{id}","revision":1,"action":"modify","reason":"CLI fixture","element_ids":["el:api"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{{}},"outcome":"completed"}}"#
         )
-    }
-
-    #[test]
-    fn robot_manifest_advertises_versioned_v5_planning_semantics() {
-        let manifest = capability_manifest();
-        let v5 = &manifest["planned_architecture_capabilities"]["v5_projection"];
-        assert_eq!(v5["schema_version"], "elements.intent/3.0");
-        assert_eq!(v5["singular_primary_realization"], true);
-        assert_eq!(v5["reverse_primary_uniqueness"], true);
-        assert!(
-            v5["resolution_states"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::json!("overlap"))
-        );
-        let plan = manifest["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|command| command["name"] == "elements-rust --robot-plan")
-            .unwrap();
-        assert!(
-            plan["capabilities"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::json!("planned_architecture_v5"))
-        );
-        assert_eq!(
-            manifest["migration_capabilities"]["specification_5_audit"]["read_only"],
-            true
-        );
-        assert_eq!(
-            manifest["migration_capabilities"]["specification_5_audit"]["invents_decomposition"],
-            false
-        );
-    }
-
-    #[test]
-    fn robot_manifest_projects_the_canonical_structural_registry() {
-        let manifest = capability_manifest();
-        let registry = &manifest["structural_operation_registry"];
-        assert_eq!(
-            registry["schema_version"],
-            arch_app::operation_registry::REGISTRY_SCHEMA_VERSION
-        );
-        assert_eq!(
-            registry["operations"],
-            serde_json::to_value(arch_app::operation_registry::operations()).unwrap()
-        );
-        let operations = registry["operations"].as_array().unwrap();
-        assert_eq!(
-            operations.len(),
-            arch_app::operation_registry::operations().len()
-        );
-        assert!(operations.iter().all(|operation| {
-            let id = operation["id"].as_str().unwrap();
-            !id.contains("context")
-                && !id.contains("task")
-                && !id.contains("automation")
-                && operation["compatibility_aliases"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|alias| alias["hidden"] == true && alias["deprecated"] == true)
-        }));
     }
 
     #[test]
@@ -4894,29 +3592,16 @@ mod tests {
             serde_json::json!(["change", "resolve"])
         );
         assert_eq!(capabilities["capabilities"][0]["read_only"], true);
-        assert_eq!(
-            capabilities["capabilities"][1]["command"],
-            serde_json::json!(["intent", "resolve"])
+        assert_eq!(capabilities["capabilities"].as_array().unwrap().len(), 1);
+        let schema = "elements.change/2.0";
+        assert!(
+            capabilities["record_schema_versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == schema),
+            "missing live schema {schema}"
         );
-        assert_eq!(
-            capabilities["capabilities"][1]["operation"],
-            "planned_element.resolve"
-        );
-        assert_eq!(
-            capabilities["capabilities"][1]["contract_version"],
-            "elements.planned-element-resolution/1.0"
-        );
-        assert_eq!(capabilities["capabilities"][1]["read_only"], true);
-        for schema in ["elements.change/2.0", "elements.intent/3.0"] {
-            assert!(
-                capabilities["record_schema_versions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|value| value == schema),
-                "missing live schema {schema}"
-            );
-        }
 
         stdout.clear();
         assert_eq!(
@@ -4939,28 +3624,37 @@ mod tests {
             .collect::<BTreeSet<_>>();
         for operation in [
             "planned_assertion.records",
+            "semantic_graph.records",
             "relationship_registry.records",
             "observation_coverage.records",
             "correspondence.records",
             "reconciliation.records",
-            "migration.audit",
-            "migration.apply",
             "change_anchor.records",
             "lens_registry.records",
-            "workflow.orient",
-            "workflow.get_change_contract",
         ] {
             assert!(operations.contains(operation), "missing {operation}");
         }
-        assert_eq!(
-            native["capabilities"]
-                .as_array()
-                .unwrap()
+        assert_eq!(operations.len(), 8);
+        assert!(operations.iter().all(|operation| {
+            !operation.starts_with("workflow.")
+                && !operation.starts_with("migration.")
+                && !operation.starts_with("legacy.")
+        }));
+        let structural_operations = native["structural_operations"].as_array().unwrap();
+        for (operation, route) in [
+            ("architecture.reconcile", "reconcile"),
+            ("architecture.explain", "explain"),
+        ] {
+            let operation = structural_operations
                 .iter()
-                .find(|capability| capability["operation"] == "migration.apply")
-                .unwrap()["command"],
-            serde_json::json!(["intent", "migration-v6-apply"])
-        );
+                .find(|candidate| candidate["id"] == operation)
+                .unwrap();
+            assert!(
+                operation["transports"].as_array().unwrap().iter().any(
+                    |binding| binding["transport"] == "direct_cli" && binding["route"] == route
+                )
+            );
+        }
 
         stdout.clear();
         assert_eq!(
@@ -4986,134 +3680,6 @@ mod tests {
         );
         assert_eq!(fs::read(ledger_path).unwrap(), original);
         assert!(stderr.is_empty());
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)] // complete typed pagination and authority-boundary proof
-    fn robot_v6_workflow_is_typed_deterministic_bounded_and_foreign_write_free() {
-        let root = tempfile::tempdir().unwrap();
-        let records = root.path().join("records.jsonl");
-        let changes = root.path().join("changes.jsonl");
-        let request = root.path().join("request.json");
-        let goals = root.path().join("goals.jsonl");
-        let beads = root.path().join("beads.jsonl");
-        fs::write(
-            &records,
-            include_bytes!("../../../testdata/specification-v6/wire-contracts.jsonl"),
-        )
-        .unwrap();
-        fs::write(
-            &changes,
-            include_bytes!("../../../testdata/specification-v6/change-anchors.jsonl"),
-        )
-        .unwrap();
-        fs::write(&goals, b"foreign-goals-authority\n").unwrap();
-        fs::write(&beads, b"foreign-beads-authority\n").unwrap();
-        fs::write(
-            &request,
-            br#"{"schema_version":"elements.workflow/1.0","role":"planner","detail":"expert","page":{"limit":1,"max_bytes":32768,"max_tokens":8192},"operation":"orient","focus_element_ids":[]}"#,
-        )
-        .unwrap();
-        let before = [
-            fs::read(&records).unwrap(),
-            fs::read(&changes).unwrap(),
-            fs::read(&goals).unwrap(),
-            fs::read(&beads).unwrap(),
-        ];
-        let run = || {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let status = run_from(
-                [
-                    "x",
-                    "--robot-v6-workflow",
-                    "request.json",
-                    "--v6-records",
-                    "records.jsonl",
-                    "--change-ledger",
-                    "changes.jsonl",
-                    "--scaffold-check",
-                    "off",
-                ],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            );
-            assert_eq!(
-                status,
-                ExitStatus::Success,
-                "{}",
-                String::from_utf8_lossy(&stderr)
-            );
-            assert!(stderr.is_empty());
-            stdout
-        };
-        let first = run();
-        let second = run();
-        assert_eq!(first, second);
-        let response: serde_json::Value = serde_json::from_slice(&first).unwrap();
-        assert_eq!(response["schema_version"], "elements.workflow/1.0");
-        assert_eq!(response["operation"], "orient");
-        assert_eq!(response["page"]["returned"], 1);
-        assert_eq!(response["page"]["has_more"], true);
-        assert!(response["page"]["continuation"].is_string());
-        let continuation = response["page"]["continuation"].as_str().unwrap();
-        let mut next_request = serde_json::json!({
-            "schema_version": "elements.workflow/1.0",
-            "role": "planner",
-            "detail": "expert",
-            "page": {
-                "continuation": continuation,
-                "limit": 1,
-                "max_bytes": 32768,
-                "max_tokens": 8192
-            },
-            "operation": "orient",
-            "focus_element_ids": []
-        });
-        fs::write(&request, serde_json::to_vec(&next_request).unwrap()).unwrap();
-        let next = run();
-        let next_response: serde_json::Value = serde_json::from_slice(&next).unwrap();
-        assert_eq!(next_response["page"]["offset"], 1);
-        assert_eq!(
-            next_response["source_content_witness"],
-            response["source_content_witness"]
-        );
-        assert_eq!(next_response["authority"], response["authority"]);
-        assert_eq!(fs::read(records).unwrap(), before[0]);
-        assert_eq!(fs::read(changes).unwrap(), before[1]);
-        assert_eq!(fs::read(&goals).unwrap(), before[2]);
-        assert_eq!(fs::read(&beads).unwrap(), before[3]);
-
-        next_request["schema_version"] = serde_json::json!("elements.workflow/99.0");
-        next_request["page"]["continuation"] = serde_json::Value::Null;
-        fs::write(&request, serde_json::to_vec(&next_request).unwrap()).unwrap();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(
-            run_from(
-                [
-                    "x",
-                    "--robot-v6-workflow",
-                    "request.json",
-                    "--v6-records",
-                    "records.jsonl",
-                    "--change-ledger",
-                    "changes.jsonl",
-                    "--scaffold-check",
-                    "off",
-                ],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            ),
-            ExitStatus::Failure
-        );
-        assert!(stdout.is_empty());
-        let error: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
-        assert_eq!(error["error"]["kind"], "invalid_input");
-        assert_eq!(fs::read(&goals).unwrap(), before[2]);
-        assert_eq!(fs::read(&beads).unwrap(), before[3]);
     }
 
     #[test]
@@ -5570,45 +4136,6 @@ mod tests {
     }
 
     #[test]
-    fn proposed_plan_review_state_is_independent_of_enrichment_progress() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".elements")).unwrap();
-        fs::write(
-            root.path().join(".elements/elements.scaffold.jsonl"),
-            "{\"record_type\":\"element\",\"id\":\"file:a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/a.rs\"}}\n",
-        )
-        .unwrap();
-        fs::write(
-            root.path().join(".elements/elements.intent.jsonl"),
-            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:a\",\"provenance\":\"declared\",\"name\":\"A\",\"specificity\":\"file\",\"lifecycle\":\"proposed\"}\n",
-        )
-        .unwrap();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(
-            run_from(["x", "--robot-plan"], root.path(), &mut stdout, &mut stderr),
-            ExitStatus::Success
-        );
-        let plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(plan["status"], "not_evaluated");
-        assert_eq!(plan["awaiting_review_count"], 1);
-
-        stdout.clear();
-        assert_eq!(
-            run_from(
-                ["x", "--robot-progress"],
-                root.path(),
-                &mut stdout,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        let progress: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(progress["total"], 1);
-        assert_eq!(progress["missing"], 1);
-    }
-
-    #[test]
     fn invalid_intent_upsert_is_atomic_and_input_conflict_is_rejected() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join(".elements")).unwrap();
@@ -5656,159 +4183,6 @@ mod tests {
             ExitStatus::Failure
         );
         assert!(String::from_utf8_lossy(&stderr).contains("cannot be used with"));
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)] // one end-to-end fixture covers the shared plan command surface
-    fn planned_architecture_robot_commands_share_context_and_filters() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".elements")).unwrap();
-        fs::write(
-            root.path().join(".elements/elements.scaffold.jsonl"),
-            "{\"record_type\":\"element\",\"id\":\"file:core\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/core.rs\"}}\n",
-        )
-        .unwrap();
-        fs::write(
-            root.path().join(DEFAULT_INTENT),
-            concat!(
-                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:root\",\"provenance\":\"declared\",\"name\":\"Root\",\"specificity\":\"conceptual\",\"lifecycle\":\"accepted\",\"realization\":\"unspecified\"}\n",
-                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:core\",\"provenance\":\"declared\",\"name\":\"Core\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:root\",\"mappings\":[{\"id\":\"core\",\"element_ids\":[\"file:core\"],\"cardinality\":\"one\"}]}\n",
-                "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:future\",\"provenance\":\"declared\",\"name\":\"Future\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"parent_id\":\"plan:root\",\"mappings\":[{\"id\":\"future\",\"element_ids\":[\"file:future\"],\"cardinality\":\"one\"}]}\n"
-            ),
-        )
-        .unwrap();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(
-            run_from(
-                [
-                    "x",
-                    "--robot-plan",
-                    "--plan-parent-id",
-                    "plan:root",
-                    "--lifecycle",
-                    "accepted",
-                    "--specificity",
-                    "file",
-                    "--limit",
-                    "1",
-                ],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            ),
-            ExitStatus::Success
-        );
-        let plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(plan["nodes"][0]["id"], "plan:core");
-        assert_eq!(plan["nodes"][0]["observed_ids"][0], "file:core");
-        assert_eq!(plan["nodes"][0]["conformance"], "conforming");
-
-        stdout.clear();
-        assert_eq!(
-            run_from(
-                ["x", "--robot-plan", "--actionable-only", "--compact"],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            ),
-            ExitStatus::Success
-        );
-        let gaps: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(gaps["nodes"].as_array().unwrap().len(), 1);
-        assert_eq!(gaps["nodes"][0]["id"], "plan:future");
-        assert_eq!(gaps["nodes"][0]["actionable"], true);
-        assert_eq!(gaps["advisories"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            gaps["advisories"][0]["code"],
-            "preserve_bead_for_managed_change"
-        );
-        assert_eq!(
-            gaps["advisories"][0]["message"],
-            "If a Bead is created and this gap is implemented, cite its ID in the resulting managed Element change bead_refs."
-        );
-
-        stdout.clear();
-        assert_eq!(
-            run_from(
-                [
-                    "x",
-                    "intent",
-                    "mapping",
-                    "--id",
-                    "src/core.rs",
-                    "--mapping-id",
-                    "core-file",
-                ],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            ),
-            ExitStatus::Success
-        );
-        let mapping: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(mapping["observed_id"], "file:core");
-        assert_eq!(mapping["recommended"]["mapping"]["id"], "core-file");
-        assert_eq!(
-            mapping["alternatives"][1]["mapping"]["selector"]["kinds"][0],
-            "file"
-        );
-
-        stdout.clear();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "--robot-plan-node", "plan:core", "--compact"],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            ),
-            ExitStatus::Success
-        );
-        let node: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(node["node"]["parent_id"], "plan:root");
-        assert!(node.get("advisories").is_none());
-
-        stdout.clear();
-        assert_eq!(
-            run_from(
-                ["x", "--robot-plan-node", "plan:future", "--compact"],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            ),
-            ExitStatus::Success
-        );
-        let actionable_node: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(actionable_node["advisories"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            actionable_node["advisories"][0]["code"],
-            "preserve_bead_for_managed_change"
-        );
-
-        stdout.clear();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                [
-                    "x",
-                    "--robot-reconcile",
-                    "--intent-repository",
-                    "example",
-                    "--branch",
-                    "main",
-                    "--limit",
-                    "1",
-                ],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            ),
-            ExitStatus::Success
-        );
-        let reconciliation: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(reconciliation["status"], "evaluated");
-        assert!(reconciliation["result"]["findings"].is_array());
     }
 
     #[test]
@@ -5908,69 +4282,6 @@ mod tests {
                 .unwrap()
                 .0
         );
-    }
-
-    #[test]
-    fn accepts_dataset_before_or_after_robot_flag_and_common_options() {
-        for args in [
-            vec![
-                "elements-rust",
-                "data.jsonl",
-                "--robot-summary",
-                "--scope=production",
-            ],
-            vec![
-                "elements-rust",
-                "--robot-summary",
-                "--scope",
-                "production",
-                "data.jsonl",
-            ],
-        ] {
-            let cli = Cli::try_parse_from(args).unwrap();
-            assert_eq!(cli.dataset, Some(PathBuf::from("data.jsonl")));
-            assert_eq!(cli.scope, Scope::Production);
-        }
-    }
-
-    #[test]
-    fn parses_all_typed_command_shapes() {
-        assert!(matches!(
-            Cli::try_parse_from(["x", "--robot-node", "file:x"])
-                .unwrap()
-                .command()
-                .unwrap(),
-            RobotCommand::Node(_)
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["x", "--robot-search=q"])
-                .unwrap()
-                .command()
-                .unwrap(),
-            RobotCommand::Search(_)
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["x", "--robot-shortest-path", "a", "b"])
-                .unwrap()
-                .command()
-                .unwrap(),
-            RobotCommand::ShortestPath { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["x", "--robot-diff", "--old=a", "--new", "b"])
-                .unwrap()
-                .command()
-                .unwrap(),
-            RobotCommand::Diff { .. }
-        ));
-    }
-
-    #[test]
-    fn rejects_conflicting_commands_and_invalid_shared_values() {
-        assert!(Cli::try_parse_from(["x", "--robot-summary", "--robot-graph"]).is_err());
-        assert!(Cli::try_parse_from(["x", "--robot-summary", "--scope", "other"]).is_err());
-        assert!(Cli::try_parse_from(["x", "--robot-summary", "--kinds", "file,bogus"]).is_err());
-        assert!(Cli::try_parse_from(["x", "--robot-summary", "--limit", "-1"]).is_err());
     }
 
     #[test]
@@ -6095,7 +4406,12 @@ mod tests {
         assert!(stdout.is_empty());
         let error: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
         assert_eq!(error["error"]["kind"], "invalid_input");
-        assert_eq!(error["error"]["details"]["expected_operation"], "reconcile");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("invalid primary v6 workflow request")
+        );
     }
 
     #[test]
@@ -6280,27 +4596,11 @@ mod tests {
     }
 
     #[test]
-    fn discovers_default_from_subdirectory_and_loads_adjacent_annotations() {
-        let root = fixture();
-        let nested = root.path().join("a/b");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(root.path().join(".elements/elements.annotations.jsonl"), "").unwrap();
-        let cli = Cli::try_parse_from(["x", "--robot-summary"]).unwrap();
-        let invocation = initialize(cli, &nested).unwrap();
-        let context = invocation.dataset.unwrap();
-        assert_eq!(context.artifact_root, root.path());
-        assert_eq!(
-            context.annotation_path,
-            root.path().join(".elements/elements.annotations.jsonl")
-        );
-    }
-
-    #[test]
     fn parse_and_load_failures_never_pollute_stdout() {
         let root = tempfile::tempdir().unwrap();
         for args in [
-            vec!["x", "--robot-summary", "--scope", "wrong"],
-            vec!["x", "--robot-summary", "missing.jsonl"],
+            vec!["x", "summary", "--scope", "wrong"],
+            vec!["x", "summary", "--dataset", "missing.jsonl"],
         ] {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -6438,103 +4738,6 @@ mod tests {
     }
 
     #[test]
-    fn scaffold_check_warn_refresh_and_off_keep_machine_output_clean() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".git")).unwrap();
-        fs::write(root.path().join("go.mod"), "module example.com/check\n").unwrap();
-        fs::write(
-            root.path().join("main.go"),
-            "package main\nfunc main() {}\n",
-        )
-        .unwrap();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(
-            run_from(
-                ["x", "scaffold", "--repo", root.path().to_str().unwrap()],
-                root.path(),
-                &mut stdout,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        fs::write(
-            root.path().join("main.go"),
-            "package main\nfunc main() {}\nfunc New() {}\n",
-        )
-        .unwrap();
-
-        stdout.clear();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "--robot-summary", "--scaffold-check=warn"],
-                root.path(),
-                &mut stdout,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        let warning_summary: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(warning_summary["scaffold_status"], "stale");
-        assert!(String::from_utf8_lossy(&stderr).contains("warning"));
-
-        stdout.clear();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "--robot-summary", "--scaffold-check=off"],
-                root.path(),
-                &mut stdout,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        assert!(stderr.is_empty());
-
-        stdout.clear();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "--robot-summary", "--scaffold-check=refresh"],
-                root.path(),
-                &mut stdout,
-                &mut stderr
-            ),
-            ExitStatus::Failure
-        );
-        assert!(stdout.is_empty());
-        assert!(String::from_utf8_lossy(&stderr).contains("no longer available"));
-        assert_eq!(
-            arch_app::scaffold::freshness_status(
-                Some(root.path()),
-                &root.path().join(arch_app::DEFAULT_SCAFFOLD)
-            ),
-            "stale"
-        );
-
-        stdout.clear();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "scaffold", "--repo", root.path().to_str().unwrap()],
-                root.path(),
-                &mut stdout,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        assert_eq!(
-            arch_app::scaffold::freshness_status(
-                Some(root.path()),
-                &root.path().join(arch_app::DEFAULT_SCAFFOLD)
-            ),
-            "fresh"
-        );
-    }
-
-    #[test]
     fn enrich_request_cli_supports_pending_compact_and_jsonl() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join(".elements")).unwrap();
@@ -6641,94 +4844,6 @@ mod tests {
         );
         let summary: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
         assert_eq!(summary["dry_run"], true);
-    }
-
-    #[test]
-    fn enrichment_views_match_robot_progress_and_shared_policy() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join(".elements")).unwrap();
-        fs::write(root.path().join(".elements/elements.scaffold.jsonl"), concat!("{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n", "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n", "{\"record_type\":\"dependency\",\"id\":\"d\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\"}\n")).unwrap();
-        fs::write(root.path().join(".elements/elements.annotations.jsonl"), "{\"id\":\"b\",\"summary\":\"done\",\"ai\":{\"architectural_layer\":\"domain\",\"confidence\":0.9}}\n").unwrap();
-        fs::write(root.path().join(".elements/elements.intent.jsonl"), "{\"schema_version\":\"1.0\",\"record_type\":\"relationship_rule\",\"id\":\"deny\",\"provenance\":\"declared\",\"disposition\":\"forbidden\",\"sources\":{\"element_ids\":[\"a\"]},\"targets\":{\"element_ids\":[\"b\"]},\"relationship_kinds\":[\"import\"],\"enforcement\":\"error\"}\n").unwrap();
-        let mut compact_progress = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(
-            run_from(
-                ["x", "--robot-progress"],
-                root.path(),
-                &mut compact_progress,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        let compact_progress: serde_json::Value =
-            serde_json::from_slice(&compact_progress).unwrap();
-        let mut rich = Vec::new();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "enrich", "progress"],
-                root.path(),
-                &mut rich,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        let rich: serde_json::Value = serde_json::from_slice(&rich).unwrap();
-        assert_eq!(compact_progress["total"], rich["coverage"]["total"]);
-        assert_eq!(compact_progress["complete"], rich["coverage"]["complete"]);
-        assert_eq!(rich["actionable"].as_array().unwrap().len(), 1);
-        let mut policy = Vec::new();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "enrich", "policy", "--compact"],
-                root.path(),
-                &mut policy,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        assert!(!String::from_utf8_lossy(&policy).contains("\n  "));
-        let policy: serde_json::Value = serde_json::from_slice(&policy).unwrap();
-        assert_eq!(policy["summary"]["errors"], 1);
-        assert_eq!(policy["violations"][0]["intent_id"], "deny");
-        let mut reconciliation = Vec::new();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "enrich", "reconciliation", "--compact"],
-                root.path(),
-                &mut reconciliation,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&reconciliation).unwrap()["status"],
-            "evaluated"
-        );
-        let mut freshness = Vec::new();
-        stderr.clear();
-        assert_eq!(
-            run_from(
-                ["x", "enrich", "freshness"],
-                root.path(),
-                &mut freshness,
-                &mut stderr
-            ),
-            ExitStatus::Success
-        );
-        let freshness: serde_json::Value = serde_json::from_slice(&freshness).unwrap();
-        assert_eq!(freshness["artifacts"][0]["kind"], "scaffold");
-        assert_eq!(freshness["artifacts"][1]["kind"], "intent");
-        assert!(
-            freshness["artifacts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|item| item["reasons"].is_array() && item["refresh_actions"].is_array())
-        );
     }
 
     #[test]

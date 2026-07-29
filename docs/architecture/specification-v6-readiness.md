@@ -35,18 +35,18 @@ more focused tests that supply additional depth for each behavior.
 | # | Acceptance scenario | Exact Elements evidence | Readiness interpretation |
 |---:|---|---|---|
 | 1 | A planned package retains one primary observed package while adding selected required children. | `crates/elements-core/src/planned_assertions.rs` — `node_realization_and_composition_closure_remain_independent_assertions`; `crates/elements-core/src/reconciliation_v6.rs` — `golden_inputs_produce_separate_local_and_aggregate_node_results`; fixture [`wire-contracts.jsonl`](../../testdata/specification-v6/wire-contracts.jsonl). | **Executable.** Direct realization and aggregate child conformance remain separate. |
-| 2 | Extra observed functions remain allowed without synthetic planned records. | `crates/elements-app/src/workflow_v6.rs` — `concise_architecture_projection_preserves_every_open_world_distinction` asserts an unplanned observed row has no assertion and that the level-skip ellipsis has no observed record; `proposed_change_check_is_byte_for_byte_read_only_and_never_hard_gates`. | **Executable.** The projection labels exact observed records as unplanned and does not persist or synthesize planned records. |
+| 2 | Extra observed functions remain allowed without synthetic planned records. | `crates/elements-app/src/workflow_v6.rs` — `concise_architecture_projection_preserves_every_open_world_distinction` asserts an unplanned observed row has no assertion and that the level-skip ellipsis has no observed record. | **Executable.** The projection labels exact observed records as unplanned and does not persist or synthesize planned records. |
 | 3 | A planned function may be constrained beneath a codebase across unspecified package levels. | `crates/elements-core/src/reconciliation_v6.rs` — `placement_supports_direct_descendant_level_skips_and_intermediate_policies`; `crates/elements-core/src/planned_assertions.rs` — `relationship_and_level_skipping_targets_retain_typed_constraints_and_work_refs`; placement record in [`wire-contracts.jsonl`](../../testdata/specification-v6/wire-contracts.jsonl). | **Executable.** Descendant-path placement, allowed/prohibited intermediate kinds, and exact path witnesses are typed and reconciled. |
-| 4 | One observed snapshot supports source, semantic, build, and dependency lenses without identity corruption. | `crates/elements-core/src/semantic_graph.rs` — `source_semantic_build_and_dependency_lenses_preserve_shared_identity`, `sparse_lens_participation_is_not_an_error`; `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_eight_versioned_operations` includes `show_lens`. | **Executable.** Lens projections reuse stable observed identities. Viewer interaction with those lenses remains dogfood evidence. |
+| 4 | One observed snapshot supports source, semantic, build, and dependency lenses without identity corruption. | `crates/elements-core/src/semantic_graph.rs` — `source_semantic_build_and_dependency_lenses_preserve_shared_identity`, `sparse_lens_participation_is_not_an_error`; `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_five_versioned_operations` includes `show_lens`. | **Executable.** Lens projections reuse stable observed identities. Viewer interaction with those lenses remains dogfood evidence. |
 | 5 | An absent required relationship is `missing` only with sufficient coverage and otherwise `indeterminate`. | `crates/elements-schema/src/specification_v6.rs` — `absent_relationship_needs_coverage_before_missing`; `crates/elements-core/src/reconciliation_v6.rs` — `required_and_prohibited_relationships_respect_coverage_and_freshness`; coverage records in [`wire-contracts.jsonl`](../../testdata/specification-v6/wire-contracts.jsonl). | **Executable.** Negative conclusions require compatible complete coverage; incomplete or stale evidence degrades safely. |
-| 6 | An observed prohibited relationship produces an explainable violation. | `crates/elements-core/src/reconciliation_v6.rs` — `required_and_prohibited_relationships_respect_coverage_and_freshness`; `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_eight_versioned_operations` exercises `explain_violation`; prohibited assertion and observed relationship records in [`wire-contracts.jsonl`](../../testdata/specification-v6/wire-contracts.jsonl). | **Executable.** The finding retains assertion, relationship, endpoint, coverage, and input witnesses. |
+| 6 | An observed prohibited relationship produces an explainable violation. | `crates/elements-core/src/reconciliation_v6.rs` — `required_and_prohibited_relationships_respect_coverage_and_freshness`; `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_five_versioned_operations` exercises `explain_violation`; prohibited assertion and observed relationship records in [`wire-contracts.jsonl`](../../testdata/specification-v6/wire-contracts.jsonl). | **Executable.** The finding retains assertion, relationship, endpoint, coverage, and input witnesses. |
 | 7 | Planned and observed identities, revisions, witnesses, and applicability remain auditable. | `crates/elements-schema/src/specification_v6.rs` — `golden_witnesses_and_jsonl_round_trip_deterministically`; `crates/elements-core/src/correspondence.rs` — `history_is_contiguous_bounded_and_canonicalized`; `crates/elements-app/src/workflow_v6.rs` — `concise_and_expert_roles_share_authority_but_expert_preserves_trace`. | **Executable.** Canonical records and expert retrieval traces retain exact identities and witnesses. |
-| 8 | Goal fulfillment, architecture conformance, Bead lifecycle, and Element-change evidence remain independent. | `crates/elements-schema/src/specification_v6.rs` — `foreign_authority_is_rejected_even_inside_namespaced_extensions`; `crates/elements-app/tests/change_provenance_conformance.rs` — `v4_reference_provenance_round_trips_offline_and_rejects_wrong_authority`; `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_eight_versioned_operations` checks unsupported authority claims. | **Executable boundary evidence.** Elements retains typed references but cannot prove any foreign provider state. |
-| 9 | A normal human workflow does not require manual graph construction or relationship-plane management. | `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_eight_versioned_operations`, `concise_architecture_projection_preserves_every_open_world_distinction`; `crates/elements-session-server/src/lib.rs` — `protocol_v12_gates_and_delegates_all_v6_workflows_without_external_writes`. | **Partly executable, deferred dogfood.** Concise workflows and session methods exist; actual Viewer usability must be observed in a separately authorized cross-application run. |
-| 10 | An agent can obtain a bounded change contract containing constraints, freedom, evidence, omissions, and validation. | `crates/elements-app/src/workflow_v6.rs` — `change_contract_pages_nested_sections_and_retains_v3_amendments`, `pages_are_hard_bounded_deterministic_and_stale_safe`; `crates/elements-cli/src/main.rs` — `robot_v6_workflow_is_typed_deterministic_bounded_and_foreign_write_free`. | **Executable.** Byte/token/item bounds and opaque continuation are enforced by the shared service and exposed by CLI/session adapters. |
+| 8 | Goal fulfillment, architecture conformance, Bead lifecycle, and Element-change evidence remain independent. | `crates/elements-schema/src/specification_v6.rs` — `foreign_authority_is_rejected_even_inside_namespaced_extensions`; `crates/elements-app/tests/change_provenance_conformance.rs` — `v4_reference_provenance_round_trips_offline_and_rejects_wrong_authority`; `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_five_versioned_operations` checks unsupported authority claims. | **Executable boundary evidence.** Elements retains typed references but cannot prove any foreign provider state. |
+| 9 | A normal human workflow does not require manual graph construction or relationship-plane management. | `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_five_versioned_operations`, `concise_architecture_projection_preserves_every_open_world_distinction`; `crates/elements-session-server/src/lib.rs` — `protocol_v12_gates_and_delegates_all_v6_workflows_without_external_writes`. | **Partly executable, deferred dogfood.** Concise workflows and session methods exist; actual Viewer usability must be observed in a separately authorized cross-application run. |
+| 10 | An agent can obtain a bounded architecture evidence response containing constraints, evidence, omissions, and validation. | `crates/elements-app/src/workflow_v6.rs` — `pages_are_hard_bounded_deterministic_and_stale_safe`, `one_v6_evaluator_drives_plan_node_reconcile_and_explain`; `crates/elements-cli/src/main.rs` — `robot_v6_workflow_is_typed_deterministic_bounded_and_foreign_write_free`. | **Executable for the retained boundary.** Byte/token/item bounds and opaque continuation are enforced by the shared reconciliation and explanation service. Task-specific edit contracts were retired from Elements. |
 | 11 | Experts can drill from summarized status to authoritative records and retrieval traces. | `crates/elements-app/src/workflow_v6.rs` — `concise_and_expert_roles_share_authority_but_expert_preserves_trace`, `concise_architecture_projection_remains_bounded_and_resumable`. | **Executable.** Expert detail returns exact records and retrieval traces while concise detail remains a bounded projection. |
 | 12 | Retained v5 records and exact change anchors remain readable and recoverable after migration. | `crates/elements-app/src/compatibility_projection.rs` — `preserves_exact_v5_records_and_projects_only_conservative_semantics`, `retains_exact_change_anchors_and_reference_envelopes`, `projection_is_byte_read_only_and_idempotent`; `crates/elements-app/src/v6_migration.rs` — `apply_preserves_prefixes_is_partial_retryable_idempotent_and_recoverable`; fixtures [`migration-v5-intent.jsonl`](../../testdata/specification-v6/migration-v5-intent.jsonl) and [`change-anchors.jsonl`](../../testdata/specification-v6/change-anchors.jsonl). | **Executable on synthetic fixtures.** This is not evidence that current `.elements` data has been migrated. |
-| 13 | Rosetta evaluation measures retrieval and decision support separately from edit correctness. | `crates/elements-app/src/workflow_v6.rs` — change contracts list `rosetta` as unavailable Elements authority, workflow authority excludes work execution and authorization, and `proposed_change_check_is_byte_for_byte_read_only_and_never_hard_gates`; `crates/elements-app/src/v6_migration.rs` records consumer capabilities as independently versioned. | **Boundary evidence only.** Elements proves that its retrieval projections and previews do not claim edit execution or correctness; Rosetta evaluation and edit-quality measurements are external and remain deferred. |
+| 13 | Rosetta evaluation measures retrieval and decision support separately from edit correctness. | `crates/elements-app/src/workflow_v6.rs` — `advertises_and_executes_all_five_versioned_operations` proves workflow authority excludes work execution and foreign-provider authorization; `crates/elements-app/src/v6_migration.rs` records consumer capabilities as independently versioned. | **Boundary evidence only.** Elements proves that its retrieval projections and previews do not claim edit execution or correctness; Rosetta evaluation and edit-quality measurements are external and remain deferred. |
 | 14 | Four-application dogfooding demonstrates reduced ambiguity without excessive routine overhead. | No Elements-only test can establish this outcome. The CLI and session surfaces provide inputs for the exercise, and the provider boundaries below constrain it. | **Deferred dogfood.** Requires separate authorization, identified versions of all four applications, captured observations, and provider-owned results. |
 
 ## Bead `.11` acceptance criteria
@@ -75,8 +75,8 @@ tools/compat/verify-go-baseline.sh
 tools/compat/check-conformance.sh
 cargo test -p elements-session-protocol --all-features
 cargo test -p elements-session-server --all-features
-cargo run -p elements-cli -- --robot-impact --format json
-cargo run -p elements-cli -- --robot-violations --format json
+cargo run -p elements-cli -- impact
+cargo run -p elements-cli -- layers
 ```
 
 After all implementation source edits are final, refresh and verify the
@@ -84,7 +84,7 @@ generated scaffold separately:
 
 ```bash
 cargo run -p elements-cli -- scaffold --repo . --out .elements/elements.scaffold.jsonl
-cargo run -p elements-cli -- --robot-summary --scaffold-check=warn --format json
+cargo run -p elements-cli -- summary
 git diff --check
 git status --short
 ```
@@ -104,8 +104,8 @@ and migration-ledger paths but does not append to them.
 ```bash
 spec_v6_scratch="$(mktemp -d)"
 printf '%s\n' \
-  '{"schema_version":"elements.workflow/1.0","operation":"orient","page":{"limit":20,"max_bytes":65536,"max_tokens":16384}}' \
-  > "$spec_v6_scratch/orient.json"
+  '{"schema_version":"elements.workflow/1.0","operation":"reconcile","page":{"limit":20,"max_bytes":65536,"max_tokens":16384}}' \
+  > "$spec_v6_scratch/reconcile.json"
 printf '%s\n' \
   '{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:spec-v6-readiness"}' \
   > "$spec_v6_scratch/elements.project.json"
@@ -116,11 +116,10 @@ cargo run -p elements-cli -- capabilities \
   --project-metadata "$spec_v6_scratch/elements.project.json" \
   --change-ledger "$spec_v6_scratch/elements.changes.jsonl"
 
-cargo run -p elements-cli -- \
-  --robot-v6-workflow "$spec_v6_scratch/orient.json" \
+cargo run -p elements-cli -- reconcile \
+  --input "$spec_v6_scratch/reconcile.json" \
   --v6-records testdata/specification-v6/wire-contracts.jsonl \
-  --change-ledger testdata/specification-v6/change-anchors.jsonl \
-  --format json
+  --change-ledger testdata/specification-v6/change-anchors.jsonl
 
 cargo run -p elements-cli -- intent migration-v6-audit \
   --intent-source testdata/specification-v6/migration-v5-intent.jsonl \

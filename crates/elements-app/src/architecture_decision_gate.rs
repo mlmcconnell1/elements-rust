@@ -21,7 +21,7 @@ use elements_schema::{
     ArchitectureApplicationOutcome, ArchitectureApplicationReceipt,
     ArchitectureDecisionDisposition, ArchitectureDecisionLedgerRecord, ArchitectureDecisionRecord,
     ArchitectureMutationOperation, ArchitectureMutationPlan, ArchitectureMutationScope,
-    ContentWitness, V6Identity, is_canonical_automation_timestamp,
+    ContentWitness, V6Identity, is_canonical_whole_second_utc_timestamp,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -404,7 +404,7 @@ fn validate_actor_time(actor: &V6Identity, timestamp: &V6Identity) -> Result<(),
     if actor.as_str().len() > 256 {
         return Err(invalid("architecture decision actor exceeds 256 bytes"));
     }
-    if !is_canonical_automation_timestamp(timestamp.as_str()) {
+    if !is_canonical_whole_second_utc_timestamp(timestamp.as_str()) {
         return Err(invalid(
             "architecture decision time must be a canonical whole-second UTC timestamp",
         ));

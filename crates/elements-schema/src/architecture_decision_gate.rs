@@ -23,6 +23,57 @@ pub const ARCHITECTURE_DECISION_RECORD_MAX_BYTES: usize = 32 * 1024;
 /// Maximum UTF-8 byte length of an attributable decision reason.
 pub const ARCHITECTURE_DECISION_REASON_MAX_BYTES: usize = 4096;
 
+/// Reports whether text is a canonical whole-second UTC timestamp.
+///
+/// This intentionally accepts only `YYYY-MM-DDTHH:MM:SSZ`, keeping lexical
+/// ordering identical to chronological ordering within the supported range.
+#[must_use]
+pub fn is_canonical_whole_second_utc_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+        || !bytes.iter().enumerate().all(|(index, byte)| {
+            matches!(index, 4 | 7 | 10 | 13 | 16 | 19) || byte.is_ascii_digit()
+        })
+    {
+        return false;
+    }
+    let Some(year) = numeric_component(bytes, 0, 4) else {
+        return false;
+    };
+    let Some(month) = numeric_component(bytes, 5, 7) else {
+        return false;
+    };
+    let Some(day) = numeric_component(bytes, 8, 10) else {
+        return false;
+    };
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year != 0
+        && (1..=days_in_month).contains(&day)
+        && numeric_component(bytes, 11, 13).is_some_and(|hour| hour <= 23)
+        && numeric_component(bytes, 14, 16).is_some_and(|minute| minute <= 59)
+        && numeric_component(bytes, 17, 19).is_some_and(|second| second <= 59)
+}
+
+const fn is_leap_year(year: u16) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+fn numeric_component(bytes: &[u8], start: usize, end: usize) -> Option<u16> {
+    std::str::from_utf8(&bytes[start..end]).ok()?.parse().ok()
+}
+
 /// The only data authority governed by the minimal architecture gate.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -258,5 +309,30 @@ mod tests {
             "not_applicable"
         );
         assert!(ArchitectureMutationOperation::try_from("write_source").is_err());
+    }
+
+    #[test]
+    fn architecture_timestamps_are_real_whole_second_utc_values() {
+        for valid in [
+            "2024-02-29T23:59:59Z",
+            "2026-07-28T00:00:00Z",
+            "2000-02-29T12:34:56Z",
+        ] {
+            assert!(is_canonical_whole_second_utc_timestamp(valid), "{valid}");
+        }
+        for invalid in [
+            "0000-01-01T00:00:00Z",
+            "2023-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01T00:00:00+00:00",
+        ] {
+            assert!(
+                !is_canonical_whole_second_utc_timestamp(invalid),
+                "{invalid}"
+            );
+        }
     }
 }

@@ -73,14 +73,9 @@ fn malformed_transport_never_writes_diagnostics_to_stdout() {
 }
 
 #[test]
-fn v5_paired_tree_session_conformance_is_exact_bounded_and_typed() {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/planned-intent");
+fn lifecycle_and_structural_session_conformance_is_exact_bounded_and_typed() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
     let fixture = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        source.join("elements.intent.jsonl"),
-        fixture.path().join("elements.intent.jsonl"),
-    )
-    .unwrap();
     assert!(
         Command::new("git")
             .args(["init", "--quiet"])
@@ -89,11 +84,7 @@ fn v5_paired_tree_session_conformance_is_exact_bounded_and_typed() {
             .unwrap()
             .success()
     );
-    std::fs::copy(
-        source.join("elements.scaffold.jsonl"),
-        fixture.path().join("elements.scaffold.jsonl"),
-    )
-    .unwrap();
+    std::fs::copy(source, fixture.path().join("elements.scaffold.jsonl")).unwrap();
     let messages = [
         request(
             1,
@@ -103,13 +94,13 @@ fn v5_paired_tree_session_conformance_is_exact_bounded_and_typed() {
         request(2, method::OPEN, json!({"input":"elements.scaffold.jsonl"})),
         request(
             3,
-            method::PLAN_HIERARCHY,
-            json!({"session_id":"session-1","revision":1,"parent_id":null,"page_size":20}),
+            method::HIERARCHY,
+            json!({"session_id":"session-1","revision":1,"parent_id":"repo","page_size":20}),
         ),
         request(
             4,
-            method::PLAN_NODE,
-            json!({"session_id":"session-1","revision":1,"id":"plan:api","page_size":20}),
+            method::NODE,
+            json!({"session_id":"session-1","revision":1,"id":"file:pkg/loader/ccsm.go","page_size":20}),
         ),
         request(5, method::SHUTDOWN, json!({})),
         Message {
@@ -131,29 +122,38 @@ fn v5_paired_tree_session_conformance_is_exact_bounded_and_typed() {
             .as_ref()
             .unwrap()
     };
-    assert_eq!(result(1)["capabilities"]["planned_architecture_v5"], true);
+    assert_eq!(
+        result(1)["negotiated_version"],
+        json!({"major": 1, "minor": 2})
+    );
+    assert_eq!(
+        result(1)["capabilities"]["workflows_v6"]
+            .as_object()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert!(
+        result(1)["capabilities"]["structural_operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|operation| operation["operation_id"] == "structural.node")
+    );
+    assert_eq!(result(2)["session_id"], "session-1");
+    assert_eq!(result(2)["revision"], 1);
+
     let hierarchy = result(3);
     assert_eq!(hierarchy["truncated"], false);
-    let application = hierarchy["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == "plan:application")
-        .unwrap();
-    assert_eq!(application["plan_kind"], "composed");
-    assert_eq!(
-        application["current_revision_id"],
-        "plan-revision:application:1"
-    );
+    assert_eq!(hierarchy["revision"], 1);
+    let packages = hierarchy["items"].as_array().unwrap();
+    assert_eq!(packages.len(), 2);
+    assert!(packages.iter().any(|item| item["id"] == "pkg:pkg/loader"));
 
-    let api = &result(4)["data"];
-    assert_eq!(api["schema_version"], "elements.intent/3.0");
-    assert_eq!(api["id"], "plan:api");
-    assert_eq!(api["current_revision"]["id"], "plan-revision:api:2");
-    assert_eq!(api["primary_realization"]["status"], "indeterminate");
-    assert!(api["primary_realization"]["observed_id"].is_null());
-    assert_eq!(
-        api["authoritative_inputs"]["realization_binding_revision_id"],
-        "binding:api:2"
-    );
+    let node = &result(4)["data"];
+    assert_eq!(node["id"], "file:pkg/loader/ccsm.go");
+    assert_eq!(node["kind"], "file");
+    assert_eq!(node["path"], "pkg/loader/ccsm.go");
+    assert_eq!(node["language"], "go");
+    assert_eq!(node["facts"]["loc"], 220);
 }

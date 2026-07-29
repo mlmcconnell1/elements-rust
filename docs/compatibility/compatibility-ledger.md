@@ -2,6 +2,12 @@
 
 Status: audit ledger, 2026-07-23.
 
+Superseded on 2026-07-29 for callable Rust surfaces. Robot aliases and
+generalized automation rows below are historical cutover evidence; they do not
+advertise current commands. Canonical verbs and the generated operation registry
+are authoritative. Compatibility-only storage remains available where the
+retirement audit could not yet prove safe lineage removal.
+
 This ledger maps every surface in [the Go command inventory](command-inventory.md),
 the cross-process session contract, and the persisted artifact families to a
 compatibility target and current evidence. It is an index of claims, not a claim

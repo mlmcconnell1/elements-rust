@@ -1,5 +1,10 @@
 # Go `archv` command and configuration inventory
 
+Historical baseline only: this inventory records the pre-simplification Go
+surface. As of 2026-07-29, Rust's callable `--robot-*` entry points are retired;
+current Elements usage is defined by the canonical verb help and operation
+registry. The rows below remain migration evidence, not operating instructions.
+
 Baseline: Go `archv` 0.102. The executable's authoritative machine discovery
 surface is `archv --robot-help` (`manifest_version: "1"`); this inventory also
 records human/TUI and legacy enrichment commands visible in source/help but not

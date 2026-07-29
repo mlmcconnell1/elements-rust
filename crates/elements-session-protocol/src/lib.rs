@@ -5,7 +5,7 @@ use serde_json::Value;
 
 pub const PROTOCOL_NAME: &str = "elements-viewer-session";
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 3;
+pub const PROTOCOL_MINOR: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub mod error_code {
@@ -37,18 +37,13 @@ pub mod method {
     pub const LAYERS: &str = "analysis/layers";
     pub const REFRESH: &str = "session/refresh";
     pub const IMPACT: &str = "analysis/impact";
-    pub const POLICY: &str = "analysis/policyViolations";
     pub const RECONCILE: &str = "analysis/reconcile";
     pub const PLAN_MIGRATION_AUDIT: &str = "analysis/planMigrationAudit";
-    pub const V6_ORIENT: &str = "workflow/orient";
     pub const V6_PROPOSE_ARCHITECTURE: &str = "workflow/proposeArchitecture";
     pub const V6_REVIEW_ARCHITECTURE_PROPOSAL: &str = "workflow/reviewArchitectureProposal";
-    pub const V6_GET_CHANGE_CONTRACT: &str = "workflow/getChangeContract";
-    pub const V6_CHECK_PROPOSED_CHANGE: &str = "workflow/checkProposedChange";
     pub const V6_RECONCILE: &str = "workflow/reconcile";
     pub const V6_EXPLAIN_VIOLATION: &str = "workflow/explainViolation";
     pub const V6_SHOW_LENS: &str = "workflow/showLens";
-    pub const AUTOMATION_EXECUTE: &str = "automation/execute";
     pub const PROVENANCE: &str = "view/provenance";
     pub const CANCEL: &str = "$/cancelRequest";
     pub const SHUTDOWN: &str = "shutdown";
@@ -62,7 +57,6 @@ pub mod event {
     pub const FRESHNESS_CHANGED: &str = "session/freshnessChanged";
     pub const DIAGNOSTICS: &str = "session/diagnostics";
     pub const RECONCILIATION_CHANGED: &str = "session/reconciliationChanged";
-    pub const POLICY_CHANGED: &str = "session/policyChanged";
     pub const REFRESH_COMPLETE: &str = "session/refreshComplete";
 }
 
@@ -80,7 +74,7 @@ pub struct VersionRange {
 
 pub const SUPPORTED_VERSIONS: VersionRange = VersionRange {
     min: Version { major: 1, minor: 0 },
-    max: Version { major: 1, minor: 3 },
+    max: Version { major: 1, minor: 2 },
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -168,8 +162,6 @@ pub struct ServerCapabilities {
     #[serde(default)]
     pub freshness: bool,
     #[serde(default)]
-    pub policy: bool,
-    #[serde(default)]
     pub reconciliation: bool,
     #[serde(default)]
     pub progressive_hierarchy: bool,
@@ -197,12 +189,8 @@ pub struct ServerCapabilities {
     pub change_anchors_v3: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lenses_v6: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub change_contracts_v6: bool,
     #[serde(default, skip_serializing_if = "V6WorkflowCapabilities::is_empty")]
     pub workflows_v6: V6WorkflowCapabilities,
-    #[serde(default, skip_serializing_if = "AutomationCapabilities::is_empty")]
-    pub automation: AutomationCapabilities,
     /// Version of the application-owned structural operation registry.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub structural_registry_version: String,
@@ -263,15 +251,9 @@ pub struct StructuralOperationAlias {
 #[allow(clippy::struct_excessive_bools)]
 pub struct V6WorkflowCapabilities {
     #[serde(default)]
-    pub orient: bool,
-    #[serde(default)]
     pub propose_architecture: bool,
     #[serde(default)]
     pub review_architecture_proposal: bool,
-    #[serde(default)]
-    pub get_change_contract: bool,
-    #[serde(default)]
-    pub check_proposed_change: bool,
     #[serde(default)]
     pub reconcile: bool,
     #[serde(default)]
@@ -284,42 +266,6 @@ impl V6WorkflowCapabilities {
     fn is_empty(&self) -> bool {
         self == &Self::default()
     }
-}
-
-/// Protocol 1.3 discovery document for policy-governed automation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutomationCapabilities {
-    #[serde(default)]
-    pub schema_version: String,
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub authority_boundary: String,
-    #[serde(default)]
-    pub operations: Vec<AutomationOperationCapability>,
-}
-
-impl AutomationCapabilities {
-    fn is_empty(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
-/// One negotiated automation operation and its exact authority contract.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)] // Independent wire capabilities are intentionally explicit.
-pub struct AutomationOperationCapability {
-    pub operation_id: String,
-    pub contract_version: String,
-    pub mutates: bool,
-    pub risk_class: String,
-    pub required_authority: Vec<String>,
-    pub required_witnesses: Vec<String>,
-    pub dry_run: bool,
-    pub retry_safe: bool,
-    pub supports_continuation: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maximum_items: Option<usize>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Serde skip predicates receive a field reference.
@@ -355,25 +301,6 @@ pub struct V6WorkflowParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct V6WorkflowResult {
-    pub revision: u64,
-    pub data: Value,
-}
-
-/// Protocol 1.3 envelope for one repository-bound automation request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AutomationExecuteParams {
-    pub session_id: String,
-    #[serde(default)]
-    pub revision: u64,
-    /// A strict `elements.automation_machine/1.0` request.
-    pub request: Value,
-}
-
-/// Session revision plus the machine's versioned success envelope.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AutomationExecuteResult {
     pub revision: u64,
     pub data: Value,
 }
@@ -1291,8 +1218,6 @@ pub type LayersParams = ViewParams;
 pub type LayersResult = ViewResult;
 pub type ImpactParams = AnalysisParams;
 pub type ImpactResult = ImpactProjectionResult;
-pub type PolicyViolationsParams = AnalysisParams;
-pub type PolicyViolationsResult = ReconciliationProjectionResult;
 pub type ReconciliationParams = AnalysisParams;
 pub type ReconciliationResult = ReconciliationProjectionResult;
 pub type ProvenanceResult = Page<ViewItem>;
@@ -1450,18 +1375,13 @@ mod tests {
             method::LAYERS,
             method::REFRESH,
             method::IMPACT,
-            method::POLICY,
             method::RECONCILE,
             method::PLAN_MIGRATION_AUDIT,
-            method::V6_ORIENT,
             method::V6_PROPOSE_ARCHITECTURE,
             method::V6_REVIEW_ARCHITECTURE_PROPOSAL,
-            method::V6_GET_CHANGE_CONTRACT,
-            method::V6_CHECK_PROPOSED_CHANGE,
             method::V6_RECONCILE,
             method::V6_EXPLAIN_VIOLATION,
             method::V6_SHOW_LENS,
-            method::AUTOMATION_EXECUTE,
             method::PROVENANCE,
             method::CANCEL,
             method::SHUTDOWN,
@@ -1527,15 +1447,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            8
-        );
-        assert_eq!(
-            contract["capability_contracts"]["automation"]["since_version"],
-            serde_json::json!({"major": 1, "minor": 3})
-        );
-        assert_eq!(
-            contract["capability_contracts"]["automation"]["methods"],
-            serde_json::json!([method::AUTOMATION_EXECUTE])
+            5
         );
     }
 
@@ -1558,21 +1470,21 @@ mod tests {
         .unwrap();
         assert!(!legacy.native_v6_records);
         assert!(!legacy.relationship_registry_v6);
-        assert!(!legacy.workflows_v6.orient);
+        assert!(!legacy.workflows_v6.reconcile);
 
         let params: V6WorkflowParams = serde_json::from_value(serde_json::json!({
             "session_id": "session-1",
             "revision": 3,
             "request": {
                 "schema_version": "elements.workflow/1.0",
-                "operation": "orient"
+                "operation": "reconcile"
             },
             "v6_records": [],
             "change_records": []
         }))
         .unwrap();
         assert_eq!(params.session_id, "session-1");
-        assert_eq!(params.request["operation"], "orient");
+        assert_eq!(params.request["operation"], "reconcile");
         assert_eq!(params.v6_records, Some(Vec::new()));
         assert_eq!(params.change_records, Some(Vec::new()));
 
@@ -1580,62 +1492,12 @@ mod tests {
             "session_id": "session-1",
             "request": {
                 "schema_version": "elements.workflow/1.0",
-                "operation": "orient"
+                "operation": "reconcile"
             }
         }))
         .unwrap();
         assert!(unavailable.v6_records.is_none());
         assert!(unavailable.change_records.is_none());
-    }
-
-    #[test]
-    fn v13_automation_capabilities_and_execute_envelope_are_additive() {
-        assert_eq!(
-            negotiate(
-                VersionRange {
-                    min: Version { major: 1, minor: 0 },
-                    max: Version { major: 1, minor: 3 },
-                },
-                SUPPORTED_VERSIONS
-            ),
-            Some(Version { major: 1, minor: 3 })
-        );
-        let legacy: ServerCapabilities = serde_json::from_value(serde_json::json!({
-            "planned_architecture": true
-        }))
-        .unwrap();
-        assert!(legacy.automation.operations.is_empty());
-
-        let params: AutomationExecuteParams = serde_json::from_value(serde_json::json!({
-            "session_id": "session-1",
-            "revision": 7,
-            "request": {
-                "contract_version": "elements.automation_machine/1.0",
-                "request_id": "request:test",
-                "operation_id": "automation.policy.list",
-                "project_id": "project:test"
-            }
-        }))
-        .unwrap();
-        assert_eq!(params.session_id, "session-1");
-        assert_eq!(params.revision, 7);
-        assert_eq!(params.request["operation_id"], "automation.policy.list");
-
-        let capability: AutomationOperationCapability = serde_json::from_value(serde_json::json!({
-            "operation_id": "automation.policy.list",
-            "contract_version": "elements.automation_machine/1.0",
-            "mutates": false,
-            "risk_class": "read_only",
-            "required_authority": ["repository_state"],
-            "required_witnesses": [],
-            "dry_run": false,
-            "retry_safe": true,
-            "supports_continuation": true,
-            "maximum_items": 128
-        }))
-        .unwrap();
-        assert_eq!(capability.maximum_items, Some(128));
-        assert!(!capability.mutates);
     }
 
     #[test]
@@ -1664,7 +1526,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(messages.len(), 18);
+        assert_eq!(messages.len(), 16);
         let init: InitializeParams =
             serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
         assert_eq!(
@@ -1681,15 +1543,6 @@ mod tests {
         assert!(v11.capabilities.planned_architecture_v5);
         assert!(v11.capabilities.element_change_history);
         assert!(v11.capabilities.plan_migration_audit);
-        let automation: AutomationExecuteParams =
-            serde_json::from_value(messages[16].params.clone().unwrap()).unwrap();
-        assert_eq!(automation.request["operation_id"], "automation.policy.list");
-        let automation_result: AutomationExecuteResult =
-            serde_json::from_value(messages[17].result.clone().unwrap()).unwrap();
-        assert_eq!(
-            automation_result.data["response_version"],
-            "elements.automation_response/1.0"
-        );
         let event: RefreshCompleteEvent =
             serde_json::from_value(messages[3].params.clone().unwrap()).unwrap();
         assert!(event.fresh);

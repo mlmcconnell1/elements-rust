@@ -1,6 +1,6 @@
 {
   "protocol_name": "elements-viewer-session",
-  "supported_versions": {"min": {"major": 1, "minor": 0}, "max": {"major": 1, "minor": 3}},
+  "supported_versions": {"min": {"major": 1, "minor": 0}, "max": {"major": 1, "minor": 2}},
   "transport": {"framing": "Content-Length", "encoding": "utf-8", "max_frame_bytes": 16777216},
   "jsonrpc": "2.0",
   "methods": {
@@ -19,18 +19,13 @@
     "analysis/hotspots": {"params": "ViewParams", "result": "ViewResult"},
     "analysis/layers": {"params": "ViewParams", "result": "ViewResult"},
     "analysis/impact": {"params": "ImpactQueryParams", "result": "ImpactProjectionResult"},
-    "analysis/policyViolations": {"params": "AnalysisParams", "result": "ReconciliationProjectionResult"},
     "analysis/reconcile": {"params": "AnalysisParams", "result": "ReconciliationProjectionResult"},
     "analysis/planMigrationAudit": {"params": "PlanMigrationAuditParams", "result": "PlanMigrationAuditResult"},
-    "workflow/orient": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "workflow/proposeArchitecture": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "workflow/reviewArchitectureProposal": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
-    "workflow/getChangeContract": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
-    "workflow/checkProposedChange": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "workflow/reconcile": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "workflow/explainViolation": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "workflow/showLens": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
-    "automation/execute": {"params": "AutomationExecuteParams", "result": "AutomationExecuteResult"},
     "view/provenance": {"params": "ProvenanceParams", "result": "Page<ViewItem>"},
     "session/refresh": {"params": "RefreshParams", "result": "ViewResult"},
     "$/cancelRequest": {"params": "CancelParams", "notification": true},
@@ -55,14 +50,8 @@
     },
     "v6_workflows": {
       "since_version": {"major": 1, "minor": 2},
-      "methods": ["workflow/orient", "workflow/proposeArchitecture", "workflow/reviewArchitectureProposal", "workflow/getChangeContract", "workflow/checkProposedChange", "workflow/reconcile", "workflow/explainViolation", "workflow/showLens"],
-      "capabilities": ["workflows_v6.orient", "workflows_v6.propose_architecture", "workflows_v6.review_architecture_proposal", "workflows_v6.get_change_contract", "workflows_v6.check_proposed_change", "workflows_v6.reconcile", "workflows_v6.explain_violation", "workflows_v6.show_lens"],
-      "when_unavailable": "method_not_found:unsupported_protocol_method"
-    },
-    "automation": {
-      "since_version": {"major": 1, "minor": 3},
-      "methods": ["automation/execute"],
-      "capabilities": ["automation.operations"],
+      "methods": ["workflow/proposeArchitecture", "workflow/reviewArchitectureProposal", "workflow/reconcile", "workflow/explainViolation", "workflow/showLens"],
+      "capabilities": ["workflows_v6.propose_architecture", "workflows_v6.review_architecture_proposal", "workflows_v6.reconcile", "workflows_v6.explain_violation", "workflows_v6.show_lens"],
       "when_unavailable": "method_not_found:unsupported_protocol_method"
     }
   },
@@ -73,21 +62,16 @@
     "session/freshnessChanged": "FreshnessChangedEvent",
     "session/diagnostics": "DiagnosticsEvent",
     "session/reconciliationChanged": "ChangeEvent",
-    "session/policyChanged": "ChangeEvent",
     "session/refreshComplete": "RefreshCompleteEvent"
   },
   "schemas": {
     "InitializeParams": ["protocol_name", "supported_versions", "client", "capabilities"],
     "InitializeResult": ["protocol_name", "negotiated_version", "server", "capabilities"],
     "ClientCapabilities": ["progress_events?", "invalidation_events?", "progressive_hierarchy?"],
-    "ServerCapabilities": ["cancellation?", "pagination?", "refresh?", "impact?", "freshness?", "policy?", "reconciliation?", "progressive_hierarchy?", "planned_architecture?", "planned_architecture_v5?", "element_change_history?", "plan_migration_audit?", "native_v6_records?", "relationship_registry_v6?", "observation_coverage_v6?", "correspondence_v6?", "reconciliation_v6?", "migration_v6?", "change_anchors_v3?", "lenses_v6?", "change_contracts_v6?", "workflows_v6?", "automation?"],
-    "V6WorkflowCapabilities": ["orient?", "propose_architecture?", "review_architecture_proposal?", "get_change_contract?", "check_proposed_change?", "reconcile?", "explain_violation?", "show_lens?"],
+    "ServerCapabilities": ["cancellation?", "pagination?", "refresh?", "impact?", "freshness?", "reconciliation?", "progressive_hierarchy?", "planned_architecture?", "planned_architecture_v5?", "element_change_history?", "plan_migration_audit?", "native_v6_records?", "relationship_registry_v6?", "observation_coverage_v6?", "correspondence_v6?", "reconciliation_v6?", "migration_v6?", "change_anchors_v3?", "lenses_v6?", "workflows_v6?"],
+    "V6WorkflowCapabilities": ["propose_architecture?", "review_architecture_proposal?", "reconcile?", "explain_violation?", "show_lens?"],
     "V6WorkflowParams": ["session_id", "revision?", "request", "v6_records?", "change_records?"],
     "V6WorkflowResult": ["revision", "data:elements.workflow/1.0"],
-    "AutomationCapabilities": ["schema_version", "provider", "authority_boundary", "operations"],
-    "AutomationOperationCapability": ["operation_id", "contract_version", "mutates", "risk_class", "required_authority", "required_witnesses", "dry_run", "retry_safe", "supports_continuation", "maximum_items?"],
-    "AutomationExecuteParams": ["session_id", "revision?", "request:elements.automation_machine/1.0"],
-    "AutomationExecuteResult": ["revision", "data:elements.automation_response/1.0"],
     "Page": ["revision", "items", "next_page_token?", "truncated"],
     "ResponseError": ["code", "message", "data?"],
     "ErrorData": ["kind", "retryable", "details?"],

@@ -10,15 +10,14 @@ Element-change provenance.
 cargo install --path crates/elements-cli --locked
 elements-rust scaffold --repo .
 rg -n "ReconciliationService" crates
-elements-rust --robot-node crates/elements-core/src/reconciliation_v6.rs
-elements-rust --robot-impact
+elements-rust node crates/elements-core/src/reconciliation_v6.rs
+elements-rust impact
 ```
 
 The agent or Rosetta interprets task prose and uses `rg` or repository-native
 search to select an exact ID, path, symbol, or witnessed change. Elements then
-answers deterministic structural and impact questions about that anchor. The
-current `--robot-node` and `--robot-impact` spellings are the shipped machine
-interface; they discover the repository and its conventional `.elements`
+answers deterministic structural and impact questions about that anchor.
+Canonical verbs discover the repository and its conventional `.elements`
 artifacts without a positional scaffold path.
 
 Rosetta is the agent-facing, read-only composition layer across the provider
@@ -64,10 +63,9 @@ canonical artifacts grouped by these roles.
 cutover check over exact artifact bytes, annotation retention, registry rename
 continuity, and required consumer evidence.
 
-Legacy intent, migration source, presentation, assessment, and generalized
-automation lineages remain compatibility-only. They are readable for recovery
-and audit, but are not normal workflow inputs and are never moved or deleted by
-the storage audit.
+Legacy intent, migration source, presentation, and assessment lineages remain
+compatibility-only. They are readable for recovery and audit, but are not
+normal workflow inputs and are never moved or deleted by the storage audit.
 
 The sibling Go repository `../elements-viewer` owns interactive presentation
 and starts the typed long-lived Elements session. It may render Elements
@@ -88,7 +86,7 @@ material remains available here:
 - [`docs/architecture/change-ledger.md`](docs/architecture/change-ledger.md) —
   append-only exact Element-change history and provider resolution
 - [`docs/architecture/policy-governed-automation.md`](docs/architecture/policy-governed-automation.md)
-  — legacy generalized-governance design retained during simplification
+  — historical generalized-governance design retained after retirement
 - [`docs/compatibility`](docs/compatibility) — command, artifact, fixture, and
   migration compatibility contracts
 - [`docs/development.md`](docs/development.md) — local workflow, quality gates,

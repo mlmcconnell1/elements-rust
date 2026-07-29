@@ -798,11 +798,6 @@ static OPERATIONS: &[OperationDescriptor] = &[
         ],
         &[
             alias(Transport::DirectCli, "--robot-layers", None),
-            alias(
-                Transport::DirectCli,
-                "--robot-violations",
-                Some("violations"),
-            ),
             alias(Transport::Session, "analysis/layers", None),
         ],
     ),
@@ -1058,6 +1053,10 @@ mod tests {
         assert!(
             compatibility_alias(Transport::DirectCli, "--robot-context").is_none(),
             "task-resolution context must not become a compatibility operation"
+        );
+        assert!(
+            compatibility_alias(Transport::DirectCli, "--robot-violations").is_none(),
+            "generalized policy evaluation must not remain a compatibility operation"
         );
     }
 

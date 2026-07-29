@@ -1,5 +1,10 @@
 # Planned architecture intent workflow
 
+Status: retained v5 migration and recovery reference. The `--robot-*` examples
+below record the historical workflow and are no longer callable after the
+structural-surface retirement. New work uses native v6 assertions plus the
+canonical `plan`, `reconcile`, `explain`, `approve`, and `apply` verbs.
+
 Planned intent records what a repository is supposed to become. The scaffold
 records what source extraction can prove today, and annotations describe the
 meaning of observed elements. Keeping these artifacts separate lets an agent

@@ -1,5 +1,9 @@
 # Compatibility fixture matrix
 
+Historical evidence status: the robot-command cases below capture the former Go
+and Rust cutover surface. Rust retired those callable aliases on 2026-07-29;
+the fixtures remain useful provenance but do not define the current CLI.
+
 This matrix defines the evidence used to compare the existing Go implementation
 with the Rust architecture engine. The Go repository is the source of the initial
 fixtures and observable behavior; captured results become versioned compatibility

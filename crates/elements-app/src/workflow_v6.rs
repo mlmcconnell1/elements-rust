@@ -17,8 +17,8 @@ use elements_core::{
 };
 use elements_schema::{
     ApplicabilityContext, AssertionEndpoint, AssertionLifecycle, AssertionStrength, ContentWitness,
-    CorrespondenceRevision, CoverageState, ElementChangeLedgerRecord, LensDefinition,
-    ObservationCoverageRecord, ObservedElementRecord, ObservedRelationshipRecord, PlacementMatch,
+    CorrespondenceRevision, ElementChangeLedgerRecord, LensDefinition, ObservationCoverageRecord,
+    ObservedElementRecord, ObservedRelationshipRecord, PlacementMatch,
     PlannedArchitectureAssertion, PlannedAssertionTarget, ReconciliationAspect,
     ReconciliationRecord, ReconciliationState, RelationshipTypeDefinition, SnapshotWitness,
     V6Identity, V6Provenance, V6Record, V6ValidationCode, validate_v6_records,
@@ -36,10 +36,6 @@ pub const MAX_WORKFLOW_PAGE_SIZE: usize = 128;
 pub const MAX_WORKFLOW_PAGE_BYTES: usize = 256 * 1024;
 /// Maximum approximate tokens accepted by one workflow page.
 pub const MAX_WORKFLOW_PAGE_TOKENS: usize = 64 * 1024;
-/// Maximum serialized bytes accepted for a proposed change.
-pub const MAX_PROPOSED_CHANGE_BYTES: usize = 64 * 1024;
-/// Maximum caller-declared token estimate accepted for a proposed change.
-pub const MAX_PROPOSED_CHANGE_TOKENS: usize = 16 * 1024;
 /// Semantic contract implemented by the single authoritative v6 evaluator.
 pub const V6_ARCHITECTURE_EVALUATOR_VERSION: &str = "elements.v6_architecture_evaluator/1.0";
 
@@ -47,11 +43,8 @@ pub const V6_ARCHITECTURE_EVALUATOR_VERSION: &str = "elements.v6_architecture_ev
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowOperation {
-    Orient,
     ProposeArchitecture,
     ReviewArchitectureProposal,
-    GetChangeContract,
-    CheckProposedChange,
     Reconcile,
     ExplainViolation,
     ShowLens,
@@ -60,11 +53,8 @@ pub enum WorkflowOperation {
 impl WorkflowOperation {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Orient => "orient",
             Self::ProposeArchitecture => "propose_architecture",
             Self::ReviewArchitectureProposal => "review_architecture_proposal",
-            Self::GetChangeContract => "get_change_contract",
-            Self::CheckProposedChange => "check_proposed_change",
             Self::Reconcile => "reconcile",
             Self::ExplainViolation => "explain_violation",
             Self::ShowLens => "show_lens",
@@ -114,25 +104,6 @@ impl Default for WorkflowPageRequest {
     }
 }
 
-/// A bounded proposed implementation change. It is never retained by this service.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProposedChange {
-    pub proposal_id: String,
-    #[serde(default)]
-    pub touched_element_ids: Vec<String>,
-    #[serde(default)]
-    pub added_relationship_type_ids: Vec<String>,
-    #[serde(default)]
-    pub removed_relationship_type_ids: Vec<String>,
-    #[serde(default)]
-    pub artifact_paths: Vec<String>,
-    /// Exact caller-side serialized input size.
-    pub input_bytes: usize,
-    /// Caller-side token estimate. Elements does not claim tokenizer authority.
-    pub estimated_tokens: usize,
-}
-
 /// Attributable, preview-only review decision.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -174,12 +145,6 @@ pub struct WorkflowRequest {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)] // wire variants retain their strict typed payloads
 pub enum WorkflowOperationRequest {
-    Orient {
-        #[serde(default)]
-        focus_element_ids: Vec<String>,
-        #[serde(default)]
-        applicability: Option<ApplicabilityContext>,
-    },
     ProposeArchitecture {
         proposal: PlannedArchitectureAssertion,
     },
@@ -188,16 +153,6 @@ pub enum WorkflowOperationRequest {
         /// Digest returned by `propose_architecture` for the exact reviewed bytes.
         expected_preview_digest: String,
         review: ReviewPreviewRequest,
-    },
-    GetChangeContract {
-        task: String,
-        #[serde(default)]
-        scope_element_ids: Vec<String>,
-        applicability: ApplicabilityContext,
-    },
-    CheckProposedChange {
-        proposal: ProposedChange,
-        applicability: ApplicabilityContext,
     },
     Reconcile {
         applicability: ApplicabilityContext,
@@ -216,13 +171,10 @@ pub enum WorkflowOperationRequest {
 impl WorkflowOperationRequest {
     const fn operation(&self) -> WorkflowOperation {
         match self {
-            Self::Orient { .. } => WorkflowOperation::Orient,
             Self::ProposeArchitecture { .. } => WorkflowOperation::ProposeArchitecture,
             Self::ReviewArchitectureProposal { .. } => {
                 WorkflowOperation::ReviewArchitectureProposal
             }
-            Self::GetChangeContract { .. } => WorkflowOperation::GetChangeContract,
-            Self::CheckProposedChange { .. } => WorkflowOperation::CheckProposedChange,
             Self::Reconcile { .. } => WorkflowOperation::Reconcile,
             Self::ExplainViolation { .. } => WorkflowOperation::ExplainViolation,
             Self::ShowLens { .. } => WorkflowOperation::ShowLens,
@@ -260,11 +212,8 @@ pub fn capabilities() -> WorkflowCapabilities {
         WorkflowRole::Repair,
     ];
     let capabilities = [
-        WorkflowOperation::Orient,
         WorkflowOperation::ProposeArchitecture,
         WorkflowOperation::ReviewArchitectureProposal,
-        WorkflowOperation::GetChangeContract,
-        WorkflowOperation::CheckProposedChange,
         WorkflowOperation::Reconcile,
         WorkflowOperation::ExplainViolation,
         WorkflowOperation::ShowLens,
@@ -365,45 +314,6 @@ pub struct AssertionReference {
     pub rationale: String,
 }
 
-/// Evidence state surfaced in a change contract.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ContractEvidence {
-    pub reconciliation_revision_id: String,
-    pub state: ReconciliationState,
-    pub subcode: String,
-    pub message: String,
-}
-
-/// Bounded contract summary. Detailed collections are separately paged entries.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ChangeContract {
-    pub task: String,
-    pub scope_element_ids: Vec<String>,
-    pub source_set_witness: String,
-    pub required_assertion_count: usize,
-    pub prohibited_assertion_count: usize,
-    pub observed_anchor_count: usize,
-    pub observed_neighborhood_count: usize,
-    pub stale_or_indeterminate_count: usize,
-    pub freedom_notes: Vec<String>,
-    pub unavailable_authorities: Vec<&'static str>,
-}
-
-/// One independently pageable change-contract section entry.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "section", content = "value", rename_all = "snake_case")]
-pub enum ChangeContractEntry {
-    RequiredAssertion(AssertionReference),
-    ProhibitedAssertion(AssertionReference),
-    ObservedAnchor(ObservedElementRecord),
-    ObservedNeighborhood(ObservedRelationshipRecord),
-    StaleOrIndeterminateEvidence(ContractEvidence),
-    ValidationExpectation(String),
-    Omission(WorkflowOmission),
-    FollowUpHandle(String),
-    StaleContextWitness(String),
-}
-
 /// Review-safe architecture proposal preview.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ArchitectureProposalPreview {
@@ -413,16 +323,6 @@ pub struct ArchitectureProposalPreview {
     pub would_be_normative_if_applied: bool,
     pub mutates_authoritative_records: bool,
     pub validation_issues: Vec<elements_schema::V6ValidationIssue>,
-}
-
-/// Likely effect of a proposed change; never a persisted reconciliation result.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ProposedConformanceEffect {
-    pub planned_assertion_revision_id: String,
-    pub prior_state: Option<ReconciliationState>,
-    pub likely_effect: &'static str,
-    pub reasons: Vec<String>,
-    pub hard_failure_claimed: bool,
 }
 
 /// Generated reconciliation plus its explicit gate classification.
@@ -533,10 +433,7 @@ pub enum WorkflowItem {
     Reconciliation(ReconciliationRecord),
     ReconciliationProjection(ReconciliationProjection),
     ElementChange(ElementChangeLedgerRecord),
-    ChangeContract(ChangeContract),
-    ChangeContractEntry(ChangeContractEntry),
     ArchitectureProposalPreview(ArchitectureProposalPreview),
-    ProposedConformanceEffect(ProposedConformanceEffect),
     Explanation(String),
 }
 
@@ -725,22 +622,6 @@ pub fn execute_dataset(
     let mut omissions = Vec::new();
     let mut preview_digest = None;
     let mut items = match &request.operation {
-        WorkflowOperationRequest::Orient {
-            focus_element_ids,
-            applicability,
-        } => {
-            if request.detail == WorkflowDetail::Concise {
-                evaluator.node(focus_element_ids, applicability.as_ref())
-            } else {
-                orient_items(
-                    records,
-                    dataset.change_records,
-                    request.role,
-                    focus_element_ids,
-                    applicability.as_ref(),
-                )
-            }
-        }
         WorkflowOperationRequest::ProposeArchitecture { proposal } => {
             let preview = proposal_preview(proposal)?;
             preview_digest = Some(preview.preview_digest.clone());
@@ -756,22 +637,6 @@ pub fn execute_dataset(
             preview_digest = Some(preview.preview_digest.clone());
             vec![WorkflowItem::ArchitectureProposalPreview(preview)]
         }
-        WorkflowOperationRequest::GetChangeContract {
-            task,
-            scope_element_ids,
-            applicability,
-        } => build_change_contract(
-            records,
-            dataset.change_records,
-            task,
-            scope_element_ids,
-            applicability,
-            request.detail,
-        )?,
-        WorkflowOperationRequest::CheckProposedChange {
-            proposal,
-            applicability,
-        } => check_change_items(records, proposal, applicability)?,
         WorkflowOperationRequest::Reconcile {
             applicability,
             snapshot,
@@ -787,21 +652,13 @@ pub fn execute_dataset(
     };
     items.sort_by_key(item_sort_key);
     if request.detail == WorkflowDetail::Concise {
-        let hidden = if operation == WorkflowOperation::Orient {
-            records.len() + dataset.change_records.len()
-        } else {
-            expert_item_count(&items, operation)
-        };
+        let hidden = expert_item_count(&items, operation);
         if hidden > 0 {
             omissions.push(WorkflowOmission {
                 reason: "concise_projection",
                 record_type: "expert_evidence",
                 count: hidden,
-                follow_up: Some(if operation == WorkflowOperation::Orient {
-                    format!("orient_expert:{source_content_witness}")
-                } else {
-                    format!("show_lens_or_explain:{source_content_witness}")
-                }),
+                follow_up: Some(format!("show_lens_or_explain:{source_content_witness}")),
             });
         }
     }
@@ -874,45 +731,8 @@ fn validate_request(request: &WorkflowRequest) -> Result<(), MachineError> {
         | WorkflowOperationRequest::ShowLens {
             lens_id: assertion_id,
         } if assertion_id.trim().is_empty() => Err(invalid("workflow identity must not be blank")),
-        WorkflowOperationRequest::GetChangeContract { task, .. } if task.trim().is_empty() => {
-            Err(invalid("change-contract task must not be blank"))
-        }
-        WorkflowOperationRequest::CheckProposedChange { proposal, .. } => {
-            validate_proposed_change(proposal)
-        }
         _ => Ok(()),
     }
-}
-
-fn validate_proposed_change(proposal: &ProposedChange) -> Result<(), MachineError> {
-    if proposal.proposal_id.trim().is_empty() {
-        return Err(invalid("proposed change identity must not be blank"));
-    }
-    let actual_bytes = serde_json::to_vec(proposal)
-        .map_err(|error| internal(format!("serialize proposed change: {error}")))?
-        .len();
-    if proposal.input_bytes > MAX_PROPOSED_CHANGE_BYTES || actual_bytes > MAX_PROPOSED_CHANGE_BYTES
-    {
-        return Err(invalid("proposed change exceeds the byte budget")
-            .with_detail("actual_serialized_bytes", actual_bytes.to_string())
-            .with_detail("declared_input_bytes", proposal.input_bytes.to_string())
-            .with_detail("maximum", MAX_PROPOSED_CHANGE_BYTES.to_string()));
-    }
-    if proposal.estimated_tokens > MAX_PROPOSED_CHANGE_TOKENS
-        || approximate_tokens(actual_bytes) > MAX_PROPOSED_CHANGE_TOKENS
-    {
-        return Err(invalid("proposed change exceeds the token budget")
-            .with_detail(
-                "actual_approximate_tokens",
-                approximate_tokens(actual_bytes).to_string(),
-            )
-            .with_detail(
-                "declared_estimated_tokens",
-                proposal.estimated_tokens.to_string(),
-            )
-            .with_detail("maximum", MAX_PROPOSED_CHANGE_TOKENS.to_string()));
-    }
-    Ok(())
 }
 
 fn validate_records(records: &[V6Record]) -> Result<(), MachineError> {
@@ -1427,103 +1247,6 @@ fn architecture_row_is_focused(row: &ArchitectureProjectionRow, focus: &BTreeSet
             .is_some_and(|value| focus.contains(value.as_str()))
 }
 
-fn orient_items(
-    records: &[V6Record],
-    change_records: &[ElementChangeLedgerRecord],
-    role: WorkflowRole,
-    focus_element_ids: &[String],
-    applicability: Option<&ApplicabilityContext>,
-) -> Vec<WorkflowItem> {
-    let focus = focus_element_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let focused = |id: &str| focus.is_empty() || focus.contains(id);
-    let current_assertion_ids = current_assertions(records)
-        .into_iter()
-        .map(|record| record.id.to_string())
-        .collect::<BTreeSet<_>>();
-    let mut items = records
-        .iter()
-        .filter_map(|record| match (role, record) {
-            (WorkflowRole::Planner | WorkflowRole::Reviewer, V6Record::PlannedAssertion(value))
-                if current_assertion_ids.contains(value.id.as_str()) =>
-            {
-                Some(WorkflowItem::PlannedAssertion(value.clone()))
-            }
-            (WorkflowRole::Planner | WorkflowRole::Reviewer, V6Record::Correspondence(value))
-                if correspondence_is_focused(value, &focus) =>
-            {
-                Some(WorkflowItem::Correspondence(value.clone()))
-            }
-            (WorkflowRole::Implementer, V6Record::PlannedAssertion(value))
-                if current_assertion_ids.contains(value.id.as_str())
-                    && value.lifecycle == AssertionLifecycle::Accepted =>
-            {
-                (assertion_is_attributable(value)
-                    && applicability.is_some_and(|context| {
-                        applicability_match(&value.applicability, context)
-                            == ApplicabilityMatch::Applicable
-                    }))
-                .then(|| WorkflowItem::PlannedAssertion(value.clone()))
-            }
-            (WorkflowRole::Implementer, V6Record::ObservedElement(value))
-                if focused(value.id.as_str()) =>
-            {
-                Some(WorkflowItem::ObservedElement(value.clone()))
-            }
-            (WorkflowRole::Reviewer, V6Record::Reconciliation(value)) => {
-                Some(WorkflowItem::Reconciliation(value.clone()))
-            }
-            (WorkflowRole::Repair, V6Record::Reconciliation(value))
-                if matches!(
-                    value.state,
-                    ReconciliationState::Missing
-                        | ReconciliationState::Violated
-                        | ReconciliationState::Ambiguous
-                        | ReconciliationState::Indeterminate
-                        | ReconciliationState::Stale
-                ) =>
-            {
-                Some(WorkflowItem::Reconciliation(value.clone()))
-            }
-            (WorkflowRole::Repair, V6Record::ObservationCoverage(value))
-                if !matches!(
-                    value.state,
-                    CoverageState::Complete | CoverageState::NotApplicable
-                ) =>
-            {
-                Some(WorkflowItem::Coverage(value.clone()))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if matches!(role, WorkflowRole::Reviewer | WorkflowRole::Repair) {
-        items.extend(
-            change_records
-                .iter()
-                .cloned()
-                .map(WorkflowItem::ElementChange),
-        );
-    }
-    items
-}
-
-fn correspondence_is_focused(
-    correspondence: &CorrespondenceRevision,
-    focus: &BTreeSet<&str>,
-) -> bool {
-    focus.is_empty()
-        || correspondence
-            .selected_primary_element_id
-            .as_ref()
-            .is_some_and(|id| focus.contains(id.as_str()))
-        || correspondence
-            .candidates
-            .iter()
-            .any(|candidate| focus.contains(candidate.observed_element_id.as_str()))
-}
-
 fn proposal_preview(
     proposal: &PlannedArchitectureAssertion,
 ) -> Result<ArchitectureProposalPreview, MachineError> {
@@ -1639,364 +1362,6 @@ fn review_proposal_items(
         mutates_authoritative_records: false,
         validation_issues: Vec::new(),
     })
-}
-
-#[allow(clippy::too_many_lines)] // keeps every contract section and omission visibly co-located
-fn build_change_contract(
-    records: &[V6Record],
-    change_records: &[ElementChangeLedgerRecord],
-    task: &str,
-    scope_element_ids: &[String],
-    applicability: &ApplicabilityContext,
-    detail: WorkflowDetail,
-) -> Result<Vec<WorkflowItem>, MachineError> {
-    let scope = scope_element_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let current = current_assertions(records);
-    let mut required_assertions = Vec::new();
-    let mut prohibited_assertions = Vec::new();
-    let mut scoped_assertion_revision_ids = BTreeSet::new();
-    for assertion in current {
-        if assertion.lifecycle != AssertionLifecycle::Accepted
-            || !assertion_is_attributable(assertion)
-            || applicability_match(&assertion.applicability, applicability)
-                != ApplicabilityMatch::Applicable
-            || (!assertion_matches_scope(assertion, &scope, records)
-                && !assertion_matches_change_scope(assertion, &scope, change_records))
-        {
-            continue;
-        }
-        scoped_assertion_revision_ids.insert(assertion.id.to_string());
-        let reference = assertion_reference(assertion);
-        if assertion_is_prohibited(assertion) {
-            prohibited_assertions.push(reference);
-        } else if assertion_is_required(assertion) {
-            required_assertions.push(reference);
-        }
-    }
-    let anchor_ids = contract_anchor_ids(records, &scope);
-    let observed_anchors = current_observed_elements(records)
-        .into_iter()
-        .filter(|value| {
-            anchor_ids.contains(value.id.as_str())
-                && applicability_match(&value.applicability, applicability)
-                    != ApplicabilityMatch::Incompatible
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let observed_neighborhood = current_observed_relationships(records)
-        .into_iter()
-        .filter(|value| {
-            (anchor_ids.contains(value.source_element_id.as_str())
-                || anchor_ids.contains(value.target_element_id.as_str()))
-                && applicability_match(&value.applicability, applicability)
-                    != ApplicabilityMatch::Incompatible
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let stale_or_indeterminate_evidence = latest_reconciliations(records)
-        .into_values()
-        .filter_map(|value| {
-            if scoped_assertion_revision_ids.contains(value.planned_assertion_revision_id.as_str())
-                && applicability_match(&value.applicability, applicability)
-                    != ApplicabilityMatch::Incompatible
-                && matches!(
-                    value.state,
-                    ReconciliationState::Stale | ReconciliationState::Indeterminate
-                )
-            {
-                Some(ContractEvidence {
-                    reconciliation_revision_id: value.revision_id.to_string(),
-                    state: value.state,
-                    subcode: value.subcode.to_string(),
-                    message: value.message.clone(),
-                })
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    let stale_context_witnesses = latest_reconciliations(records)
-        .into_values()
-        .filter_map(|value| {
-            if scoped_assertion_revision_ids.contains(value.planned_assertion_revision_id.as_str())
-                && applicability_match(&value.applicability, applicability)
-                    != ApplicabilityMatch::Incompatible
-                && matches!(
-                    value.state,
-                    ReconciliationState::Stale | ReconciliationState::Indeterminate
-                )
-            {
-                Some(
-                    value
-                        .input_witnesses
-                        .iter()
-                        .map(ToString::to_string)
-                        .chain(std::iter::once(value.snapshot.content_witness.to_string())),
-                )
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let mut omissions = Vec::new();
-    let incomplete_coverage_count = current_coverages(records)
-        .into_iter()
-        .filter(|coverage| {
-            applicability_match(&coverage.applicability, applicability)
-                != ApplicabilityMatch::Incompatible
-                && (coverage
-                    .applicability
-                    .scope_element_ids
-                    .iter()
-                    .any(|id| scope.is_empty() || scope.contains(id.as_str()))
-                    || scope.is_empty())
-        })
-        .filter(|coverage| {
-            !matches!(
-                coverage.state,
-                CoverageState::Complete | CoverageState::NotApplicable
-            )
-        })
-        .count();
-    if incomplete_coverage_count > 0 {
-        omissions.push(WorkflowOmission {
-            reason: "incomplete_observation_coverage",
-            record_type: "observed_relationship",
-            count: incomplete_coverage_count,
-            follow_up: Some("show_lens:coverage".into()),
-        });
-    }
-    if detail == WorkflowDetail::Concise && !observed_neighborhood.is_empty() {
-        omissions.push(WorkflowOmission {
-            reason: "concise_projection",
-            record_type: "observed_relationship",
-            count: observed_neighborhood.len(),
-            follow_up: Some("get_change_contract:expert".into()),
-        });
-    }
-    let projected_neighborhood = if detail == WorkflowDetail::Concise {
-        Vec::new()
-    } else {
-        observed_neighborhood.clone()
-    };
-    let validation_expectations = required_assertions
-        .iter()
-        .map(|item| format!("reconcile required assertion {}", item.revision_id))
-        .chain(
-            prohibited_assertions
-                .iter()
-                .map(|item| format!("reconcile prohibited assertion {}", item.revision_id)),
-        )
-        .collect::<Vec<_>>();
-    let follow_up_handles: Vec<String> = omissions
-        .iter()
-        .filter_map(|omission| omission.follow_up.clone())
-        .chain(
-            stale_context_witnesses
-                .iter()
-                .map(|witness| format!("refresh_observation:{witness}")),
-        )
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let source_set_witness = source_witness(records, change_records)?;
-    let contract_assertion_revision_ids = required_assertions
-        .iter()
-        .chain(&prohibited_assertions)
-        .map(|value| value.revision_id.clone())
-        .collect::<BTreeSet<String>>();
-    let summary = ChangeContract {
-        task: task.to_owned(),
-        scope_element_ids: scope.into_iter().map(str::to_owned).collect(),
-        source_set_witness,
-        required_assertion_count: required_assertions.len(),
-        prohibited_assertion_count: prohibited_assertions.len(),
-        observed_anchor_count: observed_anchors.len(),
-        observed_neighborhood_count: observed_neighborhood.len(),
-        stale_or_indeterminate_count: stale_or_indeterminate_evidence.len(),
-        freedom_notes: vec![
-            "Accepted applicable assertions constrain architecture, not implementation steps."
-                .into(),
-            "Unlisted choices remain subject to reported omissions and fresh provider evidence."
-                .into(),
-        ],
-        unavailable_authorities: vec!["goals", "beads", "rosetta", "work_execution"],
-    };
-    let mut items = vec![WorkflowItem::ChangeContract(summary)];
-    items.extend(required_assertions.into_iter().map(|value| {
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::RequiredAssertion(value))
-    }));
-    items.extend(prohibited_assertions.into_iter().map(|value| {
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ProhibitedAssertion(value))
-    }));
-    items.extend(observed_anchors.into_iter().map(|value| {
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedAnchor(value))
-    }));
-    items.extend(projected_neighborhood.into_iter().map(|value| {
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedNeighborhood(value))
-    }));
-    items.extend(stale_or_indeterminate_evidence.into_iter().map(|value| {
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::StaleOrIndeterminateEvidence(value))
-    }));
-    items.extend(validation_expectations.into_iter().map(|value| {
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ValidationExpectation(value))
-    }));
-    items.extend(
-        omissions
-            .into_iter()
-            .map(|value| WorkflowItem::ChangeContractEntry(ChangeContractEntry::Omission(value))),
-    );
-    items.extend(follow_up_handles.into_iter().map(|value| {
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::FollowUpHandle(value))
-    }));
-    items.extend(stale_context_witnesses.into_iter().map(|value| {
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::StaleContextWitness(value))
-    }));
-    let matching_change_ids = change_records
-        .iter()
-        .filter_map(|record| match record {
-            ElementChangeLedgerRecord::Change(change)
-                if change.schema_version() == elements_schema::ELEMENT_CHANGE_V3_SCHEMA_VERSION
-                    && (change.planned_assertion_anchors().iter().any(|anchor| {
-                        contract_assertion_revision_ids
-                            .contains(anchor.assertion_revision_id.as_str())
-                    }) || change
-                        .element_ids()
-                        .iter()
-                        .any(|id| anchor_ids.contains(id.as_str()))) =>
-            {
-                Some(change.change_id().as_str().to_owned())
-            }
-            ElementChangeLedgerRecord::Change(_) | ElementChangeLedgerRecord::Amendment(_) => None,
-        })
-        .collect::<BTreeSet<_>>();
-    items.extend(change_records.iter().filter_map(|record| match record {
-        ElementChangeLedgerRecord::Change(change)
-            if matching_change_ids.contains(change.change_id().as_str()) =>
-        {
-            Some(WorkflowItem::ElementChange(record.clone()))
-        }
-        ElementChangeLedgerRecord::Amendment(amendment)
-            if matching_change_ids.contains(amendment.target_change_id().as_str()) =>
-        {
-            Some(WorkflowItem::ElementChange(record.clone()))
-        }
-        ElementChangeLedgerRecord::Change(_) | ElementChangeLedgerRecord::Amendment(_) => None,
-    }));
-    Ok(items)
-}
-
-fn check_change_items(
-    records: &[V6Record],
-    proposal: &ProposedChange,
-    applicability: &ApplicabilityContext,
-) -> Result<Vec<WorkflowItem>, MachineError> {
-    validate_proposed_change(proposal)?;
-    let touched = proposal
-        .touched_element_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let added_types = proposal
-        .added_relationship_type_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let removed_types = proposal
-        .removed_relationship_type_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let affected_revisions = affected_assertion_revisions(records, &touched);
-    let reconciliations = latest_reconciliations(records);
-    let mut effects = Vec::new();
-    for assertion in current_assertions(records) {
-        if applicability_match(&assertion.applicability, applicability)
-            == ApplicabilityMatch::Incompatible
-        {
-            continue;
-        }
-        let relationship_type = assertion_relationship_type(assertion);
-        let relationship_touched = relationship_type
-            .is_some_and(|value| added_types.contains(value) || removed_types.contains(value));
-        if !relationship_touched && !affected_revisions.contains(assertion.id.as_str()) {
-            continue;
-        }
-        let prior_state = reconciliations
-            .get(assertion.id.as_str())
-            .map(|record| record.state);
-        let normative = assertion.lifecycle == AssertionLifecycle::Accepted
-            && assertion_is_attributable(assertion)
-            && applicability_match(&assertion.applicability, applicability)
-                == ApplicabilityMatch::Applicable;
-        let (likely_effect, reasons) = if !normative {
-            (
-                "non_gating_lifecycle",
-                vec!["proposed, deferred, terminal, or inapplicable assertions do not gate".into()],
-            )
-        } else if assertion_is_prohibited(assertion)
-            && relationship_type.is_some_and(|value| added_types.contains(value))
-        {
-            (
-                "potential_prohibited_relationship",
-                vec![
-                    "the proposal adds a relationship type prohibited by an accepted assertion"
-                        .into(),
-                ],
-            )
-        } else if assertion_is_required(assertion)
-            && relationship_type.is_some_and(|value| removed_types.contains(value))
-        {
-            (
-                "potential_required_relationship_missing",
-                vec![
-                    "the proposal removes a relationship type required by an accepted assertion"
-                        .into(),
-                ],
-            )
-        } else {
-            (
-                "requires_fresh_reconciliation",
-                vec![
-                    "affected authoritative evidence must be refreshed before conformance is known"
-                        .into(),
-                ],
-            )
-        };
-        effects.push(WorkflowItem::ProposedConformanceEffect(
-            ProposedConformanceEffect {
-                planned_assertion_revision_id: assertion.id.to_string(),
-                prior_state,
-                likely_effect,
-                reasons,
-                // A proposal is not observed evidence and cannot establish a hard failure.
-                hard_failure_claimed: false,
-            },
-        ));
-    }
-    if effects.is_empty() {
-        effects.push(WorkflowItem::ProposedConformanceEffect(
-            ProposedConformanceEffect {
-                planned_assertion_revision_id: "none".into(),
-                prior_state: None,
-                likely_effect: "no_likely_effect_in_supplied_scope",
-                reasons: vec![
-                    "no supplied authoritative assertion or correspondence matched the proposal"
-                        .into(),
-                    "this does not prove that omitted or unavailable constraints do not exist"
-                        .into(),
-                ],
-                hard_failure_claimed: false,
-            },
-        ));
-    }
-    Ok(effects)
 }
 
 fn reconcile_items(
@@ -2474,10 +1839,7 @@ fn direct_retrieval_trace(item: &WorkflowItem) -> Option<RetrievalTrace> {
         )),
         WorkflowItem::ArchitectureProjection(_)
         | WorkflowItem::ElementChange(_)
-        | WorkflowItem::ChangeContract(_)
-        | WorkflowItem::ChangeContractEntry(_)
         | WorkflowItem::ArchitectureProposalPreview(_)
-        | WorkflowItem::ProposedConformanceEffect(_)
         | WorkflowItem::Explanation(_) => None,
     }?;
     Some(RetrievalTrace {
@@ -2499,39 +1861,6 @@ fn derived_retrieval_trace(item: &WorkflowItem) -> Option<RetrievalTrace> {
                 content_witness: domain_witness(b"elements.workflow.change-record/v1\0", &bytes),
             })
         }
-        WorkflowItem::ChangeContractEntry(
-            ChangeContractEntry::RequiredAssertion(value)
-            | ChangeContractEntry::ProhibitedAssertion(value),
-        ) => Some(RetrievalTrace {
-            record_type: "planned_architecture_assertion",
-            record_id: value.assertion_id.clone(),
-            revision_id: value.revision_id.clone(),
-            content_witness: value.content_witness.clone(),
-        }),
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedAnchor(value)) => {
-            Some(RetrievalTrace {
-                record_type: "observed_element",
-                record_id: value.id.to_string(),
-                revision_id: value.revision_id.to_string(),
-                content_witness: value.content_witness.to_string(),
-            })
-        }
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedNeighborhood(value)) => {
-            Some(RetrievalTrace {
-                record_type: "observed_relationship",
-                record_id: value.id.to_string(),
-                revision_id: value.revision_id.to_string(),
-                content_witness: value.content_witness.to_string(),
-            })
-        }
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::StaleContextWitness(value)) => {
-            Some(RetrievalTrace {
-                record_type: "stale_context_witness",
-                record_id: value.clone(),
-                revision_id: value.clone(),
-                content_witness: value.clone(),
-            })
-        }
         _ => None,
     }
 }
@@ -2548,12 +1877,6 @@ fn item_sort_key(item: &WorkflowItem) -> (u8, String, String) {
         WorkflowItem::ArchitectureProjection(value) => {
             (0, value.id.clone(), value.display_name.clone())
         }
-        WorkflowItem::ChangeContract(value) => (1, value.task.clone(), String::new()),
-        WorkflowItem::ChangeContractEntry(value) => (
-            2,
-            serde_json::to_string(value).unwrap_or_default(),
-            String::new(),
-        ),
         WorkflowItem::PlannedAssertion(value) => {
             (3, value.assertion_id.to_string(), value.id.to_string())
         }
@@ -2576,11 +1899,6 @@ fn item_sort_key(item: &WorkflowItem) -> (u8, String, String) {
             6,
             value.record.reconciliation_id.to_string(),
             value.record.revision_id.to_string(),
-        ),
-        WorkflowItem::ProposedConformanceEffect(value) => (
-            7,
-            value.planned_assertion_revision_id.clone(),
-            value.likely_effect.into(),
         ),
         WorkflowItem::ObservedElement(value) => {
             (8, value.id.to_string(), value.revision_id.to_string())
@@ -2671,84 +1989,6 @@ fn current_observed_elements(records: &[V6Record]) -> Vec<&ObservedElementRecord
     by_id.into_values().collect()
 }
 
-fn current_observed_relationships(records: &[V6Record]) -> Vec<&ObservedRelationshipRecord> {
-    let mut by_id = BTreeMap::<&str, &ObservedRelationshipRecord>::new();
-    for value in records.iter().filter_map(|record| match record {
-        V6Record::ObservedRelationship(value) => Some(value),
-        _ => None,
-    }) {
-        by_id
-            .entry(value.id.as_str())
-            .and_modify(|current| {
-                if (
-                    value.recorded_at.as_str(),
-                    value.revision_id.as_str(),
-                    value.content_witness.as_str(),
-                ) > (
-                    current.recorded_at.as_str(),
-                    current.revision_id.as_str(),
-                    current.content_witness.as_str(),
-                ) {
-                    *current = value;
-                }
-            })
-            .or_insert(value);
-    }
-    by_id.into_values().collect()
-}
-
-fn current_coverages(records: &[V6Record]) -> Vec<&ObservationCoverageRecord> {
-    let mut by_id = BTreeMap::<&str, &ObservationCoverageRecord>::new();
-    for value in records.iter().filter_map(|record| match record {
-        V6Record::ObservationCoverage(value) => Some(value),
-        _ => None,
-    }) {
-        by_id
-            .entry(value.coverage_id.as_str())
-            .and_modify(|current| {
-                if (
-                    value.revision,
-                    value.revision_id.as_str(),
-                    value.content_witness.as_str(),
-                ) > (
-                    current.revision,
-                    current.revision_id.as_str(),
-                    current.content_witness.as_str(),
-                ) {
-                    *current = value;
-                }
-            })
-            .or_insert(value);
-    }
-    by_id.into_values().collect()
-}
-
-fn latest_reconciliations(records: &[V6Record]) -> BTreeMap<&str, &ReconciliationRecord> {
-    let mut latest = BTreeMap::<&str, &ReconciliationRecord>::new();
-    for value in records.iter().filter_map(|record| match record {
-        V6Record::Reconciliation(value) => Some(value),
-        _ => None,
-    }) {
-        latest
-            .entry(value.planned_assertion_revision_id.as_str())
-            .and_modify(|current| {
-                if (
-                    value.evaluated_at.as_str(),
-                    value.revision,
-                    value.revision_id.as_str(),
-                ) > (
-                    current.evaluated_at.as_str(),
-                    current.revision,
-                    current.revision_id.as_str(),
-                ) {
-                    *current = value;
-                }
-            })
-            .or_insert(value);
-    }
-    latest
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ApplicabilityMatch {
     Applicable,
@@ -2815,29 +2055,6 @@ fn assertion_is_attributable(assertion: &PlannedArchitectureAssertion) -> bool {
         })
 }
 
-fn assertion_is_required(assertion: &PlannedArchitectureAssertion) -> bool {
-    match &assertion.target {
-        PlannedAssertionTarget::Node {
-            direct_realization, ..
-        } => *direct_realization == elements_schema::DirectRealization::Required,
-        PlannedAssertionTarget::Relationship { strength, .. } => {
-            *strength == AssertionStrength::Required
-        }
-        PlannedAssertionTarget::Placement { .. } => true,
-        PlannedAssertionTarget::Cardinality { minimum, .. } => *minimum > 0,
-    }
-}
-
-fn assertion_is_prohibited(assertion: &PlannedArchitectureAssertion) -> bool {
-    matches!(
-        assertion.target,
-        PlannedAssertionTarget::Relationship {
-            strength: AssertionStrength::Prohibited,
-            ..
-        }
-    )
-}
-
 fn assertion_reference(assertion: &PlannedArchitectureAssertion) -> AssertionReference {
     AssertionReference {
         assertion_id: assertion.assertion_id.to_string(),
@@ -2845,122 +2062,6 @@ fn assertion_reference(assertion: &PlannedArchitectureAssertion) -> AssertionRef
         content_witness: assertion.content_witness.to_string(),
         rationale: assertion.rationale.clone(),
     }
-}
-
-fn assertion_relationship_type(assertion: &PlannedArchitectureAssertion) -> Option<&str> {
-    match &assertion.target {
-        PlannedAssertionTarget::Relationship {
-            relationship_type_id,
-            ..
-        }
-        | PlannedAssertionTarget::Cardinality {
-            relationship_type_id,
-            ..
-        } => relationship_type_id
-            .as_ref()
-            .map(elements_schema::RelationshipTypeId::as_str),
-        PlannedAssertionTarget::Node { .. } | PlannedAssertionTarget::Placement { .. } => None,
-    }
-}
-
-fn assertion_matches_scope(
-    assertion: &PlannedArchitectureAssertion,
-    scope: &BTreeSet<&str>,
-    records: &[V6Record],
-) -> bool {
-    if scope.is_empty()
-        || assertion
-            .applicability
-            .scope_element_ids
-            .iter()
-            .any(|id| scope.contains(id.as_str()))
-    {
-        return true;
-    }
-    records.iter().any(|record| match record {
-        V6Record::Correspondence(value)
-            if value.planned_assertion_id == assertion.assertion_id
-                || value.planned_assertion_revision_id == assertion.id =>
-        {
-            value
-                .selected_primary_element_id
-                .as_ref()
-                .is_some_and(|id| scope.contains(id.as_str()))
-                || value
-                    .candidates
-                    .iter()
-                    .any(|candidate| scope.contains(candidate.observed_element_id.as_str()))
-        }
-        _ => false,
-    })
-}
-
-fn assertion_matches_change_scope(
-    assertion: &PlannedArchitectureAssertion,
-    scope: &BTreeSet<&str>,
-    change_records: &[ElementChangeLedgerRecord],
-) -> bool {
-    change_records.iter().any(|record| match record {
-        ElementChangeLedgerRecord::Change(change)
-            if change
-                .element_ids()
-                .iter()
-                .any(|id| scope.contains(id.as_str())) =>
-        {
-            change.planned_assertion_anchors().iter().any(|anchor| {
-                anchor.assertion_id == assertion.assertion_id
-                    && anchor.assertion_revision_id == assertion.id
-                    && anchor.assertion_content_witness == assertion.content_witness
-            })
-        }
-        ElementChangeLedgerRecord::Change(_) | ElementChangeLedgerRecord::Amendment(_) => false,
-    })
-}
-
-fn contract_anchor_ids(records: &[V6Record], scope: &BTreeSet<&str>) -> BTreeSet<String> {
-    let mut ids = scope
-        .iter()
-        .map(|id| (*id).to_owned())
-        .collect::<BTreeSet<_>>();
-    for correspondence in records.iter().filter_map(|record| match record {
-        V6Record::Correspondence(value) => Some(value),
-        _ => None,
-    }) {
-        if scope.is_empty()
-            || correspondence
-                .candidates
-                .iter()
-                .any(|candidate| scope.contains(candidate.observed_element_id.as_str()))
-        {
-            ids.extend(
-                correspondence
-                    .candidates
-                    .iter()
-                    .map(|candidate| candidate.observed_element_id.to_string()),
-            );
-        }
-    }
-    ids
-}
-
-fn affected_assertion_revisions(
-    records: &[V6Record],
-    touched: &BTreeSet<&str>,
-) -> BTreeSet<String> {
-    records
-        .iter()
-        .filter_map(|record| match record {
-            V6Record::Correspondence(value)
-                if value
-                    .candidates
-                    .iter()
-                    .any(|candidate| touched.contains(candidate.observed_element_id.as_str())) =>
-            {
-                Some(value.planned_assertion_revision_id.to_string())
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 fn freshness_report(records: &[V6Record]) -> WorkflowFreshnessReport {
@@ -3077,7 +2178,7 @@ fn internal(message: impl Into<String>) -> MachineError {
 
 #[cfg(test)]
 mod tests {
-    use elements_schema::{ELEMENT_CHANGE_V3_SCHEMA_VERSION, V6Record, compute_v6_content_witness};
+    use elements_schema::{V6Record, compute_v6_content_witness};
 
     use super::*;
 
@@ -3276,19 +2377,6 @@ mod tests {
         values
     }
 
-    fn concise_orient_request() -> WorkflowRequest {
-        WorkflowRequest {
-            schema_version: WORKFLOW_SCHEMA_VERSION.into(),
-            role: WorkflowRole::Implementer,
-            detail: WorkflowDetail::Concise,
-            page: page(),
-            operation: WorkflowOperationRequest::Orient {
-                focus_element_ids: Vec::new(),
-                applicability: Some(context()),
-            },
-        }
-    }
-
     fn all_workflow_requests() -> Vec<WorkflowRequest> {
         let records = records();
         let proposal = proposed_assertion();
@@ -3304,10 +2392,6 @@ mod tests {
             })
             .unwrap();
         vec![
-            request(WorkflowOperationRequest::Orient {
-                focus_element_ids: vec!["el:api".into()],
-                applicability: Some(context()),
-            }),
             request(WorkflowOperationRequest::ProposeArchitecture {
                 proposal: proposal.clone(),
             }),
@@ -3329,23 +2413,6 @@ mod tests {
                     authority_witness: ContentWitness::new(proposal_digest).unwrap(),
                     rationale: V6Identity::new("reviewed exact proposal").unwrap(),
                 },
-            }),
-            request(WorkflowOperationRequest::GetChangeContract {
-                task: "modify API".into(),
-                scope_element_ids: vec!["el:api".into()],
-                applicability: context(),
-            }),
-            request(WorkflowOperationRequest::CheckProposedChange {
-                proposal: ProposedChange {
-                    proposal_id: "change-preview:round-trip".into(),
-                    touched_element_ids: vec!["el:api".into()],
-                    added_relationship_type_ids: vec!["elements.core/depends_on".into()],
-                    removed_relationship_type_ids: Vec::new(),
-                    artifact_paths: vec!["src/api.rs".into()],
-                    input_bytes: 256,
-                    estimated_tokens: 64,
-                },
-                applicability: context(),
             }),
             request(WorkflowOperationRequest::Reconcile {
                 applicability: context(),
@@ -3389,11 +2456,21 @@ mod tests {
     }
 
     #[test]
-    fn advertises_and_executes_all_eight_versioned_operations() {
+    fn advertises_and_executes_all_five_versioned_operations() {
         let records = records();
         let advertised = capabilities();
-        assert_eq!(advertised.capabilities.len(), 8);
+        assert_eq!(advertised.capabilities.len(), 5);
         assert!(advertised.capabilities.iter().all(|item| item.read_only));
+        let advertised_operations = advertised
+            .capabilities
+            .iter()
+            .map(|capability| capability.operation.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(
+            ["orient", "get_change_contract", "check_proposed_change"]
+                .into_iter()
+                .all(|retired| !advertised_operations.contains(retired))
+        );
 
         let proposal = proposed_assertion();
         let proposal_digest = format!(
@@ -3408,10 +2485,6 @@ mod tests {
             })
             .unwrap();
         let operations = vec![
-            request(WorkflowOperationRequest::Orient {
-                focus_element_ids: vec!["el:api".into()],
-                applicability: Some(context()),
-            }),
             request(WorkflowOperationRequest::ProposeArchitecture {
                 proposal: proposal.clone(),
             }),
@@ -3431,23 +2504,6 @@ mod tests {
                     authority_witness: ContentWitness::new(&proposal_digest).unwrap(),
                     rationale: V6Identity::new("reviewed exact proposal").unwrap(),
                 },
-            }),
-            request(WorkflowOperationRequest::GetChangeContract {
-                task: "modify API without bypassing storage".into(),
-                scope_element_ids: vec!["el:api".into()],
-                applicability: context(),
-            }),
-            request(WorkflowOperationRequest::CheckProposedChange {
-                proposal: ProposedChange {
-                    proposal_id: "change-preview:1".into(),
-                    touched_element_ids: vec!["el:api".into()],
-                    added_relationship_type_ids: vec!["elements.core/depends_on".into()],
-                    removed_relationship_type_ids: Vec::new(),
-                    artifact_paths: vec!["src/api.rs".into()],
-                    input_bytes: 256,
-                    estimated_tokens: 64,
-                },
-                applicability: context(),
             }),
             request(WorkflowOperationRequest::Reconcile {
                 applicability: context(),
@@ -3524,12 +2580,12 @@ mod tests {
                 if assertion.schema_version == elements_schema::V6_PLANNED_ASSERTION_SCHEMA_VERSION
         )));
 
-        let node_request = concise_orient_request();
-        let node_response = execute_dataset(dataset, &node_request).unwrap();
-        assert_eq!(
-            evaluator.node(&[], Some(&context())),
-            node_response.items,
-            "the workflow adapter must not compute a parallel node interpretation"
+        let nodes = evaluator.node(&[], Some(&context()));
+        assert!(!nodes.is_empty());
+        assert!(
+            nodes
+                .iter()
+                .all(|item| matches!(item, WorkflowItem::ArchitectureProjection(_)))
         );
 
         let snapshot = records
@@ -3614,9 +2670,8 @@ mod tests {
     #[test]
     fn pages_are_hard_bounded_deterministic_and_stale_safe() {
         let records = records();
-        let mut workflow = request(WorkflowOperationRequest::Orient {
-            focus_element_ids: Vec::new(),
-            applicability: Some(context()),
+        let mut workflow = request(WorkflowOperationRequest::ShowLens {
+            lens_id: "elements.lens/dependency".into(),
         });
         workflow.role = WorkflowRole::Planner;
         workflow.page.limit = 2;
@@ -3658,92 +2713,17 @@ mod tests {
     }
 
     #[test]
-    fn change_contract_pages_nested_sections_and_retains_v3_amendments() {
-        let records = records();
-        let changes = changes();
-        assert_eq!(
-            match &changes[0] {
-                ElementChangeLedgerRecord::Change(value) => value.schema_version(),
-                ElementChangeLedgerRecord::Amendment(_) => "",
-            },
-            ELEMENT_CHANGE_V3_SCHEMA_VERSION
-        );
-        let workflow = request(WorkflowOperationRequest::GetChangeContract {
-            task: "change API".into(),
-            scope_element_ids: vec!["el:api".into()],
-            applicability: context(),
-        });
-        let response = execute_dataset(
-            WorkflowDataset {
-                v6_records: &records,
-                change_records: &changes,
-            },
-            &workflow,
-        )
-        .unwrap();
-        assert!(response.items.iter().any(|item| {
-            matches!(
-                item,
-                WorkflowItem::ChangeContract(contract)
-                    if contract.unavailable_authorities.contains(&"goals")
-            )
-        }));
-        assert!(response.items.iter().any(|item| {
-            matches!(
-                item,
-                WorkflowItem::ElementChange(ElementChangeLedgerRecord::Amendment(_))
-            )
-        }));
-        assert!(response.items.iter().any(|item| {
-            matches!(
-                item,
-                WorkflowItem::ChangeContractEntry(ChangeContractEntry::ProhibitedAssertion(_))
-            )
-        }));
-        assert!(response.retrieval_trace.iter().any(|trace| {
-            trace.record_type == "element_change_ledger_record"
-                && trace.content_witness.starts_with("sha256:")
-        }));
-        assert!(response.retrieval_trace.iter().any(|trace| {
-            trace.record_type == "planned_architecture_assertion"
-                && trace.revision_id == "assertion-revision:no-bypass:1"
-        }));
-    }
-
-    #[test]
-    fn proposed_change_check_is_byte_for_byte_read_only_and_never_hard_gates() {
-        let records = records();
-        let changes = changes();
-        let before_records = serde_json::to_vec(&records).unwrap();
-        let before_changes = serde_json::to_vec(&changes).unwrap();
-        let workflow = request(WorkflowOperationRequest::CheckProposedChange {
-            proposal: ProposedChange {
-                proposal_id: "preview:read-only".into(),
-                touched_element_ids: vec!["el:api".into()],
-                added_relationship_type_ids: vec!["elements.core/depends_on".into()],
-                removed_relationship_type_ids: Vec::new(),
-                artifact_paths: Vec::new(),
-                input_bytes: 128,
-                estimated_tokens: 32,
-            },
-            applicability: context(),
-        });
-        let response = execute_dataset(
-            WorkflowDataset {
-                v6_records: &records,
-                change_records: &changes,
-            },
-            &workflow,
-        )
-        .unwrap();
-        assert_eq!(before_records, serde_json::to_vec(&records).unwrap());
-        assert_eq!(before_changes, serde_json::to_vec(&changes).unwrap());
-        assert!(response.items.iter().all(|item| {
-            !matches!(
-                item,
-                WorkflowItem::ProposedConformanceEffect(effect) if effect.hard_failure_claimed
-            )
-        }));
+    fn retired_task_workflow_operations_are_rejected_at_the_wire_boundary() {
+        for operation in ["orient", "get_change_contract", "check_proposed_change"] {
+            assert!(
+                serde_json::from_value::<WorkflowRequest>(serde_json::json!({
+                    "schema_version": WORKFLOW_SCHEMA_VERSION,
+                    "operation": operation
+                }))
+                .is_err(),
+                "retired workflow operation {operation:?} still decodes"
+            );
+        }
     }
 
     #[test]
@@ -3862,18 +2842,16 @@ mod tests {
     fn concise_architecture_projection_preserves_every_open_world_distinction() {
         let records = architecture_matrix_records();
         let before = serde_json::to_vec(&records).unwrap();
-        let workflow = concise_orient_request();
-        let response = execute(&records, &workflow).unwrap();
+        let evaluator =
+            V6ArchitectureEvaluator::new(WorkflowDataset::records_only(&records)).unwrap();
+        let items = evaluator.node(&[], Some(&context()));
         assert_eq!(before, serde_json::to_vec(&records).unwrap());
-        assert!(response.retrieval_trace.is_empty());
         assert!(
-            response
-                .items
+            items
                 .iter()
                 .all(|item| { matches!(item, WorkflowItem::ArchitectureProjection(_)) })
         );
-        let rows = response
-            .items
+        let rows = items
             .iter()
             .filter_map(|item| match item {
                 WorkflowItem::ArchitectureProjection(value) => Some(value),
@@ -3885,50 +2863,12 @@ mod tests {
 
         let mut reversed = records.clone();
         reversed.reverse();
-        let reordered = execute(&reversed, &workflow).unwrap();
-        assert_eq!(response.items, reordered.items);
+        let reordered =
+            V6ArchitectureEvaluator::new(WorkflowDataset::records_only(&reversed)).unwrap();
+        assert_eq!(items, reordered.node(&[], Some(&context())));
         assert_eq!(
-            response.source_content_witness,
-            reordered.source_content_witness
+            evaluator.source_content_witness(),
+            reordered.source_content_witness()
         );
-    }
-
-    #[test]
-    fn concise_architecture_projection_remains_bounded_and_resumable() {
-        let records = architecture_matrix_records();
-        let mut workflow = concise_orient_request();
-        workflow.page.limit = 2;
-        workflow.page.max_bytes = 7 * 1024;
-        workflow.page.max_tokens = 7 * 1024 / 4;
-        let mut returned_ids = BTreeSet::new();
-        let mut total = None;
-        loop {
-            let response = execute(&records, &workflow).unwrap();
-            assert!(response.page.returned_bytes <= workflow.page.max_bytes);
-            assert!(response.page.approximate_tokens <= workflow.page.max_tokens);
-            total.get_or_insert(response.page.total);
-            for item in &response.items {
-                let WorkflowItem::ArchitectureProjection(row) = item else {
-                    panic!("concise orient emitted a non-projection item")
-                };
-                assert!(returned_ids.insert(row.id.clone()));
-            }
-            let Some(continuation) = response.page.continuation else {
-                break;
-            };
-            workflow.page.continuation = Some(continuation);
-        }
-        assert_eq!(returned_ids.len(), total.unwrap());
-
-        workflow.page.continuation = None;
-        workflow.detail = WorkflowDetail::Expert;
-        let expert = execute(&records, &workflow).unwrap();
-        assert!(
-            expert
-                .items
-                .iter()
-                .any(|item| matches!(item, WorkflowItem::PlannedAssertion(_)))
-        );
-        assert!(!expert.retrieval_trace.is_empty());
     }
 }

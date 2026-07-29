@@ -2,7 +2,6 @@
 
 mod annotation;
 mod architecture_decision_gate;
-mod automation_governance;
 mod ccsm;
 mod change_ledger;
 mod change_provider;
@@ -12,7 +11,6 @@ mod specification_v6;
 
 pub use annotation::*;
 pub use architecture_decision_gate::*;
-pub use automation_governance::*;
 pub use ccsm::*;
 pub use change_ledger::*;
 pub use change_provider::*;

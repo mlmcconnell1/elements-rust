@@ -29,9 +29,9 @@ use elements_app::{
     },
     workflow_v6::{
         MAX_WORKFLOW_PAGE_BYTES, MAX_WORKFLOW_PAGE_SIZE, MAX_WORKFLOW_PAGE_TOKENS,
-        WORKFLOW_SCHEMA_VERSION, WorkflowDataset, WorkflowDetail, WorkflowOperation,
-        WorkflowOperationRequest, WorkflowPageRequest, WorkflowRequest, WorkflowRole,
-        execute_dataset,
+        V6ArchitectureEvaluator, WORKFLOW_SCHEMA_VERSION, WorkflowDataset, WorkflowDetail,
+        WorkflowItem, WorkflowOperation, WorkflowOperationRequest, WorkflowPageRequest,
+        WorkflowRequest, WorkflowRole, execute_dataset,
     },
 };
 use elements_core::planned_assertions::{
@@ -664,41 +664,22 @@ fn rosetta_compatibility_and_v6_projections_retain_parallel_read_authority() {
             .all(|item| item["kind"] == "element_change")
     );
 
-    let workflow = execute_dataset(
-        WorkflowDataset {
-            v6_records: &fixture.v6_records,
-            change_records: &fixture.change_records,
-        },
-        &WorkflowRequest {
-            schema_version: WORKFLOW_SCHEMA_VERSION.into(),
-            role: WorkflowRole::Implementer,
-            detail: WorkflowDetail::Expert,
-            page: WorkflowPageRequest {
-                continuation: None,
-                limit: MAX_WORKFLOW_PAGE_SIZE,
-                max_bytes: MAX_WORKFLOW_PAGE_BYTES,
-                max_tokens: MAX_WORKFLOW_PAGE_TOKENS,
-            },
-            operation: WorkflowOperationRequest::Orient {
-                focus_element_ids: Vec::new(),
-                applicability: Some(
-                    serde_json::from_value::<ApplicabilityContext>(json!({
-                        "project_id": "project:test",
-                        "semantic_plane": "semantic"
-                    }))
-                    .unwrap(),
-                ),
-            },
-        },
-    )
+    let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
+        v6_records: &fixture.v6_records,
+        change_records: &fixture.change_records,
+    })
     .expect("parallel v6 read");
-    assert_eq!(
-        workflow.authority.unsupported_authority_claims,
-        [
-            "goal_fulfillment",
-            "bead_state",
-            "work_execution",
-            "authorization"
-        ]
+    let applicability = serde_json::from_value::<ApplicabilityContext>(json!({
+        "project_id": "project:test",
+        "semantic_plane": "semantic"
+    }))
+    .unwrap();
+    let items = evaluator.node(&[], Some(&applicability));
+    assert!(!items.is_empty());
+    assert!(
+        items
+            .iter()
+            .all(|item| matches!(item, WorkflowItem::ArchitectureProjection(_)))
     );
+    assert!(evaluator.source_content_witness().starts_with("sha256:"));
 }

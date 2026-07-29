@@ -24,7 +24,7 @@ use crate::{
     robot_plan,
     robot_reconcile::IntentEvaluationOptions,
     v6_migration::MigrationProviderContract,
-    workflow_v6::{self, WORKFLOW_SCHEMA_VERSION},
+    workflow_v6::WORKFLOW_SCHEMA_VERSION,
 };
 
 /// Default stable project metadata artifact.
@@ -437,55 +437,6 @@ fn native_v6_capability_entries() -> Vec<NativeV6ProviderCapability> {
             authority: "elements_architecture_records_only".into(),
         })
         .collect::<Vec<_>>();
-    capabilities.extend([
-        NativeV6ProviderCapability {
-            operation: "migration.audit".into(),
-            contract_version: crate::v6_migration::V6_MIGRATION_AUDIT_SCHEMA_VERSION.into(),
-            availability: ProviderOperationAvailability::Available,
-            read_only: true,
-            append_only: false,
-            command: vec!["intent".into(), "migration-v6-audit".into()],
-            authority: "elements_migration_projection_only".into(),
-        },
-        NativeV6ProviderCapability {
-            operation: "migration.apply".into(),
-            contract_version: crate::v6_migration::V6_MIGRATION_LINK_SCHEMA_VERSION.into(),
-            availability: ProviderOperationAvailability::Available,
-            read_only: false,
-            append_only: true,
-            command: vec!["intent".into(), "migration-v6-apply".into()],
-            authority: "elements_native_v6_and_migration_link_append_only".into(),
-        },
-        NativeV6ProviderCapability {
-            operation: "legacy.planned_element.resolve".into(),
-            contract_version: elements_schema::PLANNED_ELEMENT_RESOLUTION_CONTRACT.into(),
-            availability: ProviderOperationAvailability::Available,
-            read_only: true,
-            append_only: false,
-            command: vec!["intent".into(), "resolve".into()],
-            authority: "retained_v5_projection_only".into(),
-        },
-    ]);
-    capabilities.extend(
-        workflow_v6::capabilities()
-            .capabilities
-            .into_iter()
-            .map(|workflow| NativeV6ProviderCapability {
-                operation: format!(
-                    "workflow.{}",
-                    serde_json::to_value(workflow.operation)
-                        .expect("workflow operation serializes")
-                        .as_str()
-                        .expect("workflow operation is a string")
-                ),
-                contract_version: workflow.contract_version.into(),
-                availability: ProviderOperationAvailability::Available,
-                read_only: workflow.read_only,
-                append_only: false,
-                command: vec!["--robot-v6-workflow".into()],
-                authority: "elements_architecture_records_only".into(),
-            }),
-    );
     capabilities.sort_by(|left, right| left.operation.cmp(&right.operation));
     capabilities
 }
@@ -1041,19 +992,11 @@ mod tests {
     fn capabilities_validate_sources_and_advertise_only_read_operations() {
         let (_root, metadata, ledger) = fixture();
         let document = capabilities(&metadata, &ledger).unwrap();
-        assert_eq!(document.capabilities().len(), 2);
+        assert_eq!(document.capabilities().len(), 1);
         assert!(document.capabilities().iter().all(|item| item.read_only));
         assert_eq!(
             document.capabilities()[0].contract_version.as_str(),
             "elements.change-resolution/1.0"
-        );
-        assert_eq!(
-            document.capabilities()[1].operation.as_str(),
-            "planned_element.resolve"
-        );
-        assert_eq!(
-            document.capabilities()[1].contract_version.as_str(),
-            "elements.planned-element-resolution/1.0"
         );
         fs::write(&ledger, "{broken\n").unwrap();
         assert!(capabilities(&metadata, &ledger).is_err());
@@ -1128,12 +1071,8 @@ mod tests {
             "observation_coverage.records",
             "correspondence.records",
             "reconciliation.records",
-            "migration.audit",
-            "migration.apply",
             "change_anchor.records",
             "lens_registry.records",
-            "workflow.get_change_contract",
-            "workflow.show_lens",
         ] {
             assert!(
                 native
@@ -1143,20 +1082,27 @@ mod tests {
                 "missing independent capability {operation}"
             );
         }
-        let apply = native
-            .capabilities
-            .iter()
-            .find(|capability| capability.operation == "migration.apply")
-            .unwrap();
-        assert!(!apply.read_only);
-        assert!(apply.append_only);
-        assert_eq!(
-            apply.command,
-            ["intent", "migration-v6-apply"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        );
+        for retired in [
+            "legacy.planned_element.resolve",
+            "migration.audit",
+            "migration.apply",
+            "workflow.orient",
+            "workflow.propose_architecture",
+            "workflow.review_architecture_proposal",
+            "workflow.get_change_contract",
+            "workflow.check_proposed_change",
+            "workflow.reconcile",
+            "workflow.explain_violation",
+            "workflow.show_lens",
+        ] {
+            assert!(
+                native
+                    .capabilities
+                    .iter()
+                    .all(|capability| capability.operation != retired),
+                "retired provider operation remains advertised: {retired}"
+            );
+        }
         assert!(native.capability_witness.starts_with("sha256:"));
         assert_eq!(
             native.capability_witness,

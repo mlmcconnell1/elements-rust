@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs};
+use std::fs;
 
 use elements_app::{
     change_provider::{decode_v6_workflow_dataset, native_v6_migration_provider_contract},
@@ -7,8 +7,8 @@ use elements_app::{
         apply_v5_to_v6, audit_v5_to_v6,
     },
     workflow_v6::{
-        ArchitectureEvidenceState, ArchitecturePresentationKind, ChangeContractEntry,
-        ProposedChange, WorkflowDataset, WorkflowDetail, WorkflowItem, WorkflowOperationRequest,
+        ArchitectureEvidenceState, ArchitecturePresentationKind, V6ArchitectureEvaluator,
+        WorkflowDataset, WorkflowDetail, WorkflowItem, WorkflowOperationRequest,
         WorkflowPageRequest, WorkflowRequest, WorkflowRole, execute_dataset,
     },
 };
@@ -148,17 +148,16 @@ fn finalize(mut record: V6Record) -> V6Record {
     record
 }
 
-fn concise_orient() -> WorkflowRequest {
-    WorkflowRequest {
-        schema_version: elements_app::workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
-        role: WorkflowRole::Planner,
-        detail: WorkflowDetail::Concise,
-        page: WorkflowPageRequest::default(),
-        operation: WorkflowOperationRequest::Orient {
-            focus_element_ids: Vec::new(),
-            applicability: None,
-        },
-    }
+fn evaluator(fixture: &Fixture) -> V6ArchitectureEvaluator<'_> {
+    V6ArchitectureEvaluator::new(WorkflowDataset {
+        v6_records: &fixture.records,
+        change_records: &fixture.changes,
+    })
+    .expect("system-conformance dataset must validate")
+}
+
+fn concise_node(fixture: &Fixture) -> Vec<WorkflowItem> {
+    evaluator(fixture).node(&[], None)
 }
 
 fn execute(
@@ -414,15 +413,13 @@ fn criterion_02_extra_observed_is_unplanned(fixture: &Fixture) {
         "observed-element:unplanned-function:1",
         "semantic/function",
     ));
-    let response = execute_dataset(
-        WorkflowDataset {
-            v6_records: &records,
-            change_records: &fixture.changes,
-        },
-        &concise_orient(),
-    )
-    .expect("concise orientation");
-    assert!(response.items.iter().any(|item| {
+    let items = V6ArchitectureEvaluator::new(WorkflowDataset {
+        v6_records: &records,
+        change_records: &fixture.changes,
+    })
+    .expect("concise node projection")
+    .node(&[], None);
+    assert!(items.iter().any(|item| {
         matches!(
             item,
             WorkflowItem::ArchitectureProjection(row)
@@ -434,9 +431,8 @@ fn criterion_02_extra_observed_is_unplanned(fixture: &Fixture) {
 }
 
 fn criterion_03_level_skip_has_no_synthetic_node(fixture: &Fixture) {
-    let response = execute(fixture, &concise_orient());
-    let ellipsis = response
-        .items
+    let items = concise_node(fixture);
+    let ellipsis = items
         .iter()
         .find_map(|item| match item {
             WorkflowItem::ArchitectureProjection(row)
@@ -609,12 +605,15 @@ fn criterion_07_witnesses_and_applicability_are_auditable(fixture: &Fixture) {
             *record.content_witness()
         );
     }
-    let response = execute(fixture, &concise_orient());
-    assert!(response.source_content_witness.starts_with("sha256:"));
-    assert_eq!(response.freshness.snapshot_ids, ["snapshot:test"]);
+    let evaluator = evaluator(fixture);
+    assert!(evaluator.source_content_witness().starts_with("sha256:"));
+    assert_eq!(
+        fixture.coverage().snapshot.snapshot_id.as_str(),
+        "snapshot:test"
+    );
     assert!(
-        response
-            .items
+        evaluator
+            .node(&[], None)
             .iter()
             .filter_map(|item| match item {
                 WorkflowItem::ArchitectureProjection(row) => Some(row),
@@ -625,22 +624,9 @@ fn criterion_07_witnesses_and_applicability_are_auditable(fixture: &Fixture) {
 }
 
 fn criterion_08_authorities_remain_separate(fixture: &Fixture) {
-    let response = execute(fixture, &concise_orient());
-    assert_eq!(response.authority.provider, "elements");
-    assert_eq!(
-        response
-            .authority
-            .unsupported_authority_claims
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "authorization",
-            "bead_state",
-            "goal_fulfillment",
-            "work_execution"
-        ])
-    );
+    let provider = native_v6_migration_provider_contract().expect("native provider contract");
+    assert!(provider.provider_id.starts_with("elements-rust/"));
+    assert!(provider.append_native_v6);
 
     let mut foreign = fixture
         .records
@@ -665,92 +651,31 @@ fn criterion_08_authorities_remain_separate(fixture: &Fixture) {
 }
 
 fn criterion_09_concise_flow_needs_no_graph_crud(fixture: &Fixture) {
-    let response = execute(fixture, &concise_orient());
-    assert!(response.retrieval_trace.is_empty());
-    assert!(!response.items.is_empty());
+    let items = concise_node(fixture);
+    assert!(!items.is_empty());
     assert!(
-        response
-            .items
+        items
             .iter()
             .all(|item| matches!(item, WorkflowItem::ArchitectureProjection(_)))
     );
-    assert!(response.page.returned_bytes <= WorkflowPageRequest::default().max_bytes);
+    assert!(
+        serde_json::to_vec(&items)
+            .expect("serialize concise node projection")
+            .len()
+            <= WorkflowPageRequest::default().max_bytes
+    );
 }
 
-fn criterion_10_change_contract_is_bounded(fixture: &Fixture) {
-    let (records, _, _) = relationship_case(
-        fixture,
-        AssertionStrength::Prohibited,
-        CoverageState::Partial,
-        true,
-    );
-    let contract_fixture = Fixture {
-        records,
-        changes: fixture.changes.clone(),
-    };
-    let mut request = WorkflowRequest {
-        schema_version: elements_app::workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
-        role: WorkflowRole::Implementer,
-        detail: WorkflowDetail::Concise,
-        page: WorkflowPageRequest {
-            continuation: None,
-            limit: 3,
-            max_bytes: 32 * 1024,
-            max_tokens: 8 * 1024,
-        },
-        operation: WorkflowOperationRequest::GetChangeContract {
-            task: "modify dependency boundary".into(),
-            scope_element_ids: Vec::new(),
-            applicability: contract_fixture.coverage().applicability,
-        },
-    };
-    let mut all_items = Vec::new();
-    let mut saw_bounded_omission = false;
-    loop {
-        let response = execute(&contract_fixture, &request);
-        assert!(response.page.returned <= 3);
-        assert!(response.page.returned_bytes <= request.page.max_bytes);
-        saw_bounded_omission |= response
-            .omissions
-            .iter()
-            .any(|omission| omission.reason == "bounded_page");
-        all_items.extend(response.items);
-        let Some(continuation) = response.page.continuation else {
-            break;
-        };
-        request.page.continuation = Some(continuation);
-    }
-    assert!(saw_bounded_omission);
-    let summary = all_items
-        .iter()
-        .find_map(|item| match item {
-            WorkflowItem::ChangeContract(value) => Some(value),
-            _ => None,
-        })
-        .expect("change-contract summary");
-    assert!(!summary.freedom_notes.is_empty());
-    assert!(!summary.source_set_witness.is_empty());
-    assert!(summary.unavailable_authorities.contains(&"rosetta"));
-    assert!(all_items.iter().any(|item| matches!(
-        item,
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ProhibitedAssertion(_))
-    )));
-    assert!(all_items.iter().any(|item| matches!(
-        item,
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ObservedAnchor(_))
-    )));
-    assert!(all_items.iter().any(|item| matches!(
-        item,
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::ValidationExpectation(_))
-    )));
-    assert!(all_items.iter().any(|item| matches!(
-        item,
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::Omission(_))
-    )));
-    assert!(all_items.iter().any(|item| matches!(
-        item,
-        WorkflowItem::ChangeContractEntry(ChangeContractEntry::FollowUpHandle(_))
-    )));
+fn criterion_10_task_contract_is_retired(fixture: &Fixture) {
+    let retired = json!({
+        "schema_version": elements_app::workflow_v6::WORKFLOW_SCHEMA_VERSION,
+        "operation": "get_change_contract",
+        "task": "modify dependency boundary",
+        "scope_element_ids": [],
+        "applicability": fixture.coverage().applicability,
+    });
+    assert!(serde_json::from_value::<WorkflowRequest>(retired).is_err());
+    assert!(!concise_node(fixture).is_empty());
 }
 
 fn assert_conformance_drill_down(
@@ -763,9 +688,8 @@ fn assert_conformance_drill_down(
         records: records.to_vec(),
         changes: Vec::new(),
     };
-    let summary = execute(&local, &concise_orient());
-    let row = summary
-        .items
+    let items = concise_node(&local);
+    let row = items
         .iter()
         .find_map(|item| match item {
             WorkflowItem::ArchitectureProjection(row)
@@ -864,30 +788,21 @@ fn criterion_11_expert_drill_down_has_trace(fixture: &Fixture) {
         records: proposed_records,
         changes: fixture.changes.clone(),
     };
-    let summary = execute(&proposed_fixture, &concise_orient());
-    assert!(summary.items.iter().any(|item| matches!(
+    let summary = concise_node(&proposed_fixture);
+    assert!(summary.iter().any(|item| matches!(
         item,
         WorkflowItem::ArchitectureProjection(row)
             if row.assertion.as_ref().is_some_and(|assertion| assertion.revision_id == "assertion-revision:proposed:1")
                 && row.direct_conformance.evidence_state == ArchitectureEvidenceState::NotEvaluated
     )));
-    let mut expert_request = concise_orient();
-    expert_request.detail = WorkflowDetail::Expert;
-    expert_request.role = WorkflowRole::Reviewer;
-    let expert = execute(&proposed_fixture, &expert_request);
     let proposed_witness = proposed.content_witness().as_str();
-    assert!(expert.retrieval_trace.iter().any(|trace| {
-        trace.record_type == "planned_architecture_assertion"
-            && trace.revision_id == "assertion-revision:proposed:1"
-            && trace.content_witness == proposed_witness
-    }));
-    assert!(
-        expert
-            .retrieval_trace
-            .iter()
-            .all(|trace| !trace.revision_id.is_empty()
-                && trace.content_witness.starts_with("sha256:"))
-    );
+    let planned = evaluator(&proposed_fixture).plan(&["plan:proposed".into()], None);
+    assert!(planned.iter().any(|item| matches!(
+        item,
+        WorkflowItem::PlannedAssertion(assertion)
+            if assertion.id.as_str() == "assertion-revision:proposed:1"
+                && assertion.content_witness.as_str() == proposed_witness
+    )));
 }
 
 #[allow(clippy::too_many_lines)] // One criterion proves the complete retained migration chain.
@@ -999,41 +914,25 @@ fn criterion_12_v5_migration_and_anchors_are_recoverable(fixture: &Fixture) {
 }
 
 fn criterion_13_retrieval_is_not_edit_correctness(fixture: &Fixture) {
-    let mut expert = concise_orient();
-    expert.detail = WorkflowDetail::Expert;
-    let retrieval = execute(fixture, &expert);
-    assert!(!retrieval.retrieval_trace.is_empty());
+    let before = evaluator(fixture).source_content_witness().to_owned();
+    assert!(!concise_node(fixture).is_empty());
+    assert_eq!(evaluator(fixture).source_content_witness(), before);
 
-    let proposal = ProposedChange {
-        proposal_id: "proposal:rosetta-context".into(),
-        touched_element_ids: vec!["el:api".into()],
-        added_relationship_type_ids: vec!["elements.core/depends_on".into()],
-        removed_relationship_type_ids: Vec::new(),
-        artifact_paths: vec!["src/api.rs".into()],
-        input_bytes: 256,
-        estimated_tokens: 64,
-    };
-    let request = WorkflowRequest {
-        schema_version: elements_app::workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
-        role: WorkflowRole::Reviewer,
-        detail: WorkflowDetail::Concise,
-        page: WorkflowPageRequest::default(),
-        operation: WorkflowOperationRequest::CheckProposedChange {
-            proposal,
-            applicability: fixture.coverage().applicability,
+    let retired = json!({
+        "schema_version": elements_app::workflow_v6::WORKFLOW_SCHEMA_VERSION,
+        "operation": "check_proposed_change",
+        "proposal": {
+            "proposal_id": "proposal:rosetta-context",
+            "touched_element_ids": ["el:api"],
+            "added_relationship_type_ids": ["elements.core/depends_on"],
+            "removed_relationship_type_ids": [],
+            "artifact_paths": ["src/api.rs"],
+            "input_bytes": 256,
+            "estimated_tokens": 64
         },
-    };
-    let decision_support = execute(fixture, &request);
-    assert!(decision_support.items.iter().all(|item| matches!(
-        item,
-        WorkflowItem::ProposedConformanceEffect(effect) if !effect.hard_failure_claimed
-    )));
-    assert!(
-        decision_support
-            .authority
-            .unsupported_authority_claims
-            .contains(&"work_execution")
-    );
+        "applicability": fixture.coverage().applicability,
+    });
+    assert!(serde_json::from_value::<WorkflowRequest>(retired).is_err());
 }
 
 fn criterion_14_guardrails_are_ready_not_dogfood_complete(fixture: &Fixture) {
@@ -1061,17 +960,9 @@ fn criterion_14_guardrails_are_ready_not_dogfood_complete(fixture: &Fixture) {
     assert_eq!(gate.record.state, ReconciliationState::Violated);
     assert!(gate.hard_gate);
 
-    let authority = execute(fixture, &concise_orient()).authority;
-    assert!(
-        authority
-            .unsupported_authority_claims
-            .contains(&"authorization")
-    );
-    assert!(
-        authority
-            .unsupported_authority_claims
-            .contains(&"work_execution")
-    );
+    let provider = native_v6_migration_provider_contract().expect("native provider contract");
+    assert!(provider.append_native_v6);
+    assert!(provider.provider_id.starts_with("elements-rust/"));
 }
 
 #[test]
@@ -1125,8 +1016,8 @@ fn elements_owned_specification_6_acceptance_matrix() {
         },
         Criterion {
             id: "AC10",
-            label: "change contracts are bounded and expose constraints and omissions",
-            check: criterion_10_change_contract_is_bounded,
+            label: "retired task change contracts are rejected at the wire boundary",
+            check: criterion_10_task_contract_is_retired,
         },
         Criterion {
             id: "AC11",

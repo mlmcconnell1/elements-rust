@@ -61,11 +61,11 @@ The protocol advertises pagination globally, but bounding differs by method:
 | `analysis/cycles` | Defaults to 200 cycle groups; each group caps member arrays at 200 | No continuation; total and `truncated` | Bounded summary projection; oversized SCC membership is explicitly truncated. |
 | `analysis/hotspots` | Defaults to 200 ranked entries | None | Bounded top-N projection. |
 | `analysis/layers` | Defaults to 200 layers, 200 nodes per layer, and 200 unlabeled nodes | No continuation; totals and `truncated` | Bounded summary projection. |
-| `analysis/policyViolations`, `analysis/reconcile` | Findings default to 200 and clamp to 1–1,000; evidence per finding caps at 200 | Opaque `analysis-v1` token, total, `truncated`, and per-finding `evidence_truncated` | Bounded wire projection; analysis still evaluates the complete model before slicing. |
+| `analysis/reconcile` | Findings default to 200 and clamp to 1–1,000; evidence per finding caps at 200 | Opaque `analysis-v1` token, total, `truncated`, and per-finding `evidence_truncated` | Bounded wire projection; analysis still evaluates the complete model before slicing. |
 | `analysis/impact` | Each result category and nested source/cycle-member array caps at 200 | No continuation; `truncated` | Bounded snapshot of the complete impact calculation. |
 | `view/filters`, graph path, provenance, refresh | Facets, path nodes, provenance fields, and artifact assessments have explicit server caps | None; complete or explicitly truncated projection | Bounded operation-specific responses. |
 
-Hierarchy, search, graph, policy, and reconciliation are pageable. Other
+Hierarchy, search, graph, and reconciliation are pageable. Other
 methods return bounded top-N or complete small projections with explicit
 truncation where information may be omitted. The benchmark supplies
 `page_size: 200` to interactive list/graph methods and records returned counts

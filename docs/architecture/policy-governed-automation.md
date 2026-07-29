@@ -1,8 +1,29 @@
-# Policy-governed automation operating model
+# Retired policy-governed automation design
 
-`elements-rust` exposes one transport-independent automation contract through
-the direct CLI and viewer session protocol. The CLI accepts a strict JSON
-request from a file or standard input:
+Status: historical record. The generalized automation and organizational
+governance surface was retired on 2026-07-29 under
+`elements-rust-simplify-elements-structural-guardrails-zux.12`.
+
+The deleted implementation modeled a transport-independent automation machine,
+multi-actor delegation and replay reservation, policy/profile selection,
+generalized risk classification, review quorums, executor recovery, decision
+and receipt queries, and compensating reversals. Its CLI and session entry
+points are no longer supported. The commands and wire contracts below describe
+the retired design only; they are not current operating instructions.
+
+Elements now retains only the architecture-owned mechanics implemented by the
+local architecture decision gate: an exact content-addressed mutation plan,
+one attributable local accept/reject/defer decision, append-only decision and
+application records, compare-and-set application, and byte-identical retry.
+Organizational identity, delegated authority, profiles, quorums, generalized
+risk policy, general execution, and compensation remain outside the Elements
+product boundary.
+
+The historical detail below is retained for Git recovery and design provenance.
+
+The retired implementation exposed one transport-independent automation
+contract through the direct CLI and viewer session protocol. The CLI accepted
+a strict JSON request from a file or standard input:
 
 ```bash
 elements-rust automation capabilities
@@ -10,14 +31,14 @@ elements-rust automation execute --input request.json --repo .
 elements-rust automation execute --stdin --repo . < request.json
 ```
 
-The equivalent session surface is protocol 1.3 method `automation/execute`.
-Both transports decode and execute an `elements.automation_machine/1.0`
-request. The CLI writes one versioned success envelope to stdout and structured
-errors to stderr; the session nests the same envelope under its revisioned
+The equivalent session surface was protocol 1.3 method `automation/execute`.
+Both transports decoded and executed an `elements.automation_machine/1.0`
+request. The CLI wrote one versioned success envelope to stdout and structured
+errors to stderr; the session nested the same envelope under its revisioned
 JSON-RPC result.
 
-Always inspect `automation capabilities` at runtime. The current operation IDs
-are:
+The design required callers to inspect `automation capabilities` at runtime.
+Its operation IDs were:
 
 | Purpose | Operation ID |
 |---|---|

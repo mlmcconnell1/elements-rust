@@ -17,7 +17,11 @@ selects the highest mutually supported version and returns it as
 Unknown object fields and unknown advertised capabilities are ignored, so
 optional fields, methods, events, and error data may be added compatibly.
 Removing or changing existing fields, meanings, method names, framing, or
-error codes requires a new major protocol version.
+error codes normally requires a new major protocol version. The 2026-07-29
+product-boundary simplification is an explicit compatibility exception:
+generalized policy/automation methods and task-bearing workflow operations were
+retired under an owner-approved consumer-migration waiver. The manifest and
+negotiated capabilities are authoritative for the reduced surface.
 
 Protocol 1.0 remains a supported compatibility surface. A 1.1 peer may
 negotiate down to 1.0 and continue using the 1.0 methods and legacy planned
@@ -56,8 +60,8 @@ one singular primary correspondence result. The result distinguishes
 `missing`, `realized`, `ambiguous`, and `overlap`; only `realized` carries the
 ordinary primary observed counterpart. Composed plans have no direct primary
 counterpart. The authoritative input projection identifies the exact planned
-revision and binding, scaffold content, applicability context, policy inputs,
-and freshness used by Elements. It never treats Goal assessment, Bead status,
+revision and binding, scaffold content, legacy applicability context, and
+freshness used by Elements. It never treats Goal assessment, Bead status,
 planning/work references, or agent completion claims as realization inputs.
 Legacy `planned_architecture` remains separate and does not gain v5 semantics
 merely because the peer negotiated protocol 1.1.
@@ -67,16 +71,13 @@ record-family capability is advertised independently:
 `native_v6_records`, `relationship_registry_v6`,
 `observation_coverage_v6`, `correspondence_v6`, `reconciliation_v6`,
 `migration_v6`, `change_anchors_v3`, `lenses_v6`, and
-`change_contracts_v6`. The nested `workflows_v6` capability independently
-names the eight available operations:
+the nested `workflows_v6` capability. That nested capability independently
+names the five retained operations:
 
 | Capability | Method | Request operation |
 |---|---|---|
-| `workflows_v6.orient` | `workflow/orient` | `orient` |
 | `workflows_v6.propose_architecture` | `workflow/proposeArchitecture` | `propose_architecture` |
 | `workflows_v6.review_architecture_proposal` | `workflow/reviewArchitectureProposal` | `review_architecture_proposal` |
-| `workflows_v6.get_change_contract` | `workflow/getChangeContract` | `get_change_contract` |
-| `workflows_v6.check_proposed_change` | `workflow/checkProposedChange` | `check_proposed_change` |
 | `workflows_v6.reconcile` | `workflow/reconcile` | `reconcile` |
 | `workflows_v6.explain_violation` | `workflow/explainViolation` | `explain_violation` |
 | `workflows_v6.show_lens` | `workflow/showLens` | `show_lens` |
@@ -129,10 +130,10 @@ Shutdown is two phase: the client requests `shutdown`, waits for its response, t
 ## Typed surface
 
 Version 1.0 defines hierarchy, node, graph neighborhood/path, search, available
-filters, cycles, hotspots, layers, impact, policy violations, legacy planned
-architecture and reconciliation, provenance, and refresh requests. Events cover
+filters, cycles, hotspots, layers, impact, legacy planned architecture and
+reconciliation, provenance, and refresh requests. Events cover
 initialization/progress, model and freshness changes, diagnostics,
-reconciliation and policy changes, and refresh completion.
+reconciliation changes, and refresh completion.
 
 Version 1.1 retains that surface and, when each capability is advertised, adds
 the v5 projections described above. Planned architecture reconciliation remains

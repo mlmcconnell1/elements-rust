@@ -18,10 +18,7 @@ use crate::{
     structural_output::{
         StructuralProjectionRequest, StructuralResponseEnvelope, project_structural_result,
     },
-    workflow_v6::{
-        self, MAX_WORKFLOW_PAGE_BYTES, MAX_WORKFLOW_PAGE_TOKENS, WorkflowDataset, WorkflowDetail,
-        WorkflowItem, WorkflowOperationRequest, WorkflowPageRequest, WorkflowRequest, WorkflowRole,
-    },
+    workflow_v6::{self, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem},
 };
 
 pub const ROSETTA_PROVIDER_CONTRACT_VERSION: &str = "elements.rosetta-structural-provider/1.0";
@@ -522,62 +519,83 @@ fn workflow_result(
         .with_detail("record_family", "architecture")
     })?;
     let change_records = dataset.change_records.unwrap_or(&[]);
-    let role = match selection {
-        WorkflowSelection::AcceptedAssertions => WorkflowRole::Implementer,
-        WorkflowSelection::ReconciliationFindings => WorkflowRole::Reviewer,
-        WorkflowSelection::ChangeProvenance => WorkflowRole::Repair,
-    };
-    let request = WorkflowRequest {
-        schema_version: workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
-        role,
-        detail: WorkflowDetail::Expert,
-        page: WorkflowPageRequest {
-            continuation: continuation.map(str::to_owned),
-            limit: workflow_v6::MAX_WORKFLOW_PAGE_SIZE,
-            max_bytes: MAX_WORKFLOW_PAGE_BYTES,
-            max_tokens: MAX_WORKFLOW_PAGE_TOKENS,
-        },
-        operation: WorkflowOperationRequest::Orient {
-            focus_element_ids: Vec::new(),
-            applicability: applicability.cloned(),
-        },
-    };
-    let mut response = workflow_v6::execute_dataset(
-        WorkflowDataset {
-            v6_records: records,
-            change_records,
-        },
-        &request,
-    )?;
-    let source_items_returned = response.items.len();
-    response.items.retain(|item| match selection {
-        WorkflowSelection::AcceptedAssertions => matches!(item, WorkflowItem::PlannedAssertion(_)),
-        WorkflowSelection::ReconciliationFindings => {
-            matches!(item, WorkflowItem::Reconciliation(_))
-        }
-        WorkflowSelection::ChangeProvenance => matches!(item, WorkflowItem::ElementChange(_)),
+    let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
+        v6_records: records,
+        change_records,
     });
-    let selected_items = response.items.len();
-    response.retrieval_trace.retain(|trace| match selection {
-        WorkflowSelection::AcceptedAssertions => {
-            trace.record_type == "planned_architecture_assertion"
-        }
-        WorkflowSelection::ReconciliationFindings => trace.record_type == "reconciliation",
-        WorkflowSelection::ChangeProvenance => trace.record_type == "element_change_ledger_record",
-    });
+    let evaluator = evaluator?;
+    let mut items = match selection {
+        WorkflowSelection::AcceptedAssertions => evaluator
+            .plan(&[], applicability)
+            .into_iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    WorkflowItem::PlannedAssertion(assertion)
+                        if assertion.lifecycle == elements_schema::AssertionLifecycle::Accepted
+                )
+            })
+            .collect::<Vec<_>>(),
+        WorkflowSelection::ReconciliationFindings => records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::Reconciliation(value) => {
+                    Some(WorkflowItem::Reconciliation(value.clone()))
+                }
+                _ => None,
+            })
+            .collect(),
+        WorkflowSelection::ChangeProvenance => change_records
+            .iter()
+            .cloned()
+            .map(WorkflowItem::ElementChange)
+            .collect(),
+    };
+    items.sort_by_key(|item| serde_json::to_string(item).unwrap_or_default());
+    let offset = decode_provider_continuation(selection, continuation)?;
+    if offset > items.len() {
+        return Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            "provider continuation is beyond the retained result",
+            true,
+        ));
+    }
+    let end = (offset + MAX_PAGE_ITEMS).min(items.len());
+    let page = items[offset..end].to_vec();
+    let next_continuation = (end < items.len()).then(|| format!("{}:{end}", selection.as_str()));
     serialize(serde_json::json!({
         "selection": selection.as_str(),
-        "workflow_schema_version": response.schema_version,
-        "workflow_authority": response.authority,
-        "workflow_freshness": response.freshness,
-        "source_content_witness": response.source_content_witness,
-        "items": response.items,
-        "omissions": response.omissions,
-        "retrieval_trace": response.retrieval_trace,
-        "source_page": response.page,
-        "source_items_returned": source_items_returned,
-        "selected_items": selected_items
+        "workflow_schema_version": workflow_v6::WORKFLOW_SCHEMA_VERSION,
+        "authority": "elements_architecture_records_only",
+        "source_content_witness": evaluator.source_content_witness(),
+        "items": page,
+        "page": {
+            "offset": offset,
+            "returned": end - offset,
+            "total": items.len(),
+            "next_continuation": next_continuation
+        }
     }))
+}
+
+fn decode_provider_continuation(
+    selection: WorkflowSelection,
+    continuation: Option<&str>,
+) -> Result<usize, MachineError> {
+    let Some(continuation) = continuation else {
+        return Ok(0);
+    };
+    let prefix = format!("{}:", selection.as_str());
+    continuation
+        .strip_prefix(&prefix)
+        .and_then(|offset| offset.parse().ok())
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                "provider continuation is malformed or belongs to another operation",
+                true,
+            )
+        })
 }
 
 fn validate_limit(limit: usize) -> Result<(), MachineError> {
