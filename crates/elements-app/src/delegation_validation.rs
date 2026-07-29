@@ -18,7 +18,7 @@ use elements_schema::{
     ElementsDelegationValidation, ExternalDelegationAssertion, V6Identity,
     is_canonical_automation_timestamp,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{ErrorKind, MachineError};
@@ -26,7 +26,7 @@ use crate::{ErrorKind, MachineError};
 const EXTERNAL_ASSERTION_BOUNDARY: &str = "externally_asserted_not_verified_or_issued_by_elements";
 
 /// The role in which the delegation subject is acting for this validation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DelegatedRole {
     Proposer,
@@ -49,7 +49,8 @@ pub enum DelegationAuthorityBoundary {
 /// ownership selector, or canonical selector only when an exact fact for that
 /// selector binds it to the requested project. Elements never infers project
 /// membership from resource names.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolvedScopeProject {
     pub scope: AutomationScope,
     pub project_id: V6Identity,
@@ -58,7 +59,7 @@ pub struct ResolvedScopeProject {
 }
 
 /// Freshness and completeness reported by a trusted typed-scope resolver.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScopeResolutionStatus {
     Current,

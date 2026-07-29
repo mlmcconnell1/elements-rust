@@ -29,11 +29,11 @@ use elements_schema::{
     ELEMENT_CHANGE_V2_SCHEMA_VERSION, ElementChangeId, ElementKind, IntentRecord,
 };
 use elements_session_protocol::{
-    self as protocol, AnalysisParams, CancelParams, HierarchyParams, InitializeParams,
-    InitializeResult, Message, NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent,
-    RefreshCompleteEvent, RequestId, ResponseError, SearchParams, ServerCapabilities,
-    V6WorkflowCapabilities, V6WorkflowParams, V6WorkflowResult, Version, VersionRange, ViewParams,
-    error_code, event, method,
+    self as protocol, AnalysisParams, AutomationExecuteParams, AutomationExecuteResult,
+    CancelParams, HierarchyParams, InitializeParams, InitializeResult, Message, NodeParams,
+    OpenParams, OpenResult, PeerInfo, ProgressEvent, RefreshCompleteEvent, RequestId,
+    ResponseError, SearchParams, ServerCapabilities, V6WorkflowCapabilities, V6WorkflowParams,
+    V6WorkflowResult, Version, VersionRange, ViewParams, error_code, event, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -76,6 +76,43 @@ fn v12_workflow_method(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+fn v13_automation_method_capability(name: &str) -> Option<&'static str> {
+    (name == method::AUTOMATION_EXECUTE).then_some("automation")
+}
+
+fn automation_capabilities() -> protocol::AutomationCapabilities {
+    let capabilities = elements_app::automation_machine::capabilities();
+    protocol::AutomationCapabilities {
+        schema_version: capabilities.schema_version.to_owned(),
+        provider: capabilities.provider.to_owned(),
+        authority_boundary: capabilities.authority_boundary.to_owned(),
+        operations: capabilities
+            .operations
+            .into_iter()
+            .map(|operation| protocol::AutomationOperationCapability {
+                operation_id: operation.operation_id.to_owned(),
+                contract_version: operation.contract_version.to_owned(),
+                mutates: operation.mutates,
+                risk_class: operation.risk_class.to_owned(),
+                required_authority: operation
+                    .required_authority
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect(),
+                required_witnesses: operation
+                    .required_witnesses
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect(),
+                dry_run: operation.dry_run,
+                retry_safe: operation.retry_safe,
+                supports_continuation: operation.supports_continuation,
+                maximum_items: operation.maximum_items,
+            })
+            .collect(),
+    }
+}
+
 fn decode_v6_workflow_request(value: Value) -> Result<WorkflowRequest, MachineError> {
     serde_json::from_value(value).map_err(|error| {
         MachineError::new(
@@ -85,6 +122,12 @@ fn decode_v6_workflow_request(value: Value) -> Result<WorkflowRequest, MachineEr
         )
         .with_detail("input_category", "workflow_request")
     })
+}
+
+fn decode_automation_request(
+    value: Value,
+) -> Result<elements_app::automation_machine::AutomationMachineRequest, MachineError> {
+    elements_app::automation_machine::decode_request_value(value)
 }
 
 fn missing_v6_workflow_authority(authority: &str) -> MachineError {
@@ -420,6 +463,24 @@ impl<W: Write> Server<W> {
             )?;
             return Ok(false);
         }
+        if let Some(capability) = v13_automation_method_capability(name)
+            && !self.supports_v13()
+        {
+            self.error(
+                message.id,
+                error_code::METHOD_NOT_FOUND,
+                "session method is unavailable for the negotiated protocol version",
+                "unsupported_protocol_method",
+                false,
+                Some(json!({
+                    "method": name,
+                    "capability": capability,
+                    "required_version": {"major": 1, "minor": 3},
+                    "negotiated_version": self.negotiated_version,
+                })),
+            )?;
+            return Ok(false);
+        }
         if message
             .id
             .as_ref()
@@ -438,6 +499,7 @@ impl<W: Write> Server<W> {
         let request_id = message.id.clone();
         match name {
             method::OPEN => self.open(message)?,
+            method::AUTOMATION_EXECUTE => self.automation_execute(message)?,
             method::V6_ORIENT
             | method::V6_PROPOSE_ARCHITECTURE
             | method::V6_REVIEW_ARCHITECTURE_PROPOSAL
@@ -1302,6 +1364,7 @@ impl<W: Write> Server<W> {
         }
         let v11 = self.supports_v11();
         let v12 = self.supports_v12();
+        let v13 = self.supports_v13();
         self.result(
             message.id,
             serde_json::to_value(InitializeResult {
@@ -1343,6 +1406,11 @@ impl<W: Write> Server<W> {
                         explain_violation: v12,
                         show_lens: v12,
                     },
+                    automation: if v13 {
+                        automation_capabilities()
+                    } else {
+                        protocol::AutomationCapabilities::default()
+                    },
                 },
             })
             .map_err(io::Error::other)?,
@@ -1368,6 +1436,11 @@ impl<W: Write> Server<W> {
     fn supports_v12(&self) -> bool {
         self.negotiated_version
             .is_some_and(|version| version.major == 1 && version.minor >= 2)
+    }
+
+    fn supports_v13(&self) -> bool {
+        self.negotiated_version
+            .is_some_and(|version| version.major == 1 && version.minor >= 3)
     }
 
     fn v6_workflow(&mut self, message: Message, method_name: &str) -> io::Result<()> {
@@ -1420,6 +1493,34 @@ impl<W: Write> Server<W> {
         self.result(
             message.id,
             serde_json::to_value(V6WorkflowResult {
+                revision: self.revision,
+                data: serde_json::to_value(response).map_err(io::Error::other)?,
+            })
+            .map_err(io::Error::other)?,
+        )
+    }
+
+    fn automation_execute(&mut self, message: Message) -> io::Result<()> {
+        let params: AutomationExecuteParams = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        self.cancel_checkpoint(message.id.as_ref())?;
+        let repository_root = self.context()?.repository_root.clone().ok_or_else(|| {
+            machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::NotFound,
+                    "automation requires an open Git repository authority",
+                    false,
+                )
+                .with_detail("input_category", "repository_root"),
+            )
+        })?;
+        let request = decode_automation_request(params.request).map_err(machine_io)?;
+        let response = elements_app::automation_machine::execute(&repository_root, &request)
+            .map_err(machine_io)?;
+        self.result(
+            message.id,
+            serde_json::to_value(AutomationExecuteResult {
                 revision: self.revision,
                 data: serde_json::to_value(response).map_err(io::Error::other)?,
             })
@@ -1997,6 +2098,193 @@ mod tests {
         assert_eq!(
             data.details.as_ref().unwrap(),
             &serde_json::to_value(&expected.details).unwrap()
+        );
+    }
+
+    #[test]
+    fn protocol_v13_gates_automation_before_request_decoding() {
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {
+                        "min": {"major": 1, "minor": 2},
+                        "max": {"major": 1, "minor": 2}
+                    },
+                    "client": {"name": "v12-viewer", "version": "1"},
+                    "capabilities": {}
+                }),
+            ),
+            request(2, method::AUTOMATION_EXECUTE, Value::Null),
+        ];
+        let output = replies(&messages);
+        let initialized = output[0].result.as_ref().unwrap();
+        assert_eq!(
+            initialized["negotiated_version"],
+            json!({"major": 1, "minor": 2})
+        );
+        assert!(initialized["capabilities"].get("automation").is_none());
+        let error = output[1].error.as_ref().unwrap();
+        assert_eq!(error.code, error_code::METHOD_NOT_FOUND);
+        assert_eq!(
+            error.data.as_ref().unwrap().kind,
+            "unsupported_protocol_method"
+        );
+        assert_eq!(
+            error.data.as_ref().unwrap().details.as_ref().unwrap(),
+            &json!({
+                "method": method::AUTOMATION_EXECUTE,
+                "capability": "automation",
+                "required_version": {"major": 1, "minor": 3},
+                "negotiated_version": {"major": 1, "minor": 2},
+            })
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn protocol_v13_advertises_and_delegates_repository_bound_automation() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let dataset = root.path().join("scaffold.jsonl");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        let request_value = json!({
+            "contract_version":
+                elements_app::automation_machine::AUTOMATION_MACHINE_CONTRACT_VERSION,
+            "request_id": "request:session-policy-list",
+            "operation_id": "automation.policy.list",
+            "project_id": "project:test"
+        });
+        let unsupported_contract = json!({
+            "contract_version": "elements.automation_machine/99.0",
+            "request_id": "request:unsupported-contract",
+            "operation_id": "automation.policy.list",
+            "project_id": "project:test"
+        });
+        let unsupported_operation = json!({
+            "contract_version":
+                elements_app::automation_machine::AUTOMATION_MACHINE_CONTRACT_VERSION,
+            "request_id": "request:unsupported-operation",
+            "operation_id": "automation.future",
+            "project_id": "project:test"
+        });
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {
+                        "min": {"major": 1, "minor": 3},
+                        "max": {"major": 1, "minor": 3}
+                    },
+                    "client": {"name": "automation-client", "version": "1"},
+                    "capabilities": {}
+                }),
+            ),
+            request(2, method::OPEN, json!({"input": dataset})),
+            request(
+                3,
+                method::AUTOMATION_EXECUTE,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": request_value
+                }),
+            ),
+            request(
+                4,
+                method::AUTOMATION_EXECUTE,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": unsupported_contract
+                }),
+            ),
+            request(
+                5,
+                method::AUTOMATION_EXECUTE,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": unsupported_operation
+                }),
+            ),
+        ];
+        let output = replies_in(&messages, root.path().to_path_buf());
+        let initialized = output[0].result.as_ref().unwrap();
+        assert_eq!(
+            initialized["negotiated_version"],
+            json!({"major": 1, "minor": 3})
+        );
+        assert_eq!(
+            initialized["capabilities"]["automation"],
+            serde_json::to_value(automation_capabilities()).unwrap()
+        );
+        let operations = initialized["capabilities"]["automation"]["operations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(operations.len(), 14);
+        assert!(
+            operations
+                .iter()
+                .filter(|value| value["mutates"] == true)
+                .all(|value| value["required_authority"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("external_delegation_assertion")))
+        );
+        assert!(
+            operations
+                .iter()
+                .filter(|value| {
+                    value["mutates"] == true && value["operation_id"] != "automation.run.resume"
+                })
+                .all(|value| value["dry_run"] == true)
+        );
+
+        let machine_request =
+            decode_automation_request(request_value.clone()).expect("valid machine request");
+        let direct =
+            elements_app::automation_machine::execute(root.path(), &machine_request).unwrap();
+        assert_eq!(
+            output[2].result.as_ref().unwrap(),
+            &json!({
+                "revision": 1,
+                "data": serde_json::to_value(direct).unwrap(),
+            })
+        );
+
+        let expected = decode_automation_request(unsupported_contract).unwrap_err();
+        assert_session_machine_error(&output[3], &expected);
+
+        let unsupported_operation = output[4].error.as_ref().unwrap();
+        assert_eq!(
+            unsupported_operation.code,
+            elements_app::ErrorKind::Unsupported.code()
+        );
+        let data = unsupported_operation.data.as_ref().unwrap();
+        assert_eq!(data.kind, elements_app::ErrorKind::Unsupported.as_str());
+        assert!(!data.retryable);
+        assert_eq!(
+            data.details.as_ref().unwrap(),
+            &json!({
+                "automation_code": "unsupported_operation",
+                "operation_id": "automation.future",
+            })
         );
     }
 

@@ -22,6 +22,8 @@ use crate::{
 
 /// Default repository-local stream of custom policy revisions.
 pub const DEFAULT_POLICY_CATALOG_STORE: &str = ".elements/elements.automation-policies.jsonl";
+const MAX_HISTORICAL_POLICY_STORE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HISTORICAL_POLICY_REVISIONS: usize = 16_384;
 
 /// Reviewable exact append to the repository-owned policy stream.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -69,6 +71,69 @@ pub fn load_policy_catalog(
     LoadedPolicyStore::read(path)?.catalog(project_id)
 }
 
+/// Loads the exact catalog visible at one retained source-byte witness.
+///
+/// The witness must identify the complete store, the empty prehistory, or the
+/// exact byte prefix immediately before a retained canonical policy revision.
+/// This is used to reconstruct sealed plans after their policy mutation has
+/// already been retained; it never treats a later catalog head as historical
+/// input.
+///
+/// # Errors
+///
+/// Rejects oversized histories, malformed policy streams, and source
+/// witnesses that do not identify one exact retained prefix.
+pub(crate) fn load_policy_catalog_at_source_witness(
+    path: &Path,
+    project_id: &V6Identity,
+    expected_source: &ContentWitness,
+) -> Result<AutomationPolicyCatalog, MachineError> {
+    let loaded = LoadedPolicyStore::read(path)?;
+    if loaded.bytes.len() > MAX_HISTORICAL_POLICY_STORE_BYTES
+        || loaded.policies.len() > MAX_HISTORICAL_POLICY_REVISIONS
+    {
+        return Err(policy_store_error(
+            ErrorKind::InvalidInput,
+            "historical_source_limit",
+            "policy history exceeds the bounded reconstruction limit",
+        ));
+    }
+    let text = std::str::from_utf8(&loaded.bytes).map_err(|error| {
+        policy_store_error(
+            ErrorKind::InvalidInput,
+            "invalid_utf8",
+            format!("custom policy store is not UTF-8: {error}"),
+        )
+    })?;
+    let mut digest = Sha256::new();
+    digest.update(b"elements.automation-policy-store.source/1\0");
+    let mut policy_count = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+            let candidate = ContentWitness::new(format!("sha256:{:x}", digest.clone().finalize()))
+                .expect("SHA-256 formatter always produces a valid content witness");
+            if candidate == *expected_source {
+                return loaded.catalog_prefix(project_id, policy_count);
+            }
+            policy_count = policy_count.saturating_add(1);
+        }
+        digest.update(line.as_bytes());
+    }
+    let complete = ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+        .expect("SHA-256 formatter always produces a valid content witness");
+    if complete == *expected_source {
+        return loaded.catalog(project_id);
+    }
+    Err(policy_store_error(
+        ErrorKind::StaleState,
+        "historical_source_missing",
+        "policy source witness does not identify an exact retained history prefix",
+    )
+    .with_detail("expected_source_witness", expected_source.to_string())
+    .with_detail("current_source_witness", complete.to_string()))
+}
+
 /// Previews the first immutable revision of a repository-owned policy.
 ///
 /// # Errors
@@ -81,6 +146,19 @@ pub fn preview_custom_policy(
     policy: AutomationPolicyRevision,
 ) -> Result<PolicyCatalogMutationPreview, MachineError> {
     let loaded = LoadedPolicyStore::read(path)?;
+    if let Some(index) = loaded.revision_index(&policy.revision.revision_id) {
+        if loaded.policies[index] != policy {
+            return Err(revision_collision(&policy.revision.revision_id));
+        }
+        return reconstruct_retained_preview(
+            &loaded,
+            index,
+            "add_custom",
+            project_id,
+            None,
+            policy,
+        );
+    }
     let mut catalog = loaded.catalog(project_id)?;
     let before = catalog.catalog_witness().clone();
     catalog.add_custom(policy.clone())?;
@@ -108,6 +186,32 @@ pub fn preview_policy_transition(
     change: PolicyLifecycleChange,
 ) -> Result<PolicyCatalogMutationPreview, MachineError> {
     let loaded = LoadedPolicyStore::read(path)?;
+    if let Some(index) = loaded.revision_index(&change.revision_id) {
+        let mut catalog = loaded.catalog_prefix(project_id, index)?;
+        let previous = catalog
+            .current(change.policy_id.as_str())
+            .map(|entry| policy_witness(&entry.policy));
+        let operation = lifecycle_operation(change.target);
+        let policy_id = change.policy_id.clone();
+        catalog.transition(change)?;
+        let record = catalog
+            .current(policy_id.as_str())
+            .ok_or_else(|| {
+                policy_store_error(
+                    ErrorKind::Internal,
+                    "transition_result_missing",
+                    "successful transition did not retain a current revision",
+                )
+            })?
+            .policy
+            .clone();
+        if record != loaded.policies[index] {
+            return Err(revision_collision(&record.revision.revision_id));
+        }
+        return reconstruct_retained_preview(
+            &loaded, index, operation, project_id, previous, record,
+        );
+    }
     let mut catalog = loaded.catalog(project_id)?;
     let before = catalog.catalog_witness().clone();
     let policy_id = change.policy_id.clone();
@@ -160,19 +264,17 @@ pub fn apply_policy_preview(
         Some(acquire_policy_store_lock(path)?)
     };
     let loaded = LoadedPolicyStore::read(path)?;
-    if let Some(existing) = loaded
-        .policies
-        .iter()
-        .find(|policy| policy.revision.revision_id == preview.record.revision.revision_id)
-    {
+    if let Some(index) = loaded.revision_index(&preview.record.revision.revision_id) {
+        let existing = &loaded.policies[index];
         if existing == &preview.record {
-            let catalog = loaded.catalog(&preview.project_id)?;
+            let source = loaded.source_through(index)?;
+            let catalog = loaded.catalog_prefix(&preview.project_id, index.saturating_add(1))?;
             return Ok(apply_response(
                 "already_applied",
                 dry_run,
                 preview,
-                loaded.bytes.len(),
-                source_witness(&loaded.bytes),
+                source.len(),
+                source_witness(source),
                 catalog.catalog_witness().clone(),
             ));
         }
@@ -318,6 +420,34 @@ fn build_preview(
     };
     preview.proposal_digest = preview_digest(&preview)?;
     Ok(preview)
+}
+
+fn reconstruct_retained_preview(
+    loaded: &LoadedPolicyStore,
+    index: usize,
+    operation: &'static str,
+    project_id: &V6Identity,
+    previous_policy: Option<AutomationPolicyWitness>,
+    record: AutomationPolicyRevision,
+) -> Result<PolicyCatalogMutationPreview, MachineError> {
+    let source = loaded.source_prefix(index)?;
+    let before = loaded
+        .catalog_prefix(project_id, index)?
+        .catalog_witness()
+        .clone();
+    let after = loaded
+        .catalog_prefix(project_id, index.saturating_add(1))?
+        .catalog_witness()
+        .clone();
+    build_preview(
+        operation,
+        project_id,
+        source,
+        before,
+        after,
+        previous_policy,
+        record,
+    )
 }
 
 fn verify_preview(preview: &PolicyCatalogMutationPreview) -> Result<(), MachineError> {
@@ -582,6 +712,64 @@ impl LoadedPolicyStore {
     fn catalog(&self, project_id: &V6Identity) -> Result<AutomationPolicyCatalog, MachineError> {
         AutomationPolicyCatalog::with_repository_policies(project_id, self.policies.clone())
     }
+
+    fn catalog_prefix(
+        &self,
+        project_id: &V6Identity,
+        end: usize,
+    ) -> Result<AutomationPolicyCatalog, MachineError> {
+        AutomationPolicyCatalog::with_repository_policies(project_id, self.policies[..end].to_vec())
+    }
+
+    fn revision_index(&self, revision_id: &V6Identity) -> Option<usize> {
+        self.policies
+            .iter()
+            .position(|policy| policy.revision.revision_id == *revision_id)
+    }
+
+    fn source_prefix(&self, index: usize) -> Result<&[u8], MachineError> {
+        let (start, _) = self.canonical_span(index)?;
+        Ok(&self.bytes[..start])
+    }
+
+    fn source_through(&self, index: usize) -> Result<&[u8], MachineError> {
+        let (_, end) = self.canonical_span(index)?;
+        Ok(&self.bytes[..end])
+    }
+
+    fn canonical_span(&self, index: usize) -> Result<(usize, usize), MachineError> {
+        let append = canonical_append(&self.policies[index])?;
+        let needle = append.as_bytes();
+        let start = self
+            .bytes
+            .windows(needle.len())
+            .enumerate()
+            .find_map(|(start, window)| {
+                (window == needle && (start == 0 || self.bytes[start - 1] == b'\n'))
+                    .then_some(start)
+            })
+            .ok_or_else(|| {
+                policy_store_error(
+                    ErrorKind::Conflict,
+                    "revision_id_collision",
+                    "retained policy revision does not use its exact canonical append bytes",
+                )
+                .with_detail(
+                    "revision_id",
+                    self.policies[index].revision.revision_id.to_string(),
+                )
+            })?;
+        Ok((start, start.saturating_add(needle.len())))
+    }
+}
+
+fn revision_collision(revision_id: &V6Identity) -> MachineError {
+    policy_store_error(
+        ErrorKind::Conflict,
+        "revision_id_collision",
+        "policy revision identity is retained with different content",
+    )
+    .with_detail("revision_id", revision_id.to_string())
 }
 
 fn policy_store_error(
@@ -753,6 +941,112 @@ mod tests {
         assert_eq!(
             loaded.policies[1].revision.previous_content_witness,
             Some(loaded.policies[0].revision.content_witness.clone())
+        );
+    }
+
+    #[test]
+    fn retained_add_reconstructs_the_exact_preview_after_later_appends() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("policies.jsonl");
+        let project_id = id("project:test");
+        let policy = custom_policy(&project_id, "reconstruct-add");
+        let original = preview_custom_policy(&path, &project_id, policy.clone()).unwrap();
+        let original_application = apply_policy_preview(&path, &original, false).unwrap();
+
+        let later_policy = custom_policy(&project_id, "later-add");
+        let later = preview_custom_policy(&path, &project_id, later_policy).unwrap();
+        apply_policy_preview(&path, &later, false).unwrap();
+
+        let reconstructed = preview_custom_policy(&path, &project_id, policy.clone()).unwrap();
+        assert_eq!(reconstructed, original);
+        let retry = apply_policy_preview(&path, &reconstructed, false).unwrap();
+        assert_eq!(retry.status, "already_applied");
+        assert_eq!(retry.byte_count, original_application.byte_count);
+        assert_eq!(
+            retry.source_content_witness_after,
+            original_application.source_content_witness_after
+        );
+        assert_eq!(retry.catalog_witness, original_application.catalog_witness);
+
+        let mut conflicting = policy;
+        conflicting.name = "Conflicting retained add".into();
+        conflicting.revision.content_witness = zero_witness();
+        restamp(&mut conflicting);
+        let error = preview_custom_policy(&path, &project_id, conflicting).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(error.details["policy_store_code"], "revision_id_collision");
+    }
+
+    #[test]
+    fn retained_transition_reconstructs_the_exact_preview_after_later_appends() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("policies.jsonl");
+        let project_id = id("project:test");
+        let policy = custom_policy(&project_id, "reconstruct-transition");
+        let add = preview_custom_policy(&path, &project_id, policy.clone()).unwrap();
+        apply_policy_preview(&path, &add, false).unwrap();
+
+        let change = transition(&policy, AutomationDefinitionLifecycle::Deprecated);
+        let original = preview_policy_transition(&path, &project_id, change.clone()).unwrap();
+        apply_policy_preview(&path, &original, false).unwrap();
+
+        let later_policy = custom_policy(&project_id, "later-transition");
+        let later = preview_custom_policy(&path, &project_id, later_policy).unwrap();
+        apply_policy_preview(&path, &later, false).unwrap();
+
+        let reconstructed = preview_policy_transition(&path, &project_id, change.clone()).unwrap();
+        assert_eq!(reconstructed, original);
+
+        let mut conflicting = change;
+        conflicting.rationale = "Different retained transition".into();
+        let error = preview_policy_transition(&path, &project_id, conflicting).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(error.details["policy_store_code"], "revision_id_collision");
+    }
+
+    #[test]
+    fn historical_catalog_resolution_uses_exact_bounded_source_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("policies.jsonl");
+        let project_id = id("project:test");
+        let original_catalog = load_policy_catalog(&path, &project_id).unwrap();
+        let first = preview_custom_policy(
+            &path,
+            &project_id,
+            custom_policy(&project_id, "historical-first"),
+        )
+        .unwrap();
+        apply_policy_preview(&path, &first, false).unwrap();
+        let second = preview_custom_policy(
+            &path,
+            &project_id,
+            custom_policy(&project_id, "historical-second"),
+        )
+        .unwrap();
+        apply_policy_preview(&path, &second, false).unwrap();
+
+        let reconstructed = load_policy_catalog_at_source_witness(
+            &path,
+            &project_id,
+            &first.source_content_witness,
+        )
+        .unwrap();
+        assert_eq!(
+            reconstructed.catalog_witness(),
+            original_catalog.catalog_witness()
+        );
+        assert!(
+            reconstructed
+                .show("policy:custom:historical-first")
+                .is_err()
+        );
+
+        let error =
+            load_policy_catalog_at_source_witness(&path, &project_id, &zero_witness()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
+        assert_eq!(
+            error.details["policy_store_code"],
+            "historical_source_missing"
         );
     }
 

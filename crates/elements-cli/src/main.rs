@@ -26,7 +26,7 @@ use arch_app::robot_read::{RobotFilter, filtered_ids, node, search, summary};
 use arch_app::robot_reconcile::{IntentEvaluationOptions, reconciliation};
 use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
-use clap::{ArgGroup, Parser, ValueEnum};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use elements_app as arch_app;
 use elements_schema as arch_schema;
 use elements_session_server as arch_session_server;
@@ -59,6 +59,40 @@ struct MergeCli {
     /// Output path, or `-` for stdout.
     #[arg(long)]
     out: PathBuf,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "elements-rust automation",
+    about = "Execute versioned policy-governed machine operations"
+)]
+struct AutomationCli {
+    #[command(subcommand)]
+    command: AutomationCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum AutomationCommand {
+    /// Emit the complete policy-governed operation contract.
+    Capabilities,
+    /// Execute one strict JSON request without prompts or TTY interaction.
+    Execute(AutomationExecuteCli),
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(group(
+    ArgGroup::new("automation_input")
+        .required(true)
+        .multiple(false)
+        .args(["input", "stdin"])
+))]
+struct AutomationExecuteCli {
+    #[arg(long)]
+    input: Option<PathBuf>,
+    #[arg(long)]
+    stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -1493,6 +1527,7 @@ fn capability_manifest() -> serde_json::Value {
             "reference_version":"4.0",
             "legacy_default_unchanged":true
         },
+        "governed_automation": arch_app::automation_machine::capabilities(),
         "migration_capabilities":{
             "specification_5_audit":{
                 "supported":true,
@@ -1785,6 +1820,12 @@ where
     }
     if arguments
         .get(1)
+        .is_some_and(|argument| argument == "automation")
+    {
+        return run_automation(arguments, working_directory, stdout, stderr);
+    }
+    if arguments
+        .get(1)
         .is_some_and(|argument| argument == "change")
     {
         return run_change(arguments, working_directory, stdout, stderr);
@@ -1879,6 +1920,130 @@ where
     }
 }
 
+fn run_automation(
+    mut arguments: Vec<OsString>,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    arguments.remove(1);
+    let cli = match AutomationCli::try_parse_from(arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    match cli.command {
+        AutomationCommand::Capabilities => write_json_stdout(
+            stdout,
+            stderr,
+            &arch_app::automation_machine::capabilities(),
+        ),
+        AutomationCommand::Execute(cli) => {
+            let bytes = if cli.stdin {
+                let mut bytes = Vec::new();
+                match io::stdin()
+                    .take((arch_app::automation_machine::MAX_AUTOMATION_REQUEST_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                {
+                    Ok(_) => bytes,
+                    Err(error) => {
+                        return automation_error(
+                            stderr,
+                            &MachineError::new(
+                                arch_app::ErrorKind::Internal,
+                                format!("read automation request from stdin: {error}"),
+                                true,
+                            ),
+                        );
+                    }
+                }
+            } else {
+                let path = resolve_cli_path(
+                    cli.input
+                        .as_deref()
+                        .expect("clap requires one automation input"),
+                    cwd,
+                );
+                match fs::File::open(&path).and_then(|file| {
+                    let mut bytes = Vec::new();
+                    file.take(
+                        (arch_app::automation_machine::MAX_AUTOMATION_REQUEST_BYTES + 1) as u64,
+                    )
+                    .read_to_end(&mut bytes)?;
+                    Ok(bytes)
+                }) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return automation_error(
+                            stderr,
+                            &MachineError::new(
+                                if error.kind() == io::ErrorKind::NotFound {
+                                    arch_app::ErrorKind::NotFound
+                                } else {
+                                    arch_app::ErrorKind::Internal
+                                },
+                                format!("read automation request {}: {error}", path.display()),
+                                true,
+                            )
+                            .with_detail("path", path.display().to_string()),
+                        );
+                    }
+                }
+            };
+            let request = match arch_app::automation_machine::decode_request(&bytes) {
+                Ok(request) => request,
+                Err(error) => return automation_error(stderr, &error),
+            };
+            let repository = resolve_cli_path(&cli.repo, cwd);
+            let repository = match fs::canonicalize(&repository) {
+                Ok(repository) if repository.is_dir() => repository,
+                Ok(repository) => {
+                    return automation_error(
+                        stderr,
+                        &MachineError::new(
+                            arch_app::ErrorKind::InvalidInput,
+                            "automation repository is not a directory",
+                            false,
+                        )
+                        .with_detail("path", repository.display().to_string()),
+                    );
+                }
+                Err(error) => {
+                    return automation_error(
+                        stderr,
+                        &MachineError::new(
+                            arch_app::ErrorKind::NotFound,
+                            format!("resolve automation repository: {error}"),
+                            true,
+                        )
+                        .with_detail("path", repository.display().to_string()),
+                    );
+                }
+            };
+            match arch_app::automation_machine::execute(&repository, &request) {
+                Ok(response) => write_json_stdout(stdout, stderr, &response),
+                Err(error) => automation_error(stderr, &error),
+            }
+        }
+    }
+}
+
+fn automation_error(stderr: &mut impl io::Write, error: &MachineError) -> ExitStatus {
+    let value = serde_json::json!({
+        "response_version": arch_app::automation_machine::AUTOMATION_MACHINE_RESPONSE_VERSION,
+        "contract_version": arch_app::automation_machine::AUTOMATION_MACHINE_CONTRACT_VERSION,
+        "error": {
+            "kind": error.kind.as_str(),
+            "code": error.code,
+            "message": error.message,
+            "recoverable": error.recoverable,
+            "details": error.details,
+        }
+    });
+    let _ = serde_json::to_writer(&mut *stderr, &value);
+    let _ = writeln!(stderr);
+    ExitStatus::Failure
+}
+
 fn run_intent(
     mut arguments: Vec<OsString>,
     cwd: &std::path::Path,
@@ -1918,7 +2083,7 @@ fn run_intent(
 }
 
 const fn top_level_help() -> &'static str {
-    "Architecture engine for agents and automation\n\nUsage: elements-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold      Extract deterministic architecture facts from a repository\n  intent        Validate, inspect, import, and update planned architecture intent\n  change        Append, inspect, and resolve durable Element changes\n  capabilities  Discover read-only provider contracts and commands\n  merge         Export presentation-only JSONL from scaffold and annotations\n  enrich        Inspect and update enrichment, reconciliation, policy, and freshness\n  session       Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'elements-rust change --help', 'elements-rust intent --help',\n'elements-rust scaffold --help', or 'elements-rust enrich <command> --help'\nfor command-specific options.\n"
+    "Architecture engine for agents and automation\n\nUsage: elements-rust [COMMAND] [DATASET] [OPTIONS]\n\nCommands:\n  scaffold      Extract deterministic architecture facts from a repository\n  intent        Validate, inspect, import, and update planned architecture intent\n  change        Append, inspect, and resolve durable Element changes\n  automation    Execute policy-governed machine operations\n  capabilities  Discover read-only provider contracts and commands\n  merge         Export presentation-only JSONL from scaffold and annotations\n  enrich        Inspect and update enrichment, reconciliation, policy, and freshness\n  session       Run the framed viewer session server over standard input/output\n\nRobot interface:\n  --robot-help  Emit the machine-readable capability manifest\n  --robot-*     Run a machine-readable architecture query\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nUse 'elements-rust automation --help', 'elements-rust change --help',\n'elements-rust intent --help', 'elements-rust scaffold --help', or\n'elements-rust enrich <command> --help' for command-specific options.\n"
 }
 
 const fn change_help() -> &'static str {

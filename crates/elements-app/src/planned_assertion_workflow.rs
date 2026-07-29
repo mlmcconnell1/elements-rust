@@ -12,7 +12,8 @@ use elements_core::planned_assertions::{
     AssertionProposal, AssertionTransition, RetainedAssertions, RevisionAttribution,
 };
 use elements_schema::{
-    ApplicabilityContext, ContentWitness, PlannedArchitectureAssertion, V6Record, decode_v6_record,
+    ApplicabilityContext, ContentWitness, PlannedArchitectureAssertion, V6Identity, V6Record,
+    decode_v6_record,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -70,6 +71,24 @@ pub fn preview_proposal(
     proposal: AssertionProposal,
 ) -> Result<AssertionMutationPreview, MachineError> {
     let loaded = LoadedIntent::read(path)?;
+    if let Some((index, existing)) = loaded
+        .assertions
+        .iter()
+        .enumerate()
+        .find(|(_, record)| record.id == attribution.revision_id)
+    {
+        let source = loaded.source_before_revision(&attribution.revision_id)?;
+        let histories =
+            RetainedAssertions::try_from_records(loaded.assertions[..index].iter().cloned())
+                .map_err(MachineError::from)?;
+        let expected = histories
+            .preview_proposal(attribution, proposal)
+            .map_err(MachineError::from)?;
+        if &expected != existing {
+            return Err(retained_preview_collision(&expected.id));
+        }
+        return build_preview("propose", source, None, expected);
+    }
     let histories = loaded.histories()?;
     let record = histories.preview_proposal(attribution, proposal)?;
     build_preview("propose", &loaded.bytes, None, record)
@@ -86,6 +105,33 @@ pub fn preview_transition(
     transition: AssertionTransition,
 ) -> Result<AssertionMutationPreview, MachineError> {
     let loaded = LoadedIntent::read(path)?;
+    if let Some((index, existing)) = loaded
+        .assertions
+        .iter()
+        .enumerate()
+        .find(|(_, record)| record.id == attribution.revision_id)
+    {
+        let source = loaded.source_before_revision(&attribution.revision_id)?;
+        let histories =
+            RetainedAssertions::try_from_records(loaded.assertions[..index].iter().cloned())
+                .map_err(MachineError::from)?;
+        let current = histories.current(assertion_id).ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::NotFound,
+                format!("unknown planned assertion {assertion_id:?}"),
+                false,
+            )
+        })?;
+        let previous = Some((current.id.to_string(), current.content_witness.to_string()));
+        let operation = transition.operation();
+        let expected = histories
+            .preview_transition(assertion_id, attribution, transition)
+            .map_err(MachineError::from)?;
+        if &expected != existing {
+            return Err(retained_preview_collision(&expected.id));
+        }
+        return build_preview(operation, source, previous, expected);
+    }
     let histories = loaded.histories()?;
     let current = histories.current(assertion_id).ok_or_else(|| {
         MachineError::new(
@@ -144,12 +190,14 @@ pub fn apply_preview_with_options(
     let loaded = LoadedIntent::read(path)?;
     if let Some(existing) = loaded.by_revision_id.get(preview.record.id.as_str()) {
         if existing == &preview.record {
+            let (_, after_offset) = loaded.revision_byte_range(&preview.record.id)?;
+            let after = &loaded.bytes[..after_offset];
             return Ok(apply_response(
                 "already_applied",
                 dry_run,
                 preview,
-                &loaded.bytes,
-                loaded.bytes.len(),
+                after,
+                after.len(),
             ));
         }
         return Err(MachineError::new(
@@ -432,6 +480,62 @@ impl LoadedIntent {
     fn histories(&self) -> Result<RetainedAssertions, MachineError> {
         RetainedAssertions::try_from_records(self.assertions.clone()).map_err(Into::into)
     }
+
+    fn source_before_revision(&self, revision_id: &V6Identity) -> Result<&[u8], MachineError> {
+        let (offset, _) = self.revision_byte_range(revision_id)?;
+        Ok(&self.bytes[..offset])
+    }
+
+    fn revision_byte_range(
+        &self,
+        revision_id: &V6Identity,
+    ) -> Result<(usize, usize), MachineError> {
+        let mut offset = 0_usize;
+        for line in self.bytes.split_inclusive(|byte| *byte == b'\n') {
+            let trimmed = std::str::from_utf8(line)
+                .map_err(|error| {
+                    MachineError::new(
+                        ErrorKind::InvalidInput,
+                        format!("planned assertion store line is not UTF-8: {error}"),
+                        false,
+                    )
+                })?
+                .trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+                let envelope = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+                    MachineError::new(
+                        ErrorKind::InvalidInput,
+                        format!("malformed retained intent JSON: {error}"),
+                        false,
+                    )
+                })?;
+                if envelope.get("schema_version").and_then(Value::as_str)
+                    == Some(elements_schema::V6_PLANNED_ASSERTION_SCHEMA_VERSION)
+                    && envelope.get("record_type").and_then(Value::as_str)
+                        == Some("planned_architecture_assertion")
+                    && envelope.get("id").and_then(Value::as_str) == Some(revision_id.as_str())
+                {
+                    return Ok((offset, offset.saturating_add(line.len())));
+                }
+            }
+            offset = offset.saturating_add(line.len());
+        }
+        Err(MachineError::new(
+            ErrorKind::Internal,
+            "retained planned assertion revision has no source byte range",
+            false,
+        )
+        .with_detail("revision_id", revision_id.to_string()))
+    }
+}
+
+fn retained_preview_collision(revision_id: &V6Identity) -> MachineError {
+    MachineError::new(
+        ErrorKind::Conflict,
+        "planned assertion revision identity is retained with different canonical content",
+        false,
+    )
+    .with_detail("revision_id", revision_id.to_string())
 }
 
 fn build_preview(
@@ -733,6 +837,105 @@ mod tests {
             ["already_applied", "applied"].into_iter().collect()
         );
         assert_eq!(current(&path).unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn retained_previews_reconstruct_exactly_after_later_appends() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.intent.jsonl");
+        let proposal_attribution = attribution(
+            "assertion-revision:reconstruct:1",
+            "2026-07-27T12:00:00Z",
+            "user:planner",
+        );
+        let original = preview_proposal(
+            &path,
+            proposal_attribution.clone(),
+            proposal("assertion:reconstruct", "Reconstruct"),
+        )
+        .unwrap();
+        let original_application = apply_preview(&path, &original).unwrap();
+        assert_eq!(
+            preview_proposal(
+                &path,
+                proposal_attribution.clone(),
+                proposal("assertion:reconstruct", "Reconstruct"),
+            )
+            .unwrap(),
+            original
+        );
+
+        let acceptance_attribution = attribution(
+            "assertion-revision:reconstruct:2",
+            "2026-07-27T12:01:00Z",
+            "user:reviewer",
+        );
+        let accepted = preview_transition(
+            &path,
+            "assertion:reconstruct",
+            acceptance_attribution.clone(),
+            AssertionTransition::Accept(review()),
+        )
+        .unwrap();
+        apply_preview(&path, &accepted).unwrap();
+        assert_eq!(
+            preview_transition(
+                &path,
+                "assertion:reconstruct",
+                acceptance_attribution.clone(),
+                AssertionTransition::Accept(review()),
+            )
+            .unwrap(),
+            accepted
+        );
+
+        let later = preview_proposal(
+            &path,
+            attribution(
+                "assertion-revision:later:1",
+                "2026-07-27T12:02:00Z",
+                "user:planner",
+            ),
+            proposal("assertion:later", "Later"),
+        )
+        .unwrap();
+        apply_preview(&path, &later).unwrap();
+        assert_eq!(
+            preview_proposal(
+                &path,
+                proposal_attribution.clone(),
+                proposal("assertion:reconstruct", "Reconstruct"),
+            )
+            .unwrap(),
+            original
+        );
+        assert_eq!(
+            preview_transition(
+                &path,
+                "assertion:reconstruct",
+                acceptance_attribution,
+                AssertionTransition::Accept(review()),
+            )
+            .unwrap(),
+            accepted
+        );
+        let reconstructed_application = apply_preview_with_options(&path, &original, true).unwrap();
+        assert_eq!(
+            reconstructed_application.source_content_witness_after,
+            original_application.source_content_witness_after
+        );
+
+        let conflict = preview_proposal(
+            &path,
+            proposal_attribution,
+            proposal("assertion:reconstruct", "Changed"),
+        )
+        .unwrap_err();
+        assert_eq!(conflict.kind, ErrorKind::Conflict);
+        assert_eq!(
+            conflict.details["revision_id"],
+            "assertion-revision:reconstruct:1"
+        );
     }
 
     #[test]

@@ -242,6 +242,90 @@ pub fn resolve_effective_profile(
     )
 }
 
+/// Resolves the effective profile from one exact retained selection-store
+/// prefix while preserving the normal sealed resolution contract.
+///
+/// The source witness must identify the complete store, the empty prehistory,
+/// or the exact byte prefix immediately before a retained selection revision.
+/// This permits retry reconstruction after the reviewed selection append has
+/// become current without fabricating an [`EffectiveProfileSelection`].
+///
+/// # Errors
+///
+/// Rejects malformed or oversized history, an invalid selection at the
+/// requested prefix, and witnesses that do not identify an exact retained
+/// prefix.
+pub(crate) fn resolve_effective_profile_at_source_witness(
+    path: &Path,
+    catalog: &AutomationPolicyCatalog,
+    project_id: &V6Identity,
+    invocation_override: Option<&ProfileSelectionTarget>,
+    evaluated_at: &V6Identity,
+    expected_source: &ContentWitness,
+) -> Result<EffectiveProfileSelection, MachineError> {
+    ensure_catalog_project(catalog, project_id)?;
+    validate_evaluation_time(evaluated_at)?;
+    let loaded = LoadedSelectionStore::read(path).map_err(|error| {
+        with_selection_source(error, AutomationSelectionSource::RepositorySelection)
+    })?;
+    let prefix_end = if source_witness(&loaded.bytes) == *expected_source {
+        Some(loaded.bytes.len())
+    } else if source_witness(&[]) == *expected_source {
+        Some(0)
+    } else {
+        loaded.selection_offsets.iter().copied().find(|offset| {
+            source_witness(&loaded.bytes[..*offset]) == *expected_source
+        })
+    }
+    .ok_or_else(|| {
+        with_selection_source(
+            selection_error(
+                ErrorKind::StaleState,
+                "historical_source_missing",
+                "profile selection source witness does not identify an exact retained history prefix",
+            )
+            .with_detail("expected_source_witness", expected_source.to_string())
+            .with_detail(
+                "current_source_witness",
+                source_witness(&loaded.bytes).to_string(),
+            ),
+            AutomationSelectionSource::RepositorySelection,
+        )
+    })?;
+    let historical =
+        LoadedSelectionStore::parse(loaded.bytes[..prefix_end].to_vec()).map_err(|error| {
+            with_selection_source(error, AutomationSelectionSource::RepositorySelection)
+        })?;
+    if let Some(target) = invocation_override {
+        return effective_from_target(
+            target,
+            catalog,
+            evaluated_at,
+            AutomationSelectionSource::InvocationOverride,
+            None,
+        );
+    }
+    if let Some(current) = historical.current() {
+        ensure_project(current, project_id)?;
+        return effective_from_revision(
+            current,
+            catalog,
+            evaluated_at,
+            AutomationSelectionSource::RepositorySelection,
+        );
+    }
+    let target = target_for_profile(catalog, SAFE_BOOTSTRAP_PROFILE).map_err(|error| {
+        with_selection_source(error, AutomationSelectionSource::BootstrapDefault)
+    })?;
+    effective_from_target(
+        &target,
+        catalog,
+        evaluated_at,
+        AutomationSelectionSource::BootstrapDefault,
+        None,
+    )
+}
+
 /// Returns one bounded page of retained immutable repository revisions.
 ///
 /// # Errors
@@ -338,30 +422,26 @@ pub fn apply_profile_selection_preview(
     };
     let loaded = LoadedSelectionStore::read(path)?;
 
-    if let Some(existing) = loaded
+    if let Some((index, existing)) = loaded
         .selections
         .iter()
-        .find(|record| record.revision.revision_id == preview.record.revision.revision_id)
+        .enumerate()
+        .find(|(_, record)| record.revision.revision_id == preview.record.revision.revision_id)
     {
         if existing == &preview.record {
-            if loaded.current() == Some(existing) {
-                return Ok(apply_response(
-                    "already_applied",
-                    dry_run,
-                    preview,
-                    loaded.bytes.len(),
-                    source_witness(&loaded.bytes),
-                    catalog.catalog_witness().clone(),
-                ));
-            }
-            return Err(selection_error(
-                ErrorKind::StaleState,
-                "applied_revision_not_current",
-                "profile selection preview was applied previously but is no longer current",
-            )
-            .with_detail(
-                "revision_id",
-                preview.record.revision.revision_id.to_string(),
+            let retained_end = retained_revision_end(
+                &loaded,
+                index,
+                &preview.append_jsonl,
+                &preview.record.revision.revision_id,
+            )?;
+            return Ok(apply_response(
+                "already_applied",
+                dry_run,
+                preview,
+                retained_end,
+                source_witness(&loaded.bytes[..retained_end]),
+                catalog.catalog_witness().clone(),
             ));
         }
         return Err(selection_error(
@@ -453,19 +533,17 @@ fn build_preview(
     if let Some(current) = loaded.current() {
         ensure_project(current, project_id)?;
     }
-    let before = loaded.current().map(selection_witness);
-    verify_current(loaded.current(), mutation.expected_current.as_ref())?;
-    if loaded
+    if let Some(index) = loaded
         .selections
         .iter()
-        .any(|record| record.revision.revision_id == mutation.revision_id)
+        .position(|record| record.revision.revision_id == mutation.revision_id)
     {
-        return Err(selection_error(
-            ErrorKind::Conflict,
-            "revision_id_collision",
-            "profile selection revision identity already exists",
-        ));
+        return reconstruct_retained_preview(
+            operation, catalog, project_id, target, mutation, &loaded, index,
+        );
     }
+    let before = loaded.current().map(selection_witness);
+    verify_current(loaded.current(), mutation.expected_current.as_ref())?;
     if loaded.selections.len() >= MAX_PROFILE_SELECTION_REVISIONS {
         return Err(selection_error(
             ErrorKind::Conflict,
@@ -500,6 +578,75 @@ fn build_preview(
     };
     preview.proposal_digest = preview_digest(&preview)?;
     Ok(preview)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_retained_preview(
+    operation: &'static str,
+    catalog: &AutomationPolicyCatalog,
+    project_id: &V6Identity,
+    target: ProfileSelectionTarget,
+    mutation: ProfileSelectionMutation,
+    loaded: &LoadedSelectionStore,
+    index: usize,
+) -> Result<ProfileSelectionMutationPreview, MachineError> {
+    let source_end = loaded.selection_offsets[index];
+    let prior = LoadedSelectionStore {
+        bytes: loaded.bytes[..source_end].to_vec(),
+        selections: loaded.selections[..index].to_vec(),
+        selection_offsets: loaded.selection_offsets[..index].to_vec(),
+    };
+    let requested_revision_id = mutation.revision_id.clone();
+    let requested_current = mutation.expected_current.clone();
+    let before = prior.current().map(selection_witness);
+    let record = new_selection_record(&prior, project_id, target, mutation)?;
+    let retained = &loaded.selections[index];
+    if requested_current != before || &record != retained {
+        return Err(revision_id_collision(&requested_revision_id));
+    }
+
+    let append_jsonl = canonical_append(retained)?;
+    retained_revision_end(loaded, index, &append_jsonl, &requested_revision_id)?;
+
+    let mut preview = ProfileSelectionMutationPreview {
+        operation,
+        project_id: project_id.clone(),
+        before,
+        after: selection_witness(retained),
+        source_content_witness: source_witness(&prior.bytes),
+        catalog_witness: catalog.catalog_witness().clone(),
+        proposal_digest: zero_witness(),
+        record,
+        append_jsonl,
+    };
+    preview.proposal_digest = preview_digest(&preview)?;
+    Ok(preview)
+}
+
+fn retained_revision_end(
+    loaded: &LoadedSelectionStore,
+    index: usize,
+    append_jsonl: &str,
+    revision_id: &V6Identity,
+) -> Result<usize, MachineError> {
+    let start = loaded.selection_offsets[index];
+    let end = start
+        .checked_add(append_jsonl.len())
+        .filter(|end| *end <= loaded.bytes.len())
+        .ok_or_else(|| revision_id_collision(revision_id))?;
+    if &loaded.bytes[start..end] != append_jsonl.as_bytes() {
+        return Err(revision_id_collision(revision_id));
+    }
+    Ok(end)
+}
+
+fn revision_id_collision(revision_id: &V6Identity) -> MachineError {
+    selection_error(
+        ErrorKind::Conflict,
+        "revision_id_collision",
+        "profile selection revision identity already exists with different requested content",
+    )
+    .with_detail("revision_id", revision_id.to_string())
 }
 
 fn new_selection_record(
@@ -1089,6 +1236,7 @@ fn apply_response(
 struct LoadedSelectionStore {
     bytes: Vec<u8>,
     selections: Vec<AutomationProfileSelectionRevision>,
+    selection_offsets: Vec<usize>,
 }
 
 impl LoadedSelectionStore {
@@ -1135,9 +1283,12 @@ impl LoadedSelectionStore {
             )
         })?;
         let mut selections = Vec::new();
-        for (line_index, line) in text.lines().enumerate() {
+        let mut selection_offsets = Vec::new();
+        let mut line_offset = 0;
+        for (line_index, line) in text.split_inclusive('\n').enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                line_offset += line.len();
                 continue;
             }
             if selections.len() >= MAX_PROFILE_SELECTION_REVISIONS {
@@ -1167,10 +1318,16 @@ impl LoadedSelectionStore {
                 )
                 .with_detail("line", (line_index + 1).to_string()));
             };
+            selection_offsets.push(line_offset);
             selections.push(selection);
+            line_offset += line.len();
         }
         validate_selection_chain(&selections)?;
-        Ok(Self { bytes, selections })
+        Ok(Self {
+            bytes,
+            selections,
+            selection_offsets,
+        })
     }
 
     fn current(&self) -> Option<&AutomationProfileSelectionRevision> {
@@ -1618,6 +1775,205 @@ mod tests {
     }
 
     #[test]
+    fn set_preview_reconstructs_exactly_after_later_append_and_rejects_collision() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("profile.jsonl");
+        let project_id = id("project:test");
+        let catalog = AutomationPolicyCatalog::shipped(&project_id).unwrap();
+        let target = target_for_profile(&catalog, AutomationProfile::Solo).unwrap();
+        let requested = mutation("reconstructed-set", "2026-07-28T21:00:00Z", None);
+        let original = preview_set_profile(
+            &path,
+            &catalog,
+            &project_id,
+            target.clone(),
+            requested.clone(),
+        )
+        .unwrap();
+        let original_application =
+            apply_profile_selection_preview(&path, &catalog, &original, false).unwrap();
+
+        let immediate = preview_set_profile(
+            &path,
+            &catalog,
+            &project_id,
+            target.clone(),
+            requested.clone(),
+        )
+        .unwrap();
+        assert_eq!(immediate, original);
+
+        let later = preview_set_profile(
+            &path,
+            &catalog,
+            &project_id,
+            target_for_profile(&catalog, AutomationProfile::Collaborative).unwrap(),
+            mutation(
+                "after-reconstructed-set",
+                "2026-07-28T22:00:00Z",
+                Some(original.after.clone()),
+            ),
+        )
+        .unwrap();
+        apply_profile_selection_preview(&path, &catalog, &later, false).unwrap();
+
+        let after_later = preview_set_profile(
+            &path,
+            &catalog,
+            &project_id,
+            target.clone(),
+            requested.clone(),
+        )
+        .unwrap();
+        assert_eq!(after_later, original);
+        let mut expected_retry = original_application;
+        expected_retry.status = "already_applied";
+        assert_eq!(
+            apply_profile_selection_preview(&path, &catalog, &after_later, false).unwrap(),
+            expected_retry
+        );
+
+        let mut conflicting = requested;
+        conflicting.reason = "Conflicting retained revision content".into();
+        let error =
+            preview_set_profile(&path, &catalog, &project_id, target, conflicting).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(
+            error.details["profile_selection_code"],
+            "revision_id_collision"
+        );
+    }
+
+    #[test]
+    fn reset_preview_reconstructs_exactly_after_later_append_and_rejects_collision() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("profile.jsonl");
+        let project_id = id("project:test");
+        let catalog = AutomationPolicyCatalog::shipped(&project_id).unwrap();
+        let set = preview_set_profile(
+            &path,
+            &catalog,
+            &project_id,
+            target_for_profile(&catalog, AutomationProfile::Solo).unwrap(),
+            mutation("before-reset", "2026-07-28T21:00:00Z", None),
+        )
+        .unwrap();
+        apply_profile_selection_preview(&path, &catalog, &set, false).unwrap();
+
+        let requested = mutation(
+            "reconstructed-reset",
+            "2026-07-28T22:00:00Z",
+            Some(set.after.clone()),
+        );
+        let original =
+            preview_reset_profile(&path, &catalog, &project_id, requested.clone()).unwrap();
+        let mut expected_retry =
+            apply_profile_selection_preview(&path, &catalog, &original, false).unwrap();
+        expected_retry.status = "already_applied";
+        assert_eq!(
+            apply_profile_selection_preview(
+                &path,
+                &catalog,
+                &preview_reset_profile(&path, &catalog, &project_id, requested.clone()).unwrap(),
+                false,
+            )
+            .unwrap(),
+            expected_retry
+        );
+
+        let later = preview_set_profile(
+            &path,
+            &catalog,
+            &project_id,
+            target_for_profile(&catalog, AutomationProfile::Segregated).unwrap(),
+            mutation(
+                "after-reconstructed-reset",
+                "2026-07-28T23:00:00Z",
+                Some(original.after.clone()),
+            ),
+        )
+        .unwrap();
+        apply_profile_selection_preview(&path, &catalog, &later, false).unwrap();
+        let after_later =
+            preview_reset_profile(&path, &catalog, &project_id, requested.clone()).unwrap();
+        assert_eq!(after_later, original);
+        assert_eq!(
+            apply_profile_selection_preview(&path, &catalog, &after_later, false).unwrap(),
+            expected_retry
+        );
+
+        let mut conflicting = requested;
+        conflicting.reason = "Conflicting retained reset content".into();
+        let error = preview_reset_profile(&path, &catalog, &project_id, conflicting).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(
+            error.details["profile_selection_code"],
+            "revision_id_collision"
+        );
+    }
+
+    #[test]
+    fn historical_profile_resolution_preserves_normal_selection_seal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("profile.jsonl");
+        let project_id = id("project:test");
+        let evaluated_at = id("2026-07-28T23:30:00Z");
+        let catalog = AutomationPolicyCatalog::shipped(&project_id).unwrap();
+        let first = preview_set_profile(
+            &path,
+            &catalog,
+            &project_id,
+            target_for_profile(&catalog, AutomationProfile::Solo).unwrap(),
+            mutation("historical-one", "2026-07-28T21:00:00Z", None),
+        )
+        .unwrap();
+        apply_profile_selection_preview(&path, &catalog, &first, false).unwrap();
+        let expected =
+            resolve_effective_profile(&path, &catalog, &project_id, None, &evaluated_at).unwrap();
+        let second = preview_set_profile(
+            &path,
+            &catalog,
+            &project_id,
+            target_for_profile(&catalog, AutomationProfile::Collaborative).unwrap(),
+            mutation(
+                "historical-two",
+                "2026-07-28T22:00:00Z",
+                Some(first.after.clone()),
+            ),
+        )
+        .unwrap();
+        apply_profile_selection_preview(&path, &catalog, &second, false).unwrap();
+
+        let reconstructed = resolve_effective_profile_at_source_witness(
+            &path,
+            &catalog,
+            &project_id,
+            None,
+            &evaluated_at,
+            &second.source_content_witness,
+        )
+        .unwrap();
+        assert_eq!(reconstructed, expected);
+        verify_effective_profile_selection(&reconstructed, &project_id, catalog.catalog_witness())
+            .unwrap();
+
+        let error = resolve_effective_profile_at_source_witness(
+            &path,
+            &catalog,
+            &project_id,
+            None,
+            &evaluated_at,
+            &zero_witness(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
+        assert_eq!(
+            error.details["profile_selection_code"],
+            "historical_source_missing"
+        );
+    }
+
+    #[test]
     fn retry_is_idempotent_and_reports_the_current_catalog_witness() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("profile.jsonl");
@@ -1671,13 +2027,16 @@ mod tests {
         )
         .unwrap();
         apply_profile_selection_preview(&path, &expanded_catalog, &later, false).unwrap();
-        let stale_retry =
-            apply_profile_selection_preview(&path, &expanded_catalog, &preview, false).unwrap_err();
-        assert_eq!(stale_retry.kind, ErrorKind::StaleState);
+        let retained_after_later = fs::read(&path).unwrap();
+        let historical_retry =
+            apply_profile_selection_preview(&path, &expanded_catalog, &preview, false).unwrap();
+        assert_eq!(historical_retry.status, "already_applied");
+        assert_eq!(historical_retry.byte_count, retained.len());
         assert_eq!(
-            stale_retry.details["profile_selection_code"],
-            "applied_revision_not_current"
+            historical_retry.source_content_witness_after,
+            source_witness(&retained)
         );
+        assert_eq!(fs::read(&path).unwrap(), retained_after_later);
     }
 
     #[test]
