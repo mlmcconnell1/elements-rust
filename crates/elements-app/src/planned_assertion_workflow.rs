@@ -1,6 +1,12 @@
 //! Deterministic preview and append-only storage for retained v6 planned assertions.
 
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
 
 use elements_core::planned_assertions::{
     AssertionProposal, AssertionTransition, RetainedAssertions, RevisionAttribution,
@@ -13,6 +19,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{ErrorKind, MachineError};
+
+/// Default retained intent authority used by repository-level workflows.
+pub const DEFAULT_PLANNED_ASSERTION_STORE: &str = ".elements/elements.intent.jsonl";
 
 /// Reviewable, content-addressed preview of exactly one retained revision append.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -34,11 +43,14 @@ pub struct AssertionMutationPreview {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AssertionApplyResponse {
     pub status: &'static str,
+    pub dry_run: bool,
     pub assertion_id: String,
     pub revision_id: String,
     pub revision: u64,
     pub content_witness: String,
     pub proposal_digest: String,
+    pub source_content_witness_before: String,
+    pub source_content_witness_after: String,
     pub byte_count: usize,
 }
 
@@ -100,7 +112,27 @@ pub fn apply_preview(
     path: &Path,
     preview: &AssertionMutationPreview,
 ) -> Result<AssertionApplyResponse, MachineError> {
+    apply_preview_with_options(path, preview, false)
+}
+
+/// Applies, dry-runs, or unchanged-retries one exact preview under an adjacent
+/// persistent file lock.
+///
+/// # Errors
+///
+/// Rejects the same stale or malformed inputs as [`apply_preview`]. A dry run
+/// performs every prospective-history check without writing.
+pub fn apply_preview_with_options(
+    path: &Path,
+    preview: &AssertionMutationPreview,
+    dry_run: bool,
+) -> Result<AssertionApplyResponse, MachineError> {
     verify_preview_digest(preview)?;
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(acquire_store_lock(path)?)
+    };
     let canonical_append = canonical_append_jsonl(&preview.record)?;
     if canonical_append != preview.append_jsonl {
         return Err(MachineError::new(
@@ -114,7 +146,9 @@ pub fn apply_preview(
         if existing == &preview.record {
             return Ok(apply_response(
                 "already_applied",
+                dry_run,
                 preview,
+                &loaded.bytes,
                 loaded.bytes.len(),
             ));
         }
@@ -164,8 +198,16 @@ pub fn apply_preview(
         bytes.push(b'\n');
     }
     bytes.extend_from_slice(preview.append_jsonl.as_bytes());
-    crate::merge::write_file(path, &bytes)?;
-    Ok(apply_response("applied", preview, bytes.len()))
+    if !dry_run {
+        crate::merge::write_file(path, &bytes)?;
+    }
+    Ok(apply_response(
+        if dry_run { "dry_run" } else { "applied" },
+        dry_run,
+        preview,
+        &bytes,
+        bytes.len(),
+    ))
 }
 
 /// Returns current revisions in stable assertion-identity order.
@@ -368,18 +410,44 @@ fn content_witness(bytes: &[u8]) -> String {
 
 fn apply_response(
     status: &'static str,
+    dry_run: bool,
     preview: &AssertionMutationPreview,
+    after: &[u8],
     byte_count: usize,
 ) -> AssertionApplyResponse {
     AssertionApplyResponse {
         status,
+        dry_run,
         assertion_id: preview.assertion_id.clone(),
         revision_id: preview.record.id.to_string(),
         revision: preview.record.revision,
         content_witness: preview.record.content_witness.to_string(),
         proposal_digest: preview.proposal_digest.clone(),
+        source_content_witness_before: preview.source_content_witness.clone(),
+        source_content_witness_after: content_witness(after),
         byte_count,
     }
+}
+
+fn acquire_store_lock(path: &Path) -> Result<File, MachineError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| io_error("create planned assertion directory", parent, &error))?;
+    let mut name = path
+        .file_name()
+        .map_or_else(|| OsString::from("elements.intent"), OsString::from);
+    name.push(".lock");
+    let lock_path: PathBuf = parent.join(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| io_error("open planned assertion lock", &lock_path, &error))?;
+    file.lock()
+        .map_err(|error| io_error("lock planned assertion store", &lock_path, &error))?;
+    Ok(file)
 }
 
 fn io_error(operation: &str, path: &Path, error: &io::Error) -> MachineError {
@@ -475,6 +543,80 @@ mod tests {
             .unwrap(),
             realization_work_refs: work_refs(),
         }
+    }
+
+    #[test]
+    fn dry_run_is_complete_and_mutation_free() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.intent.jsonl");
+        let preview = preview_proposal(
+            &path,
+            attribution(
+                "assertion-revision:dry-run:1",
+                "2026-07-27T12:00:00Z",
+                "user:planner",
+            ),
+            proposal("assertion:dry-run", "Dry run"),
+        )
+        .unwrap();
+
+        let response = apply_preview_with_options(&path, &preview, true).unwrap();
+        assert_eq!(response.status, "dry_run");
+        assert!(response.dry_run);
+        assert_ne!(
+            response.source_content_witness_before,
+            response.source_content_witness_after
+        );
+        assert!(!path.exists());
+
+        let applied = apply_preview_with_options(&path, &preview, false).unwrap();
+        assert_eq!(applied.status, "applied");
+        assert!(!applied.dry_run);
+        let bytes = fs::read(&path).unwrap();
+        let retry = apply_preview_with_options(&path, &preview, false).unwrap();
+        assert_eq!(retry.status, "already_applied");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn concurrent_exact_application_is_single_append() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("elements.intent.jsonl");
+        let preview = std::sync::Arc::new(
+            preview_proposal(
+                &path,
+                attribution(
+                    "assertion-revision:concurrent:1",
+                    "2026-07-27T12:00:00Z",
+                    "user:planner",
+                ),
+                proposal("assertion:concurrent", "Concurrent"),
+            )
+            .unwrap(),
+        );
+        let first_path = path.clone();
+        let first_preview = std::sync::Arc::clone(&preview);
+        let first = std::thread::spawn(move || {
+            apply_preview_with_options(&first_path, &first_preview, false)
+        });
+        let second_path = path.clone();
+        let second_preview = std::sync::Arc::clone(&preview);
+        let second = std::thread::spawn(move || {
+            apply_preview_with_options(&second_path, &second_preview, false)
+        });
+        let statuses = [
+            first.join().unwrap().unwrap(),
+            second.join().unwrap().unwrap(),
+        ]
+        .map(|response| response.status)
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+
+        assert_eq!(
+            statuses,
+            ["already_applied", "applied"].into_iter().collect()
+        );
+        assert_eq!(current(&path).unwrap().records.len(), 1);
     }
 
     #[test]

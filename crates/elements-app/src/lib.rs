@@ -13,6 +13,7 @@ use elements_core::{
 };
 use elements_schema::Annotation;
 
+pub mod automation_executor;
 pub mod change_ledger;
 pub mod change_provider;
 pub mod compatibility_projection;
