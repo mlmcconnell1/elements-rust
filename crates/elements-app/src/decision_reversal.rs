@@ -134,6 +134,24 @@ pub struct ReversalApplyRequest<'a> {
     pub dry_run: bool,
 }
 
+/// Exact retained-result lookup used by transport adapters before rebuilding a
+/// preview from repository state that a successful reversal intentionally
+/// changed.
+pub(crate) struct RetainedReversalQuery<'a> {
+    pub ledger_path: &'a Path,
+    pub reversal_id: &'a V6Identity,
+    pub preview_witness: &'a ContentWitness,
+    pub original_decision_bundle: &'a DecisionLedgerRecordWitness,
+    pub original_receipt: &'a DecisionLedgerRecordWitness,
+    pub compensating_decision_bundle: &'a DecisionLedgerRecordWitness,
+    pub proposer: &'a crate::decision_ledger::RecordedAttribution,
+    pub reviewers: &'a [crate::decision_ledger::RecordedReview],
+    pub applier: Option<&'a crate::decision_ledger::RecordedAttribution>,
+    pub rationale_code: &'a V6Identity,
+    pub rationale: &'a str,
+    pub git_advisory: Option<&'a ReversalGitAdvisory>,
+}
+
 /// Sealed exact reversal preview.
 #[derive(Clone, Debug, Serialize)]
 pub struct ReversalPreview {
@@ -688,6 +706,41 @@ pub fn apply_reversal(request: &ReversalApplyRequest<'_>) -> Result<ReversalOutc
         validations,
     )?)?;
     Ok(outcome_from_record(preview, &record))
+}
+
+/// Returns an already-applied result only when every retained request field
+/// available in the append-only receipt matches the exact retry.
+pub(crate) fn retained_applied_reversal(
+    query: &RetainedReversalQuery<'_>,
+) -> Result<Option<ReversalOutcome>, MachineError> {
+    if !query.ledger_path.exists() {
+        return Ok(None);
+    }
+    let ledger = ReversalLedger::lock(query.ledger_path)?;
+    let Some(record) = ledger.records.iter().rev().find(|record| {
+        record.reversal_id == *query.reversal_id && record.state == ReversalState::Applied
+    }) else {
+        return Ok(None);
+    };
+    let request_matches = record.preview_witness == *query.preview_witness
+        && record.original_decision_bundle == *query.original_decision_bundle
+        && record.original_receipt == *query.original_receipt
+        && record.compensating_decision_bundle.as_ref() == Some(query.compensating_decision_bundle)
+        && record.proposer == *query.proposer
+        && record.reviewers == query.reviewers
+        && record.applier.as_ref() == query.applier
+        && record.rationale_code == *query.rationale_code
+        && record.rationale == query.rationale
+        && record.git_advisory.as_ref() == query.git_advisory;
+    if !request_matches {
+        return Err(reversal_error(
+            ErrorKind::Conflict,
+            "reversal_identity_collision",
+            "stable reversal identity is already applied for a different exact request",
+            false,
+        ));
+    }
+    Ok(Some(outcome_from_retained_record(record)))
 }
 
 fn validate_compensating_transition(
@@ -1266,11 +1319,17 @@ fn outcome_from_record(
     preview: &ReversalPreview,
     record: &ReversalReceiptRevision,
 ) -> ReversalOutcome {
+    debug_assert_eq!(preview.reversal_id, record.reversal_id);
+    debug_assert_eq!(preview.preview_witness, record.preview_witness);
+    outcome_from_retained_record(record)
+}
+
+fn outcome_from_retained_record(record: &ReversalReceiptRevision) -> ReversalOutcome {
     ReversalOutcome {
-        reversal_id: preview.reversal_id.clone(),
+        reversal_id: record.reversal_id.clone(),
         state: record.state,
         reason_code: record.reason_code.clone(),
-        preview_witness: preview.preview_witness.clone(),
+        preview_witness: record.preview_witness.clone(),
         record: Some(ReversalRecordWitness {
             reversal_id: record.reversal_id.clone(),
             revision_id: record.revision_id.clone(),

@@ -42,6 +42,13 @@ the scaffold. See
 for greenfield and brownfield examples, lifecycle and supersession guidance,
 and copy-paste authoring and robot commands.
 
+Policy-governed writes use versioned automation requests, external delegation
+and replay authority, sealed dry-run plans, attributable reviews, receipts, and
+reviewed compensation. See
+[`docs/architecture/policy-governed-automation.md`](docs/architecture/policy-governed-automation.md)
+for solo and team profiles, policy lifecycle, apply/retry flow, and conformance
+evidence.
+
 Durable implementation history lives in the append-only
 `.elements/elements.changes.jsonl` ledger. `elements-rust change append` records
 an immutable, exact Element change; `change correct`, `change invalidate`, and

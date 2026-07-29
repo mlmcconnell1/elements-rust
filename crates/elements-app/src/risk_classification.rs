@@ -2527,14 +2527,19 @@ fn classification_error(
 mod tests {
     use super::*;
     use elements_schema::{
-        AutomationEvidenceFreshness, AutomationPolicyRevision, AutomationPolicyRule,
-        AutomationReviewMode, AutomationReviewTiming, AutomationRoleSeparation, AutomationScope,
+        AutomationActor, AutomationActorKind, AutomationEvidenceFreshness,
+        AutomationPolicyRevision, AutomationPolicyRule, AutomationProducer, AutomationReviewMode,
+        AutomationReviewTiming, AutomationRoleSeparation, AutomationScope,
+        AutomationSelectionSource,
     };
     use std::path::Path;
 
     use crate::{
         policy_catalog::{AutomationProfile, ExpandedAutomationProfile},
-        profile_selection::{resolve_effective_profile, target_for_profile},
+        profile_selection::{
+            ProfileSelectionMutation, apply_profile_selection_preview, preview_set_profile,
+            resolve_effective_profile, target_for_profile,
+        },
     };
 
     const EVALUATED_AT: &str = "2026-07-29T00:00:00Z";
@@ -2577,6 +2582,61 @@ mod tests {
             &id(EVALUATED_AT),
         )
         .unwrap();
+        (catalog, expanded, selection)
+    }
+
+    fn persisted_fixture_for(
+        profile: AutomationProfile,
+        selection_store: &Path,
+    ) -> (
+        AutomationPolicyCatalog,
+        ExpandedAutomationProfile,
+        EffectiveProfileSelection,
+    ) {
+        let catalog = AutomationPolicyCatalog::shipped(&project_id()).unwrap();
+        let expanded = catalog.expand_profile(profile).unwrap();
+        let preview = preview_set_profile(
+            selection_store,
+            &catalog,
+            &project_id(),
+            target_for_profile(&catalog, profile).unwrap(),
+            ProfileSelectionMutation {
+                revision_id: id(format!("profile-selection-revision:{}:1", profile.as_str())),
+                expected_current: None,
+                recorded_at: id("2026-07-28T23:00:00Z"),
+                actor: AutomationActor {
+                    actor_id: id("human:profile-admin"),
+                    kind: AutomationActorKind::Human,
+                    display_name: None,
+                },
+                producer: AutomationProducer {
+                    tool_id: id("tool:risk-conformance"),
+                    tool_version: id("version:1"),
+                    model_id: None,
+                    session_id: None,
+                },
+                reason: format!("Persist {} profile for conformance", profile.as_str()),
+            },
+        )
+        .unwrap();
+        apply_profile_selection_preview(selection_store, &catalog, &preview, false).unwrap();
+        let selection = resolve_effective_profile(
+            selection_store,
+            &catalog,
+            &project_id(),
+            None,
+            &id(EVALUATED_AT),
+        )
+        .unwrap();
+        assert_eq!(selection.profile, profile);
+        assert_eq!(
+            selection.source,
+            AutomationSelectionSource::RepositorySelection
+        );
+        assert_eq!(
+            selection.repository_selection.as_ref(),
+            Some(&preview.after)
+        );
         (catalog, expanded, selection)
     }
 
@@ -2720,11 +2780,29 @@ mod tests {
         evidence: &[AutomationEvidence],
         actions: &[ActionRiskInput],
     ) -> Result<RiskClassification, MachineError> {
-        let mut actions = actions.to_vec();
         let target = ProfileSelectionTarget {
             profile_id: selection.profile_id.clone(),
             policy_revisions: selection.policy_revisions.clone(),
         };
+        classify_with_selection(
+            catalog,
+            selection,
+            Path::new("unused-selection-store"),
+            Some(&target),
+            evidence,
+            actions,
+        )
+    }
+
+    fn classify_with_selection(
+        catalog: &AutomationPolicyCatalog,
+        selection: &EffectiveProfileSelection,
+        selection_store_path: &Path,
+        invocation_override: Option<&ProfileSelectionTarget>,
+        evidence: &[AutomationEvidence],
+        actions: &[ActionRiskInput],
+    ) -> Result<RiskClassification, MachineError> {
+        let mut actions = actions.to_vec();
         for action in &mut actions {
             let preflight = preflight_action(
                 catalog,
@@ -2732,8 +2810,8 @@ mod tests {
                     project_id: &project_id(),
                     evaluated_at: &id(EVALUATED_AT),
                     effective_selection: selection,
-                    selection_store_path: Path::new("unused-selection-store"),
-                    invocation_override: Some(&target),
+                    selection_store_path,
+                    invocation_override,
                     delegation_lifetime_seconds: 60,
                     evidence,
                     operation: &action.operation,
@@ -2763,8 +2841,8 @@ mod tests {
                 project_id: &project_id(),
                 evaluated_at: &id(EVALUATED_AT),
                 effective_selection: selection,
-                selection_store_path: Path::new("unused-selection-store"),
-                invocation_override: Some(&target),
+                selection_store_path,
+                invocation_override,
                 delegation_lifetime_seconds: 60,
                 evidence,
                 actions: &actions,
@@ -2951,7 +3029,7 @@ mod tests {
     }
 
     #[test]
-    fn all_profiles_preserve_routine_controls_and_route_exceptions_to_humans() {
+    fn persisted_profiles_preserve_routine_controls_and_route_exceptions_to_humans() {
         let cases = [
             (
                 AutomationProfile::Solo,
@@ -2983,7 +3061,9 @@ mod tests {
             ),
         ];
         for (profile, scope, expected_routine) in cases {
-            let (catalog, expanded, selection) = fixture_for(profile);
+            let directory = tempfile::tempdir().unwrap();
+            let selection_store = directory.path().join("profile-selection.jsonl");
+            let (catalog, expanded, selection) = persisted_fixture_for(profile, &selection_store);
             let evidence = evidence();
             let routine_action = action(
                 &format!("action:{}:routine", profile.as_str()),
@@ -3001,13 +3081,20 @@ mod tests {
                 &evidence,
                 authorization(&expanded, rule(&expanded.policy, true)),
             );
-            let classification = classify_fixture(
+            let classification = classify_with_selection(
                 &catalog,
                 &selection,
+                &selection_store,
+                None,
                 &evidence,
                 &[routine_action, exception_action],
             )
             .unwrap();
+            assert_eq!(
+                classification.effective_selection.source,
+                AutomationSelectionSource::RepositorySelection
+            );
+            assert_eq!(classification.effective_selection.profile, profile);
             let by_id = classification
                 .decisions
                 .iter()

@@ -37,6 +37,8 @@ jobs:
         run: cargo test --locked --release -p elements-cli --test robot_read performance_gate -- --ignored --test-threads=1
       - name: Build all features
         run: cargo build --locked --workspace --all-features
+      - name: Verify committed architecture scaffold is fresh
+        run: cargo run --locked -p elements-cli -- scaffold --repo . --out .elements/elements.scaffold.jsonl --check
 
   compatibility-baseline:
     name: Compatibility fixture integrity

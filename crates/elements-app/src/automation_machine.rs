@@ -41,8 +41,8 @@ use crate::{
         RecordedAttribution, RecordedReview, query_decision_ledger, show_decision_ledger_record,
     },
     decision_reversal::{
-        DEFAULT_REVERSAL_LEDGER, ReversalApplyRequest, ReversalGitAdvisory, ReversalPrepareRequest,
-        apply_reversal, prepare_reversal,
+        DEFAULT_REVERSAL_LEDGER, RetainedReversalQuery, ReversalApplyRequest, ReversalGitAdvisory,
+        ReversalPrepareRequest, apply_reversal, prepare_reversal, retained_applied_reversal,
     },
     delegation_validation::{
         DelegatedRole, DelegationValidationRequest, ResolvedScopeProject, ValidatedDelegation,
@@ -1186,51 +1186,78 @@ pub fn execute(
             if !*dry_run {
                 validate_apply_authority(&reversal.compensation, &prepared)?;
             }
-            let preview = prepare_reversal(&ReversalPrepareRequest {
-                reversal_id: &reversal.reversal_id,
-                repository_root,
-                decision_ledger_path: &repository_root
-                    .join(crate::decision_ledger::DEFAULT_DECISION_LEDGER),
-                original_decision_bundle: &reversal.original_decision_bundle,
-                original_receipt: &reversal.original_receipt,
-                compensation: &prepared.plan,
-                applicability: &reversal.applicability,
-                rationale_code: &reversal.rationale_code,
-                rationale: &reversal.rationale,
-                git_advisory: reversal.git_advisory.as_ref(),
-            })?;
-            if &preview.preview_witness != expected_preview_witness {
-                return Err(automation_error(
-                    ErrorKind::StaleState,
-                    "reversal_preview_witness_mismatch",
-                    "reconstructed reversal preview differs from the reviewed witness",
+            let reversal_ledger_path = repository_root.join(DEFAULT_REVERSAL_LEDGER);
+            let retained = if *dry_run {
+                None
+            } else {
+                retained_applied_reversal(&RetainedReversalQuery {
+                    ledger_path: &reversal_ledger_path,
+                    reversal_id: &reversal.reversal_id,
+                    preview_witness: expected_preview_witness,
+                    original_decision_bundle: &reversal.original_decision_bundle,
+                    original_receipt: &reversal.original_receipt,
+                    compensating_decision_bundle: prepared.plan.decision.witness(),
+                    proposer: &prepared.plan.proposer,
+                    reviewers: &prepared.plan.reviews,
+                    applier: prepared.plan.applier.as_ref(),
+                    rationale_code: &reversal.rationale_code,
+                    rationale: &reversal.rationale,
+                    git_advisory: reversal.git_advisory.as_ref(),
+                })?
+            };
+            if let Some(outcome) = retained {
+                (
+                    serde_json::to_value(outcome).map_err(serialization_error)?,
                     true,
+                    false,
                 )
-                .with_detail(
-                    "expected_preview_witness",
-                    expected_preview_witness.to_string(),
+            } else {
+                let preview = prepare_reversal(&ReversalPrepareRequest {
+                    reversal_id: &reversal.reversal_id,
+                    repository_root,
+                    decision_ledger_path: &repository_root
+                        .join(crate::decision_ledger::DEFAULT_DECISION_LEDGER),
+                    original_decision_bundle: &reversal.original_decision_bundle,
+                    original_receipt: &reversal.original_receipt,
+                    compensation: &prepared.plan,
+                    applicability: &reversal.applicability,
+                    rationale_code: &reversal.rationale_code,
+                    rationale: &reversal.rationale,
+                    git_advisory: reversal.git_advisory.as_ref(),
+                })?;
+                if &preview.preview_witness != expected_preview_witness {
+                    return Err(automation_error(
+                        ErrorKind::StaleState,
+                        "reversal_preview_witness_mismatch",
+                        "reconstructed reversal preview differs from the reviewed witness",
+                        true,
+                    )
+                    .with_detail(
+                        "expected_preview_witness",
+                        expected_preview_witness.to_string(),
+                    )
+                    .with_detail(
+                        "actual_preview_witness",
+                        preview.preview_witness.to_string(),
+                    ));
+                }
+                let outcome = apply_reversal(&ReversalApplyRequest {
+                    repository_root,
+                    decision_ledger_path: &repository_root
+                        .join(crate::decision_ledger::DEFAULT_DECISION_LEDGER),
+                    executor_journal_path: &repository_root.join(DEFAULT_REVERSAL_EXECUTOR_JOURNAL),
+                    reversal_ledger_path: &reversal_ledger_path,
+                    preview: &preview,
+                    applicability: &reversal.applicability,
+                    revalidator: Some(&prepared.revalidator),
+                    dry_run: *dry_run,
+                })?;
+                (
+                    serde_json::to_value(outcome).map_err(serialization_error)?,
+                    true,
+                    *dry_run,
                 )
-                .with_detail(
-                    "actual_preview_witness",
-                    preview.preview_witness.to_string(),
-                ));
             }
-            let outcome = apply_reversal(&ReversalApplyRequest {
-                repository_root,
-                decision_ledger_path: &repository_root
-                    .join(crate::decision_ledger::DEFAULT_DECISION_LEDGER),
-                executor_journal_path: &repository_root.join(DEFAULT_REVERSAL_EXECUTOR_JOURNAL),
-                reversal_ledger_path: &repository_root.join(DEFAULT_REVERSAL_LEDGER),
-                preview: &preview,
-                applicability: &reversal.applicability,
-                revalidator: Some(&prepared.revalidator),
-                dry_run: *dry_run,
-            })?;
-            (
-                serde_json::to_value(outcome).map_err(serialization_error)?,
-                true,
-                *dry_run,
-            )
         }
     };
     let continuation = data
