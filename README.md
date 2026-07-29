@@ -1,119 +1,79 @@
 # elements-rust
 
-`elements-rust` is the authoritative architecture engine for the elements-viewer
-product family. It owns architecture semantics and agent-facing operations;
-the sibling Go `elements-viewer` repository owns the interactive terminal UI.
+`elements-rust` is the authoritative engine for reviewed architecture,
+deterministic repository structure, structural drift, reconciliation, and exact
+Element-change provenance.
 
-## Intended responsibilities
-
-- CCSM records, validation, identity, and registry behavior
-- deterministic repository extraction
-- architecture intent, reconciliation, policies, and violations
-- graph analysis, impact, freshness, and applicability
-- annotations, architecture-local assessment provenance, and bounded context
-- headless JSON/JSONL interfaces and robot commands
-- a typed long-lived session used by the Go viewer
-
-The Go viewer starts an `elements-rust` session, initializes a repository once,
-then exchanges typed requests, responses, and events over a versioned local
-protocol.
-
-## Canonical scaffold and agent workflow
-
-`elements-rust` is the canonical writer of deterministic architecture artifacts.
-Generate and inspect a repository without invoking the Go implementation:
+## Quickstart
 
 ```bash
-elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl
-elements-rust .elements/elements.scaffold.jsonl --robot-summary
-elements-rust .elements/elements.scaffold.jsonl --robot-rollup --scope production --compact
-elements-rust .elements/elements.scaffold.jsonl --robot-cycles
+cargo install --path crates/elements-cli --locked
+elements-rust scaffold --repo .
+rg -n "ReconciliationService" crates
+elements-rust --robot-node crates/elements-core/src/reconciliation_v6.rs
+elements-rust --robot-impact
 ```
 
-The companion `archv` viewer may still describe scaffold authoring while the
-cutover is in progress. For this repository, treat that text as compatibility
-guidance: `elements-rust scaffold` owns canonical artifact creation and `archv`
-owns interactive presentation.
+The agent or Rosetta interprets task prose and uses `rg` or repository-native
+search to select an exact ID, path, symbol, or witnessed change. Elements then
+answers deterministic structural and impact questions about that anchor. The
+current `--robot-node` and `--robot-impact` spellings are the shipped machine
+interface; they discover the repository and its conventional `.elements`
+artifacts without a positional scaffold path.
 
-Planned architecture intent can capture desired components at conceptual,
-package, file, or function specificity and reconcile those reviewed claims with
-the scaffold. See
-[`docs/architecture/planned-intent-workflow.md`](docs/architecture/planned-intent-workflow.md)
-for greenfield and brownfield examples, lifecycle and supersession guidance,
-and copy-paste authoring and robot commands.
+Rosetta is the agent-facing, read-only composition layer across the provider
+model:
 
-Policy-governed writes use versioned automation requests, external delegation
-and replay authority, sealed dry-run plans, attributable reviews, receipts, and
-reviewed compensation. See
-[`docs/architecture/policy-governed-automation.md`](docs/architecture/policy-governed-automation.md)
-for solo and team profiles, policy lifecycle, apply/retry flow, and conformance
-evidence.
+- Goals owns desired functionality, intent, criteria, evidence, and fulfillment.
+- Elements owns reviewed architecture, observed structure, reconciliation,
+  structural drift, and immutable change provenance.
+- Beads owns realization work, priority, assignment, dependencies, and closure.
+- Rosetta reads all three to orient agents without becoming their authority.
 
-Durable implementation history lives in the append-only
-`.elements/elements.changes.jsonl` ledger. `elements-rust change append` records
-an immutable, exact Element change; `change correct`, `change invalidate`, and
-`change supersede` append amendments without rewriting earlier evidence; and
-`change inspect` returns both original and effective history. See
-[`docs/architecture/change-ledger.md`](docs/architecture/change-ledger.md).
-`elements-rust capabilities` discovers both exact read-only provider
-operations. `elements-rust change resolve` emits a deterministic
-`elements.change-resolution/1.0` snapshot that can be piped directly to Goals;
-`elements-rust intent resolve --id <PLANNED_ID>` emits the current retained v5
-revision through `elements.planned-element-resolution/1.0`, including its
-content witness, lifecycle, applicability, freshness, availability, and one
-typed realization state. Optional `--project-id` and context flags preserve the
-Elements project/applicability boundary, and degraded results remain explicit
-for missing, unavailable, stale, malformed, or incompatible inputs.
+Elements never interprets task prose, schedules work, decides Goal fulfillment,
+or provides general agent execution or organizational authorization. A Bead may
+implement an architectural choice but may not silently make one; newly
+discovered architectural choices require an explicit reviewed Elements
+decision.
 
-For human-reviewed lifecycle changes, `elements-rust intent promotion` generates a
-read-only proposed-to-accepted review and `elements-rust intent promote` applies it
-only with the exact reviewed digest. Agents must obtain explicit human approval
-before invoking the mutating command.
+`elements-rust scaffold --repo .` writes deterministic observed facts to the
+default scaffold and maintains the persistent identity registry. Reads detect
+the conventional repository and artifacts automatically. Do not hand-edit
+`.elements/elements.scaffold.jsonl` or
+`.elements/elements.registry.jsonl`.
 
-The repository's frozen 23-record cutover used the namespaced
-`elements.intent/2.0` representation aligned with system specification v4. The
-current canonical stream may additionally retain reviewed
-`elements.intent/3.0` revision histories and native post-cutover relationship
-records. The lossless cutover retains the exact legacy bytes in
-`.elements/elements.intent.v1.jsonl` and records inventory, content digests,
-semantic parity, reconciliation parity, and recovery guidance in
-`.elements/elements.intent.migration.json`. Use `elements-rust intent
-migration-check` to verify the frozen source/report audit plus the evolved
-canonical stream without writing. Native post-cutover v4 records do not
-fabricate migration witnesses.
+The sibling Go repository `../elements-viewer` owns interactive presentation
+and starts the typed long-lived Elements session. It may render Elements
+artifacts and responses, but it must not regenerate or reinterpret authoritative
+architecture semantics.
 
-The persistent identity registry is updated at `.elements/elements.registry.jsonl` by
-default. Robot commands consume the same typed Rust model and analysis services
-as future session clients. The Go viewer may render Rust artifacts or session
-responses, but must not silently regenerate them or fall back to independent Go
-architecture semantics. Go-produced fixtures remain only as pinned differential
-compatibility evidence during the cutover.
+## Expert, migration, and contributor references
 
-Scaffolding also represents repository-owned, textual test artifacts under
-conventional `fixture`, `fixtures`, `golden`, `goldens`, `snapshots`, and
-`testdata` directories. Supported formats are CSV, expected/golden text, JSON,
-JSONL, snapshots, TOML, TXT, YAML, and YML. These files receive structural
-`fixture` file Elements and deterministic directory-package containment without
-fabricated code symbols. Unrelated files and artifacts in generated, build, VCS,
-hidden provider-state, or ignored paths remain excluded.
+The quickstart is intentionally narrow. Detailed and compatibility-oriented
+material remains available here:
 
-Implementation work is tracked in this repository's `.beads` database.
-Cross-repository compatibility contracts live in
-[`docs/compatibility`](docs/compatibility), and paired changes must keep the
-sibling `elements-viewer` repository synchronized.
-
-Contributor guidance:
-
+- [`docs/architecture/product-boundary.md`](docs/architecture/product-boundary.md)
+  — authoritative ownership, simplification inventory, and measured baseline
+- [`templates/agents_info.md`](templates/agents_info.md) — full expert agent
+  guide, architecture boundaries, protocol, and quality gates
+- [`docs/architecture/planned-intent-workflow.md`](docs/architecture/planned-intent-workflow.md)
+  — planned architecture lifecycle, authoring, reconciliation, and migration
+- [`docs/architecture/change-ledger.md`](docs/architecture/change-ledger.md) —
+  append-only exact Element-change history and provider resolution
+- [`docs/architecture/policy-governed-automation.md`](docs/architecture/policy-governed-automation.md)
+  — legacy generalized-governance design retained during simplification
+- [`docs/compatibility`](docs/compatibility) — command, artifact, fixture, and
+  migration compatibility contracts
 - [`docs/development.md`](docs/development.md) — local workflow, quality gates,
   compatibility captures, fixture updates, and cross-repository Beads handling
 - [`docs/releases.md`](docs/releases.md) — versioning, milestone evidence, and
   paired Rust-engine/Go-viewer releases
-- [`docs/compatibility/compatibility-ledger.md`](docs/compatibility/compatibility-ledger.md)
-  — per-surface tiers, evidence, deferred decisions, and migration impact
 
 Operator installation, automation migration, data safety, and rollback are
 documented in `docs/split-product-migration.md` in the sibling `elements-viewer`
 repository.
+
+Implementation work is tracked in this repository's `.beads` database.
 
 ## Repository policy
 

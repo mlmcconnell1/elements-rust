@@ -4,37 +4,18 @@
 
 ## Elements Workflow Integration
 
-This project uses elements-rust to maintain an architecture reference and guard against architectural drift caused by multiple agents working on the project in parallel.
-
 `elr` is the installed command alias for `elements-rust`; both names invoke the same architecture engine. Examples below use `elements-rust` for portability.
+Goals owns desired functionality, Elements owns reviewed architecture and structural facts, and Beads owns realization work.
+Use `rg` or repository-native search to select an exact ID, path, or symbol before asking Elements for structure or impact:
 
-**Scope boundary:** `elr` handles the architectural shape of the codebase (packages, files, functions, dependencies).
+```bash
+elements-rust --robot-node <ID_OR_PATH>
+elements-rust --robot-impact
+elements-rust scaffold --repo .
+```
 
-`br` handles work state: creating, modifying, and closing beads.
-
-
-### What elements-rust provides
-
-`elements-rust` builds a deterministic model of a repository's files, packages, symbols, dependencies, and intended architecture. Agents can query that model for focused context instead of inferring architecture from filenames alone.
-
-A typical agent workflow is:
-
-1. Orient with `--robot-context "<task>"` or `--robot-rollup`.
-2. Inspect relevant nodes and relationships.
-3. Use `--robot-impact` to assess working-tree changes.
-4. Refresh the scaffold when source files, packages, or dependencies change.
-
-Treat `.elements/elements.scaffold.jsonl` as generated facts, `.elements/elements.registry.jsonl` as persistent identity state, and `.elements/elements.annotations.jsonl` as preserved semantic context. Do not hand-edit generated scaffold or registry files.
-
-### Agent command quick reference
-
-- Discover the supported machine interface with `elements-rust --robot-help`.
-- Orient with `--robot-summary`, `--robot-rollup`, or task-focused `--robot-context`.
-- Inspect architecture with `--robot-node`, `--robot-search`, `--robot-graph`, `--robot-cycles`, `--robot-hotspots`, and `--robot-layers`.
-- Analyze change and dependency risk with `--robot-impact`, `--robot-shortest-path`, `--robot-topo-sort`, and `--robot-violations`.
-- Inspect planned architecture with `--robot-plan`, `--robot-plan-node`, and `--robot-reconcile`.
-- Refresh deterministic facts with `elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl`.
-- Maintain semantic annotations with `elements-rust enrich pending|request|upsert|import|audit`.
-- Keep agent output bounded with `--scope`, `--kinds`, `--limit`, `--compact`, and `--format json|toon`.
+Task-prose interpretation and cross-provider orientation belong to the agent or Rosetta; Elements answers deterministic structural questions about explicit anchors.
+Rosetta reads Goals, Elements, and Beads without becoming their authority.
+Treat `.elements/elements.scaffold.jsonl` as generated facts and `.elements/elements.registry.jsonl` as persistent identity; never hand-edit either file.
 
 <!-- end-elr-agent-instructions -->

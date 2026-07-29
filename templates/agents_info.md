@@ -45,22 +45,28 @@ Keep dependencies flowing inward through these boundaries. Application and
 transport layers should call shared core services rather than reimplementing
 algorithms or output semantics.
 
-### Start With Repository Context
+### Start With Explicit Structural Anchors
 
-Before editing, preserve unrelated work and orient with the Rust engine when a
-scaffold is available:
+Before editing, preserve unrelated work, interpret the task with the agent or
+Rosetta, and use repository-native search to select an exact structural anchor:
 
 ```bash
 git status --short --branch
-elements-rust .elements/elements.scaffold.jsonl --robot-rollup --scope production --compact
-elements-rust .elements/elements.scaffold.jsonl --robot-context "reconciliation" --scope production --depth 2 --token-budget 4000
-elements-rust .elements/elements.scaffold.jsonl --robot-summary
+rg -n "ReconciliationService" crates
+elements-rust --robot-node crates/elements-core/src/reconciliation_v6.rs
+elements-rust --robot-impact
 ```
 
-Semantic filters are conjunctive. Context responses are schema-versioned and
-self-contained with annotation provenance; treat continuation tokens as opaque
-and restart the query if a token is rejected as stale after input or filter
-changes. Inspect the full response contract with `elements-rust --robot-help`.
+Goals owns desired functionality, Elements owns reviewed architecture and
+structural facts, and Beads owns realization work. Rosetta reads all three for
+cross-provider orientation. Task prose and `rg`/search interpretation belong to
+the agent or Rosetta; Elements answers deterministic questions about an exact
+ID, path, symbol, planned assertion, or witnessed change.
+
+Machine responses are schema-versioned and bounded. Treat continuation tokens
+as opaque and restart a query if a token is rejected as stale after input or
+filter changes. Inspect the current response contracts with
+`elements-rust --robot-help`.
 
 Use only `--robot-*` commands in agent workflows. If the installed binary may
 not represent the checkout, use `cargo run -q -p elements-cli --` in its place.
@@ -85,18 +91,18 @@ The default scaffold and persistent identity registry are
 `.elements/elements.scaffold.jsonl` and `.elements/elements.registry.jsonl`.
 
 ```bash
-elements-rust scaffold --repo . --out .elements/elements.scaffold.jsonl
-elements-rust .elements/elements.scaffold.jsonl --robot-help
-elements-rust .elements/elements.scaffold.jsonl --robot-node crates/elements-core/src/graph.rs
-elements-rust .elements/elements.scaffold.jsonl --robot-search graph --kinds file,package
-elements-rust .elements/elements.scaffold.jsonl --robot-graph --scope production --compact
-elements-rust .elements/elements.scaffold.jsonl --robot-cycles
-elements-rust .elements/elements.scaffold.jsonl --robot-hotspots --limit 10
-elements-rust .elements/elements.scaffold.jsonl --robot-layers
-elements-rust .elements/elements.scaffold.jsonl --robot-violations
-elements-rust .elements/elements.scaffold.jsonl --robot-topo-sort
-elements-rust .elements/elements.scaffold.jsonl --robot-shortest-path <from> <to>
-elements-rust --repo . --robot-impact
+elements-rust scaffold --repo .
+elements-rust --robot-help
+elements-rust --robot-node crates/elements-core/src/graph.rs
+elements-rust --robot-search graph --kinds file,package
+elements-rust --robot-graph --scope production --compact
+elements-rust --robot-cycles
+elements-rust --robot-hotspots --limit 10
+elements-rust --robot-layers
+elements-rust --robot-violations
+elements-rust --robot-topo-sort
+elements-rust --robot-shortest-path <from> <to>
+elements-rust --robot-impact
 ```
 
 Shared robot filters include `--scope all|production|tests`, `--kinds`,
