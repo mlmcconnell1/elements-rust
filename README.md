@@ -43,17 +43,58 @@ the conventional repository and artifacts automatically. Do not hand-edit
 
 `reconcile` likewise discovers the project identity, current structural
 snapshot, `.elements/elements.v6.jsonl`, and
-`.elements/elements.changes.jsonl`. `explain` accepts the exact retained
-reconciliation revision directly:
+`.elements/elements.changes.jsonl`. Bare reconciliation is read-only and does
+not retain its generated reconciliation revisions. `explain` without another
+authority option accepts an exact revision already present in the selected
+retained v6 records:
 
 ```bash
 elements-rust reconcile
 elements-rust explain <RECONCILIATION_REVISION_ID>
 ```
 
+To carry an ordinary reconciliation result into a later explanation, explicitly
+request a self-contained ephemeral bundle and then select that exact file:
+
+```bash
+elements-rust reconcile --explainable >reconcile.json
+BUNDLE_PATH=$(jq -r '.bundle.path' reconcile.json)
+REVISION_ID=$(jq -r \
+  '.items[] | select(.kind == "reconciliation_projection") | .value.record.revision_id' \
+  reconcile.json | head -n 1)
+elements-rust explain "$REVISION_ID" --from "$BUNDLE_PATH"
+```
+
+Automation can choose a new, deterministic destination instead:
+
+```bash
+elements-rust reconcile --bundle /tmp/my-reconcile-bundle.json >reconcile.json
+REVISION_ID=$(jq -r \
+  '.items[] | select(.kind == "reconciliation_projection") | .value.record.revision_id' \
+  reconcile.json | head -n 1)
+elements-rust explain "$REVISION_ID" --from /tmp/my-reconcile-bundle.json
+```
+
+`--explainable` creates one protected, uniquely named file in the platform
+temporary directory. `--bundle <PATH>` exclusively creates the named file and
+refuses an existing target. These files are integrity-checked, temporary,
+non-canonical evidence. They are not automatically discovered by revision ID,
+merged with current repository authority, promoted to retained records,
+automatically deleted, or suitable as durable Element-change anchors. Keep or
+remove them according to the caller's own data-lifecycle policy. Durable
+reconciliation retention is a separate capability.
+
+In bundle-backed output, `bundle.source_content_witness` identifies the full
+source dataset used by the original reconcile run. The top-level
+`source_content_witness` identifies the isolated evidence closure evaluated for
+the current explanation page; clients must not treat those two scopes as
+interchangeable.
+
 Explicit `--v6-records` and `--change-ledger` paths remain available for
 offline inputs. Both commands also retain strict `--input`/`--stdin`
-`elements.workflow/1.0` requests as expert overrides.
+`elements.workflow/1.0` requests as expert overrides. `explain --from` is an
+isolated authority selection and therefore cannot be combined with those
+retained or strict-request authority options.
 
 Architecture mutations use a retained digest-addressable review flow:
 

@@ -71,17 +71,42 @@ The primary CLI is a conventional repository-discovering verb grammar:
 | `layers` | layer relationships and violations |
 | `impact` | witnessed working-tree or revision impact |
 | `plan` | accepted planned architecture and exact retained mutation previews; `--ephemeral` is write-free |
-| `reconcile` | the single v6 planned/observed evaluation |
-| `explain <ID>` | exact witnesses and diagnostic detail |
+| `reconcile` | the single v6 planned/observed evaluation; bare mode is write-free, while `--explainable` or `--bundle <PATH>` explicitly writes ephemeral evidence |
+| `explain <ID>` | exact witnesses and diagnostic detail from retained authority, or from one explicitly selected `--from <BUNDLE>` authority |
 | `scaffold` | explicit deterministic refresh/check |
 | `approve` / `apply` | local digest-bound architecture decision gate |
 
 Bare `reconcile` derives stable project applicability from
 `.elements/elements.project.json`, defaults the conventional semantic plane,
 uses the current content-derived structural snapshot, and records the
-evaluation clock automatically. `explain` takes its exact reconciliation
-revision as the positional `<ID>`. Strict
-`elements.workflow/1.0` input remains an expert override for both verbs.
+evaluation clock automatically. It writes no repository, temporary, or cache
+artifact and does not retain the generated reconciliation revisions.
+`explain` takes its exact reconciliation revision as the positional `<ID>` and
+uses retained v6 records by default. Strict `elements.workflow/1.0` input
+remains an expert override for both verbs.
+
+An ordinary reconcile-to-explain workflow explicitly creates and selects one
+self-contained ephemeral authority:
+
+```bash
+elements-rust reconcile --explainable >reconcile.json
+BUNDLE_PATH=$(jq -r '.bundle.path' reconcile.json)
+REVISION_ID=$(jq -r \
+  '.items[] | select(.kind == "reconciliation_projection") | .value.record.revision_id' \
+  reconcile.json | head -n 1)
+elements-rust explain "$REVISION_ID" --from "$BUNDLE_PATH"
+```
+
+For caller-controlled placement, `reconcile --bundle <NEW_PATH>` exclusively
+creates the specified absent file. Both modes report the bundle path, run
+identity, and content witness. The bundle is schema-versioned,
+integrity-checked, temporary non-canonical evidence. It is never located by
+scanning temporary storage or by reconciliation revision ID, never mixed with
+current repository records, never automatically deleted or promoted, and never
+used as a durable Element-change anchor. Durable reconciliation retention is a
+separate future capability. `explain --from` conflicts with every repository,
+inline, or strict-request authority option so the selected bundle remains the
+only explanation authority.
 
 Capability discovery, long-lived sessions, and the Rosetta provider negotiate
 the same typed operation registry used by these verbs. Transport code parses,

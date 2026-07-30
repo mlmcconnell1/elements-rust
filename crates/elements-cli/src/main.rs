@@ -567,6 +567,13 @@ enum OutputFormat {
     Toon,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum PrimaryExplainDetailCli {
+    Concise,
+    #[default]
+    Expert,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct KindSet(Vec<String>);
 
@@ -624,8 +631,14 @@ enum PrimaryCommand {
     /// Preview and retain one exact digest-addressable architecture mutation.
     Plan(PrimaryPlanCli),
     /// Reconcile observed structure with accepted architecture intent.
+    ///
+    /// Bare reconcile is read-only and retains no generated revision. Use
+    /// --explainable or --bundle only when an ephemeral evidence write is intended.
     Reconcile(PrimaryReconcileCli),
-    /// Explain one exact retained v6 reconciliation revision.
+    /// Explain one exact reconciliation revision.
+    ///
+    /// The default authority is retained v6 records. --from selects one isolated
+    /// ephemeral bundle instead; bundles are never discovered automatically.
     Explain(PrimaryExplainCli),
     /// Extract deterministic architecture facts from a repository.
     Scaffold(ScaffoldCli),
@@ -734,6 +747,34 @@ fn parse_primary_byte_budget(value: &str) -> Result<usize, String> {
     }
 }
 
+fn parse_primary_workflow_byte_budget(value: &str) -> Result<usize, String> {
+    let budget = value
+        .parse::<usize>()
+        .map_err(|_| "byte budget must be a positive integer".to_owned())?;
+    if (1..=arch_app::workflow_v6::MAX_WORKFLOW_PAGE_BYTES).contains(&budget) {
+        Ok(budget)
+    } else {
+        Err(format!(
+            "byte budget must be between 1 and {}",
+            arch_app::workflow_v6::MAX_WORKFLOW_PAGE_BYTES
+        ))
+    }
+}
+
+fn parse_primary_workflow_token_budget(value: &str) -> Result<usize, String> {
+    let budget = value
+        .parse::<usize>()
+        .map_err(|_| "token budget must be a positive integer".to_owned())?;
+    if (1..=arch_app::workflow_v6::MAX_WORKFLOW_PAGE_TOKENS).contains(&budget) {
+        Ok(budget)
+    } else {
+        Err(format!(
+            "token budget must be between 1 and {}",
+            arch_app::workflow_v6::MAX_WORKFLOW_PAGE_TOKENS
+        ))
+    }
+}
+
 #[derive(Clone, Debug, Args)]
 struct PrimaryExactCli {
     /// Exact canonical Element ID or exact repository-relative path.
@@ -787,13 +828,19 @@ struct PrimaryReconcileCli {
     /// Read the strict expert reconcile request from standard input.
     #[arg(long, conflicts_with = "input")]
     stdin: bool,
+    /// Explicitly write one protected, uniquely named ephemeral explanation bundle.
+    #[arg(long, conflicts_with = "bundle")]
+    explainable: bool,
+    /// Explicitly write one ephemeral explanation bundle at this new path.
+    #[arg(long, value_name = "PATH", conflicts_with = "explainable")]
+    bundle: Option<PathBuf>,
     #[command(flatten)]
     artifacts: PrimaryWorkflowArtifactsCli,
 }
 
 #[derive(Clone, Debug, Args)]
 struct PrimaryExplainCli {
-    /// Exact retained reconciliation revision to explain.
+    /// Exact reconciliation revision to explain inside the selected authority.
     #[arg(
         value_name = "RECONCILIATION_REVISION_ID",
         required_unless_present_any = ["input", "stdin"],
@@ -815,6 +862,40 @@ struct PrimaryExplainCli {
         conflicts_with_all = ["reconciliation_revision_id", "input"]
     )]
     stdin: bool,
+    /// Use only this exact ephemeral bundle; never discover or mix repository authority.
+    #[arg(
+        long,
+        value_name = "BUNDLE",
+        conflicts_with_all = ["input", "stdin", "repo", "v6_records", "change_ledger"]
+    )]
+    from: Option<PathBuf>,
+    /// Explanation detail for positional retained or bundle-backed requests.
+    #[arg(long, value_enum, conflicts_with_all = ["input", "stdin"])]
+    detail: Option<PrimaryExplainDetailCli>,
+    /// Maximum items in this explanation page.
+    #[arg(
+        long,
+        value_parser = parse_primary_limit,
+        conflicts_with_all = ["input", "stdin"]
+    )]
+    limit: Option<usize>,
+    /// Maximum serialized bytes in the complete response envelope.
+    #[arg(
+        long = "byte-budget",
+        value_parser = parse_primary_workflow_byte_budget,
+        conflicts_with_all = ["input", "stdin"]
+    )]
+    byte_budget: Option<usize>,
+    /// Maximum approximate tokens in the complete response envelope.
+    #[arg(
+        long = "token-budget",
+        value_parser = parse_primary_workflow_token_budget,
+        conflicts_with_all = ["input", "stdin"]
+    )]
+    token_budget: Option<usize>,
+    /// Opaque continuation emitted by the preceding explanation page.
+    #[arg(long, conflicts_with_all = ["input", "stdin"])]
+    continuation: Option<String>,
     #[command(flatten)]
     artifacts: PrimaryWorkflowArtifactsCli,
 }
@@ -1691,24 +1772,32 @@ fn default_reconcile_request(
 
 fn positional_explain_request(
     reconciliation_revision_id: String,
+    options: &PrimaryExplainCli,
 ) -> arch_app::workflow_v6::WorkflowRequest {
+    let defaults = arch_app::workflow_v6::WorkflowPageRequest::default();
     arch_app::workflow_v6::WorkflowRequest {
         schema_version: arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
         role: arch_app::workflow_v6::WorkflowRole::default(),
-        detail: arch_app::workflow_v6::WorkflowDetail::Expert,
-        page: arch_app::workflow_v6::WorkflowPageRequest::default(),
+        detail: match options.detail.unwrap_or_default() {
+            PrimaryExplainDetailCli::Concise => arch_app::workflow_v6::WorkflowDetail::Concise,
+            PrimaryExplainDetailCli::Expert => arch_app::workflow_v6::WorkflowDetail::Expert,
+        },
+        page: arch_app::workflow_v6::WorkflowPageRequest {
+            continuation: options.continuation.clone(),
+            limit: options.limit.unwrap_or(defaults.limit),
+            max_bytes: options.byte_budget.unwrap_or(defaults.max_bytes),
+            max_tokens: options.token_budget.unwrap_or(defaults.max_tokens),
+        },
         operation: arch_app::workflow_v6::WorkflowOperationRequest::ExplainViolation {
             reconciliation_revision_id,
         },
     }
 }
 
-fn execute_primary_workflow(
+fn load_primary_workflow_dataset(
     options: &PrimaryWorkflowArtifactsCli,
-    request: &arch_app::workflow_v6::WorkflowRequest,
     working_directory: &Path,
-    stdout: &mut impl io::Write,
-) -> Result<(), MachineError> {
+) -> Result<arch_app::change_provider::LoadedV6WorkflowDataset, MachineError> {
     let artifact_root = primary_workflow_artifact_root(options, working_directory);
     let records = options.v6_records.as_deref().map_or_else(
         || artifact_root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
@@ -1718,15 +1807,29 @@ fn execute_primary_workflow(
         || artifact_root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
         |path| resolve_cli_path(path, working_directory),
     );
-    let dataset = arch_app::change_provider::load_v6_workflow_dataset(&records, &change_ledger)?;
-    let response = arch_app::workflow_v6::execute_dataset(
+    arch_app::change_provider::load_v6_workflow_dataset(&records, &change_ledger)
+}
+
+fn execute_primary_workflow_response(
+    options: &PrimaryWorkflowArtifactsCli,
+    request: &arch_app::workflow_v6::WorkflowRequest,
+    working_directory: &Path,
+) -> Result<arch_app::workflow_v6::WorkflowResponse, MachineError> {
+    let dataset = load_primary_workflow_dataset(options, working_directory)?;
+    arch_app::workflow_v6::execute_dataset(
         arch_app::workflow_v6::WorkflowDataset {
             v6_records: &dataset.v6_records,
             change_records: &dataset.change_records,
         },
         request,
-    )?;
-    serde_json::to_writer(&mut *stdout, &response).map_err(|error| {
+    )
+}
+
+fn write_primary_workflow_response(
+    response: &impl serde::Serialize,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    serde_json::to_writer(&mut *stdout, response).map_err(|error| {
         MachineError::new(
             arch_app::ErrorKind::Internal,
             format!("serialize primary v6 workflow response: {error}"),
@@ -1740,6 +1843,126 @@ fn execute_primary_workflow(
             true,
         )
     })
+}
+
+#[derive(serde::Serialize)]
+struct PrimaryBundleDescriptor {
+    path: PathBuf,
+    content_witness: arch_schema::ContentWitness,
+    run_id: arch_schema::V6Identity,
+    project_id: arch_schema::ProjectId,
+    source_content_witness: arch_schema::ContentWitness,
+    retention: &'static str,
+}
+
+impl PrimaryBundleDescriptor {
+    fn new(
+        stored: arch_app::reconciliation_bundle_store::StoredReconciliationBundle,
+        bundle: &arch_schema::EphemeralReconciliationBundle,
+    ) -> Self {
+        Self {
+            path: stored.path,
+            content_witness: stored.content_witness,
+            run_id: stored.run_id,
+            project_id: stored.project_id,
+            source_content_witness: bundle.source_content_witness.clone(),
+            retention: stored.retention,
+        }
+    }
+
+    fn loaded(path: PathBuf, bundle: &arch_schema::EphemeralReconciliationBundle) -> Self {
+        Self {
+            path,
+            content_witness: bundle.content_witness.clone(),
+            run_id: bundle.run_id.clone(),
+            project_id: bundle.project_id.clone(),
+            source_content_witness: bundle.source_content_witness.clone(),
+            retention: "ephemeral",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PrimaryWorkflowOutput<'a> {
+    #[serde(flatten)]
+    response: &'a arch_app::workflow_v6::WorkflowResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle: Option<&'a PrimaryBundleDescriptor>,
+}
+
+fn primary_bundle_envelope_overhead(
+    response: &arch_app::workflow_v6::WorkflowResponse,
+    descriptor: &PrimaryBundleDescriptor,
+) -> Result<usize, MachineError> {
+    let response_bytes = serde_json::to_vec(response).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize workflow response for bundle accounting: {error}"),
+            false,
+        )
+    })?;
+    let output_bytes = serde_json::to_vec(&PrimaryWorkflowOutput {
+        response,
+        bundle: Some(descriptor),
+    })
+    .map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize bundled workflow response for accounting: {error}"),
+            false,
+        )
+    })?;
+    output_bytes
+        .len()
+        .checked_sub(response_bytes.len())
+        .ok_or_else(|| {
+            MachineError::new(
+                arch_app::ErrorKind::Internal,
+                "bundled workflow response accounting underflowed",
+                false,
+            )
+        })
+}
+
+fn settle_primary_bundle_response(
+    response: &mut arch_app::workflow_v6::WorkflowResponse,
+    request: &arch_app::workflow_v6::WorkflowRequest,
+    descriptor: &PrimaryBundleDescriptor,
+) -> Result<(), MachineError> {
+    let overhead = primary_bundle_envelope_overhead(response, descriptor)?;
+    arch_app::workflow_v6::enforce_response_envelope_overhead(response, request, overhead)?;
+    let actual = serde_json::to_vec(&PrimaryWorkflowOutput {
+        response,
+        bundle: Some(descriptor),
+    })
+    .map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize bundled workflow response for verification: {error}"),
+            false,
+        )
+    })?
+    .len();
+    if actual != response.page.returned_bytes {
+        return Err(MachineError::new(
+            arch_app::ErrorKind::Internal,
+            "bundled workflow response byte accounting did not converge",
+            false,
+        )
+        .with_detail("accounted_bytes", response.page.returned_bytes.to_string())
+        .with_detail("actual_bytes", actual.to_string()));
+    }
+    Ok(())
+}
+
+fn execute_primary_workflow(
+    options: &PrimaryWorkflowArtifactsCli,
+    request: &arch_app::workflow_v6::WorkflowRequest,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let response = execute_primary_workflow_response(options, request, working_directory)?;
+    write_primary_workflow_response(&response, stdout)
 }
 
 fn run_primary_reconcile(
@@ -1756,7 +1979,41 @@ fn run_primary_reconcile(
         ))?
     };
     validate_primary_workflow_operation(&request, PrimaryWorkflowOperation::Reconcile)?;
-    execute_primary_workflow(&options.artifacts, &request, working_directory, stdout)
+    if !options.explainable && options.bundle.is_none() {
+        return execute_primary_workflow(&options.artifacts, &request, working_directory, stdout);
+    }
+
+    let dataset = load_primary_workflow_dataset(&options.artifacts, working_directory)?;
+    let mut built = arch_app::reconciliation_bundle::build_reconciliation_bundle(
+        arch_app::workflow_v6::WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        },
+        &request,
+    )?;
+    let stored = if let Some(path) = options.bundle.as_deref() {
+        let path = resolve_cli_path(path, working_directory);
+        let descriptor = PrimaryBundleDescriptor::loaded(path.clone(), &built.bundle);
+        settle_primary_bundle_response(&mut built.response, &request, &descriptor)?;
+        arch_app::reconciliation_bundle_store::store_reconciliation_bundle_at(&built.bundle, &path)?
+    } else {
+        let conservative = PrimaryBundleDescriptor::loaded(
+            arch_app::reconciliation_bundle_store::default_reconciliation_bundle_path_shape()?,
+            &built.bundle,
+        );
+        let mut preflight = built.response.clone();
+        settle_primary_bundle_response(&mut preflight, &request, &conservative)?;
+        arch_app::reconciliation_bundle_store::store_reconciliation_bundle(&built.bundle)?
+    };
+    let descriptor = PrimaryBundleDescriptor::new(stored, &built.bundle);
+    settle_primary_bundle_response(&mut built.response, &request, &descriptor)?;
+    write_primary_workflow_response(
+        &PrimaryWorkflowOutput {
+            response: &built.response,
+            bundle: Some(&descriptor),
+        },
+        stdout,
+    )
 }
 
 fn run_primary_explain(
@@ -1764,10 +2021,61 @@ fn run_primary_explain(
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
+    if let Some(path) = options.from.as_deref() {
+        let reconciliation_revision_id =
+            options.reconciliation_revision_id.clone().ok_or_else(|| {
+                invalid("bundle-backed explanation requires a reconciliation revision ID")
+            })?;
+        let request = positional_explain_request(reconciliation_revision_id.clone(), options);
+        let path = resolve_cli_path(path, working_directory);
+        let bundle = arch_app::reconciliation_bundle_store::load_reconciliation_bundle(&path)?;
+        let mut records = bundle.supporting_records.clone();
+        records.extend(
+            bundle
+                .reconciliations
+                .iter()
+                .cloned()
+                .map(arch_schema::V6Record::Reconciliation),
+        );
+        let mut response = arch_app::workflow_v6::execute_dataset(
+            arch_app::workflow_v6::WorkflowDataset {
+                v6_records: &records,
+                change_records: &bundle.change_records,
+            },
+            &request,
+        )
+        .map_err(|error| {
+            if error.kind != arch_app::ErrorKind::NotFound {
+                return error;
+            }
+            MachineError::new(
+                arch_app::ErrorKind::NotFound,
+                format!(
+                    "reconciliation revision {reconciliation_revision_id:?} is absent from the explicitly selected ephemeral bundle"
+                ),
+                false,
+            )
+            .with_detail("reconciliation_revision_id", &reconciliation_revision_id)
+            .with_detail("selected_authority", "ephemeral_reconciliation_bundle")
+            .with_detail("bundle_path", path.display().to_string())
+            .with_detail("bundle_run_id", bundle.run_id.as_str())
+            .with_detail("bundle_content_witness", bundle.content_witness.as_str())
+        })?;
+        let descriptor = PrimaryBundleDescriptor::loaded(path, &bundle);
+        settle_primary_bundle_response(&mut response, &request, &descriptor)?;
+        return write_primary_workflow_response(
+            &PrimaryWorkflowOutput {
+                response: &response,
+                bundle: Some(&descriptor),
+            },
+            stdout,
+        );
+    }
+
     let request = if let Some(reconciliation_revision_id) =
         options.reconciliation_revision_id.clone()
     {
-        positional_explain_request(reconciliation_revision_id)
+        positional_explain_request(reconciliation_revision_id, options)
     } else {
         read_primary_workflow_request(options.input.as_deref(), options.stdin, working_directory)?
     };
@@ -4858,6 +5166,198 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&stderr)
         );
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "explain", "reconciliation-revision:not-retained:1"],
+                &root.path().join("nested"),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        let missing: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(missing["error"]["kind"], "not_found");
+        assert_eq!(
+            missing["error"]["details"]["reconciliation_revision_id"],
+            "reconciliation-revision:not-retained:1"
+        );
+        assert_eq!(
+            missing["error"]["details"]["selected_authority"],
+            "retained_v6_records"
+        );
+        assert_eq!(
+            missing["error"]["details"]["bare_reconcile_retains_results"],
+            "false"
+        );
+        let follow_up = missing["error"]["details"]["supported_follow_up"]
+            .as_str()
+            .unwrap();
+        assert!(follow_up.contains("reconcile --explainable"));
+        assert!(follow_up.contains("explain <RECONCILIATION_REVISION_ID> --from <BUNDLE>"));
+        assert!(!follow_up.contains("checkpoint"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One auditable reconcile-to-explain product scenario.
+    fn ephemeral_bundle_round_trip_is_explicit_isolated_and_noclobber() {
+        let root = v6_workflow_fixture();
+        let nested = root.path().join("nested");
+        let bundle_path = nested.join("reconcile.bundle.json");
+
+        let mut bare_stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let before = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            run_from(["x", "reconcile"], &nested, &mut bare_stdout, &mut stderr),
+            ExitStatus::Success
+        );
+        let after = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(after, before, "bare reconcile created a root artifact");
+        assert!(!bundle_path.exists());
+        assert!(stderr.is_empty());
+
+        let bare: serde_json::Value = serde_json::from_slice(&bare_stdout).unwrap();
+        let mut bundled_stdout = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "reconcile", "--bundle", "reconcile.bundle.json"],
+                &nested,
+                &mut bundled_stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let bundled: serde_json::Value = serde_json::from_slice(&bundled_stdout).unwrap();
+        assert_eq!(bundled["schema_version"], bare["schema_version"]);
+        assert_eq!(bundled["operation"], bare["operation"]);
+        assert_eq!(bundled["bundle"]["retention"], "ephemeral");
+        assert_eq!(bundled["bundle"]["path"], bundle_path.display().to_string());
+        assert!(bundled["bundle"]["content_witness"].is_string());
+        assert!(bundled["bundle"]["source_content_witness"].is_string());
+        assert!(bundled["bundle"]["run_id"].is_string());
+        assert_eq!(bundled["bundle"]["project_id"], "project:test");
+        assert!(bundle_path.is_file());
+        let original_bundle_bytes = fs::read(&bundle_path).unwrap();
+
+        let record = bundled["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "reconciliation_projection")
+            .and_then(|item| item["value"]["record"].as_object())
+            .cloned()
+            .expect("reconcile emitted a reconciliation record");
+        let revision_id = record["revision_id"].as_str().unwrap().to_owned();
+        let record_witness = record["content_witness"].clone();
+
+        let mut collision_stdout = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "reconcile", "--bundle", "reconcile.bundle.json"],
+                &nested,
+                &mut collision_stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(collision_stdout.is_empty());
+        let collision: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(collision["error"]["kind"], "conflict");
+        assert_eq!(fs::read(&bundle_path).unwrap(), original_bundle_bytes);
+
+        fs::rename(
+            root.path().join(".elements"),
+            root.path().join("authority-unavailable"),
+        )
+        .unwrap();
+        let mut explain_stdout = Vec::new();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "explain",
+                    revision_id.as_str(),
+                    "--from",
+                    "reconcile.bundle.json",
+                ],
+                &nested,
+                &mut explain_stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let explained: serde_json::Value = serde_json::from_slice(&explain_stdout).unwrap();
+        assert_eq!(explained["operation"], "explain_violation");
+        assert_eq!(
+            explained["bundle"]["content_witness"],
+            bundled["bundle"]["content_witness"]
+        );
+        assert_eq!(explained["bundle"]["run_id"], bundled["bundle"]["run_id"]);
+        let explained_record = explained["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "reconciliation")
+            .expect("bundle explanation retained exact record");
+        assert_eq!(explained_record["value"]["revision_id"], revision_id);
+        assert_eq!(explained_record["value"]["content_witness"], record_witness);
+        assert!(
+            explained["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == "planned_assertion"),
+            "expert explanation omitted supporting evidence"
+        );
+        assert!(!explained["retrieval_trace"].as_array().unwrap().is_empty());
+        assert!(stderr.is_empty());
+
+        explain_stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "explain",
+                    "reconciliation-revision:not-in-bundle:1",
+                    "--from",
+                    "reconcile.bundle.json",
+                ],
+                &nested,
+                &mut explain_stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(explain_stdout.is_empty());
+        let missing: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(missing["error"]["kind"], "not_found");
+        assert_eq!(
+            missing["error"]["details"]["selected_authority"],
+            "ephemeral_reconciliation_bundle"
+        );
+        assert_eq!(
+            missing["error"]["details"]["bundle_run_id"],
+            bundled["bundle"]["run_id"]
+        );
+        assert_eq!(
+            missing["error"]["details"]["bundle_content_witness"],
+            bundled["bundle"]["content_witness"]
+        );
     }
 
     #[test]
@@ -5207,6 +5707,116 @@ mod tests {
             assert!(help.contains(command), "intent help omitted {command}");
         }
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Keeps the complete help/authority matrix together.
+    fn reconciliation_help_and_parser_make_ephemeral_authority_explicit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "reconcile", "--help"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let help = String::from_utf8(stdout).unwrap();
+        for required in [
+            "Bare reconcile is read-only",
+            "--explainable",
+            "--bundle <PATH>",
+            "ephemeral evidence write",
+        ] {
+            assert!(
+                help.contains(required),
+                "reconcile help omitted lifecycle text {required:?}"
+            );
+        }
+        assert!(stderr.is_empty());
+
+        stdout = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "explain", "--help"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        let help = String::from_utf8(stdout).unwrap();
+        for required in [
+            "default authority is retained v6 records",
+            "--from <BUNDLE>",
+            "never discovered automatically",
+        ] {
+            assert!(
+                help.contains(required),
+                "explain help omitted authority text {required:?}"
+            );
+        }
+        assert!(stderr.is_empty());
+
+        for conflicting in [
+            [
+                "x",
+                "explain",
+                "revision:one",
+                "--from",
+                "bundle.json",
+                "--repo",
+                ".",
+            ]
+            .as_slice(),
+            [
+                "x",
+                "explain",
+                "revision:one",
+                "--from",
+                "bundle.json",
+                "--v6-records",
+                "records.jsonl",
+            ]
+            .as_slice(),
+            [
+                "x",
+                "explain",
+                "revision:one",
+                "--from",
+                "bundle.json",
+                "--change-ledger",
+                "changes.jsonl",
+            ]
+            .as_slice(),
+            [
+                "x",
+                "explain",
+                "--input",
+                "request.json",
+                "--from",
+                "bundle.json",
+            ]
+            .as_slice(),
+        ] {
+            assert!(
+                PrimaryCli::try_parse_from(conflicting).is_err(),
+                "bundle authority accepted a mixed source: {conflicting:?}"
+            );
+        }
+        assert!(
+            PrimaryCli::try_parse_from([
+                "x",
+                "reconcile",
+                "--explainable",
+                "--bundle",
+                "bundle.json"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod ccsm;
 mod change_ledger;
 mod change_provider;
 mod intent;
+mod reconciliation_bundle;
 mod reference;
 mod specification_v6;
 
@@ -15,6 +16,7 @@ pub use ccsm::*;
 pub use change_ledger::*;
 pub use change_provider::*;
 pub use intent::*;
+pub use reconciliation_bundle::*;
 pub use reference::*;
 pub use specification_v6::*;
 

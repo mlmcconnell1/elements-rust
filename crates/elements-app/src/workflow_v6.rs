@@ -702,8 +702,41 @@ pub fn execute_dataset(
         operation,
         &request_witness(request)?,
         request.detail,
+        0,
     )?;
     Ok(response)
+}
+
+/// Re-settles paging and accounting when a transport adds a known number of
+/// serialized bytes to the workflow response envelope.
+///
+/// The additional bytes participate in both byte and approximate-token
+/// budgets, and items are removed deterministically until the final transport
+/// envelope fits. Continuations remain bound to the original request.
+///
+/// # Errors
+///
+/// Returns a typed input error when even an item-free response plus the
+/// transport envelope cannot fit the requested bounds.
+pub fn enforce_response_envelope_overhead(
+    response: &mut WorkflowResponse,
+    request: &WorkflowRequest,
+    additional_bytes: usize,
+) -> Result<(), MachineError> {
+    validate_request(request)?;
+    if response.operation != request.operation.operation() {
+        return Err(invalid(
+            "workflow response operation does not match its envelope request",
+        ));
+    }
+    enforce_response_budget(
+        response,
+        &request.page,
+        response.operation,
+        &request_witness(request)?,
+        request.detail,
+        additional_bytes,
+    )
 }
 
 fn validate_request(request: &WorkflowRequest) -> Result<(), MachineError> {
@@ -1430,8 +1463,17 @@ fn explanation_items(
         .ok_or_else(|| {
             MachineError::new(
                 ErrorKind::NotFound,
-                format!("unknown reconciliation revision {reconciliation_revision_id:?}"),
+                format!(
+                    "reconciliation revision {reconciliation_revision_id:?} is absent from the selected retained v6 authority; bare reconcile does not retain generated revisions"
+                ),
                 false,
+            )
+            .with_detail("reconciliation_revision_id", reconciliation_revision_id)
+            .with_detail("selected_authority", "retained_v6_records")
+            .with_detail("bare_reconcile_retains_results", "false")
+            .with_detail(
+                "supported_follow_up",
+                "elements-rust reconcile --explainable; elements-rust explain <RECONCILIATION_REVISION_ID> --from <BUNDLE>",
             )
         })?;
     let mut items = vec![
@@ -1695,9 +1737,10 @@ fn enforce_response_budget(
     operation: WorkflowOperation,
     request_content_witness: &str,
     detail: WorkflowDetail,
+    envelope_overhead_bytes: usize,
 ) -> Result<(), MachineError> {
     loop {
-        settle_response_accounting(response)?;
+        settle_response_accounting(response, envelope_overhead_bytes)?;
         if response.page.returned_bytes <= request.max_bytes
             && response.page.approximate_tokens <= request.max_tokens
         {
@@ -1743,13 +1786,17 @@ fn enforce_response_budget(
     }
 }
 
-fn settle_response_accounting(response: &mut WorkflowResponse) -> Result<(), MachineError> {
+fn settle_response_accounting(
+    response: &mut WorkflowResponse,
+    envelope_overhead_bytes: usize,
+) -> Result<(), MachineError> {
     response.page.returned_bytes = 0;
     response.page.approximate_tokens = 0;
     for _ in 0..8 {
         let bytes = serde_json::to_vec(response)
             .map_err(|error| internal(format!("serialize workflow response: {error}")))?
-            .len();
+            .len()
+            .saturating_add(envelope_overhead_bytes);
         let tokens = approximate_tokens(bytes);
         if response.page.returned_bytes == bytes && response.page.approximate_tokens == tokens {
             return Ok(());
