@@ -41,6 +41,24 @@ the conventional repository and artifacts automatically. Do not hand-edit
 `.elements/elements.scaffold.jsonl` or
 `.elements/elements.registry.jsonl`.
 
+`reconcile` and `explain` likewise discover
+`.elements/elements.v6.jsonl` and `.elements/elements.changes.jsonl`; explicit
+`--v6-records` and `--change-ledger` paths remain available for offline inputs.
+
+Architecture mutations use a retained digest-addressable review flow:
+
+```bash
+elements-rust plan --input proposal.json
+elements-rust approve <PLAN_DIGEST> --actor user:reviewer \
+  --reason "reviewed exact plan" --decided-at 2026-07-30T04:00:00Z
+elements-rust apply <PLAN_DIGEST> --actor user:reviewer \
+  --applied-at 2026-07-30T04:01:00Z
+```
+
+`plan` prints the complete exact plan and retains it in the append-only local
+review history. Use `plan --ephemeral` for a write-free preview. The strict
+`--input`/`--stdin` decision and application contracts remain supported.
+
 ## Canonical storage roles
 
 Elements assigns every retained artifact to exactly one authority role:
@@ -55,7 +73,7 @@ Elements assigns every retained artifact to exactly one authority role:
 - **regenerable observed facts** — `elements.scaffold.jsonl` and replacement
   observed-fact projections, which explicit scaffold refresh may recreate; and
 - **append-only history** — Element changes, reviewed architecture
-  decisions/receipts, and migration links.
+  plans/decisions/receipts, and migration links.
 
 `elements_app::storage_roles::storage_discovery_metadata()` exposes only
 canonical artifacts grouped by these roles.

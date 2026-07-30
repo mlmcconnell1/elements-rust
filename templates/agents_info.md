@@ -4,8 +4,8 @@
 ## elements-rust Agent Guide
 
 `elements-rust` is the authoritative architecture engine for the elements-viewer product
-family. It owns architecture semantics, deterministic extraction, graph and
-policy analysis, enrichment, robot output, and the long-lived viewer session.
+family. It owns architecture semantics, deterministic extraction, structural
+analysis, v6 reconciliation, bounded machine output, and the long-lived viewer session.
 The sibling Go repository, `../elements-viewer`, owns the interactive terminal UI.
 
 Do not move semantic decisions into the Go viewer or reproduce Rust behavior
@@ -32,8 +32,8 @@ elements-session-server -> elements-session-protocol
   identity types, and validation.
 - `elements-core`: normalized model, JSONL, registries, deterministic Rust/Go/Python
   extraction, overlays, lineage, intent, graph indexes, and algorithms.
-- `elements-app`: transport-independent scaffold, enrichment, freshness, merge,
-  impact, reconciliation, and robot-query services.
+- `elements-app`: transport-independent scaffold, freshness, impact,
+  reconciliation, architecture-decision, and structural-query services.
 - `elements-cli`: the `elements-rust` binary; argument parsing, process I/O, output
   formats, diagnostics, and exit behavior.
 - `elements-session-protocol`: language-neutral JSON-RPC request, response, event,
@@ -53,8 +53,8 @@ Rosetta, and use repository-native search to select an exact structural anchor:
 ```bash
 git status --short --branch
 rg -n "ReconciliationService" crates
-elements-rust --robot-node crates/elements-core/src/reconciliation_v6.rs
-elements-rust --robot-impact
+elements-rust node crates/elements-core/src/reconciliation_v6.rs
+elements-rust impact
 ```
 
 Goals owns desired functionality, Elements owns reviewed architecture and
@@ -65,10 +65,10 @@ ID, path, symbol, planned assertion, or witnessed change.
 
 Machine responses are schema-versioned and bounded. Treat continuation tokens
 as opaque and restart a query if a token is rejected as stale after input or
-filter changes. Inspect the current response contracts with
-`elements-rust --robot-help`.
+filter changes. Inspect the callable surface with `elements-rust --help` and a
+specific response contract with `elements-rust <COMMAND> --help`.
 
-Use only `--robot-*` commands in agent workflows. If the installed binary may
+Use the canonical primary verbs in agent workflows. If the installed binary may
 not represent the checkout, use `cargo run -q -p elements-cli --` in its place.
 
 Product and migration work is tracked in the local `.beads` database:
@@ -84,7 +84,7 @@ Use `bv` only with `--robot-*` flags. Return to `elements-rust` before changing 
 files. Cross-repository work must leave both repositories independently
 buildable and record both commit IDs in the bead or handoff.
 
-### Canonical Scaffold and Robot Commands
+### Canonical Scaffold and Structural Commands
 
 `elements-rust` is the canonical writer of deterministic architecture artifacts.
 The default scaffold and persistent identity registry are
@@ -92,28 +92,43 @@ The default scaffold and persistent identity registry are
 
 ```bash
 elements-rust scaffold --repo .
-elements-rust --robot-help
-elements-rust --robot-node crates/elements-core/src/graph.rs
-elements-rust --robot-search graph --kinds file,package
-elements-rust --robot-graph --scope production --compact
-elements-rust --robot-cycles
-elements-rust --robot-hotspots --limit 10
-elements-rust --robot-layers
-elements-rust --robot-violations
-elements-rust --robot-topo-sort
-elements-rust --robot-shortest-path <from> <to>
-elements-rust --robot-impact
+elements-rust summary
+elements-rust node crates/elements-core/src/graph.rs
+elements-rust search graph --kinds file,package
+elements-rust graph crates/elements-core/src/graph.rs --scope production --compact
+elements-rust cycles
+elements-rust layers
+elements-rust impact
 ```
 
-Shared robot filters include `--scope all|production|tests`, `--kinds`,
+Shared structural filters include `--scope all|production|tests`, `--kinds`,
 `--path-prefix`, `--language`, `--is-test`, `--is-generated`, `--layer`,
 `--in-cycle`, `--package`, repeatable `--tag`, `--limit`, `--compact`, and
 `--format json|toon`. Repository-aware impact also
 supports `--staged`, `--base-ref`, `--head-ref`, and `--max-depth`.
 
-Scaffold freshness defaults to `--scaffold-check warn`. Use
-`--scaffold-check refresh` when regeneration is part of the requested change,
-and `off` only when stale-source checking is deliberately irrelevant.
+Structural reads report content-based freshness without writing. Use
+`elements-rust scaffold --repo .` to refresh generated facts and
+`elements-rust scaffold --repo . --check` to verify them without replacement.
+
+`reconcile` and `explain` discover `.elements/elements.v6.jsonl` and
+`.elements/elements.changes.jsonl` from the repository root. Override those
+paths only for deliberate offline evaluation.
+
+For an Elements-owned architecture mutation, `plan` retains the exact preview
+for digest lookup; `approve` and `apply` then identify it without resubmitting
+the proposal:
+
+```bash
+elements-rust plan --input proposal.json
+elements-rust approve <PLAN_DIGEST> --actor user:reviewer \
+  --reason "reviewed exact plan" --decided-at 2026-07-30T04:00:00Z
+elements-rust apply <PLAN_DIGEST> --actor user:reviewer \
+  --applied-at 2026-07-30T04:01:00Z
+```
+
+Use `plan --ephemeral` for a write-free preview. Never infer the actor,
+decision time, or application time; keep them explicit and attributable.
 
 ### Enrichment Workflow
 
@@ -160,13 +175,13 @@ events require protocol fixture and compatibility review.
   graph-library node order; use ordered collections or explicit final sorting.
 - `unsafe` code is forbidden workspace-wide.
 - Libraries return typed errors and never print directly.
-- Robot stdout contains only declared JSON, JSONL, or TOON. Session stdout
+- Machine stdout contains only declared JSON, JSONL, or TOON. Session stdout
   contains only framed protocol messages. Human diagnostics go to stderr.
 - Machine clients branch on stable error `kind`, numeric `code`, and structured
   `details`, never on human-readable `message` text.
 - Preserve provenance, confidence, parse warnings, and grounded-versus-inferred
   distinctions across extraction, overlays, and presentation exports.
-- Prefer additive compatible fields. Changes to schemas, identity, robot output,
+- Prefer additive compatible fields. Changes to schemas, identity, machine output,
   or the Go/Rust boundary require explicit compatibility evidence.
 
 ### Editing and Testing

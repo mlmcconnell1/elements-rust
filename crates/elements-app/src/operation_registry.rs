@@ -104,7 +104,7 @@ impl OperationId {
             | Self::StructuralSnapshotList => ApplicationService::WorkflowV6,
             Self::ArchitectureMutationApply
             | Self::ArchitectureMutationApprove
-            | Self::ArchitectureMutationPlan => ApplicationService::PlannedAssertionWorkflow,
+            | Self::ArchitectureMutationPlan => ApplicationService::ArchitectureDecisionGate,
             Self::ChangeAnchorList | Self::ChangeResolve => ApplicationService::ChangeProvider,
             Self::ChangeAppend
             | Self::ChangeCorrect
@@ -175,6 +175,7 @@ pub enum MutabilityClass {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationService {
+    ArchitectureDecisionGate,
     ChangeLedger,
     ChangeProvider,
     Freshness,
@@ -191,6 +192,7 @@ impl ApplicationService {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ArchitectureDecisionGate => "architecture_decision_gate",
             Self::ChangeLedger => "change_ledger",
             Self::ChangeProvider => "change_provider",
             Self::Freshness => "freshness",
@@ -518,9 +520,9 @@ static OPERATIONS: &[OperationDescriptor] = &[
         OperationId::ArchitectureMutationPlan,
         "elements.architecture.mutation-plan.request/1.0",
         "elements.architecture.mutation-plan.response/1.0",
-        MutabilityClass::Preview,
+        MutabilityClass::AppendOnly,
         OperationBounds::collection(),
-        FreshnessPolicy::DetectAndReport,
+        FreshnessPolicy::RequireCurrent,
         EvidenceCapability::Intrinsic,
         &[
             binding(Transport::DirectCli, "plan", Some("mutation")),

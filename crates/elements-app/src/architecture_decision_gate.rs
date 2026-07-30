@@ -1,9 +1,10 @@
 //! Local plan/approve/apply gate for Elements-owned architecture records.
 //!
 //! Planning delegates to the retained planned-assertion workflow and is
-//! read-only. Decisions and application receipts are retained in one
-//! repository-local append-only ledger. The only mutable authority exposed by
-//! this module is the canonical retained assertion store.
+//! read-only with respect to architecture state. Exact plans, decisions, and
+//! application receipts may be retained in one repository-local append-only
+//! ledger. The only architecture authority exposed by this module is the
+//! canonical retained assertion store.
 
 use std::{
     ffi::OsString,
@@ -72,6 +73,7 @@ pub struct ArchitectureApplyResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ArchitectureDecisionAudit {
     pub records: Vec<ArchitectureDecisionLedgerRecord>,
+    pub plan_count: usize,
     pub decision_count: usize,
     pub receipt_count: usize,
 }
@@ -108,6 +110,76 @@ pub fn plan_transition(
         transition,
     )?;
     plan_from_preview(preview)
+}
+
+/// Retains one complete validated plan as append-only review evidence.
+///
+/// Exact retries do not append a duplicate. A digest already associated with
+/// different bytes is rejected rather than silently selecting either plan.
+///
+/// # Errors
+/// Rejects invalid plans, malformed retained history, digest collisions, and
+/// filesystem failures.
+pub fn retain_plan(
+    repository_root: &Path,
+    plan: &ArchitectureMutationPlan,
+) -> Result<&'static str, MachineError> {
+    let preview = preview_from_plan(plan)?;
+    apply_preview_with_options(&intent_path(repository_root), &preview, true)?;
+    let path = ledger_path(repository_root);
+    let _lock = acquire_ledger_lock(&path)?;
+    let records = load_ledger(&path)?;
+    for candidate in records.iter().filter_map(|record| match record {
+        ArchitectureDecisionLedgerRecord::ArchitectureMutationPlan(candidate) => Some(candidate),
+        ArchitectureDecisionLedgerRecord::ArchitectureDecision(_)
+        | ArchitectureDecisionLedgerRecord::ArchitectureApplicationReceipt(_) => None,
+    }) {
+        if candidate.plan_digest != plan.plan_digest {
+            continue;
+        }
+        if candidate.as_ref() == plan {
+            return Ok("already_retained");
+        }
+        return Err(conflict(
+            "architecture plan digest is retained with different content",
+        ));
+    }
+    append_record(
+        &path,
+        &ArchitectureDecisionLedgerRecord::ArchitectureMutationPlan(Box::new(plan.clone())),
+    )?;
+    Ok("retained")
+}
+
+/// Loads one exact retained plan by its complete digest.
+///
+/// # Errors
+/// Rejects malformed retained history and returns a typed not-found error when
+/// no exact plan has been retained.
+pub fn retained_plan(
+    repository_root: &Path,
+    plan_digest: &ContentWitness,
+) -> Result<ArchitectureMutationPlan, MachineError> {
+    load_ledger(&ledger_path(repository_root))?
+        .into_iter()
+        .find_map(|record| match record {
+            ArchitectureDecisionLedgerRecord::ArchitectureMutationPlan(plan)
+                if &plan.plan_digest == plan_digest =>
+            {
+                Some(*plan)
+            }
+            ArchitectureDecisionLedgerRecord::ArchitectureMutationPlan(_)
+            | ArchitectureDecisionLedgerRecord::ArchitectureDecision(_)
+            | ArchitectureDecisionLedgerRecord::ArchitectureApplicationReceipt(_) => None,
+        })
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::NotFound,
+                "architecture plan digest is not retained",
+                false,
+            )
+            .with_detail("plan_digest", plan_digest.to_string())
+        })
 }
 
 /// Records an attributable accept, reject, or defer decision without applying.
@@ -303,10 +375,23 @@ pub fn audit(repository_root: &Path) -> Result<ArchitectureDecisionAudit, Machin
             )
         })
         .count();
-    let receipt_count = records.len().saturating_sub(decision_count);
+    let plan_count = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record,
+                ArchitectureDecisionLedgerRecord::ArchitectureMutationPlan(_)
+            )
+        })
+        .count();
+    let receipt_count = records
+        .len()
+        .saturating_sub(plan_count)
+        .saturating_sub(decision_count);
     for receipt in records.iter().filter_map(|record| match record {
         ArchitectureDecisionLedgerRecord::ArchitectureApplicationReceipt(receipt) => Some(receipt),
-        ArchitectureDecisionLedgerRecord::ArchitectureDecision(_) => None,
+        ArchitectureDecisionLedgerRecord::ArchitectureMutationPlan(_)
+        | ArchitectureDecisionLedgerRecord::ArchitectureDecision(_) => None,
     }) {
         let Some(decision) = records.iter().find_map(|record| match record {
             ArchitectureDecisionLedgerRecord::ArchitectureDecision(decision)
@@ -332,6 +417,7 @@ pub fn audit(repository_root: &Path) -> Result<ArchitectureDecisionAudit, Machin
     }
     Ok(ArchitectureDecisionAudit {
         records,
+        plan_count,
         decision_count,
         receipt_count,
     })
@@ -601,6 +687,9 @@ fn load_ledger(path: &Path) -> Result<Vec<ArchitectureDecisionLedgerRecord>, Mac
                 ))
             })?;
         match &record {
+            ArchitectureDecisionLedgerRecord::ArchitectureMutationPlan(record) => {
+                preview_from_plan(record)?;
+            }
             ArchitectureDecisionLedgerRecord::ArchitectureDecision(record) => {
                 validate_decision_record(record)?;
             }
@@ -798,6 +887,34 @@ mod tests {
                 <= elements_schema::ARCHITECTURE_MUTATION_PLAN_MAX_BYTES
         );
         assert!(!root.path().join(".elements").exists());
+    }
+
+    #[test]
+    fn retained_plans_are_exact_digest_addressable_and_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan_proposal(
+            root.path(),
+            attribution("assertion-revision:retained:1", 0),
+            proposal("assertion:retained", "Retained"),
+        )
+        .unwrap();
+
+        assert_eq!(retain_plan(root.path(), &plan).unwrap(), "retained");
+        let ledger_before = fs::read(ledger_path(root.path())).unwrap();
+        assert_eq!(retain_plan(root.path(), &plan).unwrap(), "already_retained");
+        assert_eq!(fs::read(ledger_path(root.path())).unwrap(), ledger_before);
+        assert_eq!(retained_plan(root.path(), &plan.plan_digest).unwrap(), plan);
+        assert!(!intent_path(root.path()).exists());
+
+        let audit = audit(root.path()).unwrap();
+        assert_eq!(audit.plan_count, 1);
+        assert_eq!(audit.decision_count, 0);
+        assert_eq!(audit.receipt_count, 0);
+        let missing = ContentWitness::new(format!("sha256:{}", "f".repeat(64))).unwrap();
+        assert_eq!(
+            retained_plan(root.path(), &missing).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
     }
 
     #[test]

@@ -309,7 +309,7 @@ pub fn storage_manifest() -> StorageManifest {
             true,
             false,
             false,
-            "local architecture approvals and application receipts",
+            "exact local architecture plans, approvals, and application receipts",
         ),
         artifact(
             "v6_migration_links",

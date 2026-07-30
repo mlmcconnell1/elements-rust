@@ -13,13 +13,13 @@ use crate::{ContentWitness, PlannedArchitectureAssertion, V6Identity};
 /// Version of the complete, content-addressed architecture mutation plan.
 pub const ARCHITECTURE_MUTATION_PLAN_SCHEMA_VERSION: &str =
     "elements.architecture_mutation_plan/1.0";
-/// Version of append-only architecture decision and application records.
+/// Version of append-only architecture plan, decision, and application records.
 pub const ARCHITECTURE_DECISION_LEDGER_SCHEMA_VERSION: &str =
     "elements.architecture_decision_ledger/1.0";
 /// Maximum encoded size of one complete reviewable mutation plan.
 pub const ARCHITECTURE_MUTATION_PLAN_MAX_BYTES: usize = 256 * 1024;
 /// Maximum encoded size of one append-only decision-ledger record.
-pub const ARCHITECTURE_DECISION_RECORD_MAX_BYTES: usize = 32 * 1024;
+pub const ARCHITECTURE_DECISION_RECORD_MAX_BYTES: usize = ARCHITECTURE_MUTATION_PLAN_MAX_BYTES;
 /// Maximum UTF-8 byte length of an attributable decision reason.
 pub const ARCHITECTURE_DECISION_REASON_MAX_BYTES: usize = 4096;
 
@@ -244,6 +244,7 @@ pub struct ArchitectureApplicationReceipt {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "record_type", rename_all = "snake_case")]
 pub enum ArchitectureDecisionLedgerRecord {
+    ArchitectureMutationPlan(Box<ArchitectureMutationPlan>),
     ArchitectureDecision(ArchitectureDecisionRecord),
     ArchitectureApplicationReceipt(ArchitectureApplicationReceipt),
 }
@@ -298,6 +299,49 @@ mod tests {
                 serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(decoded).unwrap(), value);
         }
+    }
+
+    #[test]
+    fn ledger_contract_retains_complete_digest_addressable_plans() {
+        let value = json!({
+            "record_type": "architecture_mutation_plan",
+            "schema_version": ARCHITECTURE_MUTATION_PLAN_SCHEMA_VERSION,
+            "scope": "planned_architecture_assertions",
+            "operation": "propose",
+            "assertion_id": "assertion:api",
+            "source_content_witness": format!("sha256:{}", "1".repeat(64)),
+            "plan_digest": format!("sha256:{}", "2".repeat(64)),
+            "record": {
+                "schema_version": "elements.intent/4.0",
+                "record_type": "planned_architecture_assertion",
+                "assertion_id": "assertion:api",
+                "id": "assertion-revision:api:1",
+                "revision": 1,
+                "content_witness": format!("sha256:{}", "3".repeat(64)),
+                "project_id": "project:test",
+                "applicability": {
+                    "project_id": "project:test",
+                    "semantic_plane": "semantic"
+                },
+                "lifecycle": "proposed",
+                "rationale": "review exact API placement",
+                "target": {
+                    "kind": "node",
+                    "name": "API",
+                    "element_kind": "semantic/package",
+                    "direct_realization": "required"
+                },
+                "provenance": {
+                    "kind": "declared",
+                    "actor": "user:local"
+                },
+                "recorded_at": "2026-07-30T04:00:00Z"
+            },
+            "append_jsonl": "{\"record_type\":\"planned_architecture_assertion\"}\n"
+        });
+        let decoded: ArchitectureDecisionLedgerRecord =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
     }
 
     #[test]

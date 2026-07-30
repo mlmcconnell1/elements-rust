@@ -620,8 +620,8 @@ enum PrimaryCommand {
     Layers(PrimaryReadCli),
     /// Analyze structural impact from repository changes.
     Impact(PrimaryImpactCli),
-    /// Preview one exact architecture mutation without writing.
-    Plan(PrimaryGateCli),
+    /// Preview and retain one exact digest-addressable architecture mutation.
+    Plan(PrimaryPlanCli),
     /// Reconcile observed structure with accepted architecture intent.
     Reconcile(PrimaryWorkflowCli),
     /// Explain one exact retained v6 reconciliation revision.
@@ -629,9 +629,9 @@ enum PrimaryCommand {
     /// Extract deterministic architecture facts from a repository.
     Scaffold(ScaffoldCli),
     /// Approve an exact, digest-bound architecture mutation proposal.
-    Approve(PrimaryGateCli),
+    Approve(PrimaryApproveCli),
     /// Apply an exact, previously approved architecture mutation proposal.
-    Apply(PrimaryGateCli),
+    Apply(PrimaryApplyCli),
 }
 
 #[derive(Clone, Debug, Args)]
@@ -773,22 +773,120 @@ struct PrimaryWorkflowCli {
     /// Read the strict workflow request from standard input.
     #[arg(long, required_unless_present = "input", conflicts_with = "input")]
     stdin: bool,
+    /// Repository root used for conventional artifact discovery.
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
     /// Mixed retained/native v6 architecture JSONL.
-    #[arg(long, value_name = "PATH", required = true)]
-    v6_records: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    v6_records: Option<PathBuf>,
     /// Immutable Element-change ledger.
-    #[arg(long = "change-ledger", value_name = "PATH", required = true)]
-    change_ledger: PathBuf,
+    #[arg(long = "change-ledger", value_name = "PATH")]
+    change_ledger: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Args)]
-struct PrimaryGateCli {
+struct PrimaryPlanCli {
     /// Canonical JSON request containing the exact proposal and witness.
     #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
     input: Option<PathBuf>,
     /// Read the canonical JSON request from standard input.
     #[arg(long, required_unless_present = "input", conflicts_with = "input")]
     stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Emit a write-free preview instead of retaining the plan for digest lookup.
+    #[arg(long)]
+    ephemeral: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum PrimaryDecisionCli {
+    #[default]
+    Accept,
+    Reject,
+    Defer,
+}
+
+impl From<PrimaryDecisionCli> for arch_schema::ArchitectureDecisionDisposition {
+    fn from(value: PrimaryDecisionCli) -> Self {
+        match value {
+            PrimaryDecisionCli::Accept => Self::Accept,
+            PrimaryDecisionCli::Reject => Self::Reject,
+            PrimaryDecisionCli::Defer => Self::Defer,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryApproveCli {
+    /// Digest of a plan retained by `elements-rust plan`.
+    #[arg(
+        value_name = "PLAN_DIGEST",
+        required_unless_present_any = ["input", "stdin"],
+        conflicts_with_all = ["input", "stdin"]
+    )]
+    plan_digest: Option<String>,
+    /// Existing strict canonical decision request.
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present_any = ["stdin", "plan_digest"],
+        conflicts_with_all = ["stdin", "plan_digest"]
+    )]
+    input: Option<PathBuf>,
+    /// Read the existing strict canonical decision request from standard input.
+    #[arg(
+        long,
+        required_unless_present_any = ["input", "plan_digest"],
+        conflicts_with_all = ["input", "plan_digest"]
+    )]
+    stdin: bool,
+    /// Accountable local actor for digest shorthand.
+    #[arg(long, value_name = "ACTOR", requires = "plan_digest")]
+    actor: Option<String>,
+    /// Decision recorded for digest shorthand. Defaults to accept.
+    #[arg(long, value_enum, requires = "plan_digest")]
+    decision: Option<PrimaryDecisionCli>,
+    /// Review rationale for digest shorthand.
+    #[arg(long, value_name = "TEXT", requires = "plan_digest")]
+    reason: Option<String>,
+    /// Canonical whole-second UTC decision time for digest shorthand.
+    #[arg(long, value_name = "TIMESTAMP", requires = "plan_digest")]
+    decided_at: Option<String>,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryApplyCli {
+    /// Digest of a plan retained by `elements-rust plan`.
+    #[arg(
+        value_name = "PLAN_DIGEST",
+        required_unless_present_any = ["input", "stdin"],
+        conflicts_with_all = ["input", "stdin"]
+    )]
+    plan_digest: Option<String>,
+    /// Existing strict canonical application request.
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present_any = ["stdin", "plan_digest"],
+        conflicts_with_all = ["stdin", "plan_digest"]
+    )]
+    input: Option<PathBuf>,
+    /// Read the existing strict canonical application request from standard input.
+    #[arg(
+        long,
+        required_unless_present_any = ["input", "plan_digest"],
+        conflicts_with_all = ["input", "plan_digest"]
+    )]
+    stdin: bool,
+    /// Accountable accepting actor for digest shorthand.
+    #[arg(long, value_name = "ACTOR", requires = "plan_digest")]
+    actor: Option<String>,
+    /// Canonical whole-second UTC application time for digest shorthand.
+    #[arg(long, value_name = "TIMESTAMP", requires = "plan_digest")]
+    applied_at: Option<String>,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
 }
@@ -1447,8 +1545,27 @@ fn run_primary_workflow(
                 .with_detail("actual_operation", actual.as_str()),
         );
     }
-    let records = resolve_cli_path(&options.v6_records, working_directory);
-    let change_ledger = resolve_cli_path(&options.change_ledger, working_directory);
+    let artifact_root = options.repo.as_deref().map_or_else(
+        || {
+            arch_app::robot_impact::repository_root(working_directory)
+                .or_else(|| {
+                    working_directory
+                        .ancestors()
+                        .find(|ancestor| ancestor.join(".elements").is_dir())
+                        .map(Path::to_path_buf)
+                })
+                .unwrap_or_else(|| working_directory.to_path_buf())
+        },
+        |repo| resolve_cli_path(repo, working_directory),
+    );
+    let records = options.v6_records.as_deref().map_or_else(
+        || artifact_root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+        |path| resolve_cli_path(path, working_directory),
+    );
+    let change_ledger = options.change_ledger.as_deref().map_or_else(
+        || artifact_root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+        |path| resolve_cli_path(path, working_directory),
+    );
     let dataset = arch_app::change_provider::load_v6_workflow_dataset(&records, &change_ledger)?;
     let response = arch_app::workflow_v6::execute_dataset(
         arch_app::workflow_v6::WorkflowDataset {
@@ -1474,11 +1591,12 @@ fn run_primary_workflow(
 }
 
 fn read_primary_gate_request<T: serde::de::DeserializeOwned>(
-    options: &PrimaryGateCli,
+    input: Option<&Path>,
+    stdin: bool,
     working_directory: &Path,
 ) -> Result<T, MachineError> {
     let mut bytes = Vec::new();
-    if options.stdin {
+    if stdin {
         io::stdin().read_to_end(&mut bytes).map_err(|error| {
             MachineError::new(
                 arch_app::ErrorKind::Internal,
@@ -1487,9 +1605,7 @@ fn read_primary_gate_request<T: serde::de::DeserializeOwned>(
             )
         })?;
     } else {
-        let path = options
-            .input
-            .as_deref()
+        let path = input
             .ok_or_else(|| invalid("architecture gate request requires --input or --stdin"))?;
         let path = resolve_cli_path(path, working_directory);
         bytes = fs::read(&path).map_err(|error| {
@@ -1514,8 +1630,8 @@ fn read_primary_gate_request<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn primary_gate_root(options: &PrimaryGateCli, working_directory: &Path) -> PathBuf {
-    resolve_cli_path(&options.repo, working_directory)
+fn primary_gate_root(repo: &Path, working_directory: &Path) -> PathBuf {
+    resolve_cli_path(repo, working_directory)
 }
 
 fn write_primary_json(
@@ -1539,13 +1655,13 @@ fn write_primary_json(
 }
 
 fn run_primary_plan(
-    options: &PrimaryGateCli,
+    options: &PrimaryPlanCli,
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
     let request: PrimaryArchitecturePlanRequest =
-        read_primary_gate_request(options, working_directory)?;
-    let root = primary_gate_root(options, working_directory);
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
     let plan = match request {
         PrimaryArchitecturePlanRequest::Proposal {
             attribution,
@@ -1566,18 +1682,52 @@ fn run_primary_plan(
             transition.into(),
         )?,
     };
+    if !options.ephemeral {
+        arch_app::architecture_decision_gate::retain_plan(&root, &plan)?;
+    }
     write_primary_json(&plan, stdout)
 }
 
 fn run_primary_approve(
-    options: &PrimaryGateCli,
+    options: &PrimaryApproveCli,
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
-    let request: PrimaryArchitectureDecisionRequest =
-        read_primary_gate_request(options, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let request = if let Some(plan_digest) = options.plan_digest.as_deref() {
+        let plan_digest = arch_schema::ContentWitness::new(plan_digest)
+            .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+        let plan = arch_app::architecture_decision_gate::retained_plan(&root, &plan_digest)?;
+        let actor = arch_schema::V6Identity::new(
+            options
+                .actor
+                .clone()
+                .ok_or_else(|| invalid("digest approval requires --actor"))?,
+        )
+        .map_err(|error| invalid(&format!("invalid approval actor: {error}")))?;
+        let decided_at = arch_schema::V6Identity::new(
+            options
+                .decided_at
+                .clone()
+                .ok_or_else(|| invalid("digest approval requires --decided-at"))?,
+        )
+        .map_err(|error| invalid(&format!("invalid decision timestamp: {error}")))?;
+        PrimaryArchitectureDecisionRequest {
+            plan,
+            decision: options.decision.unwrap_or_default().into(),
+            actor,
+            reason: options
+                .reason
+                .clone()
+                .unwrap_or_else(|| "reviewed exact architecture plan".into()),
+            decided_at,
+        }
+    } else {
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
+    };
+    arch_app::architecture_decision_gate::retain_plan(&root, &request.plan)?;
     let response = arch_app::architecture_decision_gate::record_decision(
-        &primary_gate_root(options, working_directory),
+        &root,
         &request.plan,
         arch_app::architecture_decision_gate::ArchitectureDecisionInput {
             decision: request.decision,
@@ -1590,14 +1740,40 @@ fn run_primary_approve(
 }
 
 fn run_primary_apply(
-    options: &PrimaryGateCli,
+    options: &PrimaryApplyCli,
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
-    let request: PrimaryArchitectureApplyRequest =
-        read_primary_gate_request(options, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let request = if let Some(plan_digest) = options.plan_digest.as_deref() {
+        let plan_digest = arch_schema::ContentWitness::new(plan_digest)
+            .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+        let plan = arch_app::architecture_decision_gate::retained_plan(&root, &plan_digest)?;
+        let actor = arch_schema::V6Identity::new(
+            options
+                .actor
+                .clone()
+                .ok_or_else(|| invalid("digest application requires --actor"))?,
+        )
+        .map_err(|error| invalid(&format!("invalid application actor: {error}")))?;
+        let applied_at = arch_schema::V6Identity::new(
+            options
+                .applied_at
+                .clone()
+                .ok_or_else(|| invalid("digest application requires --applied-at"))?,
+        )
+        .map_err(|error| invalid(&format!("invalid application timestamp: {error}")))?;
+        PrimaryArchitectureApplyRequest {
+            plan,
+            actor,
+            applied_at,
+        }
+    } else {
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
+    };
+    arch_app::architecture_decision_gate::retain_plan(&root, &request.plan)?;
     let response = arch_app::architecture_decision_gate::apply_approved(
-        &primary_gate_root(options, working_directory),
+        &root,
         &request.plan,
         &arch_app::architecture_decision_gate::ArchitectureApplyInput {
             actor: request.actor,
@@ -4323,21 +4499,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn canonical_reconcile_uses_only_the_strict_v6_evaluator_workflow() {
+    fn v6_workflow_fixture() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        fs::create_dir(root.path().join("nested")).unwrap();
         fs::write(
-            root.path().join("records.jsonl"),
+            root.path().join(".elements/elements.v6.jsonl"),
             include_bytes!("../../../testdata/specification-v6/wire-contracts.jsonl"),
         )
         .unwrap();
         fs::write(
-            root.path().join("changes.jsonl"),
+            root.path().join(".elements/elements.changes.jsonl"),
             include_bytes!("../../../testdata/specification-v6/change-anchors.jsonl"),
         )
         .unwrap();
+        root
+    }
+
+    #[test]
+    fn canonical_reconcile_uses_only_the_strict_v6_evaluator_workflow() {
+        let root = v6_workflow_fixture();
         fs::write(
-            root.path().join("request.json"),
+            root.path().join("nested/request.json"),
             br#"{
                 "schema_version":"elements.workflow/1.0",
                 "role":"reviewer",
@@ -4355,17 +4538,8 @@ mod tests {
         let mut stderr = Vec::new();
         assert_eq!(
             run_from(
-                [
-                    "x",
-                    "reconcile",
-                    "--input",
-                    "request.json",
-                    "--v6-records",
-                    "records.jsonl",
-                    "--change-ledger",
-                    "changes.jsonl",
-                ],
-                root.path(),
+                ["x", "reconcile", "--input", "request.json",],
+                &root.path().join("nested"),
                 &mut stdout,
                 &mut stderr,
             ),
@@ -4380,7 +4554,7 @@ mod tests {
         assert!(stderr.is_empty());
 
         fs::write(
-            root.path().join("request.json"),
+            root.path().join("nested/request.json"),
             br#"{"schema_version":"elements.workflow/1.0","operation":"orient","focus_element_ids":[]}"#,
         )
         .unwrap();
@@ -4397,7 +4571,7 @@ mod tests {
                     "--change-ledger",
                     "missing-changes.jsonl",
                 ],
-                root.path(),
+                &root.path().join("nested"),
                 &mut stdout,
                 &mut stderr,
             ),
@@ -4412,6 +4586,36 @@ mod tests {
                 .unwrap()
                 .contains("invalid primary v6 workflow request")
         );
+    }
+
+    #[test]
+    fn canonical_explain_discovers_conventional_v6_artifacts() {
+        let root = v6_workflow_fixture();
+        fs::write(
+            root.path().join("nested/request.json"),
+            br#"{
+                "schema_version":"elements.workflow/1.0",
+                "operation":"explain_violation",
+                "reconciliation_revision_id":"reconciliation-revision:system-local:1"
+            }"#,
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "explain", "--input", "request.json"],
+                &root.path().join("nested"),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(response["operation"], "explain_violation");
+        assert!(stderr.is_empty());
     }
 
     #[test]
@@ -4520,7 +4724,13 @@ mod tests {
         assert!(stderr.is_empty());
         let plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(plan["scope"], "planned_architecture_assertions");
-        assert!(!root.path().join(".elements").exists());
+        let plan_digest = plan["plan_digest"].as_str().unwrap().to_owned();
+        assert!(
+            root.path()
+                .join(".elements/elements.architecture-decisions.jsonl")
+                .is_file()
+        );
+        assert!(!root.path().join(".elements/elements.intent.jsonl").exists());
 
         let approval_path = root.path().join("approval.json");
         fs::write(
@@ -4538,7 +4748,19 @@ mod tests {
         stdout.clear();
         assert_eq!(
             run_from(
-                ["x", "approve", "--input", "approval.json", "--repo", "."],
+                vec![
+                    "x".to_owned(),
+                    "approve".to_owned(),
+                    plan_digest.clone(),
+                    "--actor".to_owned(),
+                    "user:local".to_owned(),
+                    "--reason".to_owned(),
+                    "Reviewed the complete exact plan".to_owned(),
+                    "--decided-at".to_owned(),
+                    "2026-07-29T17:01:00Z".to_owned(),
+                    "--repo".to_owned(),
+                    ".".to_owned(),
+                ],
                 root.path(),
                 &mut stdout,
                 &mut stderr
@@ -4548,6 +4770,21 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
             "recorded"
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "approve", "--input", "approval.json", "--repo", "."],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
+            "already_recorded"
         );
 
         let application_path = root.path().join("application.json");
@@ -4567,7 +4804,17 @@ mod tests {
         stdout.clear();
         assert_eq!(
             run_from(
-                ["x", "apply", "--input", "application.json", "--repo", "."],
+                vec![
+                    "x".to_owned(),
+                    "apply".to_owned(),
+                    plan_digest,
+                    "--actor".to_owned(),
+                    "user:local".to_owned(),
+                    "--applied-at".to_owned(),
+                    "2026-07-29T17:02:00Z".to_owned(),
+                    "--repo".to_owned(),
+                    ".".to_owned(),
+                ],
                 root.path(),
                 &mut stdout,
                 &mut stderr
@@ -4592,6 +4839,61 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
             "already_applied"
         );
+        let audit = arch_app::architecture_decision_gate::audit(root.path()).unwrap();
+        assert_eq!(
+            (audit.plan_count, audit.decision_count, audit.receipt_count),
+            (1, 1, 1)
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn ephemeral_plan_remains_a_write_free_preview() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("plan.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "operation": "proposal",
+                "attribution": {
+                    "revision_id": "assertion-revision:ephemeral:1",
+                    "recorded_at": "2026-07-30T04:00:00Z",
+                    "provenance": {
+                        "kind": "declared",
+                        "actor": "user:local"
+                    }
+                },
+                "proposal": {
+                    "assertion_id": "assertion:ephemeral",
+                    "project_id": "project:test",
+                    "applicability": {
+                        "project_id": "project:test",
+                        "semantic_plane": "semantic"
+                    },
+                    "rationale": "Preview without retained review evidence",
+                    "target": {
+                        "kind": "node",
+                        "name": "Ephemeral",
+                        "element_kind": "semantic/package",
+                        "direct_realization": "required"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "plan", "--input", "plan.json", "--ephemeral"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert!(serde_json::from_slice::<serde_json::Value>(&stdout).is_ok());
+        assert!(!root.path().join(".elements").exists());
         assert!(stderr.is_empty());
     }
 

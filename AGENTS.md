@@ -85,7 +85,7 @@ Every package should include test files alongside the implementation when practi
 ### Testing Principles
 
 - Use table-driven tests for validation and analysis cases.
-- Use snapshot tests for robot output where stability matters.
+- Use snapshot tests for machine output where stability matters.
 - Use `t.TempDir()` for temp repos and synthetic fixtures.
 - Keep extractor tests conservative: reward correctness over overreach.
 
@@ -187,8 +187,8 @@ Goals owns desired functionality, Elements owns reviewed architecture and struct
 Use `rg` or repository-native search to select an exact ID, path, or symbol before asking Elements for structure or impact:
 
 ```bash
-elements-rust --robot-node <ID_OR_PATH>
-elements-rust --robot-impact
+elements-rust node <ID_OR_PATH>
+elements-rust impact
 elements-rust scaffold --repo .
 ```
 
