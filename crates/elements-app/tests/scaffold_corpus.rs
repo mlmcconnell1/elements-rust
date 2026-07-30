@@ -263,6 +263,8 @@ fn normalized_differential_documents_only_identity_and_provenance_deviations() {
         .current_dir(&go_repo)
         .args([
             "run",
+            "-tags",
+            "legacy",
             "./cmd/elements-viewer",
             "scaffold",
             "--repo",

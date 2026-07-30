@@ -1,5 +1,11 @@
 //! Language bindings for viewer session protocol version 1.
 
+use elements_schema::{
+    AffectedObservedTarget, ApplicabilityContext, AssertionLifecycle, ChangeApplicability,
+    CorrespondenceChangeAnchor, ObservedElementRecord, PlannedArchitectureAssertion,
+    PlannedAssertionChangeAnchor, ReconciliationAspect, ReconciliationChangeAnchor,
+    ReconciliationRecord, ReconciliationState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -60,6 +66,7 @@ pub mod canonical_method {
     pub const ARCHITECTURE_EXPLAIN: &str = "architecture.explain";
     pub const ARCHITECTURE_LENS_LIST: &str = "architecture.lens.list";
     pub const ARCHITECTURE_RECONCILE: &str = "architecture.reconcile";
+    pub const ARCHITECTURE_RECONCILIATION_LIST: &str = "architecture.reconciliation.list";
     pub const CHANGE_INSPECT: &str = "change.inspect";
     pub const STRUCTURAL_CYCLES: &str = "structural.cycles";
     pub const STRUCTURAL_GRAPH: &str = "structural.graph";
@@ -326,6 +333,264 @@ pub struct V6WorkflowResult {
     pub data: Value,
 }
 
+/// Native Specification 6 authority supplied to one canonical assertion query.
+///
+/// Retained Specification 5 intent is intentionally not accepted here. The
+/// canonical 1.2 methods consume only strict native v6 records and immutable
+/// Element-change history; `view/planHierarchy` and `view/planNode` remain the
+/// compatibility/history surface for retained v5 intent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureAssertionAuthority {
+    pub v6_records: Vec<Value>,
+    #[serde(default)]
+    pub change_records: Vec<Value>,
+}
+
+/// Machine-readable filters for the canonical assertion list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureAssertionFilters {
+    /// Return roots when absent, or rows whose planned parent has this exact ID.
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub lifecycle: Vec<AssertionLifecycle>,
+    #[serde(default)]
+    pub presentation_kind: Vec<ArchitecturePresentationKind>,
+    #[serde(default)]
+    pub relationship_constraint: Vec<ArchitectureRelationshipConstraint>,
+    /// Matches either direct or aggregate evidence without collapsing them.
+    #[serde(default)]
+    pub evidence_state: Vec<ArchitectureEvidenceState>,
+}
+
+/// Parameters for protocol 1.2 `architecture.assertion.list`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureAssertionListParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub assertion_ids: Vec<String>,
+    #[serde(default)]
+    pub applicability: Option<ApplicabilityContext>,
+    #[serde(default)]
+    pub filters: ArchitectureAssertionFilters,
+    /// Optional inline authority for isolated callers and tests. When absent,
+    /// the Rust session resolves its native v6 and change authorities from the
+    /// repository opened by `session/open`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<ArchitectureAssertionAuthority>,
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
+/// Parameters for protocol 1.2 `architecture.assertion.show`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureAssertionShowParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    /// Stable assertion ID, exact assertion revision ID, projected row ID, or
+    /// exact observed ID/revision for an open-world row.
+    pub id: String,
+    #[serde(default)]
+    pub applicability: Option<ApplicabilityContext>,
+    /// Optional inline authority; production clients normally rely on the
+    /// Rust-owned repository authority established by `session/open`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<ArchitectureAssertionAuthority>,
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
+/// Canonical assertion-query response schema.
+pub const ARCHITECTURE_ASSERTION_QUERY_SCHEMA_VERSION: &str =
+    "elements.architecture.assertion-query/1.0";
+
+/// Kind of one native Specification 6 architecture presentation row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitecturePresentationKind {
+    PlannedConstituent,
+    PlannedConstraint,
+    UnplannedConstituent,
+    LevelSkipEllipsis,
+}
+
+/// Explicit relationship semantics; clients never infer these from prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureRelationshipConstraint {
+    Required,
+    Prohibited,
+    Unconstrained,
+    NotApplicable,
+}
+
+/// Coverage-aware evidence state; incomplete observation never becomes absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureEvidenceState {
+    ConfirmedPresent,
+    ConfirmedAbsence,
+    Missing,
+    Indeterminate,
+    Ambiguous,
+    Stale,
+    NotApplicable,
+    NotEvaluated,
+    Superseded,
+}
+
+/// Exact retained record backing one direct or aggregate conformance label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchitectureConformanceProjection {
+    pub aspect: ReconciliationAspect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ReconciliationState>,
+    pub evidence_state: ArchitectureEvidenceState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconciliation_revision_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_witness: Option<String>,
+}
+
+/// Exact planned assertion reference retained by a presentation row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchitectureAssertionReference {
+    pub assertion_id: String,
+    pub revision_id: String,
+    pub content_witness: String,
+    pub rationale: String,
+}
+
+/// Exact observed record reference retained by a presentation row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchitectureObservedReference {
+    pub element_id: String,
+    pub revision_id: String,
+    pub content_witness: String,
+}
+
+/// Lossless typed projection of the native evaluator's architecture row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchitectureAssertionProjection {
+    pub id: String,
+    pub presentation_kind: ArchitecturePresentationKind,
+    /// Presentation-only rows are never valid focus or persistence identities.
+    pub presentation_only: bool,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descendant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assertion: Option<ArchitectureAssertionReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<ArchitectureObservedReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<AssertionLifecycle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    pub normative: bool,
+    pub applicability: String,
+    pub relationship_constraint: ArchitectureRelationshipConstraint,
+    pub direct_conformance: ArchitectureConformanceProjection,
+    pub aggregate_conformance: ArchitectureConformanceProjection,
+    pub source_witnesses: Vec<String>,
+    /// Exact number of native projected children available through a list call
+    /// whose `filters.parent_id` is this row's stable assertion identity.
+    #[serde(default)]
+    pub total_children: usize,
+    /// True when children exist but are intentionally omitted from this
+    /// progressively disclosed row.
+    #[serde(default)]
+    pub children_truncated: bool,
+}
+
+/// One query item pairing a native raw assertion, when present, with the exact
+/// evaluator projection. Open-world observed rows intentionally have no raw
+/// planned assertion and are not violations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchitectureAssertionItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_assertion: Option<PlannedArchitectureAssertion>,
+    /// Exact native observed record for a matched or open-world constituent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_observed: Option<ObservedElementRecord>,
+    pub projection: ArchitectureAssertionProjection,
+}
+
+/// Native-only assertion query payload shared by list and show.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchitectureAssertionQuery {
+    pub schema_version: String,
+    pub authority: String,
+    pub source_content_witness: String,
+    pub items: Vec<ArchitectureAssertionItem>,
+}
+
+/// Bounded protocol 1.2 result for canonical assertion list/show.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchitectureAssertionQueryResult {
+    pub revision: u64,
+    pub data: ArchitectureAssertionQuery,
+    pub next_page_token: Option<String>,
+    pub truncated: bool,
+}
+
+/// Filters for exact retained Specification 6 reconciliation revisions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureReconciliationFilters {
+    #[serde(default)]
+    pub revision_ids: Vec<String>,
+    #[serde(default)]
+    pub planned_assertion_revision_ids: Vec<String>,
+    #[serde(default)]
+    pub aspects: Vec<ReconciliationAspect>,
+    #[serde(default)]
+    pub states: Vec<ReconciliationState>,
+}
+
+/// Parameters for protocol 1.2 `architecture.reconciliation.list`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureReconciliationListParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub filters: ArchitectureReconciliationFilters,
+    /// Optional inline authority for isolated callers and conformance tests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<ArchitectureAssertionAuthority>,
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
+/// Exact retained reconciliation plus the stable gate classification that
+/// consumers otherwise would have to reconstruct from its typed state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchitectureReconciliationItem {
+    pub record: ReconciliationRecord,
+    pub hard_gate: bool,
+}
+
+/// Bounded native reconciliation-history result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchitectureReconciliationListResult {
+    pub revision: u64,
+    pub authority: String,
+    pub source_content_witness: String,
+    pub items: Vec<ArchitectureReconciliationItem>,
+    pub next_page_token: Option<String>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenResult {
     pub session_id: String,
@@ -470,6 +735,8 @@ pub struct ElementChangeParams {
     /// session repository/artifact root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_ledger: Option<String>,
+    #[serde(flatten)]
+    pub page: PageParams,
 }
 
 /// Parameters for a bounded, read-only Specification 5.0 migration audit.
@@ -760,23 +1027,50 @@ pub struct ElementChangeProjection {
     pub content_witness: String,
     pub availability: String,
     pub applicability: String,
+    /// Exact typed applicability retained on the effective immutable change.
+    pub applicability_context: ChangeApplicability,
     pub original_record: Value,
     pub effective_record: Value,
     #[serde(default)]
     pub anchors: Vec<ElementChangeAnchorProjection>,
+    /// Specification 6 observed targets and before/after state witnesses.
+    #[serde(default)]
+    pub affected_observed_targets: Vec<AffectedObservedTarget>,
+    /// Exact retained planned-assertion revisions addressed by the change.
+    #[serde(default)]
+    pub planned_assertion_anchors: Vec<PlannedAssertionChangeAnchor>,
+    /// Exact retained correspondence revisions applicable to the change.
+    #[serde(default)]
+    pub correspondence_anchors: Vec<CorrespondenceChangeAnchor>,
+    /// Exact retained reconciliation revisions applicable to the change.
+    #[serde(default)]
+    pub reconciliation_anchors: Vec<ReconciliationChangeAnchor>,
     #[serde(default)]
     pub bead_refs: Vec<ExternalReference>,
+    /// Bead references are causal work metadata only. They are never
+    /// architecture evidence or a completion/fulfillment conclusion.
+    pub bead_refs_semantics: String,
     #[serde(default)]
     pub amendment_ids: Vec<String>,
     #[serde(default)]
     pub superseded_by: Vec<String>,
+    #[serde(default)]
+    pub invalidated: bool,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ElementChangeResult {
     pub revision: u64,
     pub source_path: String,
+    pub source_content_witness: String,
     pub data: ElementChangeProjection,
+    /// Exact original and amendment records in append order for this change.
+    pub history_records: Vec<Value>,
+    pub total_history_records: usize,
+    pub next_page_token: Option<String>,
+    pub truncated: bool,
 }
 
 /// One legacy plan's closed Specification 5.0 migration disposition.
@@ -1369,6 +1663,101 @@ mod tests {
     }
 
     #[test]
+    fn native_assertion_query_contract_is_typed_and_repository_authority_is_optional() {
+        let params: ArchitectureAssertionListParams = serde_json::from_value(serde_json::json!({
+            "session_id": "session-1",
+            "revision": 7,
+            "filters": {
+                "presentation_kind": [
+                    "planned_constituent",
+                    "planned_constraint",
+                    "unplanned_constituent",
+                    "level_skip_ellipsis"
+                ],
+                "relationship_constraint": [
+                    "required",
+                    "prohibited",
+                    "unconstrained",
+                    "not_applicable"
+                ],
+                "evidence_state": [
+                    "confirmed_present",
+                    "confirmed_absence",
+                    "missing",
+                    "indeterminate",
+                    "ambiguous",
+                    "stale",
+                    "not_applicable",
+                    "not_evaluated",
+                    "superseded"
+                ]
+            },
+            "page_size": 128
+        }))
+        .unwrap();
+        assert!(params.authority.is_none());
+        assert_eq!(params.filters.presentation_kind.len(), 4);
+        assert_eq!(params.filters.relationship_constraint.len(), 4);
+        assert_eq!(params.filters.evidence_state.len(), 9);
+
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../protocol/viewer-session-v1.json")).unwrap();
+        assert_eq!(
+            contract["methods"][canonical_method::ARCHITECTURE_ASSERTION_LIST]["params"],
+            "ArchitectureAssertionListParams"
+        );
+        assert_eq!(
+            contract["methods"][canonical_method::ARCHITECTURE_ASSERTION_SHOW]["result"],
+            "ArchitectureAssertionQueryResult"
+        );
+        assert_eq!(
+            contract["schemas"]["ArchitectureAssertionQuery"][0],
+            "schema_version:elements.architecture.assertion-query/1.0"
+        );
+        assert!(
+            contract["schemas"]["ArchitectureAssertionProjection"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::String("total_children".into()))
+        );
+    }
+
+    #[test]
+    fn native_reconciliation_contract_is_typed_and_repository_authority_is_optional() {
+        let params: ArchitectureReconciliationListParams =
+            serde_json::from_value(serde_json::json!({
+                "session_id": "session-1",
+                "revision": 7,
+                "filters": {
+                    "revision_ids": ["reconciliation-revision:system:1"],
+                    "planned_assertion_revision_ids": ["assertion:system:1"],
+                    "aspects": ["aggregate"],
+                    "states": ["violated"]
+                },
+                "page_size": 16
+            }))
+            .unwrap();
+        assert!(params.authority.is_none());
+        assert_eq!(
+            params.filters.revision_ids,
+            ["reconciliation-revision:system:1"]
+        );
+        assert_eq!(params.filters.aspects, [ReconciliationAspect::Aggregate]);
+        assert_eq!(params.filters.states, [ReconciliationState::Violated]);
+
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../protocol/viewer-session-v1.json")).unwrap();
+        assert_eq!(
+            contract["methods"][canonical_method::ARCHITECTURE_RECONCILIATION_LIST]["params"],
+            "ArchitectureReconciliationListParams"
+        );
+        assert_eq!(
+            contract["methods"][canonical_method::ARCHITECTURE_RECONCILIATION_LIST]["result"],
+            "ArchitectureReconciliationListResult"
+        );
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)] // One contract test audits the full language-neutral surface.
     fn rust_bindings_match_language_neutral_contract() {
         let contract: Value =
@@ -1412,6 +1801,7 @@ mod tests {
             canonical_method::ARCHITECTURE_EXPLAIN,
             canonical_method::ARCHITECTURE_LENS_LIST,
             canonical_method::ARCHITECTURE_RECONCILE,
+            canonical_method::ARCHITECTURE_RECONCILIATION_LIST,
             canonical_method::CHANGE_INSPECT,
             canonical_method::STRUCTURAL_CYCLES,
             canonical_method::STRUCTURAL_GRAPH,
@@ -1523,7 +1913,7 @@ mod tests {
         assert_eq!(params.v6_records, Some(Vec::new()));
         assert_eq!(params.change_records, Some(Vec::new()));
 
-        let unavailable: V6WorkflowParams = serde_json::from_value(serde_json::json!({
+        let repository_backed: V6WorkflowParams = serde_json::from_value(serde_json::json!({
             "session_id": "session-1",
             "request": {
                 "schema_version": "elements.workflow/1.0",
@@ -1531,8 +1921,17 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(unavailable.v6_records.is_none());
-        assert!(unavailable.change_records.is_none());
+        assert!(repository_backed.v6_records.is_none());
+        assert!(repository_backed.change_records.is_none());
+
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../protocol/viewer-session-v1.json")).unwrap();
+        assert!(
+            contract["schemas"]["WorkflowAuthority"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("causal_metadata_record_families"))
+        );
     }
 
     #[test]
@@ -1778,6 +2177,7 @@ mod tests {
         let change: ElementChangeResult = serde_json::from_value(serde_json::json!({
             "revision": 4,
             "source_path": "/repo/.elements/elements.changes.jsonl",
+            "source_content_witness": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "data": {
                 "schema_version": "elements.change/2.0",
                 "id": "change:api",
@@ -1791,6 +2191,10 @@ mod tests {
                 "content_witness": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "availability": "available",
                 "applicability": "applicable",
+                "applicability_context": {
+                    "status": "applicable",
+                    "project_id": "project:test"
+                },
                 "original_record": {"change_id": "change:api"},
                 "effective_record": {"change_id": "change:api"},
                 "anchors": [{
@@ -1806,13 +2210,25 @@ mod tests {
                     "record_kind": "issue",
                     "native_id": "work:api"
                 }],
+                "bead_refs_semantics": "causal_change_metadata_only",
                 "amendment_ids": [],
                 "superseded_by": []
-            }
+            },
+            "history_records": [
+                {"record_type": "element_change", "change_id": "change:api"}
+            ],
+            "total_history_records": 1,
+            "next_page_token": null,
+            "truncated": false
         }))
         .unwrap();
         assert_eq!(change.data.anchors[0].planned_element_id, "plan:api");
         assert_eq!(change.data.bead_refs[0].reference_version, "4.0");
+        assert_eq!(
+            change.data.bead_refs_semantics,
+            "causal_change_metadata_only"
+        );
+        assert_eq!(change.total_history_records, 1);
 
         let audit: PlanMigrationAuditResult = serde_json::from_value(serde_json::json!({
             "revision": 4,

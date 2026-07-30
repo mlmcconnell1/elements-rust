@@ -254,6 +254,7 @@ dependencies = [
 name = "elements-session-protocol"
 version = "0.1.5"
 dependencies = [
+ "elements-schema",
  "serde",
  "serde_json",
 ]

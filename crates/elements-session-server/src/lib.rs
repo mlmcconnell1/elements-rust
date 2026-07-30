@@ -1,7 +1,7 @@
 //! Long-lived, transport-adapted viewer session server.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
@@ -24,18 +24,24 @@ use elements_app::{
         search_cancellable,
     },
     robot_reconcile::{IntentEvaluationOptions, reconciliation},
-    workflow_v6::{self, WorkflowDataset, WorkflowRequest},
+    scaffold::{self, ScaffoldOptions},
+    workflow_v6::{self, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem, WorkflowRequest},
 };
 use elements_schema::{
-    ELEMENT_CHANGE_V2_SCHEMA_VERSION, ElementChangeId, ElementKind, IntentRecord,
+    ELEMENT_CHANGE_V2_SCHEMA_VERSION, ELEMENT_CHANGE_V3_SCHEMA_VERSION, ElementChangeId,
+    ElementKind, IntentRecord, ReconciliationState, V6Record,
 };
 use elements_session_protocol::{
-    self as protocol, AnalysisParams, CancelParams, HierarchyParams, InitializeParams,
+    self as protocol, AnalysisParams, ArchitectureAssertionAuthority, ArchitectureAssertionItem,
+    ArchitectureAssertionListParams, ArchitectureAssertionProjection, ArchitectureAssertionQuery,
+    ArchitectureAssertionQueryResult, ArchitectureAssertionShowParams,
+    ArchitectureReconciliationItem, ArchitectureReconciliationListParams,
+    ArchitectureReconciliationListResult, CancelParams, HierarchyParams, InitializeParams,
     InitializeResult, Message, NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent,
     RefreshCompleteEvent, RequestId, ResponseError, SearchParams, ServerCapabilities,
     StructuralOperationAlias, StructuralOperationCapability, V6WorkflowCapabilities,
-    V6WorkflowParams, V6WorkflowResult, Version, VersionRange, ViewParams, error_code, event,
-    method,
+    V6WorkflowParams, V6WorkflowResult, Version, VersionRange, ViewParams, canonical_method,
+    error_code, event, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -72,11 +78,18 @@ fn v12_workflow_method(name: &str) -> Option<(&'static str, &'static str)> {
 
 fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
     match operation {
-        OperationId::ArchitectureAssertionList => Some(method::PLAN_HIERARCHY),
-        OperationId::ArchitectureAssertionShow => Some(method::PLAN_NODE),
+        OperationId::ArchitectureAssertionList => {
+            Some(canonical_method::ARCHITECTURE_ASSERTION_LIST)
+        }
+        OperationId::ArchitectureAssertionShow => {
+            Some(canonical_method::ARCHITECTURE_ASSERTION_SHOW)
+        }
         OperationId::ArchitectureExplain => Some(method::V6_EXPLAIN_VIOLATION),
         OperationId::ArchitectureLensList => Some(method::V6_SHOW_LENS),
         OperationId::ArchitectureReconcile => Some(method::RECONCILE),
+        OperationId::ArchitectureReconciliationList => {
+            Some(canonical_method::ARCHITECTURE_RECONCILIATION_LIST)
+        }
         OperationId::ChangeInspect => Some(method::ELEMENT_CHANGE),
         OperationId::StructuralCycles => Some(method::CYCLES),
         OperationId::StructuralGraph => Some(method::GRAPH),
@@ -231,6 +244,50 @@ pub fn write_frame<W: Write>(writer: &mut W, message: &Message) -> io::Result<()
     writer.flush()
 }
 
+fn storage_role_diagnostics() -> Vec<protocol::Diagnostic> {
+    use elements_app::storage_roles::StorageRole;
+
+    let discovery = elements_app::storage_roles::storage_discovery_metadata();
+    discovery
+        .roles
+        .into_iter()
+        .map(|role| {
+            let role_name = match role {
+                StorageRole::AuthoredRetainedArchitecture => "authored_retained_architecture",
+                StorageRole::PersistentStructuralIdentity => "persistent_structural_identity",
+                StorageRole::RegenerableObservedFacts => "regenerable_observed_facts",
+                StorageRole::AppendOnlyHistory => "append_only_history",
+            };
+            let paths = discovery.canonical_artifacts.get(&role).map_or_else(
+                || "(no canonical artifact)".into(),
+                |values| values.join(", "),
+            );
+            protocol::Diagnostic {
+                severity: "information".into(),
+                code: format!("storage_role.{role_name}"),
+                message: format!("{role_name}: {paths}"),
+                node_id: None,
+            }
+        })
+        .collect()
+}
+
+fn freshness_label(report: &elements_app::freshness::FreshnessReport) -> &'static str {
+    use elements_app::freshness::{ArtifactKind, FreshnessState};
+
+    report
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.kind == ArtifactKind::Scaffold)
+        .map_or("unknown", |artifact| match artifact.freshness {
+            FreshnessState::Current => "current",
+            FreshnessState::Stale => "stale",
+            FreshnessState::Missing => "missing",
+            FreshnessState::Invalid => "incompatible",
+            FreshnessState::Unknown => "unknown",
+        })
+}
+
 #[allow(clippy::struct_excessive_bools)] // Independent lifecycle and negotiated capability flags.
 pub struct Server<W> {
     writer: W,
@@ -241,6 +298,7 @@ pub struct Server<W> {
     session_id: Option<String>,
     revision: u64,
     context: Option<DatasetContext>,
+    conventional_session: bool,
     cancelled: Arc<Mutex<BTreeSet<RequestId>>>,
     pending: Arc<Mutex<BTreeSet<RequestId>>>,
     progress_enabled: bool,
@@ -259,6 +317,7 @@ impl<W: Write> Server<W> {
             session_id: None,
             revision: 0,
             context: None,
+            conventional_session: false,
             cancelled: Arc::new(Mutex::new(BTreeSet::new())),
             pending: Arc::new(Mutex::new(BTreeSet::new())),
             progress_enabled: false,
@@ -524,6 +583,15 @@ impl<W: Write> Server<W> {
         let request_id = message.id.clone();
         match dispatch_name {
             method::OPEN => self.open(message)?,
+            canonical_method::ARCHITECTURE_ASSERTION_LIST => {
+                self.native_architecture_assertion_list(message)?;
+            }
+            canonical_method::ARCHITECTURE_ASSERTION_SHOW => {
+                self.native_architecture_assertion_show(message)?;
+            }
+            canonical_method::ARCHITECTURE_RECONCILIATION_LIST => {
+                self.native_architecture_reconciliation_list(message)?;
+            }
             method::V6_PROPOSE_ARCHITECTURE
             | method::V6_REVIEW_ARCHITECTURE_PROPOSAL
             | method::V6_RECONCILE
@@ -807,7 +875,6 @@ impl<W: Write> Server<W> {
                 let context = self.context()?;
                 let ledger_path =
                     authoritative_path(context, p.change_ledger.as_deref(), DEFAULT_CHANGE_LEDGER);
-                let ledger = change_ledger::load(&ledger_path).map_err(machine_io)?;
                 let change_id = ElementChangeId::new(&p.id).map_err(|error| {
                     machine_io(
                         MachineError::new(
@@ -818,27 +885,27 @@ impl<W: Write> Server<W> {
                         .with_detail("id", &p.id),
                     )
                 })?;
-                let effective = ledger.effective_change(&change_id).map_err(|error| {
-                    let kind = if ledger.change(&change_id).is_none() {
-                        elements_app::ErrorKind::NotFound
-                    } else {
-                        elements_app::ErrorKind::InvalidInput
-                    };
+                let mut inspection = change_ledger::inspect(&ledger_path, Some(&change_id), None)
+                    .map_err(machine_io)?;
+                let effective = inspection.effective_changes.pop().ok_or_else(|| {
                     machine_io(
                         MachineError::new(
-                            kind,
-                            format!("inspect Element change {:?}: {error}", p.id),
-                            false,
+                            elements_app::ErrorKind::NotFound,
+                            "Element change does not exist",
+                            true,
                         )
                         .with_detail("id", &p.id)
                         .with_detail("path", ledger_path.display().to_string()),
                     )
                 })?;
-                if effective.original.schema_version() != ELEMENT_CHANGE_V2_SCHEMA_VERSION {
+                if !matches!(
+                    effective.original.schema_version(),
+                    ELEMENT_CHANGE_V2_SCHEMA_VERSION | ELEMENT_CHANGE_V3_SCHEMA_VERSION
+                ) {
                     return Err(machine_io(
                         MachineError::new(
                             elements_app::ErrorKind::InvalidInput,
-                            "Element change history view requires an elements.change/2.0 record",
+                            "Element change history view requires an elements.change/2.0 or elements.change/3.0 record",
                             false,
                         )
                         .with_detail("id", &p.id)
@@ -854,7 +921,12 @@ impl<W: Write> Server<W> {
                     .unwrap_or("indeterminate")
                     .to_owned();
                 if !p.project_id.is_empty()
-                    && effective_record["applicability"]["project_id"].as_str()
+                    && effective
+                        .effective
+                        .applicability()
+                        .project_id
+                        .as_ref()
+                        .map(elements_schema::ProjectId::as_str)
                         != Some(p.project_id.as_str())
                 {
                     return Err(machine_io(
@@ -867,9 +939,12 @@ impl<W: Write> Server<W> {
                         .with_detail("project_id", &p.project_id)
                         .with_detail(
                             "record_project_id",
-                            effective_record["applicability"]["project_id"]
-                                .as_str()
-                                .unwrap_or(""),
+                            effective
+                                .effective
+                                .applicability()
+                                .project_id
+                                .as_ref()
+                                .map_or("", elements_schema::ProjectId::as_str),
                         ),
                     ));
                 }
@@ -915,6 +990,7 @@ impl<W: Write> Server<W> {
                         }
                     })
                     .collect();
+                let applicability_context = effective.effective.applicability().clone();
                 let data = protocol::ElementChangeProjection {
                     schema_version: effective.original.schema_version().to_owned(),
                     id: effective.original.change_id().as_str().to_owned(),
@@ -942,10 +1018,22 @@ impl<W: Write> Server<W> {
                     ),
                     availability: availability.into(),
                     applicability,
+                    applicability_context,
                     original_record,
                     effective_record,
                     anchors,
+                    affected_observed_targets: effective
+                        .original
+                        .affected_observed_targets()
+                        .to_vec(),
+                    planned_assertion_anchors: effective
+                        .original
+                        .planned_assertion_anchors()
+                        .to_vec(),
+                    correspondence_anchors: effective.original.correspondence_anchors().to_vec(),
+                    reconciliation_anchors: effective.original.reconciliation_anchors().to_vec(),
                     bead_refs,
+                    bead_refs_semantics: "causal_change_metadata_only".to_owned(),
                     amendment_ids: effective
                         .amendment_ids
                         .iter()
@@ -956,14 +1044,51 @@ impl<W: Write> Server<W> {
                         .iter()
                         .map(|id| id.as_str().to_owned())
                         .collect(),
+                    invalidated: effective.invalidated,
+                    stale: effective.stale,
                 };
+                let source_content_witness = change_history_content_witness(&inspection.records)?;
+                let offset = decode_change_inspect_token(
+                    p.page.page_token.as_deref(),
+                    &source_content_witness,
+                    &p.id,
+                )
+                .map_err(machine_io)?;
+                if offset > inspection.records.len() {
+                    return Err(machine_io(
+                        MachineError::new(
+                            elements_app::ErrorKind::InvalidInput,
+                            "Element change page token is beyond the available history",
+                            true,
+                        )
+                        .with_detail("page_token", p.page.page_token.unwrap_or_default()),
+                    ));
+                }
+                let page_size = native_assertion_page_size(p.page.page_size);
+                let total_history_records = inspection.records.len();
+                let end = offset.saturating_add(page_size).min(total_history_records);
+                let truncated = end < total_history_records;
+                let history_records = inspection
+                    .records
+                    .into_iter()
+                    .skip(offset)
+                    .take(page_size)
+                    .map(|record| serde_json::to_value(record).map_err(io::Error::other))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let next_page_token = truncated
+                    .then(|| encode_change_inspect_token(&source_content_witness, &p.id, end));
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
                     serde_json::to_value(protocol::ElementChangeResult {
                         revision: self.revision,
                         source_path: ledger_path.display().to_string(),
+                        source_content_witness,
                         data,
+                        history_records,
+                        total_history_records,
+                        next_page_token,
+                        truncated,
                     })
                     .map_err(io::Error::other)?,
                 )?;
@@ -1469,19 +1594,24 @@ impl<W: Write> Server<W> {
             ));
         }
         let request = decode_v6_workflow_request(params.request).map_err(machine_io)?;
-        let architecture_values = params
-            .v6_records
-            .ok_or_else(|| missing_v6_workflow_authority("v6_records"))
-            .map_err(machine_io)?;
-        let change_values = params
-            .change_records
-            .ok_or_else(|| missing_v6_workflow_authority("change_records"))
-            .map_err(machine_io)?;
-        let dataset = elements_app::change_provider::decode_v6_workflow_dataset(
-            &architecture_values,
-            &change_values,
-        )
-        .map_err(machine_io)?;
+        let dataset = match (params.v6_records, params.change_records) {
+            (Some(architecture_values), Some(change_values)) => {
+                elements_app::change_provider::decode_v6_workflow_dataset(
+                    &architecture_values,
+                    &change_values,
+                )
+                .map_err(machine_io)?
+            }
+            (None, None) if method_name == method::V6_EXPLAIN_VIOLATION => {
+                self.native_assertion_dataset(None).map_err(machine_io)?
+            }
+            (None, None | Some(_)) => {
+                return Err(machine_io(missing_v6_workflow_authority("v6_records")));
+            }
+            (Some(_), None) => {
+                return Err(machine_io(missing_v6_workflow_authority("change_records")));
+            }
+        };
         let response = workflow_v6::execute_dataset(
             WorkflowDataset {
                 v6_records: &dataset.v6_records,
@@ -1501,11 +1631,299 @@ impl<W: Write> Server<W> {
         )
     }
 
+    fn native_architecture_assertion_list(&mut self, message: Message) -> io::Result<()> {
+        let params: ArchitectureAssertionListParams = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        let dataset = self
+            .native_assertion_dataset(params.authority.as_ref())
+            .map_err(machine_io)?;
+        let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        })
+        .map_err(machine_io)?;
+        let source_content_witness = evaluator.source_content_witness().to_owned();
+        let raw_assertions = native_raw_assertions(&evaluator);
+        let raw_observed = native_raw_observed(&dataset.v6_records);
+        let mut items = native_projection_items(
+            &evaluator,
+            &params.assertion_ids,
+            params.applicability.as_ref(),
+            &raw_assertions,
+            &raw_observed,
+        )?;
+        items.retain(|item| {
+            item.projection.parent_id.as_deref() == params.filters.parent_id.as_deref()
+                && (params.filters.lifecycle.is_empty()
+                    || item
+                        .projection
+                        .lifecycle
+                        .is_some_and(|value| params.filters.lifecycle.contains(&value)))
+                && (params.filters.presentation_kind.is_empty()
+                    || params
+                        .filters
+                        .presentation_kind
+                        .contains(&item.projection.presentation_kind))
+                && (params.filters.relationship_constraint.is_empty()
+                    || params
+                        .filters
+                        .relationship_constraint
+                        .contains(&item.projection.relationship_constraint))
+                && (params.filters.evidence_state.is_empty()
+                    || params
+                        .filters
+                        .evidence_state
+                        .contains(&item.projection.direct_conformance.evidence_state)
+                    || params
+                        .filters
+                        .evidence_state
+                        .contains(&item.projection.aggregate_conformance.evidence_state))
+        });
+        let offset = decode_offset_token(
+            "architecture-assertion-list-v1:",
+            params.page.page_token.as_deref(),
+        )
+        .map_err(machine_io)?;
+        let page_size = native_assertion_page_size(params.page.page_size);
+        let (items, next_page_token, truncated) = page_native_assertion_items(
+            items,
+            offset,
+            page_size,
+            "architecture-assertion-list-v1:",
+            params.page.page_token.as_deref(),
+        )?;
+        self.cancel_checkpoint(message.id.as_ref())?;
+        self.result(
+            message.id,
+            serde_json::to_value(ArchitectureAssertionQueryResult {
+                revision: self.revision,
+                data: ArchitectureAssertionQuery {
+                    schema_version: protocol::ARCHITECTURE_ASSERTION_QUERY_SCHEMA_VERSION
+                        .to_owned(),
+                    authority: "native_v6".to_owned(),
+                    source_content_witness,
+                    items,
+                },
+                next_page_token,
+                truncated,
+            })
+            .map_err(io::Error::other)?,
+        )
+    }
+
+    fn native_architecture_assertion_show(&mut self, message: Message) -> io::Result<()> {
+        let params: ArchitectureAssertionShowParams = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        if params.id.trim().is_empty() {
+            return Err(machine_io(MachineError::new(
+                elements_app::ErrorKind::InvalidInput,
+                "architecture assertion identity must not be blank",
+                false,
+            )));
+        }
+        let dataset = self
+            .native_assertion_dataset(params.authority.as_ref())
+            .map_err(machine_io)?;
+        let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        })
+        .map_err(machine_io)?;
+        let source_content_witness = evaluator.source_content_witness().to_owned();
+        let raw_assertions = native_raw_assertions(&evaluator);
+        let raw_observed = native_raw_observed(&dataset.v6_records);
+        let mut items = native_projection_items(
+            &evaluator,
+            std::slice::from_ref(&params.id),
+            params.applicability.as_ref(),
+            &raw_assertions,
+            &raw_observed,
+        )?;
+        if items
+            .iter()
+            .any(|item| item.projection.id == params.id && item.projection.presentation_only)
+        {
+            return Err(machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::InvalidInput,
+                    "presentation-only architecture rows cannot be focused",
+                    false,
+                )
+                .with_detail("id", &params.id)
+                .with_detail("presentation_kind", "level_skip_ellipsis"),
+            ));
+        }
+        if items.is_empty() {
+            return Err(machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::NotFound,
+                    "native architecture assertion or observed row was not found",
+                    false,
+                )
+                .with_detail("id", &params.id),
+            ));
+        }
+        let offset = decode_offset_token(
+            "architecture-assertion-show-v1:",
+            params.page.page_token.as_deref(),
+        )
+        .map_err(machine_io)?;
+        let page_size = native_assertion_page_size(params.page.page_size);
+        let (paged, next_page_token, truncated) = page_native_assertion_items(
+            std::mem::take(&mut items),
+            offset,
+            page_size,
+            "architecture-assertion-show-v1:",
+            params.page.page_token.as_deref(),
+        )?;
+        self.cancel_checkpoint(message.id.as_ref())?;
+        self.result(
+            message.id,
+            serde_json::to_value(ArchitectureAssertionQueryResult {
+                revision: self.revision,
+                data: ArchitectureAssertionQuery {
+                    schema_version: protocol::ARCHITECTURE_ASSERTION_QUERY_SCHEMA_VERSION
+                        .to_owned(),
+                    authority: "native_v6".to_owned(),
+                    source_content_witness,
+                    items: paged,
+                },
+                next_page_token,
+                truncated,
+            })
+            .map_err(io::Error::other)?,
+        )
+    }
+
+    fn native_architecture_reconciliation_list(&mut self, message: Message) -> io::Result<()> {
+        let params: ArchitectureReconciliationListParams = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        let dataset = self
+            .native_assertion_dataset(params.authority.as_ref())
+            .map_err(machine_io)?;
+        let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        })
+        .map_err(machine_io)?;
+        let source_content_witness = evaluator.source_content_witness().to_owned();
+        let mut items = dataset
+            .v6_records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::Reconciliation(record) => Some(record),
+                _ => None,
+            })
+            .filter(|record| {
+                (params.filters.revision_ids.is_empty()
+                    || params
+                        .filters
+                        .revision_ids
+                        .iter()
+                        .any(|id| id == record.revision_id.as_str()))
+                    && (params.filters.planned_assertion_revision_ids.is_empty()
+                        || params
+                            .filters
+                            .planned_assertion_revision_ids
+                            .iter()
+                            .any(|id| id == record.planned_assertion_revision_id.as_str()))
+                    && (params.filters.aspects.is_empty()
+                        || params.filters.aspects.contains(&record.aspect))
+                    && (params.filters.states.is_empty()
+                        || params.filters.states.contains(&record.state))
+            })
+            .map(|record| ArchitectureReconciliationItem {
+                record: record.clone(),
+                hard_gate: matches!(
+                    record.state,
+                    ReconciliationState::Satisfied
+                        | ReconciliationState::Missing
+                        | ReconciliationState::Violated
+                        | ReconciliationState::Ambiguous
+                ),
+            })
+            .collect::<Vec<_>>();
+        items.sort_by(|left, right| {
+            left.record
+                .revision_id
+                .as_str()
+                .cmp(right.record.revision_id.as_str())
+        });
+        let offset = decode_offset_token(
+            "architecture-reconciliation-list-v1:",
+            params.page.page_token.as_deref(),
+        )
+        .map_err(machine_io)?;
+        if offset > items.len() {
+            return Err(machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::InvalidInput,
+                    "architecture reconciliation page token is beyond the available rows",
+                    true,
+                )
+                .with_detail("page_token", params.page.page_token.unwrap_or_default()),
+            ));
+        }
+        let page_size = native_assertion_page_size(params.page.page_size);
+        let end = offset.saturating_add(page_size).min(items.len());
+        let truncated = end < items.len();
+        let items = items.into_iter().skip(offset).take(page_size).collect();
+        self.cancel_checkpoint(message.id.as_ref())?;
+        self.result(
+            message.id,
+            serde_json::to_value(ArchitectureReconciliationListResult {
+                revision: self.revision,
+                authority: "native_v6".to_owned(),
+                source_content_witness,
+                items,
+                next_page_token: truncated
+                    .then(|| format!("architecture-reconciliation-list-v1:{end}")),
+                truncated,
+            })
+            .map_err(io::Error::other)?,
+        )
+    }
+
+    fn native_assertion_dataset(
+        &self,
+        inline: Option<&ArchitectureAssertionAuthority>,
+    ) -> Result<elements_app::change_provider::LoadedV6WorkflowDataset, MachineError> {
+        if let Some(authority) = inline {
+            return elements_app::change_provider::decode_v6_workflow_dataset(
+                &authority.v6_records,
+                &authority.change_records,
+            );
+        }
+        let context = self.context.as_ref().ok_or_else(|| {
+            MachineError::new(
+                elements_app::ErrorKind::Internal,
+                "session repository authority is unavailable",
+                true,
+            )
+        })?;
+        let records_path = authoritative_path(
+            context,
+            None,
+            elements_app::change_provider::DEFAULT_V6_RECORDS,
+        );
+        let change_path = authoritative_path(context, None, DEFAULT_CHANGE_LEDGER);
+        elements_app::change_provider::load_v6_workflow_dataset(&records_path, &change_path)
+    }
+
     fn open(&mut self, message: Message) -> io::Result<()> {
         let params: OpenParams = parse(message.params)?;
-        let context = DatasetContext::load(Some(Path::new(&params.input)), &self.working_directory)
-            .map_err(machine_io)?;
+        let conventional = params.input.trim().is_empty();
+        let context = if conventional {
+            DatasetContext::discover_session(&self.working_directory)
+        } else {
+            DatasetContext::load(Some(Path::new(&params.input)), &self.working_directory)
+        }
+        .map_err(machine_io)?;
         self.context = Some(context);
+        self.conventional_session = conventional;
         self.revision += 1;
         let id = format!("session-{}", self.revision);
         self.session_id = Some(id.clone());
@@ -1521,27 +1939,119 @@ impl<W: Write> Server<W> {
             self.notify(
                 event::MODEL_CHANGED,
                 &protocol::RevisionEvent {
-                    session_id: id,
+                    session_id: id.clone(),
                     revision: self.revision,
                 },
             )?;
         }
+        self.notify(
+            event::DIAGNOSTICS,
+            &protocol::DiagnosticsEvent {
+                session_id: id.clone(),
+                revision: self.revision,
+                diagnostics: storage_role_diagnostics(),
+            },
+        )?;
+        let report = assess(self.context()?, &FreshnessOptions::default());
+        let fresh = report.current;
+        let freshness = freshness_label(&report);
+        self.notify(
+            event::FRESHNESS_CHANGED,
+            &json!({
+                "session_id": id,
+                "revision": self.revision,
+                "fresh": fresh,
+                "freshness": freshness,
+                "report": report,
+            }),
+        )?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // Keep the single explicit refresh transaction auditable.
     fn refresh(&mut self, message: Message) -> io::Result<()> {
         let params: protocol::RefreshParams = parse(message.params)?;
         self.require_session(&params.session_id)?;
-        self.progress("refresh", "reloading architecture", 0, 1)?;
-        let dataset = self.context()?.dataset_path.clone();
-        self.context = Some(
-            DatasetContext::load(Some(&dataset), &self.working_directory).map_err(machine_io)?,
-        );
+        self.progress("refresh", "generating deterministic scaffold", 0, 2)?;
+        if !self.conventional_session {
+            return Err(machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::Unsupported,
+                    "explicit offline datasets are read-only; reopen by repository discovery before scaffold refresh",
+                    true,
+                )
+                .with_detail("operation", operation_registry::OperationId::StructuralScaffoldRefresh.as_str()),
+            ));
+        }
+        let context = self.context()?;
+        let repository = context.repository_root.clone().ok_or_else(|| {
+            machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::Unsupported,
+                    "explicit scaffold refresh requires a discovered Git repository",
+                    true,
+                )
+                .with_detail("dataset", context.dataset_path.display().to_string()),
+            )
+        })?;
+        let dataset = context.dataset_path.clone();
+        let lock_path = repository.join(".elements/elements.scaffold.refresh.lock");
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let refresh_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        refresh_lock.lock().map_err(|error| {
+            machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::Internal,
+                    format!("acquire scaffold refresh lock: {error}"),
+                    true,
+                )
+                .with_detail("lock", lock_path.display().to_string()),
+            )
+        })?;
+        let registry = repository.join(scaffold::DEFAULT_REGISTRY);
+        let output =
+            scaffold::generate_with_registry(&repository, &ScaffoldOptions::default(), &registry)
+                .map_err(|error| {
+                machine_io(
+                    MachineError::new(
+                        elements_app::ErrorKind::Internal,
+                        format!("generate deterministic scaffold: {error}"),
+                        true,
+                    )
+                    .with_detail("repository", repository.display().to_string())
+                    .with_detail("registry", registry.display().to_string()),
+                )
+            })?;
+        scaffold::write_artifact(&output, &dataset).map_err(|error| {
+            machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::Internal,
+                    format!("persist deterministic scaffold: {error}"),
+                    true,
+                )
+                .with_detail("dataset", dataset.display().to_string()),
+            )
+        })?;
+        self.progress("refresh", "reopening refreshed scaffold", 1, 2)?;
+        let refreshed = DatasetContext::load_with_repository(
+            Some(&dataset),
+            &self.working_directory,
+            Some(&repository),
+        )
+        .map_err(machine_io)?;
+        self.context = Some(refreshed);
         self.revision += 1;
         let id = self.session_id.clone().unwrap_or_default();
         let report = assess(self.context()?, &FreshnessOptions::default());
         let fresh = report.current;
-        let freshness = if fresh { "fresh" } else { "stale" }.to_owned();
+        let freshness = freshness_label(&report).to_owned();
         self.result(
             message.id,
             json!({"revision":self.revision,"fresh":fresh,"freshness":freshness,"report":report}),
@@ -1571,7 +2081,7 @@ impl<W: Write> Server<W> {
                 fresh,
             },
         )?;
-        self.progress("refresh", "complete", 1, 1)
+        self.progress("refresh", "complete", 2, 2)
     }
 
     fn progress(&mut self, token: &str, message: &str, current: u64, total: u64) -> io::Result<()> {
@@ -1681,6 +2191,129 @@ impl<W: Write> Server<W> {
             },
         )
     }
+}
+
+fn native_raw_assertions(
+    evaluator: &V6ArchitectureEvaluator<'_>,
+) -> std::collections::BTreeMap<String, elements_schema::PlannedArchitectureAssertion> {
+    evaluator
+        .plan(&[], None)
+        .into_iter()
+        .filter_map(|item| match item {
+            WorkflowItem::PlannedAssertion(assertion) => {
+                Some((assertion.id.to_string(), assertion))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn native_raw_observed(
+    records: &[elements_schema::V6Record],
+) -> BTreeMap<String, elements_schema::ObservedElementRecord> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            elements_schema::V6Record::ObservedElement(value) => {
+                Some((value.revision_id.to_string(), value.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn native_projection_items(
+    evaluator: &V6ArchitectureEvaluator<'_>,
+    focus_ids: &[String],
+    applicability: Option<&elements_schema::ApplicabilityContext>,
+    raw_assertions: &std::collections::BTreeMap<
+        String,
+        elements_schema::PlannedArchitectureAssertion,
+    >,
+    raw_observed: &BTreeMap<String, elements_schema::ObservedElementRecord>,
+) -> io::Result<Vec<ArchitectureAssertionItem>> {
+    let mut items = evaluator
+        .node(focus_ids, applicability)
+        .into_iter()
+        .filter_map(|item| match item {
+            WorkflowItem::ArchitectureProjection(row) => Some(row),
+            _ => None,
+        })
+        .map(|row| {
+            let raw_assertion = row
+                .assertion
+                .as_ref()
+                .and_then(|reference| raw_assertions.get(&reference.revision_id))
+                .cloned();
+            let raw_observed = row
+                .observed
+                .as_ref()
+                .and_then(|reference| raw_observed.get(&reference.revision_id))
+                .cloned();
+            let projection = serde_json::from_value::<ArchitectureAssertionProjection>(
+                serde_json::to_value(row).map_err(io::Error::other)?,
+            )
+            .map_err(io::Error::other)?;
+            Ok(ArchitectureAssertionItem {
+                raw_assertion,
+                raw_observed,
+                projection,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let child_counts = items
+        .iter()
+        .filter_map(|item| item.projection.parent_id.as_ref())
+        .fold(BTreeMap::<String, usize>::new(), |mut counts, parent_id| {
+            *counts.entry(parent_id.clone()).or_default() += 1;
+            counts
+        });
+    for item in &mut items {
+        let total_children = item
+            .projection
+            .assertion
+            .as_ref()
+            .and_then(|assertion| child_counts.get(&assertion.assertion_id))
+            .copied()
+            .unwrap_or_default();
+        item.projection.total_children = total_children;
+        item.projection.children_truncated = total_children > 0;
+    }
+    Ok(items)
+}
+
+fn page_native_assertion_items(
+    items: Vec<ArchitectureAssertionItem>,
+    offset: usize,
+    page_size: usize,
+    token_prefix: &str,
+    supplied_token: Option<&str>,
+) -> io::Result<(Vec<ArchitectureAssertionItem>, Option<String>, bool)> {
+    if offset > items.len() {
+        return Err(machine_io(
+            MachineError::new(
+                elements_app::ErrorKind::InvalidInput,
+                "architecture assertion page token is beyond the available rows",
+                true,
+            )
+            .with_detail("page_token", supplied_token.unwrap_or_default()),
+        ));
+    }
+    let end = offset.saturating_add(page_size).min(items.len());
+    let truncated = end < items.len();
+    let page = items.into_iter().skip(offset).take(page_size).collect();
+    Ok((
+        page,
+        truncated.then(|| format!("{token_prefix}{end}")),
+        truncated,
+    ))
+}
+
+fn native_assertion_page_size(requested: Option<u32>) -> usize {
+    requested
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(operation_registry::MAX_PAGE_ITEMS)
+        .clamp(1, operation_registry::MAX_PAGE_ITEMS)
 }
 
 fn authoritative_path(context: &DatasetContext, explicit: Option<&str>, default: &str) -> PathBuf {
@@ -1905,6 +2538,78 @@ fn machine_io(error: MachineError) -> io::Error {
         "machine_error:{}",
         json!({"kind":error.kind.as_str(),"code":error.code,"message":error.message,"retryable":error.recoverable,"details":error.details})
     ))
+}
+
+fn change_history_content_witness(
+    records: &[elements_schema::ElementChangeLedgerRecord],
+) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(b"elements.change.inspect.history.v1\0");
+    for record in records {
+        let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+        digest.update(bytes.len().to_be_bytes());
+        digest.update(bytes);
+    }
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
+fn encode_change_inspect_token(source_witness: &str, change_id: &str, offset: usize) -> String {
+    let witness = source_witness
+        .strip_prefix("sha256:")
+        .unwrap_or(source_witness);
+    let change_digest = format!("{:x}", Sha256::digest(change_id.as_bytes()));
+    format!("change-inspect-v1:{witness}:{change_digest}:{offset}")
+}
+
+fn decode_change_inspect_token(
+    token: Option<&str>,
+    source_witness: &str,
+    change_id: &str,
+) -> Result<usize, MachineError> {
+    let Some(token) = token else {
+        return Ok(0);
+    };
+    let Some(payload) = token.strip_prefix("change-inspect-v1:") else {
+        return Err(MachineError::new(
+            elements_app::ErrorKind::InvalidInput,
+            "invalid Element change page token",
+            true,
+        )
+        .with_detail("page_token", token));
+    };
+    let mut fields = payload.split(':');
+    let (Some(witness), Some(change_digest), Some(offset), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(MachineError::new(
+            elements_app::ErrorKind::InvalidInput,
+            "invalid Element change page token",
+            true,
+        )
+        .with_detail("page_token", token));
+    };
+    let expected_witness = source_witness
+        .strip_prefix("sha256:")
+        .unwrap_or(source_witness);
+    let expected_change_digest = format!("{:x}", Sha256::digest(change_id.as_bytes()));
+    if witness != expected_witness || change_digest != expected_change_digest {
+        return Err(MachineError::new(
+            elements_app::ErrorKind::StaleState,
+            "Element change page token no longer matches the selected source history",
+            true,
+        )
+        .with_detail("page_token", token)
+        .with_detail("source_content_witness", source_witness)
+        .with_detail("change_id", change_id));
+    }
+    offset.parse().map_err(|_| {
+        MachineError::new(
+            elements_app::ErrorKind::InvalidInput,
+            "invalid Element change page token",
+            true,
+        )
+        .with_detail("page_token", token)
+    })
 }
 
 fn decode_search_token(token: Option<&str>) -> Result<usize, MachineError> {
@@ -2219,7 +2924,13 @@ mod tests {
             ),
         ];
         let output = replies_in(&messages, directory.path().to_path_buf());
-        let initialized = output[0].result.as_ref().unwrap();
+        let reply = |id| {
+            output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+        let initialized = reply(1).result.as_ref().unwrap();
         assert_eq!(
             initialized["negotiated_version"],
             json!({"major": 1, "minor": 2})
@@ -2292,10 +3003,10 @@ mod tests {
         let direct =
             workflow_v6::execute_dataset(WorkflowDataset::records_only(&[]), &request).unwrap();
         assert_eq!(
-            output[2].result.as_ref().unwrap()["data"],
+            reply(3).result.as_ref().unwrap()["data"],
             serde_json::to_value(direct).unwrap()
         );
-        let mismatch = output[3].error.as_ref().unwrap();
+        let mismatch = reply(4).error.as_ref().unwrap();
         assert_eq!(mismatch.data.as_ref().unwrap().kind, "invalid_input");
         assert_eq!(
             mismatch.data.as_ref().unwrap().details.as_ref().unwrap()["expected_operation"],
@@ -2525,6 +3236,505 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn canonical_assertion_queries_use_rust_owned_native_v6_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir_all(&elements).unwrap();
+        let dataset = elements.join("elements.scaffold.jsonl");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        let v6_fixture = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/specification-v6/wire-contracts.jsonl"),
+        )
+        .unwrap();
+        let mut extra_observed: elements_schema::ObservedElementRecord = serde_json::from_str(
+            v6_fixture
+                .lines()
+                .find(|line| line.contains(r#""record_type":"observed_element""#))
+                .unwrap(),
+        )
+        .unwrap();
+        extra_observed.id = elements_schema::V6Identity::new("el:extra").unwrap();
+        extra_observed.revision_id =
+            elements_schema::V6Identity::new("observed-element:extra:1").unwrap();
+        extra_observed.name = Some("Open-world extra".into());
+        extra_observed.applicability.scope_element_ids =
+            vec![elements_schema::V6Identity::new("el:extra").unwrap()];
+        extra_observed.content_witness = elements_schema::compute_v6_content_witness(
+            &elements_schema::V6Record::ObservedElement(extra_observed.clone()),
+        )
+        .unwrap();
+        fs::write(
+            elements.join("elements.v6.jsonl"),
+            format!(
+                "{v6_fixture}{}\n",
+                serde_json::to_string(&extra_observed).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(elements.join("elements.changes.jsonl"), "").unwrap();
+        fs::write(
+            elements.join(elements_app::robot_reconcile::DEFAULT_INTENT_FILE),
+            "{\"schema_version\":\"1.1\",\"record_type\":\"planned_element\",\"id\":\"plan:legacy\",\"provenance\":\"declared\",\"name\":\"Legacy compatibility\",\"specificity\":\"file\",\"lifecycle\":\"accepted\",\"realization\":\"expected\",\"mappings\":[]}\n",
+        )
+        .unwrap();
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {
+                        "min": {"major": 1, "minor": 2},
+                        "max": {"major": 1, "minor": 2}
+                    },
+                    "client": {"name": "native-v6-viewer", "version": "1"},
+                    "capabilities": {"progressive_hierarchy": true}
+                }),
+            ),
+            request(2, method::OPEN, json!({"input": dataset})),
+            request(
+                3,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"page_size":3}),
+            ),
+            request(
+                4,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({
+                    "session_id":"session-1",
+                    "revision":1,
+                    "page_size":3,
+                    "page_token":"architecture-assertion-list-v1:3"
+                }),
+            ),
+            request(
+                5,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({
+                    "session_id":"session-1",
+                    "revision":1,
+                    "filters":{"parent_id":"plan:system"}
+                }),
+            ),
+            request(
+                6,
+                canonical_method::ARCHITECTURE_ASSERTION_SHOW,
+                json!({
+                    "session_id":"session-1",
+                    "revision":1,
+                    "id":"assertion:no-bypass"
+                }),
+            ),
+            request(
+                7,
+                method::PLAN_HIERARCHY,
+                json!({"session_id":"session-1","revision":1}),
+            ),
+            request(
+                8,
+                canonical_method::ARCHITECTURE_ASSERTION_SHOW,
+                json!({
+                    "session_id":"session-1",
+                    "revision":1,
+                    "id":"architecture:ellipsis:assertion-revision:function-placement:1"
+                }),
+            ),
+            request(
+                9,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":99}),
+            ),
+            request(
+                10,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({
+                    "session_id":"session-1",
+                    "revision":1,
+                    "authority":{"v6_records":[]}
+                }),
+            ),
+            request(
+                11,
+                canonical_method::ARCHITECTURE_ASSERTION_SHOW,
+                json!({
+                    "session_id":"session-1",
+                    "revision":1,
+                    "id":"assertion:missing",
+                    "authority":{"v6_records":[]}
+                }),
+            ),
+            request(
+                12,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({
+                    "session_id":"session-1",
+                    "revision":1,
+                    "filters":{
+                        "relationship_constraint":["prohibited"],
+                        "evidence_state":["indeterminate"]
+                    }
+                }),
+            ),
+        ];
+        let output = replies_in(&messages, root.path().to_path_buf());
+        let reply = |id| {
+            output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+
+        let first = reply(3)
+            .result
+            .as_ref()
+            .unwrap_or_else(|| panic!("{:?}", reply(3).error));
+        assert_eq!(
+            first["data"]["schema_version"],
+            protocol::ARCHITECTURE_ASSERTION_QUERY_SCHEMA_VERSION
+        );
+        assert_eq!(first["data"]["authority"], "native_v6");
+        assert!(first["data"]["source_content_witness"].as_str().is_some());
+        assert_eq!(first["data"]["items"].as_array().unwrap().len(), 3);
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["next_page_token"], "architecture-assertion-list-v1:3");
+        assert!(
+            first["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| {
+                    item.get("raw_assertion").is_none()
+                        || (item["raw_assertion"]["schema_version"] == "elements.intent/4.0"
+                            && item["raw_assertion"]["assertion_id"] != "plan:legacy")
+                })
+        );
+        let second = reply(4).result.as_ref().unwrap();
+        assert_ne!(first["data"]["items"], second["data"]["items"]);
+
+        let root_items = first["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(second["data"]["items"].as_array().unwrap())
+            .collect::<Vec<_>>();
+        let system = root_items
+            .iter()
+            .find(|item| item["projection"]["assertion"]["assertion_id"] == "plan:system")
+            .unwrap();
+        assert_eq!(system["projection"]["total_children"], 1);
+        assert_eq!(system["projection"]["children_truncated"], true);
+        let unplanned = root_items
+            .iter()
+            .find(|item| item["projection"]["presentation_kind"] == "unplanned_constituent")
+            .unwrap();
+        assert!(unplanned.get("raw_assertion").is_none());
+        assert_eq!(unplanned["raw_observed"]["id"], "el:extra");
+        assert_eq!(
+            unplanned["projection"]["relationship_constraint"],
+            "unconstrained"
+        );
+        assert_eq!(unplanned["projection"]["normative"], false);
+        assert_eq!(
+            unplanned["projection"]["direct_conformance"]["evidence_state"],
+            "not_evaluated"
+        );
+
+        let children = reply(5).result.as_ref().unwrap()["data"]["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(children.len(), 1);
+        assert_eq!(
+            children[0]["projection"]["presentation_kind"],
+            "level_skip_ellipsis"
+        );
+        assert_eq!(children[0]["projection"]["presentation_only"], true);
+        assert_eq!(children[0]["projection"]["descendant_id"], "plan:function");
+
+        let shown = &reply(6).result.as_ref().unwrap()["data"]["items"][0];
+        assert_eq!(
+            shown["raw_assertion"]["id"],
+            "assertion-revision:no-bypass:1"
+        );
+        assert_eq!(shown["projection"]["relationship_constraint"], "prohibited");
+        assert_eq!(shown["projection"]["direct_conformance"]["aspect"], "local");
+        assert_eq!(
+            shown["projection"]["aggregate_conformance"]["aspect"],
+            "aggregate"
+        );
+        assert_eq!(
+            shown["projection"]["direct_conformance"]["evidence_state"],
+            "indeterminate"
+        );
+
+        let legacy = &reply(7).result.as_ref().unwrap()["items"][0];
+        assert_eq!(legacy["id"], "plan:legacy");
+        let ellipsis_error = reply(8).error.as_ref().unwrap();
+        assert_eq!(ellipsis_error.data.as_ref().unwrap().kind, "invalid_input");
+        assert_eq!(
+            ellipsis_error
+                .data
+                .as_ref()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap()["presentation_kind"],
+            "level_skip_ellipsis"
+        );
+        assert_eq!(
+            reply(9).error.as_ref().unwrap().code,
+            error_code::REVISION_CONFLICT
+        );
+        assert_eq!(
+            reply(10).result.as_ref().unwrap()["data"]["items"],
+            json!([])
+        );
+        assert_eq!(
+            reply(11)
+                .error
+                .as_ref()
+                .unwrap()
+                .data
+                .as_ref()
+                .unwrap()
+                .kind,
+            "not_found"
+        );
+        let filtered = reply(12).result.as_ref().unwrap()["data"]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered[0]["projection"]["assertion"]["assertion_id"],
+            "assertion:no-bypass"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_v3_change_reconciliation_and_explanation_preserve_exact_history() {
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir_all(&elements).unwrap();
+        let dataset = elements.join("elements.scaffold.jsonl");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/specification-v6/wire-contracts.jsonl"),
+            elements.join("elements.v6.jsonl"),
+        )
+        .unwrap();
+
+        let fixture = include_str!("../../../testdata/specification-v6/change-anchors.jsonl");
+        let mut change: Value = serde_json::from_str(fixture.lines().nth(1).unwrap()).unwrap();
+        change["reconciliation_anchors"] = json!([{
+            "reconciliation_id": "reconciliation:system-local",
+            "reconciliation_revision_id": "reconciliation-revision:system-local:1",
+            "reconciliation_content_witness": "sha256:252050e49a4d6aa602835dd65b244ce00b5038ef24583ee45fb7288ab180914a"
+        }]);
+        change["provenance"] = json!("managed");
+        change["bead_refs"] = json!([{
+            "reference_version": "4.0",
+            "provider": "beads",
+            "record_kind": "issue",
+            "native_id": "work:v6-relationship"
+        }]);
+        change["applicability"] = json!({
+            "status": "applicable",
+            "project_id": "project:test",
+            "repository": "fixture",
+            "commit": "abc123"
+        });
+        let amendment: Value = serde_json::from_str(fixture.lines().nth(10).unwrap()).unwrap();
+        let ledger_path = elements.join("elements.changes.jsonl");
+        fs::write(
+            &ledger_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&change).unwrap(),
+                serde_json::to_string(&amendment).unwrap()
+            ),
+        )
+        .unwrap();
+        let change_id = ElementChangeId::new("change:v6-relationship").unwrap();
+        let inspection = change_ledger::inspect(&ledger_path, Some(&change_id), None).unwrap();
+        let source_witness = change_history_content_witness(&inspection.records).unwrap();
+        let continuation = encode_change_inspect_token(&source_witness, change_id.as_str(), 1);
+
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {
+                        "min": {"major": 1, "minor": 2},
+                        "max": {"major": 1, "minor": 2}
+                    },
+                    "client": {"name": "native-v3-viewer", "version": "1"},
+                    "capabilities": {}
+                }),
+            ),
+            request(2, method::OPEN, json!({"input": dataset})),
+            request(
+                3,
+                canonical_method::ARCHITECTURE_RECONCILIATION_LIST,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "filters": {
+                        "revision_ids": ["reconciliation-revision:system-local:1"],
+                        "aspects": ["local"],
+                        "states": ["satisfied"]
+                    },
+                    "page_size": 1
+                }),
+            ),
+            request(
+                4,
+                canonical_method::ARCHITECTURE_EXPLAIN,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "request": {
+                        "schema_version": workflow_v6::WORKFLOW_SCHEMA_VERSION,
+                        "detail": "expert",
+                        "operation": "explain_violation",
+                        "reconciliation_revision_id":
+                            "reconciliation-revision:system-local:1"
+                    }
+                }),
+            ),
+            request(
+                5,
+                canonical_method::CHANGE_INSPECT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "id": "change:v6-relationship",
+                    "project_id": "project:test",
+                    "page_size": 1
+                }),
+            ),
+            request(
+                6,
+                canonical_method::CHANGE_INSPECT,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "id": "change:v6-relationship",
+                    "project_id": "project:test",
+                    "page_size": 1,
+                    "page_token": continuation
+                }),
+            ),
+        ];
+        let output = replies_in(&messages, root.path().to_path_buf());
+        let reply = |id| {
+            output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+
+        let reconciliation = reply(3).result.as_ref().unwrap();
+        assert_eq!(reconciliation["authority"], "native_v6");
+        assert_eq!(reconciliation["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            reconciliation["items"][0]["record"]["revision_id"],
+            "reconciliation-revision:system-local:1"
+        );
+        assert_eq!(reconciliation["items"][0]["hard_gate"], true);
+
+        let explanation = &reply(4).result.as_ref().unwrap()["data"];
+        assert_eq!(
+            explanation["authority"]["causal_metadata_record_families"],
+            json!(["element_change", "bead_reference"])
+        );
+        assert!(
+            !explanation["authority"]["authoritative_record_families"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("bead_reference"))
+        );
+        let explanation_items = explanation["items"].as_array().unwrap();
+        assert!(explanation_items.iter().any(|item| {
+            item["kind"] == "element_change"
+                && item["value"]["record_type"] == "element_change"
+                && item["value"]["change_id"] == "change:v6-relationship"
+        }));
+        assert!(explanation_items.iter().any(|item| {
+            item["kind"] == "element_change"
+                && item["value"]["record_type"] == "change_amendment"
+                && item["value"]["amendment_id"] == "amendment:v6-invalid"
+        }));
+
+        let first = reply(5).result.as_ref().unwrap();
+        assert_eq!(first["data"]["schema_version"], "elements.change/3.0");
+        assert_eq!(first["data"]["availability"], "invalidated");
+        assert_eq!(first["data"]["invalidated"], true);
+        assert_eq!(
+            first["data"]["applicability_context"]["project_id"],
+            "project:test"
+        );
+        assert_eq!(
+            first["data"]["affected_observed_targets"][0]["target_kind"],
+            "relationship"
+        );
+        assert_eq!(
+            first["data"]["planned_assertion_anchors"][0]["assertion_revision_id"],
+            "assertion-revision:relationship:1"
+        );
+        assert_eq!(
+            first["data"]["correspondence_anchors"][0]["correspondence_revision_id"],
+            "correspondence-revision:relationship:1"
+        );
+        assert_eq!(
+            first["data"]["reconciliation_anchors"][0]["reconciliation_revision_id"],
+            "reconciliation-revision:system-local:1"
+        );
+        assert_eq!(
+            first["data"]["bead_refs_semantics"],
+            "causal_change_metadata_only"
+        );
+        assert_eq!(
+            first["data"]["bead_refs"][0]["native_id"],
+            "work:v6-relationship"
+        );
+        assert_eq!(first["history_records"].as_array().unwrap().len(), 1);
+        assert_eq!(first["total_history_records"], 2);
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["source_content_witness"], source_witness);
+
+        let second = reply(6).result.as_ref().unwrap();
+        assert_eq!(second["history_records"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            second["history_records"][0]["amendment_id"],
+            "amendment:v6-invalid"
+        );
+        assert_eq!(second["truncated"], false);
+        assert_eq!(second["next_page_token"], Value::Null);
+
+        let stale = decode_change_inspect_token(
+            first["next_page_token"].as_str(),
+            &format!("sha256:{}", "0".repeat(64)),
+            change_id.as_str(),
+        )
+        .unwrap_err();
+        assert_eq!(stale.kind, elements_app::ErrorKind::StaleState);
+    }
+
+    #[test]
     fn every_advertised_canonical_session_route_reaches_a_handler() {
         let capabilities = structural_operation_capabilities();
         let mut messages = vec![request(
@@ -2637,16 +3847,38 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One session proves refresh events and every protected role.
     fn repository_stays_resident_refreshes_and_cancellation_is_structured() {
-        let dataset =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir_all(root.path().join(".elements")).unwrap();
+        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn resident() {}\n").unwrap();
+        let registry = root.path().join(scaffold::DEFAULT_REGISTRY);
+        let initial =
+            scaffold::generate_with_registry(root.path(), &ScaffoldOptions::default(), &registry)
+                .unwrap();
+        scaffold::write_artifact(&initial, &root.path().join(elements_app::DEFAULT_SCAFFOLD))
+            .unwrap();
+        let registry_before = std::fs::read(&registry).unwrap();
+        let authored = root.path().join(".elements/elements.v6.jsonl");
+        let history = root.path().join(DEFAULT_CHANGE_LEDGER);
+        std::fs::write(&authored, b"authored sentinel\n").unwrap();
+        std::fs::write(&history, b"history sentinel\n").unwrap();
         let messages = [
             request(
                 1,
                 method::INITIALIZE,
                 json!({"protocol_name": protocol::PROTOCOL_NAME, "supported_versions": protocol::SUPPORTED_VERSIONS, "client":{"name":"test","version":"1"}, "capabilities":{"progress_events":true,"invalidation_events":true}}),
             ),
-            request(2, method::OPEN, json!({"input": dataset})),
+            request(2, method::OPEN, json!({"input": ""})),
             Message {
                 jsonrpc: JSON_RPC.into(),
                 id: None,
@@ -2672,7 +3904,7 @@ mod tests {
             },
         ];
         let mut output = Vec::new();
-        Server::new(&mut output, PathBuf::from("."))
+        Server::new(&mut output, root.path().join("src/nested"))
             .run(&mut BufReader::new(Cursor::new(input(&messages))))
             .unwrap();
         let mut reader = BufReader::new(Cursor::new(output));
@@ -2680,6 +3912,15 @@ mod tests {
         while let Some(message) = read_frame(&mut reader).unwrap() {
             replies.push(message);
         }
+        let refresh_reply = replies
+            .iter()
+            .find(|m| m.id == Some(RequestId::Number(4)))
+            .unwrap();
+        assert!(
+            refresh_reply.error.is_none(),
+            "conventional refresh failed: {:?}",
+            refresh_reply.error
+        );
         assert_eq!(
             replies
                 .iter()
@@ -2724,6 +3965,116 @@ mod tests {
             freshness_event.params.as_ref().unwrap()["report"],
             refresh_value["report"]
         );
+        assert_eq!(std::fs::read(&registry).unwrap(), registry_before);
+        assert_eq!(std::fs::read(&authored).unwrap(), b"authored sentinel\n");
+        assert_eq!(std::fs::read(&history).unwrap(), b"history sentinel\n");
+        let storage = replies
+            .iter()
+            .find(|m| m.method.as_deref() == Some(event::DIAGNOSTICS))
+            .unwrap();
+        let codes = storage.params.as_ref().unwrap()["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["code"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes,
+            [
+                "storage_role.authored_retained_architecture",
+                "storage_role.persistent_structural_identity",
+                "storage_role.regenerable_observed_facts",
+                "storage_role.append_only_history",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_repository_scaffold_is_reported_and_explicit_refresh_preserves_roles() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.path().join(".elements")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn discovered() {}\n").unwrap();
+        let authored = root.path().join(".elements/elements.v6.jsonl");
+        let history = root.path().join(DEFAULT_CHANGE_LEDGER);
+        std::fs::write(&authored, b"authored sentinel\n").unwrap();
+        std::fs::write(&history, b"history sentinel\n").unwrap();
+
+        let mut output = Vec::new();
+        let mut server = Server::new(&mut output, root.path().join("src/nested"));
+        server
+            .handle(request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": protocol::SUPPORTED_VERSIONS,
+                    "client": {"name": "missing-scaffold", "version": "1"},
+                    "capabilities": {"invalidation_events": true}
+                }),
+            ))
+            .unwrap();
+        server
+            .handle(request(2, method::OPEN, json!({"input": ""})))
+            .unwrap();
+        assert_eq!(server.revision, 1);
+        assert!(!root.path().join(elements_app::DEFAULT_SCAFFOLD).exists());
+        server
+            .handle(request(
+                3,
+                canonical_method::STRUCTURAL_SCAFFOLD_REFRESH,
+                json!({"session_id": "session-1"}),
+            ))
+            .unwrap();
+        let registry = root.path().join(scaffold::DEFAULT_REGISTRY);
+        let registry_after_first = std::fs::read(&registry).unwrap();
+        server
+            .handle(request(
+                4,
+                canonical_method::STRUCTURAL_SCAFFOLD_REFRESH,
+                json!({"session_id": "session-1"}),
+            ))
+            .unwrap();
+        assert_eq!(std::fs::read(&registry).unwrap(), registry_after_first);
+        assert_eq!(std::fs::read(&authored).unwrap(), b"authored sentinel\n");
+        assert_eq!(std::fs::read(&history).unwrap(), b"history sentinel\n");
+        drop(server);
+
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut messages = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        let freshness = messages
+            .iter()
+            .filter(|message| message.method.as_deref() == Some(event::FRESHNESS_CHANGED))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            freshness[0].params.as_ref().unwrap()["freshness"],
+            "missing"
+        );
+        let scaffold = &freshness[0].params.as_ref().unwrap()["report"]["artifacts"][0];
+        assert_eq!(scaffold["freshness"], "missing");
+        assert_eq!(scaffold["refresh_actions"][0]["code"], "scaffold");
+        for id in [3, 4] {
+            let refreshed = messages
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap();
+            assert_eq!(refreshed["fresh"], true);
+            assert_eq!(refreshed["freshness"], "current");
+        }
     }
 
     #[test]
@@ -3145,7 +4496,7 @@ mod tests {
             request(
                 9,
                 method::LAYERS,
-                json!({"session_id":"session-1","revision":2,"kinds":oversized_kinds}),
+                json!({"session_id":"session-1","revision":1,"kinds":oversized_kinds}),
             ),
         ];
         let mut output = Vec::new();
@@ -3180,21 +4531,27 @@ mod tests {
         assert_eq!(result(7)["revision"], 1);
         assert!(result(7)["items"].as_array().is_some());
         assert!(result(7)["findings"].as_array().is_some());
-        assert_eq!(result(8)["revision"], 2);
         assert_eq!(result(9)["data"]["kinds"].as_array().unwrap().len(), 200);
         assert_eq!(result(9)["data"]["truncated"], true);
-        let event_names = replies
+        let refresh_error = replies
             .iter()
-            .filter_map(|m| m.method.as_deref())
-            .collect::<Vec<_>>();
-        let tail = &event_names[event_names.len() - 3..];
+            .find(|m| m.id == Some(RequestId::Number(8)))
+            .unwrap()
+            .error
+            .as_ref()
+            .unwrap();
+        assert_eq!(refresh_error.data.as_ref().unwrap().kind, "unsupported");
         assert_eq!(
-            tail,
-            [
-                event::MODEL_CHANGED,
-                event::FRESHNESS_CHANGED,
-                event::REFRESH_COMPLETE
-            ]
+            replies
+                .iter()
+                .filter(|m| m.method.as_deref() == Some(event::FRESHNESS_CHANGED))
+                .count(),
+            1
+        );
+        assert!(
+            !replies
+                .iter()
+                .any(|m| m.method.as_deref() == Some(event::REFRESH_COMPLETE))
         );
         let init = result(1);
         assert_eq!(init["capabilities"]["reconciliation"], true);
@@ -3244,6 +4601,11 @@ mod tests {
             request(
                 6,
                 method::PLAN_MIGRATION_AUDIT,
+                json!({"session_id":"session-1","revision":1}),
+            ),
+            request(
+                7,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
                 json!({"session_id":"session-1","revision":1}),
             ),
         ];
@@ -3330,6 +4692,18 @@ mod tests {
                 json!({"major": 1, "minor": 0})
             );
         }
+        let canonical_error = reply(7).error.as_ref().unwrap();
+        assert_eq!(canonical_error.code, error_code::METHOD_NOT_FOUND);
+        assert_eq!(
+            canonical_error
+                .data
+                .as_ref()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap()["required_version"],
+            json!({"major": 1, "minor": 2})
+        );
     }
 
     #[test]
@@ -3861,20 +5235,28 @@ mod tests {
     #[test]
     fn failed_refresh_preserves_resident_model_and_revision() {
         let temp = tempfile::tempdir().unwrap();
-        let dataset = temp.path().join("data.jsonl");
-        std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
-            &dataset,
-        )
-        .unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(temp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::create_dir_all(temp.path().join(elements_app::DEFAULT_SCAFFOLD)).unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub fn failure_safe() {}\n").unwrap();
+        let authored = temp.path().join(".elements/elements.v6.jsonl");
+        let history = temp.path().join(DEFAULT_CHANGE_LEDGER);
+        std::fs::write(&authored, b"authored sentinel\n").unwrap();
+        std::fs::write(&history, b"history sentinel\n").unwrap();
         let mut output = Vec::new();
         let mut server = Server::new(&mut output, temp.path().to_path_buf());
         server.handle(request(1,method::INITIALIZE,json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":protocol::SUPPORTED_VERSIONS,"client":{"name":"x","version":"1"},"capabilities":{}}))).unwrap();
         server
-            .handle(request(2, method::OPEN, json!({"input":dataset})))
+            .handle(request(2, method::OPEN, json!({"input":""})))
             .unwrap();
         let old_nodes = server.context().unwrap().model.elements().count();
-        std::fs::write(&dataset, b"not json\n").unwrap();
         server
             .handle(request(
                 3,
@@ -3887,6 +5269,8 @@ mod tests {
             server.context().unwrap().model.elements().count(),
             old_nodes
         );
+        assert_eq!(std::fs::read(&authored).unwrap(), b"authored sentinel\n");
+        assert_eq!(std::fs::read(&history).unwrap(), b"history sentinel\n");
         let mut reader = BufReader::new(Cursor::new(output));
         let mut refresh_error = None;
         while let Some(m) = read_frame(&mut reader).unwrap() {

@@ -294,7 +294,7 @@ pub fn assess(context: &DatasetContext, options: &FreshnessOptions) -> Freshness
         matches!(
             item.freshness,
             FreshnessState::Current | FreshnessState::Missing
-        )
+        ) && !(item.kind == ArtifactKind::Scaffold && item.freshness == FreshnessState::Missing)
     });
     let applicability = aggregate_applicability(&artifacts);
     let applicable = matches!(
@@ -339,11 +339,15 @@ fn aggregate_applicability(artifacts: &[ArtifactAssessment]) -> ApplicabilitySta
 }
 
 fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
-    let state = match context.structural_freshness.state {
-        StructuralFreshnessState::Current => FreshnessState::Current,
-        StructuralFreshnessState::Stale => FreshnessState::Stale,
-        StructuralFreshnessState::Unknown => FreshnessState::Unknown,
-        StructuralFreshnessState::Invalid => FreshnessState::Invalid,
+    let state = if context.dataset_path.is_file() {
+        match context.structural_freshness.state {
+            StructuralFreshnessState::Current => FreshnessState::Current,
+            StructuralFreshnessState::Stale => FreshnessState::Stale,
+            StructuralFreshnessState::Unknown => FreshnessState::Unknown,
+            StructuralFreshnessState::Invalid => FreshnessState::Invalid,
+        }
+    } else {
+        FreshnessState::Missing
     };
     let (reason, actions) = match state {
         FreshnessState::Current => (
@@ -375,7 +379,18 @@ fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
                 FreshnessReasonCode::SourceSnapshotInvalid,
             )],
         ),
-        _ => (
+        FreshnessState::Missing => (
+            reason(
+                FreshnessReasonCode::ArtifactMissing,
+                "conventional repository scaffold is absent",
+            ),
+            vec![action(
+                RefreshActionCode::Scaffold,
+                "elements-rust scaffold --repo .",
+                FreshnessReasonCode::ArtifactMissing,
+            )],
+        ),
+        FreshnessState::Unknown => (
             reason(
                 FreshnessReasonCode::NoFreshnessEvidence,
                 "repository freshness cannot be established",

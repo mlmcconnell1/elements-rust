@@ -87,8 +87,31 @@ Protocol 1.2 also advertises `structural_registry_version` and a bounded
 executable dotted session route, such as `session:structural.node`; the server
 does not advertise registry entries for which the session adapter has no
 handler. The older slash-delimited spellings remain hidden, deprecated aliases
-and dispatch to the same handler while consumers migrate. Canonical routes are
-unavailable when the negotiated version is below 1.2.
+while consumers migrate. Structural aliases dispatch to the same handler.
+`view/planHierarchy` and `view/planNode` are the deliberate exception: they
+remain Specification 5 compatibility/history views, while the canonical
+`architecture.assertion.list` and `architecture.assertion.show` routes use only
+the native Specification 6 evaluator. Canonical routes are unavailable when
+the negotiated version is below 1.2.
+
+The canonical assertion routes resolve `.elements/elements.v6.jsonl` and
+`.elements/elements.changes.jsonl` from the repository authority established by
+`session/open`; the viewer does not read or parse those authorities. An
+optional inline authority exists for isolated callers and conformance tests.
+Results use `elements.architecture.assertion-query/1.0` and pair each exact
+current raw assertion (or exact unplanned observed record) with a typed
+projection. Projection fields distinguish required, prohibited, unconstrained,
+and not-applicable relationships; local and aggregate reconciliation; all
+coverage-aware evidence states; open-world unplanned constituents; and
+presentation-only level-skip ellipses without prose parsing. Root and child
+queries expose exact child counts, use the registry's 128-item bound, and
+reject ellipsis identities as focus targets.
+
+`architecture.reconciliation.list` exposes the exact retained Specification 6
+reconciliation records through the same repository or optional inline
+authority. Filters address exact reconciliation and planned-assertion revision
+IDs, typed aspects, and typed states. Each row also carries the stable
+`hard_gate` classification, while paging remains bounded to 128 records.
 
 The server omits all 1.2-only capability fields after a 1.0 or 1.1
 negotiation, preserving the exact legacy initialization result shape. It
@@ -97,10 +120,14 @@ rejects every 1.2-only method with `-32601` and
 session, or reading repository/provider state.
 
 Every workflow method uses `V6WorkflowParams`. The caller supplies the typed
-`elements.workflow/1.0` request and its exact read-only v6 and Element-change
-record sets inline. Each authority collection must be present; an explicit
-empty array is authoritative empty input, while an omitted collection is a
-structured, retryable `not_found` degradation rather than inferred absence.
+`elements.workflow/1.0` request. For `architecture.explain`, when both inline
+v6 and Element-change record sets are omitted, the server resolves the
+production repository authority established by `session/open`. Isolated
+callers and conformance tests may supply both collections inline; an explicit
+empty array is authoritative empty input. Other workflow routes continue to
+require both inline collections. Supplying only one collection is a
+structured, retryable `not_found` degradation rather than silently mixing
+authorities.
 The request's `operation` must match the method; a mismatch is a structured
 `invalid_input` error. Inline records use the same strict decoder as the CLI
 loader, including `unsupported` schema and invalid change-history errors. The
@@ -109,6 +136,16 @@ service, so continuation tokens, bounds, freshness, evidence, and authority
 labels are identical to CLI/service execution. Supplied records are never
 persisted, and workflow execution does not write to Goals, Beads, Rosetta, or
 any other provider.
+
+`change.inspect` accepts both `elements.change/2.0` and
+`elements.change/3.0`. The projection retains exact typed applicability and,
+for v3, observed targets plus planned-assertion, correspondence, and
+reconciliation anchors. It also returns bounded full original/amendment
+records in append order. Continuation tokens are bound to both the selected
+change identity and its source-history witness, so a changed history yields a
+retryable `stale_state` instead of mixing pages. `bead_refs` are explicitly
+causal change metadata only; they never become architecture evidence or imply
+completion.
 
 After initialization, `session/open` loads an input and returns an opaque session ID and monotonically increasing revision. Read responses include the revision that produced them. Refresh and other mutations publish `session/revision`; `session/invalidated` tells the viewer to discard cached data. A request that requires a current view may carry a revision and receives `revision_conflict` when stale.
 

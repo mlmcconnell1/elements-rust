@@ -69,6 +69,57 @@ impl DatasetContext {
         Self::load_with_repository(dataset, working_directory, None)
     }
 
+    /// Discover the conventional repository session context without requiring
+    /// the regenerable scaffold to exist yet.
+    ///
+    /// An existing conventional scaffold is loaded normally. When it is
+    /// absent, the returned context is an in-memory empty read model rooted at
+    /// the owning Git worktree, with structural freshness explicitly marked as
+    /// missing. No artifact is created until an explicit scaffold refresh.
+    ///
+    /// # Errors
+    /// Returns a typed failure when neither an existing conventional scaffold
+    /// nor an owning Git worktree can be discovered.
+    pub fn discover_session(working_directory: &Path) -> Result<Self, MachineError> {
+        match Self::load(None, working_directory) {
+            Ok(context) => Ok(context),
+            Err(error) if error.kind == ErrorKind::NotFound => {
+                let repository_root =
+                    crate::scaffold::repository_root(working_directory).map_err(|source| {
+                        MachineError::new(
+                            ErrorKind::NotFound,
+                            format!("discover repository session: {source}"),
+                            true,
+                        )
+                        .with_detail("start", working_directory.display().to_string())
+                    })?;
+                let dataset_path = repository_root.join(DEFAULT_SCAFFOLD);
+                let annotation_path = adjacent_annotation_path(&dataset_path);
+                let model = ArchitectureModel::default();
+                let overlay = Overlay::build(&model, Vec::<Annotation>::new(), OrphanMode::Warn)
+                    .map_err(|source| {
+                        MachineError::new(
+                            ErrorKind::Internal,
+                            format!("initialize empty repository session: {source}"),
+                            true,
+                        )
+                    })?;
+                let structural_freshness =
+                    freshness::structural_freshness(Some(&repository_root), None);
+                Ok(Self {
+                    artifact_root: repository_root.clone(),
+                    repository_root: Some(repository_root),
+                    dataset_path,
+                    annotation_path,
+                    structural_freshness,
+                    model,
+                    overlay,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Load a dataset and optionally bind repository-aware services to an explicit Git worktree.
     ///
     /// # Errors

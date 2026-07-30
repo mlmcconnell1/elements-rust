@@ -244,6 +244,9 @@ pub fn capabilities() -> WorkflowCapabilities {
 pub struct WorkflowAuthority {
     pub provider: &'static str,
     pub authoritative_record_families: Vec<&'static str>,
+    /// Record families that explain implementation causality but never supply
+    /// architecture evidence or cross-provider lifecycle conclusions.
+    pub causal_metadata_record_families: Vec<&'static str>,
     pub unsupported_authority_claims: Vec<&'static str>,
 }
 
@@ -583,8 +586,12 @@ impl<'a> V6ArchitectureEvaluator<'a> {
         reconciliation_revision_id: &str,
         detail: WorkflowDetail,
     ) -> Result<Vec<WorkflowItem>, MachineError> {
-        let mut items =
-            explanation_items(self.dataset.v6_records, reconciliation_revision_id, detail)?;
+        let mut items = explanation_items(
+            self.dataset.v6_records,
+            self.dataset.change_records,
+            reconciliation_revision_id,
+            detail,
+        )?;
         items.sort_by_key(item_sort_key);
         Ok(items)
     }
@@ -1406,6 +1413,7 @@ fn reconcile_items(
 
 fn explanation_items(
     records: &[V6Record],
+    change_records: &[ElementChangeLedgerRecord],
     reconciliation_revision_id: &str,
     detail: WorkflowDetail,
 ) -> Result<Vec<WorkflowItem>, MachineError> {
@@ -1491,7 +1499,41 @@ fn explanation_items(
             _ => {}
         }
     }
+    items.extend(reconciliation_change_items(change_records, reconciliation));
     Ok(items)
+}
+
+fn reconciliation_change_items(
+    change_records: &[ElementChangeLedgerRecord],
+    reconciliation: &ReconciliationRecord,
+) -> Vec<WorkflowItem> {
+    let matching_change_ids = change_records
+        .iter()
+        .filter_map(|record| match record {
+            ElementChangeLedgerRecord::Change(change)
+                if change.reconciliation_anchors().iter().any(|anchor| {
+                    anchor.reconciliation_revision_id == reconciliation.revision_id
+                        && anchor.reconciliation_content_witness == reconciliation.content_witness
+                }) =>
+            {
+                Some(change.change_id().clone())
+            }
+            ElementChangeLedgerRecord::Change(_) | ElementChangeLedgerRecord::Amendment(_) => None,
+        })
+        .collect::<BTreeSet<_>>();
+    change_records
+        .iter()
+        .filter(|record| match record {
+            ElementChangeLedgerRecord::Change(change) => {
+                matching_change_ids.contains(change.change_id())
+            }
+            ElementChangeLedgerRecord::Amendment(amendment) => {
+                matching_change_ids.contains(amendment.target_change_id())
+            }
+        })
+        .cloned()
+        .map(WorkflowItem::ElementChange)
+        .collect()
 }
 
 fn lens_items(
@@ -1855,7 +1897,7 @@ fn derived_retrieval_trace(item: &WorkflowItem) -> Option<RetrievalTrace> {
         WorkflowItem::ElementChange(value) => {
             let bytes = serde_json::to_vec(value).ok()?;
             Some(RetrievalTrace {
-                record_type: "element_change_ledger_record",
+                record_type: "causal_element_change_metadata",
                 record_id: value.native_id().to_owned(),
                 revision_id: value.native_id().to_owned(),
                 content_witness: domain_witness(b"elements.workflow.change-record/v1\0", &bytes),
@@ -2115,8 +2157,8 @@ fn authority() -> WorkflowAuthority {
             "observation_coverage",
             "correspondence_revision",
             "reconciliation",
-            "element_change",
         ],
+        causal_metadata_record_families: vec!["element_change", "bead_reference"],
         unsupported_authority_claims: vec![
             "goal_fulfillment",
             "bead_state",
@@ -2183,7 +2225,7 @@ mod tests {
     use super::*;
 
     const GOLDEN: &str = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl");
-    const CHANGE: &str = r#"{"schema_version":"elements.change/3.0","record_type":"element_change","change_id":"change:api:v3","revision":1,"action":"modify","reason":"Implement exact relationship assertion","element_ids":["el:api"],"affected_observed_targets":[{"target_kind":"element","observed_element_id":"el:api","before_state_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","after_state_witness":"sha256:2222222222222222222222222222222222222222222222222222222222222222"}],"planned_assertion_anchors":[{"assertion_id":"assertion:no-bypass","assertion_revision_id":"assertion-revision:no-bypass:1","assertion_kind":"relationship","assertion_content_witness":"sha256:75d686d0f62c7ea6df27a551a1496973daf231937d5ab38a11d35201f23a0877"}],"correspondence_anchors":[],"reconciliation_anchors":[],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work:api"}],"provenance":"managed","producer":"agent:codex","recorded_at":"2026-07-27T10:01:00Z","applicability":{"project_id":"project:test","repository":"widgets","commit":"def456"},"outcome":"completed"}"#;
+    const CHANGE: &str = r#"{"schema_version":"elements.change/3.0","record_type":"element_change","change_id":"change:api:v3","revision":1,"action":"modify","reason":"Implement exact relationship assertion","element_ids":["el:api"],"affected_observed_targets":[{"target_kind":"element","observed_element_id":"el:api","before_state_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","after_state_witness":"sha256:2222222222222222222222222222222222222222222222222222222222222222"}],"planned_assertion_anchors":[{"assertion_id":"assertion:no-bypass","assertion_revision_id":"assertion-revision:no-bypass:1","assertion_kind":"relationship","assertion_content_witness":"sha256:75d686d0f62c7ea6df27a551a1496973daf231937d5ab38a11d35201f23a0877"}],"correspondence_anchors":[],"reconciliation_anchors":[{"reconciliation_id":"reconciliation:system-local","reconciliation_revision_id":"reconciliation-revision:system-local:1","reconciliation_content_witness":"sha256:252050e49a4d6aa602835dd65b244ce00b5038ef24583ee45fb7288ab180914a"}],"bead_refs":[{"reference_version":"4.0","provider":"beads","record_kind":"issue","native_id":"work:api"}],"provenance":"managed","producer":"agent:codex","recorded_at":"2026-07-27T10:01:00Z","applicability":{"project_id":"project:test","repository":"widgets","commit":"def456"},"outcome":"completed"}"#;
     const AMENDMENT: &str = r#"{"schema_version":"elements.change_amendment/1.0","record_type":"change_amendment","amendment_id":"amendment:api-stale","target_change_id":"change:api:v3","revision":1,"action":{"kind":"staleness"},"reason":"Observation superseded","producer":"human:reviewer","recorded_at":"2026-07-28T01:00:00Z"}"#;
 
     fn records() -> Vec<V6Record> {
@@ -2729,19 +2771,56 @@ mod tests {
     #[test]
     fn concise_and_expert_roles_share_authority_but_expert_preserves_trace() {
         let records = records();
+        let changes = changes();
         let mut workflow = request(WorkflowOperationRequest::ExplainViolation {
             reconciliation_revision_id: "reconciliation-revision:system-local:1".into(),
         });
         workflow.detail = WorkflowDetail::Concise;
-        let concise = execute(&records, &workflow).unwrap();
+        let concise = execute_dataset(
+            WorkflowDataset {
+                v6_records: &records,
+                change_records: &changes,
+            },
+            &workflow,
+        )
+        .unwrap();
         workflow.detail = WorkflowDetail::Expert;
-        let expert = execute(&records, &workflow).unwrap();
+        let expert = execute_dataset(
+            WorkflowDataset {
+                v6_records: &records,
+                change_records: &changes,
+            },
+            &workflow,
+        )
+        .unwrap();
         assert_eq!(concise.authority, expert.authority);
         assert!(concise.retrieval_trace.is_empty());
         assert!(!expert.retrieval_trace.is_empty());
         assert!(expert.items.iter().any(|item| {
             matches!(item, WorkflowItem::Correspondence(value)
                 if !value.candidates.is_empty() && !value.input_witnesses.is_empty())
+        }));
+        assert!(expert.items.iter().any(|item| {
+            matches!(item, WorkflowItem::ElementChange(value)
+                if value.native_id() == "change:api:v3")
+        }));
+        assert!(expert.items.iter().any(|item| {
+            matches!(item, WorkflowItem::ElementChange(value)
+                if value.native_id() == "amendment:api-stale")
+        }));
+        assert_eq!(
+            expert.authority.causal_metadata_record_families,
+            ["element_change", "bead_reference"]
+        );
+        assert!(
+            !expert
+                .authority
+                .authoritative_record_families
+                .contains(&"bead_reference")
+        );
+        assert!(expert.retrieval_trace.iter().any(|trace| {
+            trace.record_type == "causal_element_change_metadata"
+                && trace.record_id == "change:api:v3"
         }));
     }
 
