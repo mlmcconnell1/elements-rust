@@ -76,6 +76,13 @@ The primary CLI is a conventional repository-discovering verb grammar:
 | `scaffold` | explicit deterministic refresh/check |
 | `approve` / `apply` | local digest-bound architecture decision gate |
 
+Bare `reconcile` derives stable project applicability from
+`.elements/elements.project.json`, defaults the conventional semantic plane,
+uses the current content-derived structural snapshot, and records the
+evaluation clock automatically. `explain` takes its exact reconciliation
+revision as the positional `<ID>`. Strict
+`elements.workflow/1.0` input remains an expert override for both verbs.
+
 Capability discovery, long-lived sessions, and the Rosetta provider negotiate
 the same typed operation registry used by these verbs. Transport code parses,
 frames, renders, and manages lifecycle; application services own behavior.

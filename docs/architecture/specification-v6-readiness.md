@@ -103,21 +103,25 @@ and migration-ledger paths but does not append to them.
 
 ```bash
 spec_v6_scratch="$(mktemp -d)"
+mkdir -p "$spec_v6_scratch/.elements"
 printf '%s\n' \
-  '{"schema_version":"elements.workflow/1.0","operation":"reconcile","page":{"limit":20,"max_bytes":65536,"max_tokens":16384}}' \
-  > "$spec_v6_scratch/reconcile.json"
-printf '%s\n' \
-  '{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:spec-v6-readiness"}' \
-  > "$spec_v6_scratch/elements.project.json"
+  '{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:test"}' \
+  > "$spec_v6_scratch/.elements/elements.project.json"
 : > "$spec_v6_scratch/elements.changes.jsonl"
 
 cargo run -p elements-cli -- capabilities \
   --contract-version 6.0 \
-  --project-metadata "$spec_v6_scratch/elements.project.json" \
+  --project-metadata "$spec_v6_scratch/.elements/elements.project.json" \
   --change-ledger "$spec_v6_scratch/elements.changes.jsonl"
 
 cargo run -p elements-cli -- reconcile \
-  --input "$spec_v6_scratch/reconcile.json" \
+  --repo "$spec_v6_scratch" \
+  --v6-records testdata/specification-v6/wire-contracts.jsonl \
+  --change-ledger testdata/specification-v6/change-anchors.jsonl
+
+cargo run -p elements-cli -- explain \
+  reconciliation-revision:system-local:1 \
+  --repo "$spec_v6_scratch" \
   --v6-records testdata/specification-v6/wire-contracts.jsonl \
   --change-ledger testdata/specification-v6/change-anchors.jsonl
 

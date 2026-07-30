@@ -217,6 +217,7 @@ dependencies = [
 name = "elements-cli"
 version = "0.1.5"
 dependencies = [
+ "chrono",
  "clap",
  "elements-app",
  "elements-core",

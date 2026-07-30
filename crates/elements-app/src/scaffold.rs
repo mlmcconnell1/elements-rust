@@ -333,6 +333,44 @@ pub fn source_snapshot_for_repository(
     repo_root: &Path,
     languages: &BTreeSet<String>,
 ) -> Result<SourceSnapshotMetadata, ScaffoldError> {
+    let input_witnesses = source_input_witnesses_for_repository(repo_root, languages)?;
+    Ok(source_snapshot_metadata(&input_witnesses, languages))
+}
+
+/// Build the exact current source snapshot used by a default reconciliation run.
+///
+/// Its content witness is identical to the `current_witness` reported by
+/// structural freshness for the same repository and language selection. The
+/// deterministic structural source-set witness is also retained as the
+/// aggregate input, so ordinary CLI callers do not need to construct or repeat
+/// every per-file witness by hand.
+///
+/// # Errors
+/// Returns the same traversal, input-read, and language-selection failures as
+/// [`source_snapshot_for_repository`].
+pub fn reconciliation_snapshot_for_repository(
+    repo_root: &Path,
+    languages: &BTreeSet<String>,
+) -> Result<SnapshotWitness, ScaffoldError> {
+    let input_witnesses = source_input_witnesses_for_repository(repo_root, languages)?;
+    let metadata = source_snapshot_metadata(&input_witnesses, languages);
+    let aggregate_input = metadata.content_witness.clone();
+    Ok(SnapshotWitness {
+        snapshot_id: v6_id(format!(
+            "snapshot:{}",
+            &metadata.content_witness.as_str()[7..]
+        )),
+        content_witness: metadata.content_witness,
+        observed_at: v6_id("content-addressed"),
+        provider_id: v6_id("elements.source-extractors"),
+        input_witnesses: vec![aggregate_input],
+    })
+}
+
+fn source_input_witnesses_for_repository(
+    repo_root: &Path,
+    languages: &BTreeSet<String>,
+) -> Result<BTreeMap<String, ContentWitness>, ScaffoldError> {
     let extractors = default_extractors();
     let available: BTreeSet<_> = extractors.names().into_iter().map(str::to_owned).collect();
     let unsupported: Vec<_> = languages.difference(&available).cloned().collect();
@@ -373,7 +411,7 @@ pub fn source_snapshot_for_repository(
             witness_bytes(b"elements.source-input/1\0", &content),
         );
     }
-    Ok(source_snapshot_metadata(&input_witnesses, languages))
+    Ok(input_witnesses)
 }
 
 /// Read and validate the source snapshot embedded in the scaffold model record.
@@ -2353,6 +2391,21 @@ mod tests {
             "the witness records the exact source-selection policy"
         );
         assert_eq!(first.source_snapshot.input_count, 1);
+        let reconciliation_snapshot =
+            reconciliation_snapshot_for_repository(repo.path(), &options.languages)
+                .expect("current reconciliation snapshot");
+        assert_eq!(
+            reconciliation_snapshot.content_witness,
+            first.source_snapshot.content_witness
+        );
+        assert_eq!(reconciliation_snapshot.input_witnesses.len(), 1);
+        assert_eq!(
+            reconciliation_snapshot.snapshot_id.as_str(),
+            format!(
+                "snapshot:{}",
+                &first.source_snapshot.content_witness.as_str()[7..]
+            )
+        );
         let model = elements_core::ArchitectureModel::from_records(first.records.clone())
             .expect("generated records form a valid architecture model");
         assert_eq!(

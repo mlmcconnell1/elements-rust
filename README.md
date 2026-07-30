@@ -41,9 +41,19 @@ the conventional repository and artifacts automatically. Do not hand-edit
 `.elements/elements.scaffold.jsonl` or
 `.elements/elements.registry.jsonl`.
 
-`reconcile` and `explain` likewise discover
-`.elements/elements.v6.jsonl` and `.elements/elements.changes.jsonl`; explicit
-`--v6-records` and `--change-ledger` paths remain available for offline inputs.
+`reconcile` likewise discovers the project identity, current structural
+snapshot, `.elements/elements.v6.jsonl`, and
+`.elements/elements.changes.jsonl`. `explain` accepts the exact retained
+reconciliation revision directly:
+
+```bash
+elements-rust reconcile
+elements-rust explain <RECONCILIATION_REVISION_ID>
+```
+
+Explicit `--v6-records` and `--change-ledger` paths remain available for
+offline inputs. Both commands also retain strict `--input`/`--stdin`
+`elements.workflow/1.0` requests as expert overrides.
 
 Architecture mutations use a retained digest-addressable review flow:
 

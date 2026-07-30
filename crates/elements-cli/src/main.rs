@@ -1,7 +1,7 @@
 #![recursion_limit = "256"]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::{self, Read},
@@ -16,6 +16,7 @@ use arch_app::robot_read::{RobotFilter, filtered_ids, node, search, summary};
 use arch_app::robot_reconcile::IntentEvaluationOptions;
 use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
+use chrono::{SecondsFormat, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use elements_app as arch_app;
 use elements_schema as arch_schema;
@@ -623,9 +624,9 @@ enum PrimaryCommand {
     /// Preview and retain one exact digest-addressable architecture mutation.
     Plan(PrimaryPlanCli),
     /// Reconcile observed structure with accepted architecture intent.
-    Reconcile(PrimaryWorkflowCli),
+    Reconcile(PrimaryReconcileCli),
     /// Explain one exact retained v6 reconciliation revision.
-    Explain(PrimaryWorkflowCli),
+    Explain(PrimaryExplainCli),
     /// Extract deterministic architecture facts from a repository.
     Scaffold(ScaffoldCli),
     /// Approve an exact, digest-bound architecture mutation proposal.
@@ -766,13 +767,7 @@ struct PrimaryImpactCli {
 }
 
 #[derive(Clone, Debug, Args)]
-struct PrimaryWorkflowCli {
-    /// Strict elements.workflow/1.0 JSON request.
-    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
-    input: Option<PathBuf>,
-    /// Read the strict workflow request from standard input.
-    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
-    stdin: bool,
+struct PrimaryWorkflowArtifactsCli {
     /// Repository root used for conventional artifact discovery.
     #[arg(long, value_name = "PATH")]
     repo: Option<PathBuf>,
@@ -782,6 +777,46 @@ struct PrimaryWorkflowCli {
     /// Immutable Element-change ledger.
     #[arg(long = "change-ledger", value_name = "PATH")]
     change_ledger: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReconcileCli {
+    /// Strict elements.workflow/1.0 reconcile request (expert override).
+    #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
+    input: Option<PathBuf>,
+    /// Read the strict expert reconcile request from standard input.
+    #[arg(long, conflicts_with = "input")]
+    stdin: bool,
+    #[command(flatten)]
+    artifacts: PrimaryWorkflowArtifactsCli,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryExplainCli {
+    /// Exact retained reconciliation revision to explain.
+    #[arg(
+        value_name = "RECONCILIATION_REVISION_ID",
+        required_unless_present_any = ["input", "stdin"],
+        conflicts_with_all = ["input", "stdin"]
+    )]
+    reconciliation_revision_id: Option<String>,
+    /// Strict elements.workflow/1.0 explain request (expert override).
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present_any = ["reconciliation_revision_id", "stdin"],
+        conflicts_with_all = ["reconciliation_revision_id", "stdin"]
+    )]
+    input: Option<PathBuf>,
+    /// Read the strict expert explain request from standard input.
+    #[arg(
+        long,
+        required_unless_present_any = ["reconciliation_revision_id", "input"],
+        conflicts_with_all = ["reconciliation_revision_id", "input"]
+    )]
+    stdin: bool,
+    #[command(flatten)]
+    artifacts: PrimaryWorkflowArtifactsCli,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1462,12 +1497,13 @@ impl PrimaryWorkflowOperation {
 }
 
 fn read_primary_workflow_request(
-    options: &PrimaryWorkflowCli,
+    input: Option<&Path>,
+    stdin: bool,
     working_directory: &Path,
 ) -> Result<arch_app::workflow_v6::WorkflowRequest, MachineError> {
     let maximum = arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES;
     let mut bytes = Vec::new();
-    if options.stdin {
+    if stdin {
         io::stdin()
             .take((maximum + 1) as u64)
             .read_to_end(&mut bytes)
@@ -1479,10 +1515,8 @@ fn read_primary_workflow_request(
                 )
             })?;
     } else {
-        let path = options
-            .input
-            .as_deref()
-            .ok_or_else(|| invalid("primary v6 workflow requires --input or --stdin"))?;
+        let path =
+            input.ok_or_else(|| invalid("primary v6 workflow requires --input or --stdin"))?;
         let path = resolve_cli_path(path, working_directory);
         fs::File::open(&path)
             .and_then(|file| file.take((maximum + 1) as u64).read_to_end(&mut bytes))
@@ -1517,13 +1551,29 @@ fn read_primary_workflow_request(
     })
 }
 
-fn run_primary_workflow(
-    options: &PrimaryWorkflowCli,
-    expected: PrimaryWorkflowOperation,
+fn primary_workflow_artifact_root(
+    options: &PrimaryWorkflowArtifactsCli,
     working_directory: &Path,
-    stdout: &mut impl io::Write,
+) -> PathBuf {
+    options.repo.as_deref().map_or_else(
+        || {
+            arch_app::robot_impact::repository_root(working_directory)
+                .or_else(|| {
+                    working_directory
+                        .ancestors()
+                        .find(|ancestor| ancestor.join(".elements").is_dir())
+                        .map(Path::to_path_buf)
+                })
+                .unwrap_or_else(|| working_directory.to_path_buf())
+        },
+        |repo| resolve_cli_path(repo, working_directory),
+    )
+}
+
+fn validate_primary_workflow_operation(
+    request: &arch_app::workflow_v6::WorkflowRequest,
+    expected: PrimaryWorkflowOperation,
 ) -> Result<(), MachineError> {
-    let request = read_primary_workflow_request(options, working_directory)?;
     let actual = match &request.operation {
         arch_app::workflow_v6::WorkflowOperationRequest::Reconcile { .. } => {
             PrimaryWorkflowOperation::Reconcile
@@ -1545,19 +1595,121 @@ fn run_primary_workflow(
                 .with_detail("actual_operation", actual.as_str()),
         );
     }
-    let artifact_root = options.repo.as_deref().map_or_else(
-        || {
-            arch_app::robot_impact::repository_root(working_directory)
-                .or_else(|| {
-                    working_directory
-                        .ancestors()
-                        .find(|ancestor| ancestor.join(".elements").is_dir())
-                        .map(Path::to_path_buf)
+    Ok(())
+}
+
+fn default_reconciliation_languages(
+    artifact_root: &Path,
+) -> Result<BTreeSet<String>, MachineError> {
+    match DatasetContext::load(None, artifact_root) {
+        Ok(context) => arch_app::scaffold::source_snapshot_from_model(&context.model)
+            .map_err(|error| invalid(&format!("read recorded source snapshot: {error}")))
+            .map(|snapshot| {
+                snapshot.map_or_else(BTreeSet::new, |snapshot| {
+                    snapshot.languages.into_iter().collect()
                 })
-                .unwrap_or_else(|| working_directory.to_path_buf())
+            }),
+        Err(error) if error.kind == arch_app::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn default_reconcile_request(
+    artifact_root: &Path,
+) -> Result<arch_app::workflow_v6::WorkflowRequest, MachineError> {
+    let metadata_path = artifact_root.join(arch_app::change_provider::DEFAULT_PROJECT_METADATA);
+    let metadata = arch_app::change_provider::load_project_metadata(&metadata_path)?;
+    let languages = default_reconciliation_languages(artifact_root)?;
+    let snapshot =
+        arch_app::scaffold::reconciliation_snapshot_for_repository(artifact_root, &languages)
+            .map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::InvalidInput,
+                    format!(
+                        "compute current structural snapshot for {}: {error}",
+                        artifact_root.display()
+                    ),
+                    true,
+                )
+                .with_detail("repository", artifact_root.display().to_string())
+            })?;
+    let applicability = arch_schema::ApplicabilityContext {
+        project_id: metadata.project_id().clone(),
+        semantic_plane: Some(
+            arch_schema::V6Identity::new("semantic").expect("built-in semantic plane is valid"),
+        ),
+        repository: None,
+        revision: None,
+        branch: None,
+        scope_element_ids: Vec::new(),
+        scope_path_patterns: Vec::new(),
+        language: None,
+        analyzer_id: None,
+        analyzer_version: None,
+        build_profile: None,
+        build_features: Vec::new(),
+        build_target: None,
+        dependency_resolution_witness: None,
+        environment: None,
+        configuration_witness: None,
+        deployment_target: None,
+        runtime_interval: None,
+        extensions: BTreeMap::new(),
+    };
+    let evaluated_at =
+        arch_schema::V6Identity::new(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true))
+            .map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("construct current reconciliation timestamp: {error}"),
+                    false,
+                )
+            })?;
+    let producer_version = arch_schema::V6Identity::new(
+        arch_schema::V6_RECONCILIATION_SCHEMA_VERSION,
+    )
+    .map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("construct reconciliation producer version: {error}"),
+            false,
+        )
+    })?;
+    Ok(arch_app::workflow_v6::WorkflowRequest {
+        schema_version: arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
+        role: arch_app::workflow_v6::WorkflowRole::default(),
+        detail: arch_app::workflow_v6::WorkflowDetail::default(),
+        page: arch_app::workflow_v6::WorkflowPageRequest::default(),
+        operation: arch_app::workflow_v6::WorkflowOperationRequest::Reconcile {
+            applicability,
+            snapshot,
+            producer_version,
+            evaluated_at,
         },
-        |repo| resolve_cli_path(repo, working_directory),
-    );
+    })
+}
+
+fn positional_explain_request(
+    reconciliation_revision_id: String,
+) -> arch_app::workflow_v6::WorkflowRequest {
+    arch_app::workflow_v6::WorkflowRequest {
+        schema_version: arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
+        role: arch_app::workflow_v6::WorkflowRole::default(),
+        detail: arch_app::workflow_v6::WorkflowDetail::Expert,
+        page: arch_app::workflow_v6::WorkflowPageRequest::default(),
+        operation: arch_app::workflow_v6::WorkflowOperationRequest::ExplainViolation {
+            reconciliation_revision_id,
+        },
+    }
+}
+
+fn execute_primary_workflow(
+    options: &PrimaryWorkflowArtifactsCli,
+    request: &arch_app::workflow_v6::WorkflowRequest,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let artifact_root = primary_workflow_artifact_root(options, working_directory);
     let records = options.v6_records.as_deref().map_or_else(
         || artifact_root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
         |path| resolve_cli_path(path, working_directory),
@@ -1572,7 +1724,7 @@ fn run_primary_workflow(
             v6_records: &dataset.v6_records,
             change_records: &dataset.change_records,
         },
-        &request,
+        request,
     )?;
     serde_json::to_writer(&mut *stdout, &response).map_err(|error| {
         MachineError::new(
@@ -1588,6 +1740,39 @@ fn run_primary_workflow(
             true,
         )
     })
+}
+
+fn run_primary_reconcile(
+    options: &PrimaryReconcileCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request = if options.input.is_some() || options.stdin {
+        read_primary_workflow_request(options.input.as_deref(), options.stdin, working_directory)?
+    } else {
+        default_reconcile_request(&primary_workflow_artifact_root(
+            &options.artifacts,
+            working_directory,
+        ))?
+    };
+    validate_primary_workflow_operation(&request, PrimaryWorkflowOperation::Reconcile)?;
+    execute_primary_workflow(&options.artifacts, &request, working_directory, stdout)
+}
+
+fn run_primary_explain(
+    options: &PrimaryExplainCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request = if let Some(reconciliation_revision_id) =
+        options.reconciliation_revision_id.clone()
+    {
+        positional_explain_request(reconciliation_revision_id)
+    } else {
+        read_primary_workflow_request(options.input.as_deref(), options.stdin, working_directory)?
+    };
+    validate_primary_workflow_operation(&request, PrimaryWorkflowOperation::ExplainViolation)?;
+    execute_primary_workflow(&options.artifacts, &request, working_directory, stdout)
 }
 
 fn read_primary_gate_request<T: serde::de::DeserializeOwned>(
@@ -1814,23 +1999,13 @@ fn run_primary(
             };
         }
         PrimaryCommand::Reconcile(options) => {
-            return match run_primary_workflow(
-                options,
-                PrimaryWorkflowOperation::Reconcile,
-                working_directory,
-                stdout,
-            ) {
+            return match run_primary_reconcile(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
                 Err(error) => machine_failure(stderr, error),
             };
         }
         PrimaryCommand::Explain(options) => {
-            return match run_primary_workflow(
-                options,
-                PrimaryWorkflowOperation::ExplainViolation,
-                working_directory,
-                stdout,
-            ) {
+            return match run_primary_explain(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
                 Err(error) => machine_failure(stderr, error),
             };
@@ -4513,7 +4688,60 @@ mod tests {
             include_bytes!("../../../testdata/specification-v6/change-anchors.jsonl"),
         )
         .unwrap();
+        fs::write(
+            root.path().join(".elements/elements.project.json"),
+            br#"{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:test"}"#,
+        )
+        .unwrap();
         root
+    }
+
+    #[test]
+    fn canonical_reconcile_defaults_repository_owned_witnesses() {
+        let root = v6_workflow_fixture();
+        let expected_snapshot = arch_app::scaffold::reconciliation_snapshot_for_repository(
+            root.path(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "reconcile"],
+                &root.path().join("nested"),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(response["operation"], "reconcile");
+        let record = &response["items"][0]["value"]["record"];
+        assert_eq!(
+            record["applicability"]["project_id"],
+            serde_json::json!("project:test")
+        );
+        assert_eq!(
+            record["snapshot"]["content_witness"],
+            expected_snapshot.content_witness.as_str()
+        );
+        assert_eq!(
+            record["snapshot"]["input_witnesses"],
+            serde_json::to_value(expected_snapshot.input_witnesses).unwrap()
+        );
+        assert_eq!(
+            record["producer_version"],
+            arch_schema::V6_RECONCILIATION_SCHEMA_VERSION
+        );
+        assert!(
+            record["evaluated_at"]
+                .as_str()
+                .is_some_and(|value| value.ends_with('Z'))
+        );
+        assert!(stderr.is_empty());
     }
 
     #[test]
@@ -4589,8 +4817,26 @@ mod tests {
     }
 
     #[test]
-    fn canonical_explain_discovers_conventional_v6_artifacts() {
+    fn canonical_explain_accepts_positional_id_and_strict_override() {
         let root = v6_workflow_fixture();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "explain", "reconciliation-revision:system-local:1"],
+                &root.path().join("nested"),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(response["operation"], "explain_violation");
+        assert!(!response["retrieval_trace"].as_array().unwrap().is_empty());
+        assert!(stderr.is_empty());
+
         fs::write(
             root.path().join("nested/request.json"),
             br#"{
@@ -4600,8 +4846,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
+        stdout.clear();
         assert_eq!(
             run_from(
                 ["x", "explain", "--input", "request.json"],
@@ -4613,9 +4858,6 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&stderr)
         );
-        let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(response["operation"], "explain_violation");
-        assert!(stderr.is_empty());
     }
 
     #[test]
