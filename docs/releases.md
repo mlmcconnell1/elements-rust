@@ -84,6 +84,11 @@ and ARM64, macOS x86-64 and ARM64, and Windows x86-64.
 
 ## Publish and verify
 
+Release preview, release, and publish work begins only after an explicit owner
+decision. The `Paired release preview` GitHub workflow is manual-only; tags,
+GitHub releases, package publication, and artifact uploads are not triggered by
+pushes or pull requests.
+
 Create release commits and tags only after required gates pass. Push product
 commits and tags in each repository, publish artifacts, then install them in a
 clean environment and repeat the smoke workflow. Record in the release evidence:

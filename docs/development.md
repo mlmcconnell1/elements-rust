@@ -51,6 +51,11 @@ cargo test --workspace --all-features
 cargo build --workspace --all-features
 ```
 
+GitHub Actions does not repeat these gates automatically on pushes or pull
+requests. The `CI` workflow is manual-only and is run with `workflow_dispatch`
+when the owner wants remote-run evidence. Local quality gates remain required
+before landing changes.
+
 Machine interfaces write only their declared JSON, JSONL, or framed protocol to
 stdout. Logs and human diagnostics belong on stderr. Changes to schemas,
 identity, robot output, artifacts, extraction, or the Go/Rust session boundary
