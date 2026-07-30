@@ -82,6 +82,14 @@ names the five retained operations:
 | `workflows_v6.explain_violation` | `workflow/explainViolation` | `explain_violation` |
 | `workflows_v6.show_lens` | `workflow/showLens` | `show_lens` |
 
+Protocol 1.2 also advertises `structural_registry_version` and a bounded
+`structural_operations` collection. Each entry's `canonical_transport` is an
+executable dotted session route, such as `session:structural.node`; the server
+does not advertise registry entries for which the session adapter has no
+handler. The older slash-delimited spellings remain hidden, deprecated aliases
+and dispatch to the same handler while consumers migrate. Canonical routes are
+unavailable when the negotiated version is below 1.2.
+
 The server omits all 1.2-only capability fields after a 1.0 or 1.1
 negotiation, preserving the exact legacy initialization result shape. It
 rejects every 1.2-only method with `-32601` and

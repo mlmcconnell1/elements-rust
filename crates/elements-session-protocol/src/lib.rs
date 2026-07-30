@@ -50,6 +50,27 @@ pub mod method {
     pub const EXIT: &str = "exit";
 }
 
+/// Canonical session routes negotiated through the operation registry.
+///
+/// The slash-delimited names in [`method`] remain temporary compatibility
+/// aliases for clients that negotiated the original viewer protocol.
+pub mod canonical_method {
+    pub const ARCHITECTURE_ASSERTION_LIST: &str = "architecture.assertion.list";
+    pub const ARCHITECTURE_ASSERTION_SHOW: &str = "architecture.assertion.show";
+    pub const ARCHITECTURE_EXPLAIN: &str = "architecture.explain";
+    pub const ARCHITECTURE_LENS_LIST: &str = "architecture.lens.list";
+    pub const ARCHITECTURE_RECONCILE: &str = "architecture.reconcile";
+    pub const CHANGE_INSPECT: &str = "change.inspect";
+    pub const STRUCTURAL_CYCLES: &str = "structural.cycles";
+    pub const STRUCTURAL_GRAPH: &str = "structural.graph";
+    pub const STRUCTURAL_IMPACT: &str = "structural.impact";
+    pub const STRUCTURAL_LAYERS: &str = "structural.layers";
+    pub const STRUCTURAL_NODE: &str = "structural.node";
+    pub const STRUCTURAL_SCAFFOLD_REFRESH: &str = "structural.scaffold.refresh";
+    pub const STRUCTURAL_SEARCH: &str = "structural.search";
+    pub const STRUCTURAL_SUMMARY: &str = "structural.summary";
+}
+
 pub mod event {
     pub const INITIALIZATION_PROGRESS: &str = "session/initializationProgress";
     pub const PROGRESS: &str = "$/progress";
@@ -1302,7 +1323,7 @@ mod tests {
             supports_continuation: false,
             freshness: "reported".into(),
             evidence: "optional".into(),
-            canonical_transport: "session:view/node".into(),
+            canonical_transport: "session:structural.node".into(),
             aliases: vec![StructuralOperationAlias {
                 name: "view/node".into(),
                 hidden: true,
@@ -1334,7 +1355,7 @@ mod tests {
                 "supports_continuation": false,
                 "freshness": "reported",
                 "evidence": "optional",
-                "canonical_transport": "session:view/node",
+                "canonical_transport": "session:structural.node",
                 "aliases": [{
                     "name": "view/node",
                     "hidden": true,
@@ -1386,6 +1407,20 @@ mod tests {
             method::CANCEL,
             method::SHUTDOWN,
             method::EXIT,
+            canonical_method::ARCHITECTURE_ASSERTION_LIST,
+            canonical_method::ARCHITECTURE_ASSERTION_SHOW,
+            canonical_method::ARCHITECTURE_EXPLAIN,
+            canonical_method::ARCHITECTURE_LENS_LIST,
+            canonical_method::ARCHITECTURE_RECONCILE,
+            canonical_method::CHANGE_INSPECT,
+            canonical_method::STRUCTURAL_CYCLES,
+            canonical_method::STRUCTURAL_GRAPH,
+            canonical_method::STRUCTURAL_IMPACT,
+            canonical_method::STRUCTURAL_LAYERS,
+            canonical_method::STRUCTURAL_NODE,
+            canonical_method::STRUCTURAL_SCAFFOLD_REFRESH,
+            canonical_method::STRUCTURAL_SEARCH,
+            canonical_method::STRUCTURAL_SUMMARY,
         ];
         for method in methods {
             assert!(

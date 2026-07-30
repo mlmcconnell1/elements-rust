@@ -13,7 +13,7 @@ use elements_app::{
     change_ledger::{self, DEFAULT_CHANGE_LEDGER},
     freshness::{FreshnessOptions, assess},
     intent_migration,
-    operation_registry::{self, Transport},
+    operation_registry::{self, OperationId, Transport},
     robot_analysis::shortest_path_response,
     robot_graph::{GraphFilter, cycles_response, graph_page, hotspots_response},
     robot_impact::{ChangeMode, ImpactService},
@@ -70,10 +70,50 @@ fn v12_workflow_method(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
+    match operation {
+        OperationId::ArchitectureAssertionList => Some(method::PLAN_HIERARCHY),
+        OperationId::ArchitectureAssertionShow => Some(method::PLAN_NODE),
+        OperationId::ArchitectureExplain => Some(method::V6_EXPLAIN_VIOLATION),
+        OperationId::ArchitectureLensList => Some(method::V6_SHOW_LENS),
+        OperationId::ArchitectureReconcile => Some(method::RECONCILE),
+        OperationId::ChangeInspect => Some(method::ELEMENT_CHANGE),
+        OperationId::StructuralCycles => Some(method::CYCLES),
+        OperationId::StructuralGraph => Some(method::GRAPH),
+        OperationId::StructuralImpact => Some(method::IMPACT),
+        OperationId::StructuralLayers => Some(method::LAYERS),
+        OperationId::StructuralNode => Some(method::NODE),
+        OperationId::StructuralScaffoldRefresh => Some(method::REFRESH),
+        OperationId::StructuralSearch => Some(method::SEARCH),
+        OperationId::StructuralSummary => Some(method::HIERARCHY),
+        _ => None,
+    }
+}
+
+fn canonical_session_operation(
+    name: &str,
+) -> Option<&'static operation_registry::OperationDescriptor> {
+    let operation = operation_registry::operation(name)?;
+    operation
+        .transports
+        .iter()
+        .any(|binding| binding.transport == Transport::Session && binding.route == name)
+        .then_some(operation)
+}
+
+fn canonical_session_dispatch_method(name: &str) -> Option<&'static str> {
+    canonical_session_operation(name).and_then(|operation| canonical_session_dispatch(operation.id))
+}
+
+fn session_dispatch_method(name: &str) -> &str {
+    canonical_session_dispatch_method(name).unwrap_or(name)
+}
+
 fn structural_operation_capabilities() -> Vec<StructuralOperationCapability> {
     operation_registry::operations()
         .iter()
         .filter_map(|operation| {
+            canonical_session_dispatch(operation.id)?;
             let binding = operation
                 .transports
                 .iter()
@@ -413,7 +453,24 @@ impl<W: Write> Server<W> {
             )?;
             return Ok(false);
         }
-        if let Some(capability) = v11_only_method_capability(name)
+        if canonical_session_dispatch_method(name).is_some() && !self.supports_v12() {
+            self.error(
+                message.id,
+                error_code::METHOD_NOT_FOUND,
+                "canonical session method is unavailable for the negotiated protocol version",
+                "unsupported_protocol_method",
+                false,
+                Some(json!({
+                    "method": name,
+                    "capability": "structural_operations",
+                    "required_version": {"major": 1, "minor": 2},
+                    "negotiated_version": self.negotiated_version,
+                })),
+            )?;
+            return Ok(false);
+        }
+        let dispatch_name = session_dispatch_method(name);
+        if let Some(capability) = v11_only_method_capability(dispatch_name)
             && !self.supports_v11()
         {
             self.error(
@@ -431,7 +488,7 @@ impl<W: Write> Server<W> {
             )?;
             return Ok(false);
         }
-        if let Some((_, capability)) = v12_workflow_method(name)
+        if let Some((_, capability)) = v12_workflow_method(dispatch_name)
             && !self.supports_v12()
         {
             self.error(
@@ -465,14 +522,14 @@ impl<W: Write> Server<W> {
             return Ok(false);
         }
         let request_id = message.id.clone();
-        match name {
+        match dispatch_name {
             method::OPEN => self.open(message)?,
             method::V6_PROPOSE_ARCHITECTURE
             | method::V6_REVIEW_ARCHITECTURE_PROPOSAL
             | method::V6_RECONCILE
             | method::V6_EXPLAIN_VIOLATION
             | method::V6_SHOW_LENS => {
-                let method_name = name.to_owned();
+                let method_name = dispatch_name.to_owned();
                 self.v6_workflow(message, &method_name)?;
             }
             method::HIERARCHY => {
@@ -2197,10 +2254,7 @@ mod tests {
             structural_operations.len(),
             operation_registry::operations()
                 .iter()
-                .filter(|operation| operation
-                    .transports
-                    .iter()
-                    .any(|binding| binding.transport == Transport::Session))
+                .filter(|operation| canonical_session_dispatch(operation.id).is_some())
                 .count()
         );
         let node = structural_operations
@@ -2217,6 +2271,22 @@ mod tests {
             let id = operation["operation_id"].as_str().unwrap();
             !id.contains("context") && !id.contains("task")
         }));
+        assert!(structural_operations.iter().all(|operation| {
+            canonical_session_operation(
+                operation["canonical_transport"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("session:")
+                    .unwrap(),
+            )
+            .and_then(|descriptor| canonical_session_dispatch(descriptor.id))
+            .is_some()
+        }));
+        assert!(
+            structural_operations
+                .iter()
+                .all(|operation| operation["operation_id"] != "architecture.mutation.apply")
+        );
 
         let request: WorkflowRequest = serde_json::from_value(workflow_request.clone()).unwrap();
         let direct =
@@ -2409,6 +2479,89 @@ mod tests {
             (8, &expected_missing_changes),
         ] {
             assert_session_machine_error(reply(id), expected);
+        }
+    }
+
+    #[test]
+    fn canonical_structural_node_dispatches_with_deprecated_alias_parity() {
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
+        let params = json!({
+            "session_id": "session-1",
+            "revision": 1,
+            "id": "pkg:pkg/loader"
+        });
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": protocol::SUPPORTED_VERSIONS,
+                    "client": {"name": "viewer", "version": "1"},
+                    "capabilities": {}
+                }),
+            ),
+            request(2, method::OPEN, json!({"input": dataset})),
+            request(
+                3,
+                protocol::canonical_method::STRUCTURAL_NODE,
+                params.clone(),
+            ),
+            request(4, method::NODE, params),
+        ];
+
+        let output = replies(&messages);
+        let canonical = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap();
+        let alias = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(4)))
+            .unwrap();
+        assert!(canonical.error.is_none());
+        assert_eq!(canonical.result, alias.result);
+    }
+
+    #[test]
+    fn every_advertised_canonical_session_route_reaches_a_handler() {
+        let capabilities = structural_operation_capabilities();
+        let mut messages = vec![request(
+            1,
+            method::INITIALIZE,
+            json!({
+                "protocol_name": protocol::PROTOCOL_NAME,
+                "supported_versions": protocol::SUPPORTED_VERSIONS,
+                "client": {"name": "viewer", "version": "1"},
+                "capabilities": {}
+            }),
+        )];
+        for (offset, capability) in capabilities.iter().enumerate() {
+            messages.push(request(
+                i64::try_from(offset).unwrap() + 2,
+                capability
+                    .canonical_transport
+                    .strip_prefix("session:")
+                    .unwrap(),
+                json!({}),
+            ));
+        }
+
+        let output = replies(&messages);
+        for (offset, capability) in capabilities.iter().enumerate() {
+            let response = output
+                .iter()
+                .find(|message| {
+                    message.id == Some(RequestId::Number(i64::try_from(offset).unwrap() + 2))
+                })
+                .unwrap();
+            assert_ne!(
+                response.error.as_ref().map(|error| error.code),
+                Some(error_code::METHOD_NOT_FOUND),
+                "{} was advertised but did not dispatch",
+                capability.canonical_transport
+            );
         }
     }
 
