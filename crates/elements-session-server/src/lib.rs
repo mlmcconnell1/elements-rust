@@ -2791,6 +2791,9 @@ fn graph_filter(p: &ViewParams, context: Option<&DatasetContext>) -> GraphFilter
     let mut kinds = BTreeSet::new();
     for kind in &p.kinds {
         match kind.as_str() {
+            "directory" => {
+                kinds.insert(ElementKind::Directory);
+            }
             "file" => {
                 kinds.insert(ElementKind::File);
             }
@@ -2817,7 +2820,11 @@ fn graph_filter(p: &ViewParams, context: Option<&DatasetContext>) -> GraphFilter
         }
     }
     if kinds.is_empty() {
-        kinds.extend([ElementKind::File, ElementKind::Package]);
+        kinds.extend([
+            ElementKind::Directory,
+            ElementKind::File,
+            ElementKind::Package,
+        ]);
     }
     GraphFilter {
         production_only: p.scope == "production",
@@ -2864,6 +2871,28 @@ mod tests {
                 ElementKind::Var,
                 ElementKind::Method,
                 ElementKind::Field,
+            ])
+        );
+    }
+
+    #[test]
+    fn graph_filter_accepts_directory_and_includes_it_by_default() {
+        let directory = graph_filter(
+            &ViewParams {
+                kinds: vec!["directory".into()],
+                ..ViewParams::default()
+            },
+            None,
+        );
+        assert_eq!(directory.kinds, BTreeSet::from([ElementKind::Directory]));
+
+        let defaults = graph_filter(&ViewParams::default(), None);
+        assert_eq!(
+            defaults.kinds,
+            BTreeSet::from([
+                ElementKind::Directory,
+                ElementKind::File,
+                ElementKind::Package,
             ])
         );
     }

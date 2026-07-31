@@ -1,9 +1,12 @@
 use std::{
+    fs,
     io::{BufReader, Write},
     path::Path,
     process::{Command, Stdio},
 };
 
+use elements_app::scaffold::{ScaffoldOptions, generate_with_registry, write_artifact};
+use elements_schema::{ElementKind, Record};
 use elements_session_protocol::{self as protocol, Message, PeerInfo, RequestId, method};
 use elements_session_server::{read_frame, write_frame};
 use serde_json::json;
@@ -156,4 +159,172 @@ fn lifecycle_and_structural_session_conformance_is_exact_bounded_and_typed() {
     assert_eq!(node["path"], "pkg/loader/ccsm.go");
     assert_eq!(node["language"], "go");
     assert_eq!(node["facts"]["loc"], 220);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One framed lifecycle proves every directory projection from a generated scaffold.
+fn directory_scaffold_round_trips_hierarchy_node_search_and_graph() {
+    let fixture = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--quiet", "-b", "main"])
+            .arg(fixture.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        fixture.path().join("Cargo.toml"),
+        "[workspace]\nmembers=['org/app']\nresolver='3'\n",
+    )
+    .unwrap();
+    fs::create_dir_all(fixture.path().join("org/app/src")).unwrap();
+    fs::write(
+        fixture.path().join("org/app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.path().join("org/app/src/lib.rs"),
+        "pub fn run() {}\n",
+    )
+    .unwrap();
+    let elements = fixture.path().join(".elements");
+    let output = generate_with_registry(
+        fixture.path(),
+        &ScaffoldOptions::default(),
+        &elements.join("elements.registry.jsonl"),
+    )
+    .unwrap();
+    write_artifact(&output, &elements.join("elements.scaffold.jsonl")).unwrap();
+
+    let id = |kind, path: &str| {
+        output
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::Element(element)
+                    if element.kind == kind
+                        && element.semantic_locator.as_ref().is_some_and(|locator| {
+                            locator.repo_relative_path == path
+                                || (locator.repo_relative_path.is_empty()
+                                    && locator.package_path == path)
+                        }) =>
+                {
+                    Some(element.common.id.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {kind:?} at {path}"))
+    };
+    let org = id(ElementKind::Directory, "org");
+    let app_directory = id(ElementKind::Directory, "org/app");
+    let package = id(ElementKind::Package, "org/app");
+    let source = id(ElementKind::Directory, "org/app/src");
+    let file = id(ElementKind::File, "org/app/src/lib.rs");
+
+    let messages = [
+        request(
+            1,
+            method::INITIALIZE,
+            json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":protocol::SUPPORTED_VERSIONS,"client":PeerInfo{name:"directory-conformance".into(),version:"1".into()},"capabilities":{"progressive_hierarchy":true}}),
+        ),
+        request(
+            2,
+            method::OPEN,
+            json!({"input":".elements/elements.scaffold.jsonl"}),
+        ),
+        request(
+            3,
+            method::HIERARCHY,
+            json!({"session_id":"session-1","revision":1,"page_size":20}),
+        ),
+        request(
+            4,
+            method::HIERARCHY,
+            json!({"session_id":"session-1","revision":1,"parent_id":org,"page_size":20}),
+        ),
+        request(
+            5,
+            method::HIERARCHY,
+            json!({"session_id":"session-1","revision":1,"parent_id":app_directory,"page_size":20}),
+        ),
+        request(
+            6,
+            method::HIERARCHY,
+            json!({"session_id":"session-1","revision":1,"parent_id":package,"page_size":20}),
+        ),
+        request(
+            7,
+            method::NODE,
+            json!({"session_id":"session-1","revision":1,"id":source,"page_size":20}),
+        ),
+        request(
+            8,
+            method::SEARCH,
+            json!({"session_id":"session-1","revision":1,"query":"org/app/src","page_size":20}),
+        ),
+        request(
+            9,
+            method::GRAPH,
+            json!({"session_id":"session-1","revision":1,"root_id":org,"depth":4,"kinds":["directory","package","file"],"page_size":20}),
+        ),
+        request(10, method::SHUTDOWN, json!({})),
+        Message {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: Some(method::EXIT.into()),
+            params: None,
+            result: None,
+            error: None,
+        },
+    ];
+    let replies = run_session(fixture.path(), &messages);
+    let result = |id| {
+        replies
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(id)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+    };
+
+    assert_eq!(result(3)["items"][0]["id"], org);
+    assert_eq!(result(3)["items"][0]["kind"], "directory");
+    assert_eq!(result(4)["items"][0]["id"], app_directory);
+    assert_eq!(result(5)["items"][0]["id"], package);
+    assert_eq!(result(6)["items"][0]["id"], source);
+    let node = &result(7)["data"];
+    assert_eq!(node["kind"], "directory");
+    assert_eq!(node["path"], "org/app/src");
+    assert_eq!(node["language"], "");
+    assert_eq!(node["primary_parent_id"], package);
+    assert_eq!(node["total_children"], 1);
+
+    let search = result(8)["data"]["results"].as_array().unwrap();
+    let directory = search.iter().find(|item| item["id"] == source).unwrap();
+    assert_eq!(directory["kind"], "directory");
+    assert_eq!(directory["primary_parent_id"], package);
+
+    let graph = &result(9)["data"];
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 5);
+    assert!(
+        graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == source && node["kind"] == "directory")
+    );
+    let containments = graph["containments"].as_array().unwrap();
+    for (parent, child) in [
+        (&org, &app_directory),
+        (&app_directory, &package),
+        (&package, &source),
+        (&source, &file),
+    ] {
+        assert!(containments.iter().any(|edge| {
+            edge["parent_id"] == *parent && edge["child_id"] == *child && edge["is_primary"] == true
+        }));
+    }
 }

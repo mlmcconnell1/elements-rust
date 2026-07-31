@@ -881,6 +881,28 @@ mod tests {
         (root, context)
     }
 
+    fn directory_context() -> (tempfile::TempDir, DatasetContext) {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        let scaffold = root.path().join(DEFAULT_SCAFFOLD);
+        fs::write(
+            &scaffold,
+            concat!(
+                "{\"record_type\":\"model\",\"id\":\"model:test\",\"name\":\"test\",\"version\":\"0.1.0\"}\n",
+                "{\"record_type\":\"element\",\"id\":\"repo\",\"kind\":\"codebase\",\"name\":\"test\",\"semantic_locator\":{\"kind\":\"codebase\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"dir:src\",\"kind\":\"directory\",\"name\":\"src\",\"structural_level\":\"directory\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"src\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"pkg:app\",\"kind\":\"package\",\"name\":\"app\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"rust\",\"package_path\":\"src\",\"repo_relative_path\":\"src\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file:lib\",\"kind\":\"file\",\"name\":\"lib.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/lib.rs\"}}\n",
+                "{\"record_type\":\"containment\",\"id\":\"repo-src\",\"parent\":\"repo\",\"child\":\"dir:src\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"src-package\",\"parent\":\"dir:src\",\"child\":\"pkg:app\",\"containment_type\":\"package\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"package-file\",\"parent\":\"pkg:app\",\"child\":\"file:lib\",\"containment_type\":\"file\",\"is_primary\":true}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(&scaffold), root.path()).unwrap();
+        (root, context)
+    }
+
     fn request(value: Value) -> RosettaProviderRequest {
         serde_json::from_value(value).unwrap()
     }
@@ -1098,6 +1120,60 @@ mod tests {
         assert_eq!(result["nodes"].as_array().unwrap().len(), 1);
         assert_eq!(result["nodes"][0]["id"], "file:a");
         assert_eq!(result["truncated"], true);
+    }
+
+    #[test]
+    fn provider_preserves_directory_exact_anchor_and_graph_containment() {
+        let (_root, context) = directory_context();
+        let anchor = provider_request(&serde_json::json!({
+            "operation": "structural.node",
+            "anchor": "dir:src",
+            "related_limit": 10
+        }));
+        let response = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &anchor,
+        );
+        let node = &response.output.unwrap().result;
+        assert_eq!(node["kind"], "directory");
+        assert_eq!(node["path"], "src");
+        assert_eq!(node["language"], "");
+        assert_eq!(node["primary_parent_id"], "repo");
+        assert_eq!(node["total_children"], 1);
+
+        let graph = provider_request(&serde_json::json!({
+            "operation": "structural.graph",
+            "anchor": "dir:src",
+            "depth": 2,
+            "limit": 10
+        }));
+        let response = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &graph,
+        );
+        let graph = &response.output.unwrap().result;
+        assert!(
+            graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "dir:src" && item["kind"] == "directory")
+        );
+        assert!(
+            graph["containments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["parent_id"] == "dir:src"
+                    && edge["child_id"] == "pkg:app"
+                    && edge["is_primary"] == true)
+        );
     }
 
     #[test]

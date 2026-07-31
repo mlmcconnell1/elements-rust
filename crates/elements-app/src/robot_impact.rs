@@ -371,22 +371,7 @@ fn analyze(
         .collect::<Vec<_>>();
     let mut packages: BTreeMap<String, ImpactedNode> = BTreeMap::new();
     for node in &impacted {
-        let package = if graph
-            .node(&node.id)
-            .is_some_and(|e| e.kind == ElementKind::Package)
-        {
-            Some(node.id.clone())
-        } else {
-            context
-                .model
-                .primary_parent(&node.id)
-                .map(|c| c.parent.clone())
-                .filter(|id| {
-                    graph
-                        .node(id)
-                        .is_some_and(|e| e.kind == ElementKind::Package)
-                })
-        };
+        let package = nearest_package(context, &node.id);
         if let Some(id) = package
             && let Some(e) = graph.node(&id)
         {
@@ -446,6 +431,19 @@ fn analyze(
         summary,
         truncated: false,
     }
+}
+
+fn nearest_package(context: &DatasetContext, start: &str) -> Option<String> {
+    let mut current = start;
+    let mut seen = BTreeSet::new();
+    while seen.insert(current.to_owned()) {
+        let element = context.model.element(current)?;
+        if element.kind == ElementKind::Package {
+            return Some(element.common.id.clone());
+        }
+        current = &context.model.primary_parent(current)?.parent;
+    }
+    None
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip predicate signature
@@ -551,11 +549,75 @@ pub fn resolve_repository_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[derive(Clone)]
+    struct FixedChanges(Vec<ChangedFile>);
+
+    impl ChangeSource for FixedChanges {
+        fn changes(
+            &self,
+            _root: &Path,
+            _mode: &ChangeMode,
+        ) -> Result<Vec<ChangedFile>, MachineError> {
+            Ok(self.0.clone())
+        }
+    }
+
     #[test]
     fn parses_rename_and_orders() {
         let values = parse_name_status(b"M\0z.go\0R100\0old.go\0new.go\0").unwrap();
         assert_eq!(values[0].old_path.as_deref(), Some("old.go"));
         assert_eq!(values[0].path, "new.go");
         assert_eq!(values[1].path, "z.go");
+    }
+
+    #[test]
+    fn directory_containment_preserves_nearest_package_impact_without_fabricating_nodes() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet", "-b", "main"])
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"repo\",\"kind\":\"codebase\",\"name\":\"repo\",\"semantic_locator\":{\"kind\":\"codebase\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"pkg\",\"kind\":\"package\",\"name\":\"app\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"rust\",\"package_path\":\"app\",\"repo_relative_path\":\"app\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"dir\",\"kind\":\"directory\",\"name\":\"src\",\"structural_level\":\"directory\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"app/src\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"changed\",\"kind\":\"file\",\"name\":\"lib.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"app/src/lib.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"dependent\",\"kind\":\"file\",\"name\":\"main.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"app/src/main.rs\"}}\n",
+                "{\"record_type\":\"containment\",\"id\":\"repo-pkg\",\"parent\":\"repo\",\"child\":\"pkg\",\"containment_type\":\"package\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"pkg-dir\",\"parent\":\"pkg\",\"child\":\"dir\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"dir-changed\",\"parent\":\"dir\",\"child\":\"changed\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"dir-dependent\",\"parent\":\"dir\",\"child\":\"dependent\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"dependent-changed\",\"source\":\"dependent\",\"target\":\"changed\",\"kind\":\"import\"}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let response = ImpactService::new(FixedChanges(vec![ChangedFile {
+            path: "app/src/lib.rs".into(),
+            old_path: None,
+            status: "modified".into(),
+            node_id: None,
+            resolved: false,
+        }]))
+        .analyze(&context, &ChangeMode::Worktree, Some(3))
+        .unwrap();
+        assert_eq!(response.summary.nodes_changed, 1);
+        assert_eq!(response.summary.packages_affected, 1);
+        assert_eq!(response.impacted_packages[0].id, "pkg");
+        assert_eq!(response.impacted_packages[0].kind, "package");
+        assert!(
+            response
+                .impacted_nodes
+                .iter()
+                .all(|node| node.kind != "directory")
+        );
     }
 }

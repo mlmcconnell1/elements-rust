@@ -720,6 +720,81 @@ mod tests {
     }
 
     #[test]
+    fn directory_graph_preserves_primary_source_containment_neighborhoods() {
+        let m = model(&[
+            r#"{"record_type":"element","id":"repo","kind":"codebase","name":"repo","semantic_locator":{"kind":"codebase"}}"#,
+            r#"{"record_type":"element","id":"dir-org","kind":"directory","name":"org","structural_level":"directory","semantic_locator":{"kind":"directory","repo_relative_path":"org"}}"#,
+            r#"{"record_type":"element","id":"dir-app","kind":"directory","name":"app","structural_level":"directory","semantic_locator":{"kind":"directory","repo_relative_path":"org/app"}}"#,
+            r#"{"record_type":"element","id":"pkg-app","kind":"package","name":"app","language":"rust","semantic_locator":{"kind":"package","language":"rust","package_path":"org/app","repo_relative_path":"org/app"}}"#,
+            r#"{"record_type":"element","id":"dir-src","kind":"directory","name":"src","structural_level":"directory","semantic_locator":{"kind":"directory","repo_relative_path":"org/app/src"}}"#,
+            r#"{"record_type":"element","id":"file-lib","kind":"file","name":"lib.rs","language":"rust","semantic_locator":{"kind":"file","language":"rust","repo_relative_path":"org/app/src/lib.rs"}}"#,
+            r#"{"record_type":"element","id":"target-app","kind":"crate_target","name":"app","language":"rust","semantic_locator":{"kind":"crate_target","language":"rust","package_path":"org/app","target_kind":"lib","target_name":"app"}}"#,
+            r#"{"record_type":"containment","id":"repo-org","parent":"repo","child":"dir-org","containment_type":"physical","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"org-app","parent":"dir-org","child":"dir-app","containment_type":"physical","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"app-package","parent":"dir-app","child":"pkg-app","containment_type":"package","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"package-src","parent":"pkg-app","child":"dir-src","containment_type":"physical","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"src-lib","parent":"dir-src","child":"file-lib","containment_type":"file","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"package-target","parent":"pkg-app","child":"target-app","containment_type":"crate_target","is_primary":true}"#,
+        ]);
+        let filter = GraphFilter {
+            kinds: [
+                ElementKind::Directory,
+                ElementKind::Package,
+                ElementKind::File,
+            ]
+            .into(),
+            ..GraphFilter::default()
+        };
+        let complete = graph_response(&m, &filter);
+        assert_eq!(
+            complete
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            ["dir-app", "dir-org", "dir-src", "file-lib", "pkg-app"]
+        );
+        let directory = complete
+            .nodes
+            .iter()
+            .find(|node| node.id == "dir-src")
+            .unwrap();
+        assert_eq!(directory.kind, ElementKind::Directory);
+        assert_eq!(directory.path, "org/app/src");
+        assert!(directory.language.is_empty());
+        assert_eq!(directory.primary_parent_id.as_deref(), Some("pkg-app"));
+        assert_eq!(
+            complete
+                .containments
+                .iter()
+                .map(|edge| (
+                    edge.parent_id.as_str(),
+                    edge.child_id.as_str(),
+                    edge.is_primary
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("dir-app", "pkg-app", true),
+                ("dir-org", "dir-app", true),
+                ("dir-src", "file-lib", true),
+                ("pkg-app", "dir-src", true),
+            ]
+        );
+
+        let neighborhood = graph_page(&m, &filter, Some("dir-org"), 4, 0, 20);
+        assert_eq!(neighborhood.total_nodes, 5);
+        assert!(!neighborhood.truncated);
+        assert_eq!(neighborhood.graph.containments, complete.containments);
+        assert!(
+            neighborhood
+                .graph
+                .nodes
+                .iter()
+                .all(|node| node.id != "target-app")
+        );
+    }
+
+    #[test]
     fn rust_module_import_scc_is_qualified_as_file_level() {
         let m = model(&[
             r#"{"record_type":"element","id":"file:src/lib.rs","kind":"file","name":"lib.rs","semantic_locator":{"repo_relative_path":"src/lib.rs"}}"#,

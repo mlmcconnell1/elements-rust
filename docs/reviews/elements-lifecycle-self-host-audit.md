@@ -167,6 +167,40 @@ uses an in-memory registry generation path. The regression test proves a stale
 check leaves registry bytes unchanged while a subsequent explicit refresh
 persists the new identity.
 
+## Directory source-tree conformance (0.1.6)
+
+The 0.1.6 self-host refresh added 35 deterministic directory Elements and 35
+matching Specification 6 source observations. Production scope exposes 23 of
+those directories alongside the unchanged 77 production files. Existing exact
+identities remained stable, including
+`el:file-robot-read-rs-b0w8174nw5kx` and
+`el:package-elements-app-j3vqjxkbehyz`. The production projection contains
+6,481 nodes, 961 dependency edges, and the same three file-dependency SCCs of
+length 8, 14, and 31. Each SCC remains classified
+`file_dependency_scc;not_a_package_cycle;not_a_policy_violation`.
+
+Consumer review used the exact path `crates/elements-app/src`. `node` returned
+the directory kind, empty language, package parent, and 35 direct file
+children; directory-filtered `search` returned the same stable identity; and
+`graph` retained the directory plus its primary source-containment
+neighborhood. Package summary traversed the inserted primary directory and
+continued to report 35 files for `elements-app`, rather than reclassifying the
+directory or dropping its descendants. Layers kept directories outside the
+140 architectural file/package/module nodes (71 covered), and impact attributed
+the current 11 resolved changed files through directory ancestors to six
+packages without emitting directories as dependency endpoints.
+
+The source lens adds directory membership only to the source projection. Its
+semantic, build, dependency, runtime, deployment, and ownership projections
+remain empty for a directory-only observation. Coverage is intentionally
+partial and open-world: ignored, empty, unsupported, or unobserved directories
+are not negative evidence and cannot establish a Goal result, architecture
+assertion, or Bead completion.
+
+Two consecutive canonical scaffold writes were byte-identical, and the
+subsequent read-only `scaffold --check` reported `scaffold is fresh`. The final
+artifact witnesses were recorded in the 8p0.3 handoff.
+
 ## Commands and verification
 
 The final dogfood sequence is:

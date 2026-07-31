@@ -2,7 +2,9 @@
 
 use crate::{DatasetContext, ErrorKind, MachineError};
 use elements_core::{ArchitectureGraph, LookupError, cycles};
-use elements_schema::{Containment, Dependency, Element, ElementKind, Origin, Provenance};
+use elements_schema::{
+    Containment, ContainmentType, Dependency, Element, ElementKind, Origin, Provenance,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
@@ -293,12 +295,9 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
     hotspots.truncate(f.limit.unwrap_or(5));
     let (mut packages, mut hierarchy) = (Vec::new(), Vec::new());
     for p in elements.iter().filter(|e| e.kind == ElementKind::Package) {
-        let files = ctx
-            .model
-            .children_of_parent(&p.common.id)
-            .iter()
-            .filter_map(|c| ctx.model.element(&c.child))
-            .filter(|e| e.kind == ElementKind::File && ids.contains(e.common.id.as_str()))
+        let files = child_files(ctx, p)
+            .into_iter()
+            .filter(|e| ids.contains(e.common.id.as_str()))
             .collect::<Vec<_>>();
         let t = files.iter().filter(|e| is_test(e)).count();
         let pr = files.len() - t;
@@ -594,13 +593,10 @@ pub fn search_cancellable(
                 display_name: n,
                 summary: s.clone(),
                 match_field: field,
-                primary_parent_id: if e.kind == ElementKind::File {
-                    ctx.model
-                        .primary_parent(&e.common.id)
-                        .map_or_else(String::new, |c| c.parent.clone())
-                } else {
-                    String::new()
-                },
+                primary_parent_id: ctx
+                    .model
+                    .primary_parent(&e.common.id)
+                    .map_or_else(String::new, |c| c.parent.clone()),
             })
         })
         .collect::<Vec<_>>();
@@ -635,9 +631,11 @@ fn merge_tags(scaffold: &[String], enrichment: &[String]) -> Vec<String> {
         })
 }
 
-/// Return package roots with bounded crate-target and module expansion for the
-/// Go viewer. The token is intentionally opaque to clients and stable only for
-/// the model revision enforced by the session server.
+/// Return one bounded level of the canonical hierarchy for the Go viewer.
+/// Directory-aware scaffolds follow their primary source-containment tree;
+/// older scaffolds retain package-root and Rust semantic expansion. The token
+/// is intentionally opaque to clients and stable only for the model revision
+/// enforced by the session server.
 ///
 /// # Errors
 /// Returns `invalid_input` for a malformed or out-of-range page token.
@@ -668,11 +666,7 @@ pub fn hierarchy(
             .filter(|child| visible_ids.contains(&child.common.id))
             .collect::<Vec<_>>()
     } else {
-        ctx.model
-            .elements()
-            .filter(|element| element.kind == ElementKind::Package)
-            .filter(|element| visible_ids.contains(&element.common.id))
-            .collect::<Vec<_>>()
+        hierarchy_roots(ctx, &visible_ids)
     };
     candidates.sort_by(|left, right| {
         path(left)
@@ -716,12 +710,7 @@ pub fn legacy_hierarchy(
         .unwrap_or(DEFAULT_HIERARCHY_PAGE_SIZE)
         .clamp(1, MAX_HIERARCHY_PAGE_SIZE);
     let visible_ids = hierarchy_visible_ids(ctx, filter);
-    let mut roots = ctx
-        .model
-        .elements()
-        .filter(|element| element.kind == ElementKind::Package)
-        .filter(|element| visible_ids.contains(&element.common.id))
-        .collect::<Vec<_>>();
+    let mut roots = hierarchy_roots(ctx, &visible_ids);
     roots.sort_by(|left, right| {
         path(left)
             .cmp(&path(right))
@@ -897,11 +886,25 @@ fn presentation_children<'a>(ctx: &'a DatasetContext, parent_id: &str) -> Vec<&'
         .model
         .children_of_parent(parent_id)
         .into_iter()
-        .filter_map(|edge| ctx.model.element(&edge.child))
+        .filter_map(|edge| ctx.model.element(&edge.child).map(|child| (edge, child)))
         .collect::<Vec<_>>();
+    if has_directory_elements(ctx)
+        && matches!(
+            parent.kind,
+            ElementKind::Codebase | ElementKind::Directory | ElementKind::Package
+        )
+    {
+        let mut seen = BTreeSet::new();
+        return raw
+            .into_iter()
+            .filter(|(edge, child)| source_hierarchy_child(parent, edge, child))
+            .map(|(_, child)| child)
+            .filter(|child| seen.insert(child.common.id.clone()))
+            .collect();
+    }
     let has_targets = raw
         .iter()
-        .any(|child| child.kind == ElementKind::CrateTarget);
+        .any(|(_, child)| child.kind == ElementKind::CrateTarget);
     let allowed = |child: &&Element| match parent.kind {
         ElementKind::Package if has_targets => child.kind == ElementKind::CrateTarget,
         ElementKind::Package => child.kind == ElementKind::File,
@@ -923,9 +926,68 @@ fn presentation_children<'a>(ctx: &'a DatasetContext, parent_id: &str) -> Vec<&'
     };
     let mut seen = BTreeSet::new();
     raw.into_iter()
+        .map(|(_, child)| child)
         .filter(allowed)
         .filter(|child| seen.insert(child.common.id.clone()))
         .collect()
+}
+
+fn has_directory_elements(ctx: &DatasetContext) -> bool {
+    ctx.model
+        .elements()
+        .any(|element| element.kind == ElementKind::Directory)
+}
+
+fn hierarchy_roots<'a>(
+    ctx: &'a DatasetContext,
+    visible_ids: &BTreeSet<String>,
+) -> Vec<&'a Element> {
+    if !has_directory_elements(ctx) {
+        return ctx
+            .model
+            .elements()
+            .filter(|element| element.kind == ElementKind::Package)
+            .filter(|element| visible_ids.contains(&element.common.id))
+            .collect();
+    }
+    ctx.model
+        .elements()
+        .filter(|element| visible_ids.contains(&element.common.id))
+        .filter(|element| {
+            ctx.model
+                .primary_parent(&element.common.id)
+                .and_then(|edge| ctx.model.element(&edge.parent).map(|parent| (parent, edge)))
+                .is_some_and(|(parent, edge)| {
+                    parent.kind == ElementKind::Codebase
+                        && source_hierarchy_child(parent, edge, element)
+                })
+        })
+        .collect()
+}
+
+fn source_hierarchy_child(parent: &Element, edge: &Containment, child: &Element) -> bool {
+    if !edge.is_primary {
+        return false;
+    }
+    match parent.kind {
+        ElementKind::Codebase | ElementKind::Directory => {
+            matches!(
+                child.kind,
+                ElementKind::Directory | ElementKind::Package | ElementKind::File
+            ) && matches!(
+                edge.containment_type,
+                Some(ContainmentType::Physical | ContainmentType::Package | ContainmentType::File)
+            )
+        }
+        ElementKind::Package => {
+            matches!(child.kind, ElementKind::Directory | ElementKind::File)
+                && matches!(
+                    edge.containment_type,
+                    Some(ContainmentType::Physical | ContainmentType::File)
+                )
+        }
+        _ => false,
+    }
 }
 
 fn filtered<'a>(ctx: &'a DatasetContext, f: &RobotFilter) -> Vec<&'a Element> {
@@ -1095,12 +1157,39 @@ fn node_is_test_only(ctx: &DatasetContext, e: &Element) -> bool {
     is_test(e)
 }
 fn child_files<'a>(ctx: &'a DatasetContext, e: &Element) -> Vec<&'a Element> {
-    ctx.model
-        .children_of_parent(&e.common.id)
-        .into_iter()
-        .filter_map(|relation| ctx.model.element(&relation.child))
-        .filter(|child| child.kind == ElementKind::File)
-        .collect()
+    if !has_directory_elements(ctx) {
+        return ctx
+            .model
+            .children_of_parent(&e.common.id)
+            .into_iter()
+            .filter_map(|relation| ctx.model.element(&relation.child))
+            .filter(|child| child.kind == ElementKind::File)
+            .collect();
+    }
+
+    let mut files = Vec::new();
+    let mut pending = vec![e];
+    let mut visited = BTreeSet::new();
+    while let Some(parent) = pending.pop() {
+        if !visited.insert(parent.common.id.as_str()) {
+            continue;
+        }
+        for relation in ctx.model.children_of_parent(&parent.common.id) {
+            let Some(child) = ctx.model.element(&relation.child) else {
+                continue;
+            };
+            if !source_hierarchy_child(parent, relation, child) {
+                continue;
+            }
+            match child.kind {
+                ElementKind::File => files.push(child),
+                ElementKind::Directory => pending.push(child),
+                _ => {}
+            }
+        }
+    }
+    files.sort_by(|left, right| left.common.id.cmp(&right.common.id));
+    files
 }
 fn rolled_package_fan(
     ctx: &DatasetContext,
@@ -1139,7 +1228,8 @@ fn rolled_package_fan(
 }
 fn package_ancestor<'a>(ctx: &'a DatasetContext, id: &'a str) -> Option<&'a str> {
     let mut current = id;
-    for _ in 0..8 {
+    let mut visited = BTreeSet::new();
+    while visited.insert(current) {
         let element = ctx.model.element(current)?;
         if element.kind == ElementKind::Package {
             return Some(current);
@@ -1447,6 +1537,253 @@ mod hierarchy_tests {
         fs::write(root.path().join("data.jsonl"), records).unwrap();
         let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
         (root, context)
+    }
+
+    fn directory_hierarchy_fixture() -> (tempfile::TempDir, DatasetContext) {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"repo\",\"kind\":\"codebase\",\"name\":\"repo\",\"semantic_locator\":{\"kind\":\"codebase\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"dir-src\",\"kind\":\"directory\",\"name\":\"src\",\"language\":\"\",\"structural_level\":\"directory\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"src\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"dir-app\",\"kind\":\"directory\",\"name\":\"app\",\"language\":\"\",\"structural_level\":\"directory\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"src/app\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"pkg-app\",\"kind\":\"package\",\"name\":\"app\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"rust\",\"package_path\":\"src/app\",\"repo_relative_path\":\"src/app\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"dir-app-src\",\"kind\":\"directory\",\"name\":\"src\",\"language\":\"\",\"structural_level\":\"directory\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"src/app/src\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file-manifest\",\"kind\":\"file\",\"name\":\"Cargo.toml\",\"language\":\"toml\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"toml\",\"repo_relative_path\":\"src/app/Cargo.toml\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file-lib\",\"kind\":\"file\",\"name\":\"lib.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/app/src/lib.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"target-app\",\"kind\":\"crate_target\",\"name\":\"app\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"crate_target\",\"language\":\"rust\",\"package_path\":\"src/app\",\"target_kind\":\"lib\",\"target_name\":\"app\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"function-run\",\"kind\":\"function\",\"name\":\"run\",\"language\":\"rust\",\"structural_level\":\"declaration\",\"semantic_locator\":{\"kind\":\"function\",\"language\":\"rust\",\"repo_relative_path\":\"src/app/src/lib.rs\",\"qualified_name\":\"run\"}}\n",
+                "{\"record_type\":\"containment\",\"id\":\"repo-src\",\"parent\":\"repo\",\"child\":\"dir-src\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"src-app\",\"parent\":\"dir-src\",\"child\":\"dir-app\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"app-package\",\"parent\":\"dir-app\",\"child\":\"pkg-app\",\"containment_type\":\"package\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"package-src\",\"parent\":\"pkg-app\",\"child\":\"dir-app-src\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"package-manifest\",\"parent\":\"pkg-app\",\"child\":\"file-manifest\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"src-lib\",\"parent\":\"dir-app-src\",\"child\":\"file-lib\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"package-target\",\"parent\":\"pkg-app\",\"child\":\"target-app\",\"containment_type\":\"crate_target\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"file-function\",\"parent\":\"file-lib\",\"child\":\"function-run\",\"containment_type\":\"declaration\",\"is_primary\":true}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        (root, context)
+    }
+
+    #[test]
+    fn directory_hierarchy_uses_primary_source_containment_and_search_parents() {
+        let (_root, context) = directory_hierarchy_fixture();
+        let overview = summary(&context, &RobotFilter::default());
+        assert_eq!(overview.node_kinds["directory"], 3);
+        assert_eq!(overview.packages.len(), 1);
+        assert_eq!(overview.packages[0].id, "pkg-app");
+        assert_eq!(overview.packages[0].file_count, 2);
+        assert_eq!(overview.packages[0].production_files, 2);
+        let roots = hierarchy(&context, &RobotFilter::default(), None, 13, None, Some(20)).unwrap();
+        assert_eq!(
+            roots
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["dir-src"]
+        );
+
+        let src = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("dir-src"),
+            13,
+            None,
+            Some(20),
+        )
+        .unwrap();
+        assert_eq!(src.items[0].id, "dir-app");
+        assert_eq!(src.items[0].kind, "directory");
+        let package_root = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("dir-app"),
+            13,
+            None,
+            Some(20),
+        )
+        .unwrap();
+        assert_eq!(package_root.items[0].id, "pkg-app");
+        let package = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("pkg-app"),
+            13,
+            None,
+            Some(20),
+        )
+        .unwrap();
+        assert_eq!(
+            package
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["file-manifest", "dir-app-src"]
+        );
+        assert!(package.items.iter().all(|item| item.id != "target-app"));
+
+        let directory = node(&context, "src", &RobotFilter::default()).unwrap();
+        assert_eq!(directory.id, "dir-src");
+        assert_eq!(directory.kind, "directory");
+        assert!(directory.language.is_empty());
+        assert_eq!(directory.primary_parent_id, "repo");
+        assert_eq!(directory.total_children, 1);
+        let bounded = node(
+            &context,
+            "dir-src",
+            &RobotFilter {
+                limit: Some(0),
+                ..RobotFilter::default()
+            },
+        )
+        .unwrap();
+        assert!(bounded.children.is_empty());
+        assert_eq!(bounded.total_children, 1);
+        assert!(bounded.truncated);
+
+        let result = search(&context, "src/app/src", &RobotFilter::default());
+        let nested = result
+            .results
+            .iter()
+            .find(|item| item.id == "dir-app-src")
+            .unwrap();
+        assert_eq!(nested.kind, "directory");
+        assert_eq!(nested.primary_parent_id, "pkg-app");
+
+        let declarations = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("file-lib"),
+            13,
+            None,
+            Some(20),
+        )
+        .unwrap();
+        assert_eq!(declarations.items[0].id, "function-run");
+    }
+
+    #[test]
+    fn directory_hierarchy_keeps_bounds_and_filtered_source_ancestors() {
+        let (_root, context) = directory_hierarchy_fixture();
+        let filter = RobotFilter {
+            path_prefix: "src/app/src/lib.rs".into(),
+            ..RobotFilter::default()
+        };
+        let roots = hierarchy(&context, &filter, None, 21, None, Some(1)).unwrap();
+        assert_eq!(roots.items[0].id, "dir-src");
+        assert!(!roots.truncated);
+        assert_eq!(roots.items[0].total_children, 1);
+        let app = hierarchy(&context, &filter, Some("dir-app"), 21, None, Some(1)).unwrap();
+        assert_eq!(app.items[0].id, "pkg-app");
+        let package = hierarchy(&context, &filter, Some("pkg-app"), 21, None, Some(1)).unwrap();
+        assert_eq!(package.items[0].id, "dir-app-src");
+        let leaf = hierarchy(&context, &filter, Some("dir-app-src"), 21, None, Some(1)).unwrap();
+        assert_eq!(leaf.items[0].id, "file-lib");
+    }
+
+    #[test]
+    fn large_deep_directory_hierarchy_has_stable_bounded_continuations() {
+        let root = tempfile::tempdir().unwrap();
+        let mut records = String::from(
+            "{\"record_type\":\"element\",\"id\":\"repo\",\"kind\":\"codebase\",\"name\":\"repo\",\"semantic_locator\":{\"kind\":\"codebase\"}}\n",
+        );
+        for index in 0..205 {
+            writeln!(
+                records,
+                r#"{{"record_type":"element","id":"root-{index:03}","kind":"directory","name":"d{index:03}","structural_level":"directory","semantic_locator":{{"kind":"directory","repo_relative_path":"d{index:03}"}}}}"#
+            )
+            .unwrap();
+            writeln!(
+                records,
+                r#"{{"record_type":"containment","id":"repo-root-{index:03}","parent":"repo","child":"root-{index:03}","containment_type":"physical","is_primary":true}}"#
+            )
+            .unwrap();
+        }
+        records.push_str(
+            "{\"record_type\":\"element\",\"id\":\"deep-root\",\"kind\":\"directory\",\"name\":\"deep\",\"structural_level\":\"directory\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"deep\"}}\n",
+        );
+        records.push_str(
+            "{\"record_type\":\"containment\",\"id\":\"repo-deep\",\"parent\":\"repo\",\"child\":\"deep-root\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+        );
+        let mut parent = "deep-root".to_owned();
+        let mut path = "deep".to_owned();
+        for depth in 0..64 {
+            write!(path, "/d{depth:02}").unwrap();
+            let id = format!("deep-{depth:02}");
+            writeln!(
+                records,
+                r#"{{"record_type":"element","id":"{id}","kind":"directory","name":"d{depth:02}","structural_level":"directory","semantic_locator":{{"kind":"directory","repo_relative_path":"{path}"}}}}"#
+            )
+            .unwrap();
+            writeln!(
+                records,
+                r#"{{"record_type":"containment","id":"{parent}-{id}","parent":"{parent}","child":"{id}","containment_type":"physical","is_primary":true}}"#
+            )
+            .unwrap();
+            parent = id;
+        }
+        fs::write(root.path().join("data.jsonl"), records).unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+
+        let first = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            None,
+            34,
+            None,
+            Some(usize::MAX),
+        )
+        .unwrap();
+        assert_eq!(first.items.len(), MAX_HIERARCHY_PAGE_SIZE);
+        assert!(first.truncated);
+        assert_eq!(
+            first.next_page_token.as_deref(),
+            Some("hierarchy-v2:34:-:200")
+        );
+        let second = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            None,
+            34,
+            first.next_page_token.as_deref(),
+            Some(usize::MAX),
+        )
+        .unwrap();
+        assert_eq!(second.items.len(), 6);
+        assert!(!second.truncated);
+        let retry = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            None,
+            34,
+            first.next_page_token.as_deref(),
+            Some(usize::MAX),
+        )
+        .unwrap();
+        assert_eq!(retry, second);
+        assert!(
+            first
+                .items
+                .iter()
+                .all(|item| second.items.iter().all(|next| next.id != item.id))
+        );
+
+        let deepest = hierarchy(
+            &context,
+            &RobotFilter::default(),
+            Some("deep-62"),
+            34,
+            None,
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(deepest.items[0].id, "deep-63");
+        assert_eq!(deepest.items[0].total_children, 0);
     }
 
     #[test]

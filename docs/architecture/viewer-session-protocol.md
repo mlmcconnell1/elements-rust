@@ -151,11 +151,24 @@ After initialization, `session/open` loads an input and returns an opaque sessio
 
 Long lists use `page_size` and an opaque `page_token`, returning `items`, `revision`, and optional `next_page_token`. Tokens are scoped to the request, session, and revision and become invalid after revision changes.
 
-`view/hierarchy` returns package roots with bounded first-level Rust
-`crate_target` and `module` expansion. Every row reports `total_children` and
-`children_truncated`, so clients can distinguish leaves from deliberately
-bounded rows without reconstructing containment. Root pagination uses the
-ordinary page fields; child collections are independently capped by the server.
+`view/hierarchy` returns the primary source-containment tree when the dataset
+contains directory Elements. Roots are the directory, package, or file children
+of the codebase; subsequent pages follow primary `physical`, `package`, and
+`file` containment through directory/package transitions. Secondary semantic
+containment, including Rust crate-target and module views, does not create a
+second source-tree parent. Older datasets without directory Elements retain
+their package-root and Rust target/module presentation for compatibility.
+Every row reports `total_children` and `children_truncated`, so clients can
+distinguish leaves from deliberately bounded rows without reconstructing
+containment. Root and child requests use revision-bound opaque pagination, with
+a maximum of 200 rows per page.
+
+Directory rows are otherwise ordinary typed view nodes: `view/node`,
+`view/search`, and `view/graph` preserve `kind: "directory"`, exact
+repository-relative `path`, empty language where no language is meaningful,
+and the primary parent identity. The default graph filter includes directories;
+explicit kind filters may include or exclude them without reclassifying them as
+packages or files.
 
 Graph pages are revision-scoped induced subgraphs. `root_id` and `depth` first
 select a deterministic neighborhood, then the opaque `graph-v1` token pages its

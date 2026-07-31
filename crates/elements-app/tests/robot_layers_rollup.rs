@@ -15,6 +15,24 @@ fn minimal() -> DatasetContext {
     let root = root();
     DatasetContext::load(Some(Path::new("testdata/ccsm/minimal.jsonl")), &root).unwrap()
 }
+fn directory_context() -> (tempfile::TempDir, DatasetContext) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("data.jsonl"),
+        concat!(
+            "{\"record_type\":\"element\",\"id\":\"repo\",\"kind\":\"codebase\",\"name\":\"repo\",\"semantic_locator\":{\"kind\":\"codebase\"}}\n",
+            "{\"record_type\":\"element\",\"id\":\"pkg\",\"kind\":\"package\",\"name\":\"app\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"rust\",\"package_path\":\"app\",\"repo_relative_path\":\"app\"}}\n",
+            "{\"record_type\":\"element\",\"id\":\"dir\",\"kind\":\"directory\",\"name\":\"src\",\"structural_level\":\"directory\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"app/src\"}}\n",
+            "{\"record_type\":\"element\",\"id\":\"file\",\"kind\":\"file\",\"name\":\"lib.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"app/src/lib.rs\"}}\n",
+            "{\"record_type\":\"containment\",\"id\":\"repo-pkg\",\"parent\":\"repo\",\"child\":\"pkg\",\"containment_type\":\"package\",\"is_primary\":true}\n",
+            "{\"record_type\":\"containment\",\"id\":\"pkg-dir\",\"parent\":\"pkg\",\"child\":\"dir\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+            "{\"record_type\":\"containment\",\"id\":\"dir-file\",\"parent\":\"dir\",\"child\":\"file\",\"containment_type\":\"file\",\"is_primary\":true}\n"
+        ),
+    )
+    .unwrap();
+    let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+    (root, context)
+}
 fn without_r1_projection_explanations(mut value: Value) -> Value {
     if let Some(object) = value.as_object_mut() {
         for field in [
@@ -81,6 +99,44 @@ fn layers_limit_is_per_layer_and_does_not_change_totals() {
     assert_eq!(value.unlabeled.len(), 1);
     options.limit = None;
     assert_eq!(layers(&context, &options).unlabeled.len(), 4);
+}
+
+#[test]
+fn directory_layers_and_rollup_preserve_kind_and_package_totals() {
+    let (_root, context) = directory_context();
+    let all_layers = layers(&context, &LayersOptions::default());
+    assert_eq!(all_layers.total_nodes, 3);
+    assert_eq!(all_layers.architectural_node_total, 2);
+    assert!(all_layers.unlabeled.contains(&"dir".to_owned()));
+
+    let directory_layers = layers(
+        &context,
+        &LayersOptions {
+            kind_names: vec!["directory".into()],
+            kinds: BTreeSet::from([ElementKind::Directory]),
+            ..LayersOptions::default()
+        },
+    );
+    assert_eq!(directory_layers.total_nodes, 1);
+    assert_eq!(directory_layers.architectural_node_total, 0);
+    assert_eq!(directory_layers.unlabeled, ["dir"]);
+
+    let orientation = rollup(&context, &RollupOptions::default());
+    assert_eq!(orientation.total_nodes, 3);
+    assert_eq!(orientation.total_packages, 1);
+    assert_eq!(orientation.total_hierarchy, 1);
+    assert_eq!(orientation.hierarchy[0].id, "pkg");
+
+    let directory_only = rollup(
+        &context,
+        &RollupOptions {
+            kinds: BTreeSet::from([ElementKind::Directory]),
+            ..RollupOptions::default()
+        },
+    );
+    assert_eq!(directory_only.total_nodes, 1);
+    assert_eq!(directory_only.total_packages, 0);
+    assert_eq!(directory_only.hierarchy[0].kind, ElementKind::Directory);
 }
 
 #[test]

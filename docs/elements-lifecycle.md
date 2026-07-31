@@ -142,6 +142,16 @@ The initial scaffold is observation, not a source of desired behavior. It may
 help reviewers choose exact endpoints, but it never auto-accepts those
 endpoints as intent.
 
+The scaffold also emits deterministic directory Elements for observed source
+paths and primary physical containment from the codebase through directories,
+package roots, and files. Directory identity is the exact normalized
+repository-relative path, not a move heuristic. Empty directories, ignored
+paths, unsupported files, and structure outside the extractor's current
+coverage may be absent; that partial coverage is open-world context, not proof
+that the directory does not exist. A directory observation never becomes an
+architecture assertion, Goal result, or Bead completion signal without the
+corresponding authority's explicit record.
+
 ## 2. First-time, untracked brownfield feature addition
 
 Goals owns what the new feature must and must not do. Elements first records

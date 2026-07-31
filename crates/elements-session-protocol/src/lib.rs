@@ -1977,13 +1977,14 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One additive golden fixture covers all negotiated protocol generations.
     fn golden_messages_accept_unknown_optional_fields() {
         let fixture = include_str!("../../../protocol/fixtures/viewer-session-v1.jsonl");
         let messages: Vec<Message> = fixture
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(messages.len(), 16);
+        assert_eq!(messages.len(), 20);
         let init: InitializeParams =
             serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
         assert_eq!(
@@ -2046,6 +2047,79 @@ mod tests {
                 error.data.as_ref().unwrap().kind,
                 "unsupported_protocol_method"
             );
+        }
+
+        let directory_node: NodeResult =
+            serde_json::from_value(messages[16].result.clone().unwrap()).unwrap();
+        assert_eq!(directory_node.data.kind, "directory");
+        assert_eq!(directory_node.data.path, "src/ui");
+        assert!(directory_node.data.language.is_empty());
+        assert_eq!(directory_node.data.primary_parent_id, "el:directory-src");
+        assert_eq!(directory_node.data.total_parents, 1);
+        assert_eq!(directory_node.data.total_children, 3);
+        assert_eq!(
+            directory_node
+                .data
+                .children
+                .iter()
+                .map(|child| child.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["directory", "package", "file"]
+        );
+
+        let directory_hierarchy: HierarchyResult =
+            serde_json::from_value(messages[17].result.clone().unwrap()).unwrap();
+        assert_eq!(directory_hierarchy.items.len(), 1);
+        assert_eq!(directory_hierarchy.items[0].kind, "directory");
+        assert_eq!(directory_hierarchy.items[0].path, "src");
+        assert_eq!(directory_hierarchy.items[0].total_children, 1);
+        assert_eq!(directory_hierarchy.items[0].children.len(), 1);
+        assert_eq!(directory_hierarchy.items[0].children[0].kind, "directory");
+        assert_eq!(directory_hierarchy.items[0].children[0].total_children, 3);
+        assert!(directory_hierarchy.items[0].children[0].children_truncated);
+
+        let directory_search: SearchProjectionResult =
+            serde_json::from_value(messages[18].result.clone().unwrap()).unwrap();
+        assert_eq!(directory_search.data.results.len(), 1);
+        assert_eq!(directory_search.data.results[0].kind, "directory");
+        assert_eq!(directory_search.data.results[0].path, "src/ui");
+        assert_eq!(
+            directory_search.data.results[0].primary_parent_id,
+            "el:directory-src"
+        );
+
+        let directory_graph: GraphResult =
+            serde_json::from_value(messages[19].result.clone().unwrap()).unwrap();
+        assert_eq!(directory_graph.total_nodes, 5);
+        assert_eq!(directory_graph.data.nodes.len(), 5);
+        assert_eq!(directory_graph.data.containments.len(), 4);
+        for (id, kind) in [
+            ("el:directory-src", "directory"),
+            ("el:directory-src-ui", "directory"),
+            ("el:directory-src-ui-internal", "directory"),
+            ("el:package-src-ui", "package"),
+            ("el:file-src-ui-core-go", "file"),
+        ] {
+            assert!(
+                directory_graph
+                    .data
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == id && node.kind == kind)
+            );
+        }
+        for (parent, child) in [
+            ("el:directory-src", "el:directory-src-ui"),
+            ("el:directory-src-ui", "el:directory-src-ui-internal"),
+            ("el:directory-src-ui", "el:package-src-ui"),
+            ("el:directory-src-ui", "el:file-src-ui-core-go"),
+        ] {
+            assert!(directory_graph.data.containments.iter().any(|containment| {
+                containment.parent_id == parent
+                    && containment.child_id == child
+                    && containment.is_primary
+                    && containment.source == "deterministic"
+            }));
         }
     }
 

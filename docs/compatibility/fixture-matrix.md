@@ -55,6 +55,7 @@ machine output; diagnostics belong on stderr.
 | Python layouts | `python_src`, `python_namespace`, `python_cli`, `python_unresolved` under `testdata/fixtures` | `src` layout, namespace packages, CLI entrypoint, unresolved imports, warnings, and path identity. |
 | Rust hierarchy | `testdata/fixtures/rust_hierarchy` plus `expected_hierarchy.json` | Workspace crates and targets, module containment, aliases, gated modules, collision cases, build/example/bench/test/fuzz targets. |
 | Rust variants | `rust_standalone` and `rust_workspace` under `testdata/fixtures` | Standalone and workspace discovery, exclusions, nonstandard paths, broken/generated/test sources, and stable hierarchy. |
+| Directory source tree | scaffold unit/corpus fixtures plus `elements-session-server` temporary-workspace integration | Deterministic directory identity and ordering; codebase → directory → package → directory/file primary containment; node/search/graph/session round trips; package rollups across directory ancestors; and bounded wide/deep hierarchy continuation. |
 | Self-host medium/large | `testdata/selfhost/elements.scaffold.jsonl`, `elements.annotations.jsonl`, and `elements.merged.jsonl` | Realistic scale, overlays, reverse dependencies, search/filter/rollup/hotspot/layer output, enrichment, merge, and deterministic repeated runs. |
 
 The self-host fixture is the committed medium fixture. A large-repository case is
@@ -98,6 +99,7 @@ Go CLI currently supports both forms.
 | Overlay/merge | self-host, overlay-conflict | Merge precedence, deterministic facts unchanged, annotation provenance, stale/applicability behavior. |
 | Enrichment | minimal writable copy, self-host, overlay-conflict | pending/request/upsert/import/audit/progress contracts, batch partial failure, stderr summaries. |
 | Session protocol | minimal, cyclic, self-host, malformed | Handshake/capabilities, revision on responses, typed errors, cancellation, pagination, progress/model-change events, clean shutdown and crash behavior. |
+| Directory consumers | generated temporary Rust workspace and live self-host scaffold | Exact directory kind/path/empty-language/primary-parent fields across summary, node, search, graph, hierarchy, layers, rollup, impact, Rosetta anchors, source lens, and framed protocol responses. Directory-only nodes contribute to total node counts but are not fabricated as packages, architectural file nodes, dependency endpoints, or non-source lens memberships. |
 
 For every command family, capture `--help`, missing arguments, invalid enum/filter,
 missing file, unreadable repository, and unsupported output format. TOON support is

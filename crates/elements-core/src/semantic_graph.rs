@@ -933,5 +933,27 @@ mod tests {
                 lens.lens_id
             );
         }
+
+        let mut directory = element();
+        directory.element_kind = v6_id("directory");
+        let record = V6Record::ObservedElement(directory);
+        let graph = SemanticGraph::from_records([&record]);
+        let lenses = core_lenses();
+        let source = lenses
+            .iter()
+            .filter(|lens| lens.lens_id.as_str() == "elements.lens/source")
+            .max_by_key(|lens| lens.revision)
+            .unwrap();
+        assert!(graph.project(source).elements.contains_key("el:api"));
+        for lens in lenses
+            .iter()
+            .filter(|lens| lens.lens_id.as_str() != "elements.lens/source")
+        {
+            assert!(
+                graph.project(lens).elements.is_empty(),
+                "{} fabricated directory participation",
+                lens.lens_id
+            );
+        }
     }
 }

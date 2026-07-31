@@ -581,7 +581,14 @@ impl std::str::FromStr for KindSet {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        const ALLOWED: &[&str] = &["file", "package", "symbol", "module", "crate_target"];
+        const ALLOWED: &[&str] = &[
+            "directory",
+            "file",
+            "package",
+            "symbol",
+            "module",
+            "crate_target",
+        ];
         if value == "all" {
             return Ok(Self(Vec::new()));
         }
@@ -1622,6 +1629,9 @@ fn explicit_kinds(kinds: &KindSet) -> BTreeSet<ElementKind> {
     let mut expanded = BTreeSet::new();
     for value in &kinds.0 {
         match value.as_str() {
+            "directory" => {
+                expanded.insert(ElementKind::Directory);
+            }
             "file" => {
                 expanded.insert(ElementKind::File);
             }
@@ -5421,6 +5431,15 @@ mod tests {
                 ElementKind::Method,
                 ElementKind::Field,
             ])
+        );
+    }
+
+    #[test]
+    fn directory_kind_is_accepted_and_expands_exactly() {
+        let parsed = "directory".parse::<KindSet>().unwrap();
+        assert_eq!(
+            explicit_kinds(&parsed),
+            BTreeSet::from([ElementKind::Directory])
         );
     }
 
