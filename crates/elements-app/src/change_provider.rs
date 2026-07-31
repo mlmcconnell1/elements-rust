@@ -31,6 +31,8 @@ use crate::{
 pub const DEFAULT_PROJECT_METADATA: &str = ".elements/elements.project.json";
 /// Default mixed retained/native v6 architecture record stream.
 pub const DEFAULT_V6_RECORDS: &str = ".elements/elements.v6.jsonl";
+/// Default canonical regenerable v6 observation projection.
+pub const DEFAULT_V6_OBSERVATIONS: &str = crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT;
 
 /// Provider version witnessed by capability and resolution clients.
 pub const PROVIDER_VERSION: &str = concat!("elements-rust/", env!("CARGO_PKG_VERSION"));
@@ -206,6 +208,58 @@ pub fn load_v6_workflow_dataset(
     records_path: &Path,
     change_ledger_path: &Path,
 ) -> Result<LoadedV6WorkflowDataset, MachineError> {
+    let v6_records = read_v6_workflow_records(records_path, "architecture", false)?;
+    let ledger = change_ledger::load(change_ledger_path)?;
+    Ok(LoadedV6WorkflowDataset {
+        v6_records,
+        change_records: ledger.records().to_vec(),
+    })
+}
+
+/// Composes retained architecture, the current regenerable observation
+/// projection, and immutable Element changes for conventional repository reads.
+///
+/// The observation projection is optional: an absent explicit-refresh output
+/// remains an honest evidence gap. A present projection is decoded strictly and
+/// may contain only regenerable relationship definitions, lenses, observations,
+/// and coverage. This read never invokes scaffold or writes provider state.
+///
+/// # Errors
+///
+/// Returns typed failures for unreadable retained inputs, malformed present
+/// observations, invalid role composition, or change-ledger replay failures.
+pub fn load_composed_v6_workflow_dataset(
+    records_path: &Path,
+    observations_path: &Path,
+    change_ledger_path: &Path,
+) -> Result<LoadedV6WorkflowDataset, MachineError> {
+    let mut v6_records = read_v6_workflow_records(records_path, "architecture", false)?;
+    match load_v6_observation_records(observations_path) {
+        Ok(mut observations) => v6_records.append(&mut observations),
+        Err(error) if error.kind == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let ledger = change_ledger::load(change_ledger_path)?;
+    Ok(LoadedV6WorkflowDataset {
+        v6_records,
+        change_records: ledger.records().to_vec(),
+    })
+}
+
+/// Loads one strict regenerable v6 observation projection without composing it
+/// with authored architecture or history.
+///
+/// # Errors
+/// Returns typed failures for missing, unreadable, malformed, or role-invalid input.
+pub fn load_v6_observation_records(path: &Path) -> Result<Vec<V6Record>, MachineError> {
+    read_v6_workflow_records(path, "observations", true)
+}
+
+fn read_v6_workflow_records(
+    records_path: &Path,
+    artifact_role: &str,
+    observations_only: bool,
+) -> Result<Vec<V6Record>, MachineError> {
     let bytes = fs::read(records_path).map_err(|error| {
         MachineError::new(
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -214,7 +268,7 @@ pub fn load_v6_workflow_dataset(
                 ErrorKind::Internal
             },
             format!(
-                "read v6 architecture records {}: {error}",
+                "read v6 {artifact_role} records {}: {error}",
                 records_path.display()
             ),
             error.kind() != std::io::ErrorKind::InvalidData,
@@ -225,7 +279,7 @@ pub fn load_v6_workflow_dataset(
         MachineError::new(
             ErrorKind::InvalidInput,
             format!(
-                "v6 architecture records {} are not UTF-8: {error}",
+                "v6 {artifact_role} records {} are not UTF-8: {error}",
                 records_path.display()
             ),
             false,
@@ -255,15 +309,34 @@ pub fn load_v6_workflow_dataset(
             record_index,
             &format!("{}:{}", records_path.display(), line_index + 1),
         )? {
+            if observations_only && !is_regenerable_observation_record(&record) {
+                return Err(MachineError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}:{}: record type is not valid in the regenerable observation role",
+                        records_path.display(),
+                        line_index + 1
+                    ),
+                    false,
+                )
+                .with_detail("record_id", record.record_id()));
+            }
             v6_records.push(record);
         }
         record_index += 1;
     }
-    let ledger = change_ledger::load(change_ledger_path)?;
-    Ok(LoadedV6WorkflowDataset {
-        v6_records,
-        change_records: ledger.records().to_vec(),
-    })
+    Ok(v6_records)
+}
+
+const fn is_regenerable_observation_record(record: &V6Record) -> bool {
+    matches!(
+        record,
+        V6Record::RelationshipType(_)
+            | V6Record::LensDefinition(_)
+            | V6Record::ObservedElement(_)
+            | V6Record::ObservedRelationship(_)
+            | V6Record::ObservationCoverage(_)
+    )
 }
 
 /// Strictly decodes caller-supplied workflow authority values without reading
@@ -1132,6 +1205,88 @@ mod tests {
         assert!(!loaded.change_records.is_empty());
         assert_eq!(fs::read(records).unwrap(), before_records);
         assert_eq!(fs::read(changes).unwrap(), before_changes);
+    }
+
+    #[test]
+    fn conventional_loader_composes_roles_without_refreshing_missing_observations() {
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join("elements.v6.jsonl");
+        let observations = root.path().join("elements.observations.jsonl");
+        let missing = root.path().join("missing-observations.jsonl");
+        let changes = root.path().join("elements.changes.jsonl");
+        let values = jsonl_values(include_str!(
+            "../../../testdata/specification-v6/wire-contracts.jsonl"
+        ));
+        let is_observation = |value: &Value| {
+            matches!(
+                value["record_type"].as_str(),
+                Some(
+                    "relationship_type_definition"
+                        | "lens_definition"
+                        | "observed_element"
+                        | "observed_relationship"
+                        | "observation_coverage"
+                )
+            )
+        };
+        let retained = values
+            .iter()
+            .filter(|value| !is_observation(value))
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let observed = values
+            .iter()
+            .filter(|value| is_observation(value))
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&records, format!("{retained}\n")).unwrap();
+        fs::write(&observations, format!("{observed}\n")).unwrap();
+        fs::write(
+            &changes,
+            include_bytes!("../../../testdata/specification-v6/change-anchors.jsonl"),
+        )
+        .unwrap();
+
+        let composed =
+            load_composed_v6_workflow_dataset(&records, &observations, &changes).unwrap();
+        assert!(composed.v6_records.len() > values.len() / 2);
+        assert!(
+            composed
+                .v6_records
+                .iter()
+                .any(|record| matches!(record, V6Record::PlannedAssertion(_)))
+        );
+        assert!(
+            composed
+                .v6_records
+                .iter()
+                .any(|record| matches!(record, V6Record::ObservedElement(_)))
+        );
+
+        let without_observations =
+            load_composed_v6_workflow_dataset(&records, &missing, &changes).unwrap();
+        assert!(
+            without_observations
+                .v6_records
+                .iter()
+                .all(|record| !matches!(record, V6Record::ObservedElement(_)))
+        );
+        assert!(
+            !missing.exists(),
+            "read must not refresh missing observations"
+        );
+
+        let authored = values
+            .iter()
+            .find(|value| value["record_type"] == "planned_architecture_assertion")
+            .unwrap();
+        fs::write(&observations, format!("{authored}\n")).unwrap();
+        let error =
+            load_composed_v6_workflow_dataset(&records, &observations, &changes).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(error.message.contains("regenerable observation role"));
     }
 
     #[test]

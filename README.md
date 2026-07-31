@@ -8,6 +8,7 @@ Element-change provenance.
 
 ```bash
 cargo install --path crates/elements-cli --locked
+elements-rust init --project-id project:my-project
 elements-rust scaffold --repo .
 rg -n "ReconciliationService" crates
 elements-rust node crates/elements-core/src/reconciliation_v6.rs
@@ -35,16 +36,31 @@ implement an architectural choice but may not silently make one; newly
 discovered architectural choices require an explicit reviewed Elements
 decision.
 
-`elements-rust scaffold --repo .` writes deterministic observed facts to the
-default scaffold and maintains the persistent identity registry. Reads detect
-the conventional repository and artifacts automatically. Do not hand-edit
-`.elements/elements.scaffold.jsonl` or
-`.elements/elements.registry.jsonl`.
+Run `elements-rust init --project-id <ID>` once before the first scaffold. It
+atomically creates only the canonical project metadata, empty retained-v6
+architecture stream, and empty Element-change ledger. An exact retry reports
+`already_initialized`; partial, different, malformed, symlinked, or
+noncanonical targets are refused without overwrite. Identity is never inferred
+from a path or Git state. Callers that intentionally want a newly minted opaque
+identity must instead use `elements-rust init --generate-project-id` and retain
+the reported `project_id`.
+
+`elements-rust scaffold --repo .` then refreshes two deterministic views from
+the same extractor run: `.elements/elements.scaffold.jsonl` for CCSM structural
+reads and the canonical typed v6 observation projection
+`.elements/elements.observations.jsonl`. It also maintains the separate
+persistent identity registry. `scaffold --check` checks both projections. Do
+not hand-edit any of these generated artifacts.
 
 `reconcile` likewise discovers the project identity, current structural
-snapshot, `.elements/elements.v6.jsonl`, and
-`.elements/elements.changes.jsonl`. Bare reconciliation is read-only and does
-not retain its generated reconciliation revisions. `explain` without another
+snapshot, retained `.elements/elements.v6.jsonl`, current regenerable
+`.elements/elements.observations.jsonl`, and immutable
+`.elements/elements.changes.jsonl`. These roles are composed in memory; observed
+facts are never copied into authored architecture. Bare reconciliation is
+read-only, never refreshes a missing or stale observation projection, and does
+not retain its generated reconciliation revisions. Missing observations report
+indeterminate freshness; observations from another snapshot report stale
+freshness and cannot support current evidence. `explain` without another
 authority option accepts an exact revision already present in the selected
 retained v6 records:
 
@@ -121,8 +137,9 @@ Elements assigns every retained artifact to exactly one authority role:
 - **persistent structural identity** — `elements.registry.jsonl`, including
   current locators and rename/move aliases; it cannot be reconstructed from one
   scaffold snapshot;
-- **regenerable observed facts** — `elements.scaffold.jsonl` and replacement
-  observed-fact projections, which explicit scaffold refresh may recreate; and
+- **regenerable observed facts** — `elements.scaffold.jsonl` and the canonical
+  typed `elements.observations.jsonl` projection, which only explicit scaffold
+  refresh may recreate; and
 - **append-only history** — Element changes, reviewed architecture
   plans/decisions/receipts, and migration links.
 
@@ -131,6 +148,10 @@ canonical artifacts grouped by these roles.
 `elements_app::storage_roles::audit_storage()` is a deterministic, read-only
 cutover check over exact artifact bytes, annotation retention, registry rename
 continuity, and required consumer evidence.
+
+The earlier `elements.semantic-scaffold.jsonl` name remains compatibility-only.
+It is neither refreshed nor discovered by conventional workflows, and has not
+been promoted or retired.
 
 Legacy intent, migration source, presentation, and assessment lineages remain
 compatibility-only. They are readable for recovery and audit, but are not

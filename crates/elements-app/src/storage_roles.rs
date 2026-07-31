@@ -45,6 +45,7 @@ pub enum StorageRole {
 pub enum StorageFormat {
     ProjectMetadata,
     NativeV6Jsonl,
+    ObservedV6Jsonl,
     AnnotationJsonl,
     RegistryJsonl,
     ScaffoldJsonl,
@@ -270,6 +271,16 @@ pub fn storage_manifest() -> StorageManifest {
             false,
             true,
             "deterministically regenerable observed structure",
+        ),
+        artifact(
+            "observed_v6_projection",
+            ".elements/elements.observations.jsonl",
+            StorageRole::RegenerableObservedFacts,
+            StorageFormat::ObservedV6Jsonl,
+            true,
+            false,
+            true,
+            "canonical deterministic v6 observed facts from the scaffold extractor snapshot",
         ),
         artifact(
             "semantic_scaffold",
@@ -697,6 +708,36 @@ fn validate_artifact(format: StorageFormat, bytes: &[u8]) -> Result<ArtifactVali
             }
             Ok((records.len(), None, None))
         }
+        StorageFormat::ObservedV6Jsonl => {
+            let lines = json_lines(bytes)?;
+            let records = lines
+                .iter()
+                .map(|line| decode_v6_record(line).map_err(|error| error.to_string()))
+                .collect::<Result<Vec<V6Record>, _>>()?;
+            if let Some(record) = records.iter().find(|record| {
+                !matches!(
+                    record,
+                    V6Record::RelationshipType(_)
+                        | V6Record::LensDefinition(_)
+                        | V6Record::ObservedElement(_)
+                        | V6Record::ObservedRelationship(_)
+                        | V6Record::ObservationCoverage(_)
+                )
+            }) {
+                return Err(format!(
+                    "{} is not valid in the regenerable observation role",
+                    record.record_id()
+                ));
+            }
+            let validation = validate_v6_records(&records);
+            if let Some(issue) = validation.issues.first() {
+                return Err(format!(
+                    "{} {}: {}",
+                    issue.record_id, issue.field, issue.message
+                ));
+            }
+            Ok((records.len(), None, None))
+        }
         StorageFormat::AnnotationJsonl => validate_annotations(bytes),
         StorageFormat::RegistryJsonl => validate_registry(bytes),
         StorageFormat::ChangeLedgerJsonl => {
@@ -1010,6 +1051,7 @@ mod tests {
             b"{\"registry_schema_version\":1}\n",
         );
         write(root.path(), ".elements/elements.scaffold.jsonl", b"");
+        write(root.path(), ".elements/elements.observations.jsonl", b"");
         write(
             root.path(),
             ".elements/elements.intent.v1.jsonl",

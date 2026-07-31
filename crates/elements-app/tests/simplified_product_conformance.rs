@@ -11,7 +11,10 @@ use elements_app::{
         ArchitectureApplyInput, ArchitectureDecisionInput, apply_approved, audit, plan_proposal,
         plan_transition, record_decision,
     },
-    change_provider::{LoadedV6WorkflowDataset, decode_v6_workflow_dataset},
+    change_provider::{
+        DEFAULT_V6_OBSERVATIONS, DEFAULT_V6_RECORDS, LoadedV6WorkflowDataset,
+        decode_v6_workflow_dataset, load_composed_v6_workflow_dataset,
+    },
     freshness::StructuralFreshnessState,
     robot_read::{self, RobotFilter},
     rosetta_provider::{
@@ -294,6 +297,11 @@ fn accepted_architecture_decision_refresh_reconciliation_and_storage_audit_are_d
         b"[package]\nname=\"dogfood\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
     );
     write(root.path(), "src/lib.rs", b"pub fn boundary() {}\n");
+    write(
+        root.path(),
+        ".elements/elements.project.json",
+        br#"{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:dogfood"}"#,
+    );
     for (path, bytes) in [
         (
             ".goals/fulfillment.json",
@@ -472,6 +480,8 @@ fn accepted_architecture_decision_refresh_reconciliation_and_storage_audit_are_d
             .expect("explicit scaffold refresh");
     scaffold::write_artifact(&refreshed, &root.path().join(DEFAULT_SCAFFOLD))
         .expect("persist refreshed scaffold");
+    scaffold::write_semantic_artifact(&refreshed, &root.path().join(DEFAULT_V6_OBSERVATIONS))
+        .expect("persist canonical regenerable observations");
     assert_eq!(
         current_context(root.path()).structural_freshness.state,
         StructuralFreshnessState::Current
@@ -528,13 +538,31 @@ fn accepted_architecture_decision_refresh_reconciliation_and_storage_audit_are_d
         }))
         .unwrap(),
     );
-    let mut v6_jsonl = v6_records
+    let mut v6_jsonl = [proposed.record.clone(), accepted.record.clone()]
         .iter()
-        .map(|record| serde_json::to_string(record).unwrap())
+        .map(|record| serde_json::to_string(&V6Record::PlannedAssertion(record.clone())).unwrap())
         .collect::<Vec<_>>()
         .join("\n");
     v6_jsonl.push('\n');
-    write(root.path(), ".elements/elements.v6.jsonl", v6_jsonl);
+    write(root.path(), DEFAULT_V6_RECORDS, v6_jsonl);
+    let composed = load_composed_v6_workflow_dataset(
+        &root.path().join(DEFAULT_V6_RECORDS),
+        &root.path().join(DEFAULT_V6_OBSERVATIONS),
+        &root.path().join(".elements/elements.changes.jsonl"),
+    )
+    .expect("compose retained architecture, current observations, and immutable changes");
+    assert!(
+        composed
+            .v6_records
+            .iter()
+            .any(|record| matches!(record, V6Record::PlannedAssertion(_)))
+    );
+    assert!(
+        composed
+            .v6_records
+            .iter()
+            .any(|record| matches!(record, V6Record::ObservedElement(_)))
+    );
 
     let roles = [
         StorageRole::AuthoredRetainedArchitecture,

@@ -1909,8 +1909,17 @@ impl<W: Write> Server<W> {
             None,
             elements_app::change_provider::DEFAULT_V6_RECORDS,
         );
+        let observations_path = authoritative_path(
+            context,
+            None,
+            elements_app::change_provider::DEFAULT_V6_OBSERVATIONS,
+        );
         let change_path = authoritative_path(context, None, DEFAULT_CHANGE_LEDGER);
-        elements_app::change_provider::load_v6_workflow_dataset(&records_path, &change_path)
+        elements_app::change_provider::load_composed_v6_workflow_dataset(
+            &records_path,
+            &observations_path,
+            &change_path,
+        )
     }
 
     fn open(&mut self, message: Message) -> io::Result<()> {

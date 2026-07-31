@@ -1,7 +1,8 @@
 use elements_app::DatasetContext;
 use elements_app::robot_read::{RobotFilter, summary};
 use elements_app::scaffold::{
-    ScaffoldOptions, default_extractors, generate, write_semantic_artifact,
+    ScaffoldOptions, default_extractors, generate, reconciliation_snapshot_for_repository,
+    write_semantic_artifact,
 };
 use elements_core::{ArchitectureModel, SemanticGraph, registry::Registry};
 use elements_schema::{Record, V6Record, decode_v6_record, validate_v6_records};
@@ -461,6 +462,11 @@ fn semantic_scaffold_round_trips_real_extractors_with_honest_coverage() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    assert_eq!(
+        reconciliation_snapshot_for_repository(repo.path(), &options.languages).unwrap(),
+        observed[0].snapshot,
+        "bare reconciliation must witness the exact scaffold extractor snapshot"
+    );
     assert!(
         observed
             .iter()

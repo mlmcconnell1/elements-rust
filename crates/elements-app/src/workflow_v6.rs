@@ -669,7 +669,11 @@ pub fn execute_dataset(
             });
         }
     }
-    let freshness = freshness_report(records);
+    let expected_snapshot = match &request.operation {
+        WorkflowOperationRequest::Reconcile { snapshot, .. } => Some(snapshot),
+        _ => None,
+    };
+    let freshness = freshness_report(records, expected_snapshot);
     let (items, page, page_omissions) = page_items(
         items,
         &request.page,
@@ -2153,32 +2157,50 @@ fn assertion_reference(assertion: &PlannedArchitectureAssertion) -> AssertionRef
     }
 }
 
-fn freshness_report(records: &[V6Record]) -> WorkflowFreshnessReport {
+fn freshness_report(
+    records: &[V6Record],
+    expected_snapshot: Option<&SnapshotWitness>,
+) -> WorkflowFreshnessReport {
     let mut snapshot_ids = BTreeSet::new();
     let mut snapshot_witnesses = BTreeSet::new();
+    let mut observation_snapshot_ids = BTreeSet::new();
+    let mut observation_snapshot_witnesses = BTreeSet::new();
     let mut stale = false;
     for record in records {
-        let snapshot = match record {
-            V6Record::ObservedElement(value) => Some(&value.snapshot),
-            V6Record::ObservedRelationship(value) => Some(&value.snapshot),
-            V6Record::ObservationCoverage(value) => Some(&value.snapshot),
-            V6Record::Correspondence(value) => Some(&value.snapshot),
+        let (snapshot, is_observation) = match record {
+            V6Record::ObservedElement(value) => (Some(&value.snapshot), true),
+            V6Record::ObservedRelationship(value) => (Some(&value.snapshot), true),
+            V6Record::ObservationCoverage(value) => (Some(&value.snapshot), true),
+            V6Record::Correspondence(value) => (Some(&value.snapshot), false),
             V6Record::Reconciliation(value) => {
                 stale |= value.state == ReconciliationState::Stale;
-                Some(&value.snapshot)
+                (
+                    expected_snapshot.is_none().then_some(&value.snapshot),
+                    false,
+                )
             }
             V6Record::PlannedAssertion(_)
             | V6Record::RelationshipType(_)
-            | V6Record::LensDefinition(_) => None,
+            | V6Record::LensDefinition(_) => (None, false),
         };
         if let Some(snapshot) = snapshot {
+            if is_observation {
+                observation_snapshot_ids.insert(snapshot.snapshot_id.to_string());
+                observation_snapshot_witnesses.insert(snapshot.content_witness.to_string());
+            }
             snapshot_ids.insert(snapshot.snapshot_id.to_string());
             snapshot_witnesses.insert(snapshot.content_witness.to_string());
         }
     }
+    let expected_observation_is_missing = expected_snapshot.is_some_and(|expected| {
+        !observation_snapshot_ids.contains(expected.snapshot_id.as_str())
+            || !observation_snapshot_witnesses.contains(expected.content_witness.as_str())
+    });
     let status = if snapshot_ids.len() > 1 || snapshot_witnesses.len() > 1 {
         WorkflowFreshness::Incompatible
-    } else if stale {
+    } else if expected_snapshot.is_some() && observation_snapshot_ids.is_empty() {
+        WorkflowFreshness::Indeterminate
+    } else if stale || expected_observation_is_missing {
         WorkflowFreshness::Stale
     } else if snapshot_ids.is_empty() {
         WorkflowFreshness::Indeterminate
@@ -2995,6 +3017,34 @@ mod tests {
         assert_eq!(
             evaluator.source_content_witness(),
             reordered.source_content_witness()
+        );
+    }
+
+    #[test]
+    fn reconciliation_freshness_is_explicit_for_missing_and_stale_observations() {
+        let records = records();
+        let current = records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.snapshot.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            freshness_report(&records, Some(&current)).status,
+            WorkflowFreshness::Current
+        );
+
+        let mut later = current;
+        later.snapshot_id = V6Identity::new("snapshot:later").unwrap();
+        later.content_witness = ContentWitness::new(format!("sha256:{}", "9".repeat(64))).unwrap();
+        assert_eq!(
+            freshness_report(&records, Some(&later)).status,
+            WorkflowFreshness::Stale
+        );
+        assert_eq!(
+            freshness_report(&[], Some(&later)).status,
+            WorkflowFreshness::Indeterminate
         );
     }
 }

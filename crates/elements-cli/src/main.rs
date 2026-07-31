@@ -612,8 +612,28 @@ struct PrimaryCli {
     command: PrimaryCommand,
 }
 
+#[derive(Clone, Debug, Args)]
+struct PrimaryInitCli {
+    /// Repository root where canonical `.elements` storage will be created.
+    #[arg(long, default_value = ".", value_name = "PATH")]
+    repo: PathBuf,
+    /// Explicit stable logical Elements project identity.
+    #[arg(
+        long,
+        value_name = "ID",
+        required_unless_present = "generate_project_id",
+        conflicts_with = "generate_project_id"
+    )]
+    project_id: Option<String>,
+    /// Explicitly opt in to minting and reporting a new opaque project identity.
+    #[arg(long, conflicts_with = "project_id")]
+    generate_project_id: bool,
+}
+
 #[derive(Clone, Debug, Subcommand)]
 enum PrimaryCommand {
+    /// Safely bootstrap the minimum canonical Elements project storage.
+    Init(PrimaryInitCli),
     /// Summarize the current structural architecture.
     Summary(PrimaryReadCli),
     /// Resolve one exact Element ID or repository-relative path.
@@ -1714,10 +1734,11 @@ fn default_reconcile_request(
                 )
                 .with_detail("repository", artifact_root.display().to_string())
             })?;
-    let applicability = arch_schema::ApplicabilityContext {
+    let mut applicability = arch_schema::ApplicabilityContext {
         project_id: metadata.project_id().clone(),
         semantic_plane: Some(
-            arch_schema::V6Identity::new("semantic").expect("built-in semantic plane is valid"),
+            arch_schema::V6Identity::new("elements.plane/source")
+                .expect("built-in semantic plane is valid"),
         ),
         repository: None,
         revision: None,
@@ -1737,6 +1758,29 @@ fn default_reconcile_request(
         runtime_interval: None,
         extensions: BTreeMap::new(),
     };
+    let observations_path = artifact_root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS);
+    match arch_app::change_provider::load_v6_observation_records(&observations_path) {
+        Ok(records) => {
+            if let Some(observed) = records.iter().find_map(|record| match record {
+                arch_schema::V6Record::ObservedElement(value)
+                    if value.applicability.project_id == *metadata.project_id()
+                        && value
+                            .applicability
+                            .semantic_plane
+                            .as_ref()
+                            .is_some_and(|plane| plane.as_str() == "elements.plane/source") =>
+                {
+                    Some(&value.applicability)
+                }
+                _ => None,
+            }) {
+                applicability = observed.clone();
+                applicability.revision = Some(snapshot.snapshot_id.clone());
+            }
+        }
+        Err(error) if error.kind == arch_app::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let evaluated_at =
         arch_schema::V6Identity::new(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true))
             .map_err(|error| {
@@ -1807,7 +1851,15 @@ fn load_primary_workflow_dataset(
         || artifact_root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
         |path| resolve_cli_path(path, working_directory),
     );
-    arch_app::change_provider::load_v6_workflow_dataset(&records, &change_ledger)
+    if options.v6_records.is_some() {
+        arch_app::change_provider::load_v6_workflow_dataset(&records, &change_ledger)
+    } else {
+        arch_app::change_provider::load_composed_v6_workflow_dataset(
+            &records,
+            &artifact_root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+            &change_ledger,
+        )
+    }
 }
 
 fn execute_primary_workflow_response(
@@ -2288,6 +2340,12 @@ fn run_primary(
         Err(error) => return clap_status(&error, stdout, stderr),
     };
     match &cli.command {
+        PrimaryCommand::Init(options) => {
+            return match run_primary_init(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Plan(options) => {
             return match run_primary_plan(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -2343,6 +2401,7 @@ fn run_primary(
         command => command,
     };
     let initialized = match command {
+        PrimaryCommand::Init(_) => unreachable!("init handled before structural dispatch"),
         PrimaryCommand::Summary(read) => primary_invocation(
             StructuralCommand::Summary,
             "structural.summary",
@@ -2432,6 +2491,54 @@ fn run_primary(
         Ok(()) => ExitStatus::Success,
         Err(error) => machine_failure(stderr, error),
     }
+}
+
+fn run_primary_init(
+    options: &PrimaryInitCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let repository_root = if options.repo.is_absolute() {
+        options.repo.clone()
+    } else {
+        working_directory.join(&options.repo)
+    };
+    let (project_id, generated) = if options.generate_project_id {
+        (arch_app::project_init::generate_project_id()?, true)
+    } else {
+        let value = options.project_id.as_ref().ok_or_else(|| {
+            MachineError::new(
+                arch_app::ErrorKind::InvalidInput,
+                "project identity must be supplied explicitly",
+                false,
+            )
+        })?;
+        (
+            arch_schema::ProjectId::new(value.clone()).map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::InvalidInput,
+                    format!("invalid project identity: {error}"),
+                    false,
+                )
+            })?,
+            false,
+        )
+    };
+    let response = arch_app::project_init::initialize(&repository_root, project_id, generated)?;
+    serde_json::to_writer(&mut *stdout, &response).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("serialize project initialization response: {error}"),
+            false,
+        )
+    })?;
+    writeln!(stdout).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("write project initialization response: {error}"),
+            true,
+        )
+    })
 }
 
 #[allow(clippy::needless_pass_by_value)] // Own the error at the terminal rendering boundary.
@@ -3860,16 +3967,43 @@ fn run_scaffold(
     let repo = resolve(cli.repo, working_directory);
     let out = resolve(cli.out, &repo);
     let registry = resolve(cli.registry, &repo);
+    let observations = repo.join(arch_app::scaffold::DEFAULT_OBSERVATIONS_OUTPUT);
+    let metadata_path = repo.join(arch_app::change_provider::DEFAULT_PROJECT_METADATA);
+    let metadata = match arch_app::change_provider::load_project_metadata(&metadata_path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let _ = writeln!(
+                stderr,
+                "elements-rust: scaffold refresh requires initialized project metadata: {}",
+                error.message
+            );
+            return ExitStatus::Failure;
+        }
+    };
     let options = arch_app::scaffold::ScaffoldOptions {
         languages: cli.language.into_iter().collect(),
     };
-    match arch_app::scaffold::generate_with_registry(&repo, &options, &registry) {
-        Ok(output) if cli.check => match arch_app::scaffold::is_fresh(&output, &out) {
-            Ok(true) => {
+    let output = match arch_app::scaffold::generate_with_registry(&repo, &options, &registry) {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = writeln!(stderr, "elements-rust: {error}");
+            return ExitStatus::Failure;
+        }
+    };
+    if let Err(error) = output.validate_project_id(metadata.project_id()) {
+        let _ = writeln!(stderr, "elements-rust: {error}");
+        return ExitStatus::Failure;
+    }
+    if cli.check {
+        match (
+            arch_app::scaffold::is_fresh(&output, &out),
+            arch_app::scaffold::is_observations_fresh(&output, &observations),
+        ) {
+            (Ok(true), Ok(true)) => {
                 let _ = writeln!(stdout, "scaffold is fresh");
                 ExitStatus::Success
             }
-            Ok(false) => {
+            (Ok(false), _) => {
                 let _ = writeln!(
                     stderr,
                     "elements-rust: scaffold is stale: {}",
@@ -3877,24 +4011,32 @@ fn run_scaffold(
                 );
                 ExitStatus::Failure
             }
-            Err(error) => {
+            (_, Ok(false)) => {
+                let _ = writeln!(
+                    stderr,
+                    "elements-rust: observations are stale: {}",
+                    observations.display()
+                );
+                ExitStatus::Failure
+            }
+            (Err(error), _) | (_, Err(error)) => {
                 let _ = writeln!(stderr, "elements-rust: {error}");
                 ExitStatus::Failure
             }
-        },
-        Ok(output) => match arch_app::scaffold::write_artifact(&output, &out) {
-            Ok(()) => {
+        }
+    } else {
+        match (
+            arch_app::scaffold::write_artifact(&output, &out),
+            arch_app::scaffold::write_semantic_artifact(&output, &observations),
+        ) {
+            (Ok(()), Ok(())) => {
                 let _ = writeln!(stdout, "{}", out.display());
                 ExitStatus::Success
             }
-            Err(error) => {
+            (Err(error), _) | (_, Err(error)) => {
                 let _ = writeln!(stderr, "elements-rust: {error}");
                 ExitStatus::Failure
             }
-        },
-        Err(error) => {
-            let _ = writeln!(stderr, "elements-rust: {error}");
-            ExitStatus::Failure
         }
     }
 }
@@ -5832,6 +5974,17 @@ mod tests {
         let mut stderr = Vec::new();
         assert_eq!(
             run_from(
+                ["x", "init", "--project-id", "project:scaffold-test"],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
                 ["x", "scaffold", "--repo", root.path().to_str().unwrap()],
                 root.path(),
                 &mut stdout,
@@ -5847,6 +6000,11 @@ mod tests {
         assert!(
             root.path()
                 .join(".elements/elements.registry.jsonl")
+                .is_file()
+        );
+        assert!(
+            root.path()
+                .join(".elements/elements.observations.jsonl")
                 .is_file()
         );
         stdout.clear();

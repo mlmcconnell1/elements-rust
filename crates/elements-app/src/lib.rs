@@ -29,6 +29,7 @@ pub mod intent_mutation;
 pub mod merge;
 pub mod operation_registry;
 pub mod planned_assertion_workflow;
+pub mod project_init;
 pub mod reconciliation_bundle;
 pub mod reconciliation_bundle_store;
 pub mod robot_analysis;

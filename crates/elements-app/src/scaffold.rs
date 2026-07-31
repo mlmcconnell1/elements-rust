@@ -23,7 +23,7 @@ use elements_schema::{
     ApplicabilityContext, CommonFields, Containment, ContainmentType, ContentWitness,
     CoverageState, Dependency, DependencyKind, Element, ElementKind, FunctionFact, Model,
     ObservationAuthority, ObservationCoverageRecord, ObservedElementRecord,
-    ObservedRelationshipRecord, Origin, ProjectId, Provenance, Record, RecordType,
+    ObservedRelationshipRecord, Origin, ProjectId, ProjectMetadata, Provenance, Record, RecordType,
     RelationshipCardinalitySemantics, RelationshipDirection, RelationshipSemantics,
     RelationshipTypeDefinition, RelationshipTypeId, SemanticLocator, SnapshotWitness, SourceTrace,
     StructuralLevel, V6_OBSERVATION_COVERAGE_SCHEMA_VERSION,
@@ -68,6 +68,9 @@ struct CargoTarget {
 }
 
 pub const DEFAULT_OUTPUT: &str = ".elements/elements.scaffold.jsonl";
+/// Canonical regenerable Specification 6 observation projection.
+pub const DEFAULT_OBSERVATIONS_OUTPUT: &str = ".elements/elements.observations.jsonl";
+/// Compatibility-only predecessor to [`DEFAULT_OBSERVATIONS_OUTPUT`].
 pub const DEFAULT_SEMANTIC_OUTPUT: &str = ".elements/elements.semantic-scaffold.jsonl";
 pub const DEFAULT_REGISTRY: &str = ".elements/elements.registry.jsonl";
 pub const SOURCE_SNAPSHOT_SCHEMA_VERSION: &str = "elements.source-snapshot/1.0";
@@ -212,6 +215,37 @@ impl ScaffoldOutput {
         let mut bytes = Vec::new();
         self.write_semantic_jsonl(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Verify that every project-scoped observation belongs to one explicit
+    /// logical Elements project before canonical persistence.
+    ///
+    /// # Errors
+    /// Returns an extraction-contract error when any emitted applicability
+    /// context disagrees with the initialized project metadata.
+    pub fn validate_project_id(&self, project_id: &ProjectId) -> Result<(), ScaffoldError> {
+        let mismatched = self.semantic_records.iter().find_map(|record| {
+            let observed_project = match record {
+                V6Record::ObservedElement(value) => Some(&value.applicability.project_id),
+                V6Record::ObservedRelationship(value) => Some(&value.applicability.project_id),
+                V6Record::ObservationCoverage(value) => Some(&value.applicability.project_id),
+                V6Record::RelationshipType(_)
+                | V6Record::LensDefinition(_)
+                | V6Record::PlannedAssertion(_)
+                | V6Record::Correspondence(_)
+                | V6Record::Reconciliation(_) => None,
+            };
+            observed_project
+                .filter(|observed| *observed != project_id)
+                .map(|observed| (record.record_id(), observed.as_str()))
+        });
+        if let Some((record_id, observed)) = mismatched {
+            return Err(ScaffoldError::Extraction(format!(
+                "observation {record_id} has project_id {observed:?}, expected initialized project_id {:?}",
+                project_id.as_str()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -853,8 +887,15 @@ fn records_from_facts(
         }
     }
     records[2..].sort_by_key(record_key);
-    let semantic_records =
-        semantic_records_from_scaffold(&records, extracted, input_witnesses, &codebase_id)?;
+    let project_id = scaffold_project_id(repo_root, &codebase_id)?;
+    let semantic_records = semantic_records_from_scaffold(
+        &records,
+        extracted,
+        input_witnesses,
+        &codebase_id,
+        &project_id,
+        &source_snapshot,
+    )?;
     Ok(ScaffoldOutput {
         records,
         source_snapshot,
@@ -1572,30 +1613,18 @@ fn semantic_records_from_scaffold(
     extracted: &[ExtractionResult],
     input_witnesses: &BTreeMap<String, ContentWitness>,
     codebase_id: &str,
+    project_id: &ProjectId,
+    source_snapshot: &SourceSnapshotMetadata,
 ) -> Result<Vec<V6Record>, ScaffoldError> {
-    let ordered_inputs = if input_witnesses.is_empty() {
-        vec![witness_bytes(
-            b"elements.empty-source-scope/1\0",
-            codebase_id.as_bytes(),
-        )]
-    } else {
-        input_witnesses.values().cloned().collect()
-    };
-    let snapshot_content = witness_chunks(
-        b"elements.source-snapshot/1\0",
-        input_witnesses
-            .iter()
-            .flat_map(|(path, witness)| [path.as_bytes(), witness.as_str().as_bytes()]),
-    );
+    let snapshot_content = source_snapshot.content_witness.clone();
+    let aggregate_input = snapshot_content.clone();
     let snapshot = SnapshotWitness {
         snapshot_id: v6_id(format!("snapshot:{}", &snapshot_content.as_str()[7..])),
         content_witness: snapshot_content,
         observed_at: v6_id("content-addressed"),
         provider_id: v6_id("elements.source-extractors"),
-        input_witnesses: ordered_inputs.clone(),
+        input_witnesses: vec![aggregate_input.clone()],
     };
-    let project_id = ProjectId::new(format!("project:{codebase_id}"))
-        .expect("registry ID is a valid project ID");
     let applicability = |semantic_plane: &str| ApplicabilityContext {
         project_id: project_id.clone(),
         semantic_plane: Some(v6_id(semantic_plane)),
@@ -1794,7 +1823,7 @@ fn semantic_records_from_scaffold(
             relationship_definition_revision_ids: vec![
                 definition_revisions[*relationship_type].0.clone(),
             ],
-            input_witnesses: ordered_inputs.clone(),
+            input_witnesses: vec![aggregate_input.clone()],
             limitations: Some(limitation.into()),
             provenance: provenance(),
             recorded_at: v6_id("content-addressed"),
@@ -1815,6 +1844,24 @@ fn semantic_records_from_scaffold(
             ))
     });
     Ok(result)
+}
+
+fn scaffold_project_id(repo_root: &Path, codebase_id: &str) -> Result<ProjectId, ScaffoldError> {
+    let metadata_path = repo_root.join(".elements/elements.project.json");
+    match fs::read(&metadata_path) {
+        Ok(bytes) => {
+            let metadata = serde_json::from_slice::<ProjectMetadata>(&bytes)?;
+            Ok(metadata.project_id().clone())
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(ProjectId::new(format!("project:{codebase_id}"))
+                .expect("registry ID is a valid fallback project ID"))
+        }
+        Err(source) => Err(ScaffoldError::Io {
+            path: metadata_path,
+            source,
+        }),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2201,6 +2248,24 @@ pub fn is_fresh(output: &ScaffoldOutput, artifact: &Path) -> Result<bool, Scaffo
     }
 }
 
+/// Compare the canonical v6 observation projection with a generated output.
+///
+/// # Errors
+/// Returns an error when the existing artifact cannot be read or serialization fails.
+pub fn is_observations_fresh(
+    output: &ScaffoldOutput,
+    artifact: &Path,
+) -> Result<bool, ScaffoldError> {
+    match fs::read(artifact) {
+        Ok(existing) => Ok(existing == output.to_semantic_jsonl()?),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ScaffoldError::Io {
+            path: artifact.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 /// Load the persistent identity registry, generate a scaffold, and persist any newly resolved IDs.
 ///
 /// A missing registry starts empty. Callers decide where and whether to write the scaffold artifact.
@@ -2399,6 +2464,10 @@ mod tests {
             first.source_snapshot.content_witness
         );
         assert_eq!(reconciliation_snapshot.input_witnesses.len(), 1);
+        assert_eq!(
+            reconciliation_snapshot.input_witnesses[0], reconciliation_snapshot.content_witness,
+            "snapshot records retain one aggregate source-set witness"
+        );
         assert_eq!(
             reconciliation_snapshot.snapshot_id.as_str(),
             format!(

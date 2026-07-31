@@ -277,6 +277,7 @@ manifest. The audit never moves, deletes, rewrites, or regenerates an artifact.
 | `.elements/elements.v6.jsonl` | mixed retained/native v6 records | **retain**, authored/retained canonical architecture | `.7`, `.9`, `.10` |
 | `.elements/elements.registry.jsonl` | stable observed identity registry | **retain**, persistent structural identity; never regenerate from one snapshot | `.10` |
 | `.elements/elements.scaffold.jsonl` | extracted observed structure | **retain**, regenerable observed facts | `.6`, `.10` |
+| `.elements/elements.observations.jsonl` | typed v6 elements, relationships, definitions, lenses, and coverage from the same scaffold extraction | **retain**, canonical regenerable observed facts; explicit scaffold refresh only | `.10` |
 | `.elements/elements.changes.jsonl` | immutable Element changes/amendments | **retain**, append-only history | `.7`, `.10` |
 | `.elements/elements.v6.migration-links.jsonl` | v5-to-v6 migration provenance | **retain as migration history** until audited compaction is separately approved; append-only history | `.9`, `.10`, `.12` |
 | `.elements/elements.intent.migration.json` | v1/v4 migration audit report | **compatibility-only**, deterministic recovery/audit lineage | `.10`, `.12` |
@@ -294,7 +295,7 @@ Runtime defaults not currently tracked in this repository are classified too:
 
 | Runtime default | Classification |
 | --- | --- |
-| `.elements/elements.semantic-scaffold.jsonl` | **migrate** to regenerable observed facts, then either make canonical or stop presenting it as a default (`.10`) |
+| `.elements/elements.semantic-scaffold.jsonl` | **compatibility-only** observed-fact predecessor; not refreshed or discovered conventionally and not promoted or retired without separate evidence (`.10`, `.12`) |
 | `.elements/elements.assessments.jsonl` | **migrate** retained architecture-local assessment provenance; it must not become Goal fulfillment (`.10`) |
 | `.elements/layers.yaml` | **migrate** authored layer constraints into the canonical retained role (`.10`) |
 | `.elements/elements.merged.jsonl` | **compatibility-only** presentation export; never an authority (`.10`, `.12`) |
@@ -306,6 +307,16 @@ Runtime defaults not currently tracked in this repository are classified too:
 | `.elements/elements.automation-reversal-executor.jsonl` | **retire** generalized reversal recovery (`.8`, `.12`) |
 
 No read may implicitly rewrite any of these artifacts.
+
+Conventional CLI and session reconciliation compose retained
+`elements.v6.jsonl`, current `elements.observations.jsonl`, and immutable
+`elements.changes.jsonl` in memory. The Rosetta adapter receives that same
+composed v6 dataset from its transport. Missing observations are an explicit
+indeterminate evidence state, and a projection whose snapshot differs from the
+requested reconciliation snapshot is stale. Reads never run extractors;
+`scaffold` is the only refresh operation and requires initialized project
+metadata so observed applicability never derives logical project identity from
+a checkout path.
 
 ## Measured baseline
 
