@@ -230,8 +230,7 @@ and record exact implementation provenance:
 
 ```bash
 elements-rust scaffold --repo .
-elements-rust reconcile --bundle /tmp/project-reconcile.bundle.json \
-  >reconcile.json
+elements-rust reconcile --retain >checkpoint-receipt.json
 elements-rust change append --input change.json --dry-run
 elements-rust change append --input change.json >change-result.json
 CHANGE_ID=$(jq -r '.change_id // .record.change_id' change-result.json)
@@ -241,7 +240,10 @@ elements-rust change resolve
 
 `change.json` is a strict `elements.change/3.0` record using exact observed
 before/after witnesses and, when applicable, exact planned-assertion,
-correspondence, reconciliation, and causal Bead anchors. See
+correspondence, durable reconciliation, and causal Bead anchors. Select the
+retained reconciliation identity, revision, and witness from
+`checkpoint-receipt.json` as described in the durable Element-change workflow
+below. See
 [`change-ledger.md`](architecture/change-ledger.md) for the wire shape.
 Elements records what changed; it does not close the Bead or assess the Goal.
 
@@ -307,15 +309,18 @@ exists.
 
 CI should normally use bare `reconcile`, which is write-free and does not
 retain generated reconciliation revisions. `scaffold --check` verifies the
-checked-in generated views without refreshing them.
+checked-in generated views without refreshing them. If a repository's
+externally defined release process requires an immutable Elements snapshot,
+retain it only after that consumer has applied its own release policy; the
+checkpoint records architecture evidence and does not authorize a release.
 
 ## Explanation and retention
 
-Bare `reconcile` composes retained architecture, the current regenerable
-observation projection, and change provenance in memory. It does not refresh
-observations, write a cache, or retain reconciliation revisions. A later
-explanation therefore needs an explicitly created, explicitly selected
-ephemeral bundle:
+Routine reconciliation remains ephemeral. Bare `reconcile` composes retained
+architecture, the current regenerable observation projection, and change
+provenance in memory. It does not refresh observations, write a cache, or
+retain reconciliation revisions. When only an immediate or automation-local
+explanation is needed, create and explicitly select an ephemeral bundle:
 
 ```bash
 elements-rust reconcile --explainable >reconcile.json
@@ -337,16 +342,147 @@ elements-rust explain "$REVISION_ID" \
 
 `--explainable` creates a protected unique temporary file.
 `--bundle <NEW_PATH>` exclusively creates the named absent file. Both forms are
-self-contained, integrity-checked, non-canonical evidence. They are never
-auto-discovered, merged into repository authority, promoted, automatically
-deleted, or valid as durable Element-change reconciliation anchors. The caller
-owns their data-lifecycle policy.
+self-contained, integrity-checked, non-canonical evidence. They are not
+auto-discovered, merged into repository authority, or automatically deleted.
+By themselves they are not valid as durable Element-change reconciliation
+anchors. An operator can explicitly promote one exact validated bundle with
+`elements-rust reconcile --retain --from <BUNDLE>`. The caller owns
+ephemeral-bundle lifecycle policy.
 
-**Durable reconciliation retention is currently unavailable.** Do not present
-ephemeral bundles as retained checkpoints or invent a repository checkpoint
-path. Until the durable-checkpoint work lands, `explain <ID>` without `--from`
-can explain only a reconciliation revision already present in explicitly
-selected retained v6 authority.
+Durable retention is always explicit. `reconcile --retain` validates one
+complete evidence closure and atomically appends it to canonical
+`.elements/elements.reconciliation-checkpoints.jsonl`. An exact retry returns
+the existing retained receipt instead of duplicating the run. Automation that
+already holds a checkpoint-source witness may additionally supply
+`--expected-checkpoint-source-witness` for compare-and-set protection.
+
+```bash
+elements-rust reconcile --retain >checkpoint-receipt.json
+elements-rust checkpoint list
+elements-rust checkpoint list --records
+RETAINED_REVISION_ID=$(jq -r \
+  '.reconciliation_mappings[0].retained_revision_id' checkpoint-receipt.json)
+elements-rust explain "$RETAINED_REVISION_ID"
+```
+
+`checkpoint list` discovers bounded run summaries from retained authority;
+`--records` returns separately pageable exact reconciliation rows. Default
+`explain <ID>` selects only canonical retained checkpoint authority.
+`explain <ID> --from <BUNDLE>` instead selects only that one ephemeral bundle.
+The two authorities are never merged.
+
+### Durable baseline checkpoint workflow
+
+Use a baseline checkpoint when adopting Elements or establishing an explicitly
+reviewed architectural starting point. Refresh observations deliberately,
+verify the generated projection, then retain the exact baseline run:
+
+```bash
+elements-rust scaffold --repo .
+elements-rust scaffold --repo . --check
+elements-rust reconcile --retain >baseline-checkpoint.json
+BASELINE_ID=$(jq -r '.checkpoint_revision_id' baseline-checkpoint.json)
+elements-rust checkpoint list --checkpoint-revision-id "$BASELINE_ID"
+```
+
+The baseline records what Elements evaluated at that instant. It does not
+convert observed structure into accepted architecture.
+
+### Durable architectural milestone checkpoint workflow
+
+After reviewed assertions have passed `plan`/`approve`/`apply` and their
+realization has been observed, retain a milestone so its complete
+reconciliation closure remains explainable independently of later repository
+state:
+
+```bash
+elements-rust scaffold --repo .
+elements-rust reconcile --retain >milestone-checkpoint.json
+MILESTONE_REVISION_ID=$(jq -r \
+  '.reconciliation_mappings[0].retained_revision_id' \
+  milestone-checkpoint.json)
+elements-rust explain "$MILESTONE_REVISION_ID"
+```
+
+The checkpoint records the result of reviewed architecture evaluation; it does
+not create or accept an architectural assertion.
+
+### Durable release checkpoint workflow
+
+Keep routine CI write-free. First evaluate typed results under the repository's
+own release policy, as in the CI example above. Only if that external process
+requires an immutable Elements record, retain the reviewed release candidate:
+
+```bash
+elements-rust scaffold --repo . --check
+elements-rust reconcile \
+  --bundle /secure/review/release-candidate.bundle.json \
+  >release-review.json
+# The release consumer evaluates typed states and hard_gate here.
+elements-rust reconcile --retain \
+  --from /secure/review/release-candidate.bundle.json \
+  >release-checkpoint.json
+elements-rust checkpoint list \
+  --checkpoint-revision-id \
+  "$(jq -r '.checkpoint_revision_id' release-checkpoint.json)"
+```
+
+The retained result is release evidence input, not a release decision, tag, or
+authorization.
+
+### Durable migration checkpoint workflow
+
+Bracket an authorized architecture or data migration with exact pre- and
+post-migration checkpoints. An offline pre-migration bundle may be reviewed
+before its exact promotion:
+
+```bash
+elements-rust reconcile --bundle /secure/review/pre-migration.bundle.json
+elements-rust reconcile --retain \
+  --from /secure/review/pre-migration.bundle.json \
+  >pre-migration-checkpoint.json
+# Run the separately authorized migration, then refresh observations.
+elements-rust scaffold --repo .
+elements-rust reconcile --retain >post-migration-checkpoint.json
+elements-rust checkpoint list --limit 32
+```
+
+Promotion preserves the exact selected bundle and never merges it with current
+authority. The checkpoints document architectural evidence before and after
+the migration; they do not authorize the migration or declare it successful.
+
+### Durable Element-change checkpoint workflow
+
+An `elements.change/3.0` `reconciliation_anchors` entry must cite durable
+retained authority, never an ephemeral bundle revision. Retain the run first
+and take the stable identity, exact revision, and exact witness from its
+promotion mapping:
+
+```bash
+elements-rust reconcile --retain >change-checkpoint.json
+RECONCILIATION_ID=$(jq -r \
+  '.reconciliation_mappings[0].retained_reconciliation_id' \
+  change-checkpoint.json)
+RECONCILIATION_REVISION_ID=$(jq -r \
+  '.reconciliation_mappings[0].retained_revision_id' \
+  change-checkpoint.json)
+RECONCILIATION_WITNESS=$(jq -r \
+  '.reconciliation_mappings[0].retained_content_witness' \
+  change-checkpoint.json)
+# Put that exact triple in change.json.reconciliation_anchors.
+elements-rust change append --input change.json --dry-run
+elements-rust change append --input change.json
+```
+
+The change must still contain its exact observed before/after evidence and any
+other applicable anchors. A retained reconciliation is analysis provenance,
+not proof that implementation work occurred.
+
+Retaining any baseline, milestone, release, migration, or Element-change
+checkpoint establishes only immutable Elements architecture evidence.
+It does not establish Goal fulfillment.
+It does not establish Bead completion.
+It does not define or authorize release policy.
 
 ## Historical references
 

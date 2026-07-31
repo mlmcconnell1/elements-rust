@@ -1,6 +1,7 @@
 # Core Elements lifecycle self-host audit
 
-Status: current qtx.3 product-level conformance and self-host observation audit.
+Status: current qtx.3 product-level conformance, k6g.5 durable-checkpoint
+conformance, and self-host observation audit.
 
 Audit date: 2026-07-31.
 
@@ -102,15 +103,15 @@ shape:
 
 | Measure | Final value |
 | --- | ---: |
-| Snapshot ID | `snapshot:7ab45613a538acfa3f1bb3900a4b681276626aa14bbc70e5f190bb3ee9777f9b` |
-| Artifact SHA-256 | `b62ac7b4d36a6995e53405ac9dd7d55392e84f707f3a6b11c566a1f7fe876a25` |
-| JSONL records | 13,896 |
-| Artifact bytes | 23,393,147 |
+| Snapshot ID | `snapshot:7e62df91fa9abce7e0e0b6d6f84d748a97d194ef9d710691f6452820a7ddb2d8` |
+| Artifact SHA-256 | `bca2dfa120f2dfd8d30dc2b443c7675b494b18afbe8bd7f7b9ce34bdba9292e2` |
+| JSONL records | 14,415 |
+| Artifact bytes | 24,300,561 |
 | Maximum JSONL record bytes | 1,903 |
 | Relationship definitions | 12 |
 | Lens definitions | 7 |
-| Observed Elements | 6,478 |
-| Observed relationships | 7,387 |
+| Observed Elements | 6,713 |
+| Observed relationships | 7,671 |
 | Coverage records | 12 |
 
 Every snapshot-bearing record carries one compact aggregate source witness.
@@ -122,6 +123,49 @@ Workflow output remains independently bounded to at most 128 items, 256 KiB,
 and approximately 64 Ki tokens per page. The self-host default used the
 smaller 32-item, 64 KiB, approximately 16 Ki-token bounds and returned an
 opaque continuation plus an exact omission count.
+
+## Durable checkpoint scale and retention
+
+An exact source archive at commit
+`544242631427b44d2922a56eeb4f86071355733b` was exercised in an isolated
+temporary repository. The live repository's `.elements` authority was not
+used as a checkpoint write target.
+
+Two self-host reconciliation runs each retained 137 exact results. The first
+checkpoint batch occupied 454,554 bytes. The second append grew the canonical
+checkpoint source to 909,334 bytes, an observed increment of 454,780 bytes.
+An exact retry returned `already_retained`, preserved checkpoint revision 2,
+and added zero bytes. These two measurements establish current append-only
+behavior; they do not claim an asymptotic growth model. No compaction or
+retention-deletion policy is introduced before product use supplies a
+justified bound.
+
+Discovery remained bounded as history grew:
+
+| Query | Total | Returned | Serialized bytes | Approximate tokens | Continuation |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Checkpoint summaries | 2 | 2 | 4,614 | 1,154 | no |
+| Exact records, 32 KiB / 8 Ki-token budget | 274 | 5 | 15,557 | 3,890 | yes |
+| Exact records, 4 KiB / 1 Ki-token budget | 274 | 1 | 3,574 | 894 | yes |
+
+The next exact-record page began at offset 5 and remained within the same
+bounds. A continuation issued before the second append was rejected with
+typed recoverable `stale_state`, so pages cannot silently cross retained
+source revisions.
+
+One checkpoint-revision explanation occupied 6,576 serialized bytes and three
+items. After every current project, authored-v6, change, observation,
+scaffold, registry, intent, and annotation input was withheld in the isolated
+fixture, the historical explanation remained byte-identical with SHA-256
+`901d72a74fa53477387ef9186e67800786965e40678f7495965d895cc389d129`.
+Retained explanation therefore depends on the checkpoint evidence closure,
+not current architecture inputs.
+
+The scale audit also exposed a check-mode defect: a stale `scaffold --check`
+persisted newly discovered identities before returning failure. Check mode now
+uses an in-memory registry generation path. The regression test proves a stale
+check leaves registry bytes unchanged while a subsequent explicit refresh
+persists the new identity.
 
 ## Commands and verification
 
@@ -147,9 +191,10 @@ digests; the before and after digests were both
 
 The final structural review used the same current source witness. `impact`
 reported 12 changed files, six resolved changed nodes, six unresolved files,
-six affected packages, 11 affected tests, and a bounded blast radius of 74.
+six affected packages, 14 affected tests, and a bounded blast radius of 74.
 `cycles` reported three file-dependency strongly connected components; every
 entry was explicitly classified
 `file_dependency_scc;not_a_package_cycle;not_a_policy_violation`. `layers`
-reported 71 of 139 architectural nodes covered by effective layer assignment
-and zero violations.
+reported 71 of 140 architectural nodes covered by effective layer assignment
+and zero violations. The three cycle lengths were 8, 14, and 31; none was
+truncated.

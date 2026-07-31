@@ -91,6 +91,8 @@ fn guide_keeps_the_six_scenarios_boundaries_and_current_commands_visible() {
         "elements-rust impact",
         "elements-rust reconcile --explainable",
         "elements-rust reconcile --bundle",
+        "elements-rust reconcile --retain",
+        "elements-rust checkpoint list",
         "elements-rust explain \"$REVISION_ID\" --from",
         "elements-rust change append",
         "elements-rust change inspect",
@@ -105,7 +107,8 @@ fn guide_keeps_the_six_scenarios_boundaries_and_current_commands_visible() {
         "action:\"delete\"",
         "hard_gate",
         "process exit status",
-        "Durable reconciliation retention is currently unavailable.",
+        "Routine reconciliation remains ephemeral.",
+        "canonical retained checkpoint authority",
         "non-canonical evidence",
         "compatibility-only",
     ] {
@@ -114,6 +117,38 @@ fn guide_keeps_the_six_scenarios_boundaries_and_current_commands_visible() {
     assert!(GUIDE.contains(
         "elements-rust change append --input change.json >change-result.json\nCHANGE_ID=$(jq"
     ));
+}
+
+#[test]
+fn guide_defines_durable_checkpoint_workflows_without_foreign_authority_claims() {
+    for workflow in [
+        "### Durable baseline checkpoint workflow",
+        "### Durable architectural milestone checkpoint workflow",
+        "### Durable release checkpoint workflow",
+        "### Durable migration checkpoint workflow",
+        "### Durable Element-change checkpoint workflow",
+    ] {
+        assert!(
+            GUIDE.contains(workflow),
+            "missing durable lifecycle workflow {workflow}"
+        );
+    }
+    for contract in [
+        ".elements/elements.reconciliation-checkpoints.jsonl",
+        "reconcile --retain --from",
+        "--expected-checkpoint-source-witness",
+        "retained_reconciliation_id",
+        "retained_revision_id",
+        "retained_content_witness",
+        "does not establish Goal fulfillment",
+        "does not establish Bead completion",
+        "does not define or authorize release policy",
+    ] {
+        assert!(
+            GUIDE.contains(contract),
+            "missing durable lifecycle contract {contract}"
+        );
+    }
 }
 
 #[test]
@@ -344,4 +379,31 @@ fn documented_requests_and_primary_commands_execute_in_an_isolated_repository() 
         ],
     );
     assert_eq!(explained["bundle"]["retention"], "ephemeral");
+
+    let checkpoint = success(retained.path(), ["reconcile", "--retain"].map(OsStr::new));
+    assert_eq!(
+        checkpoint["schema_version"],
+        "elements.retained_reconciliation_checkpoint_receipt/1.0"
+    );
+    assert_eq!(checkpoint["authority"], "retained_checkpoint_revision");
+    let retained_revision_id = checkpoint["reconciliation_mappings"][0]["retained_revision_id"]
+        .as_str()
+        .unwrap();
+    let discovered = success(
+        retained.path(),
+        ["checkpoint", "list", "--records"].map(OsStr::new),
+    );
+    assert_eq!(discovered["authority"], "retained_checkpoint_revision");
+    assert!(
+        discovered["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["value"]["retained_revision_id"] == retained_revision_id)
+    );
+    let explained = success(
+        retained.path(),
+        ["explain", retained_revision_id].map(OsStr::new),
+    );
+    assert_eq!(explained["authority"], "retained_checkpoint_revision");
 }

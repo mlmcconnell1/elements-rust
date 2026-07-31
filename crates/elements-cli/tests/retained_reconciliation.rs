@@ -334,6 +334,25 @@ fn checkpoint_discovery_and_explain_keep_retained_and_bundle_authorities_isolate
         root.path(),
         ["reconcile", "--bundle", bundle_path.to_str().unwrap()],
     ));
+    let bundle_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
+    let initially_explained_ephemeral_revision_id =
+        bundle_value["reconciliations"][0]["revision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let before_promotion = json(&run(
+        root.path(),
+        [
+            "explain",
+            initially_explained_ephemeral_revision_id.as_str(),
+            "--from",
+            bundle_path.to_str().unwrap(),
+            "--detail",
+            "expert",
+        ],
+    ));
+    assert_eq!(before_promotion["bundle"]["retention"], "ephemeral");
     json(&run(
         root.path(),
         [
@@ -384,8 +403,6 @@ fn checkpoint_discovery_and_explain_keep_retained_and_bundle_authorities_isolate
         .unwrap()
         .to_owned();
 
-    let bundle_value: serde_json::Value =
-        serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
     let second_request = temporary.path().join("second-reconcile-request.json");
     fs::write(
         &second_request,
@@ -580,12 +597,27 @@ fn checkpoint_discovery_and_explain_keep_retained_and_bundle_authorities_isolate
 
     fs::write(
         root.path().join(".elements/elements.v6.jsonl"),
-        b"{\"current\":\"authored-and-observed-authority-changed\"}\n",
+        b"{\"current\":\"authored-architecture-changed\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join(".elements/elements.observations.jsonl"),
+        b"{\"current\":\"observation-projection-changed\"}\n",
     )
     .unwrap();
     fs::write(
         root.path().join(".elements/elements.changes.jsonl"),
         b"{\"current\":\"change-authority-changed\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join(".elements/elements.scaffold.jsonl"),
+        b"{\"current\":\"structural-snapshot-changed\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join(".elements/elements.project.json"),
+        b"{\"current\":\"project-metadata-changed\"}\n",
     )
     .unwrap();
     fs::write(root.path().join("working-tree-changed"), b"changed").unwrap();

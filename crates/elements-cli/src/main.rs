@@ -4341,6 +4341,19 @@ fn run_enrich_view(
     }
 }
 
+fn generate_scaffold_for_command(
+    repo: &std::path::Path,
+    options: &arch_app::scaffold::ScaffoldOptions,
+    registry: &std::path::Path,
+    read_only: bool,
+) -> Result<arch_app::scaffold::ScaffoldOutput, arch_app::scaffold::ScaffoldError> {
+    if read_only {
+        arch_app::scaffold::generate_with_registry_read_only(repo, options, registry)
+    } else {
+        arch_app::scaffold::generate_with_registry(repo, options, registry)
+    }
+}
+
 fn run_scaffold(
     mut arguments: Vec<OsString>,
     working_directory: &std::path::Path,
@@ -4390,7 +4403,7 @@ fn run_scaffold(
     let options = arch_app::scaffold::ScaffoldOptions {
         languages: cli.language.into_iter().collect(),
     };
-    let output = match arch_app::scaffold::generate_with_registry(&repo, &options, &registry) {
+    let output = match generate_scaffold_for_command(&repo, &options, &registry, cli.check) {
         Ok(output) => output,
         Err(error) => {
             let _ = writeln!(stderr, "elements-rust: {error}");
@@ -6388,6 +6401,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One lifecycle proves fresh, stale-read-only, and refresh modes together.
     fn scaffold_writes_artifact_and_check_detects_staleness() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("go.mod"), "module example.com/app\n").unwrap();
@@ -6450,6 +6464,8 @@ mod tests {
             ),
             ExitStatus::Success
         );
+        let registry = root.path().join(".elements/elements.registry.jsonl");
+        let registry_before_stale_check = fs::read(&registry).unwrap();
         fs::write(
             root.path().join("main.go"),
             "package main\nfunc main() {}\nfunc Added() {}\n",
@@ -6472,7 +6488,28 @@ mod tests {
             ),
             ExitStatus::Failure
         );
+        assert_eq!(
+            fs::read(&registry).unwrap(),
+            registry_before_stale_check,
+            "check mode must not retain identities discovered while detecting staleness"
+        );
         assert!(String::from_utf8(stderr).unwrap().contains("stale"));
+        stdout = Vec::new();
+        stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "scaffold", "--repo", root.path().to_str().unwrap()],
+                root.path(),
+                &mut stdout,
+                &mut stderr
+            ),
+            ExitStatus::Success
+        );
+        assert_ne!(
+            fs::read(&registry).unwrap(),
+            registry_before_stale_check,
+            "refresh mode must persist the newly discovered identity"
+        );
     }
 
     #[test]

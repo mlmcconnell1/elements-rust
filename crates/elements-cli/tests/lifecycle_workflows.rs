@@ -789,6 +789,11 @@ fn self_host_audit_records_exact_current_conservative_evidence() {
         "| JSONL records |",
         "one compact aggregate source witness",
         "before and after digests were both",
+        "## Durable checkpoint scale and retention",
+        "observed increment of 454,780 bytes",
+        "added zero bytes",
+        "historical explanation remained byte-identical",
+        "check leaves registry bytes unchanged",
     ] {
         assert!(
             SELF_HOST_AUDIT.contains(evidence),

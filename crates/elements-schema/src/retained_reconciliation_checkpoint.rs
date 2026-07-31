@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ApplicabilityContext, ContentWitness, EphemeralReconciliationBundle, ProjectId,
-    ReconciliationAspect, ReconciliationRecord, ReconciliationState, SnapshotWitness, V6Identity,
-    compute_reconciliation_bundle_content_witness,
+    ReconciliationAspect, ReconciliationChangeAnchor, ReconciliationRecord, ReconciliationState,
+    SnapshotWitness, V6Identity, compute_reconciliation_bundle_content_witness,
 };
 
 /// Wire schema for one retained checkpoint revision.
@@ -841,6 +841,31 @@ pub fn validate_retained_checkpoint_history(
     result
 }
 
+/// Returns whether a valid retained history contains one exact Element-change
+/// reconciliation anchor.
+///
+/// Embedded ephemeral identities are promotion provenance only and therefore
+/// never satisfy this lookup, even when their evidence witness is unchanged by
+/// promotion.
+#[must_use]
+pub fn retained_checkpoint_history_contains_change_anchor(
+    batches: &[RetainedReconciliationCheckpointBatch],
+    anchor: &ReconciliationChangeAnchor,
+) -> bool {
+    if validate_retained_checkpoint_history(batches).has_errors() {
+        return false;
+    }
+    batches
+        .iter()
+        .flat_map(|batch| &batch.checkpoints)
+        .flat_map(|checkpoint| &checkpoint.promotion.reconciliations)
+        .any(|mapping| {
+            mapping.retained_reconciliation_id == anchor.reconciliation_id
+                && mapping.retained_revision_id == anchor.reconciliation_revision_id
+                && mapping.retained_content_witness == anchor.reconciliation_content_witness
+        })
+}
+
 /// Decides whether a candidate can append, is an exact idempotent retry, or
 /// lost a compare-and-set race. Invalid content never reaches a writer.
 #[must_use]
@@ -1119,9 +1144,10 @@ fn compute_witness<T: Serialize>(
 mod tests {
     use super::*;
     use crate::{
-        ReconciliationBundleProducer, ReconciliationBundleRequest, ReconciliationBundleRetention,
-        V6Record, compute_reconciliation_bundle_id, compute_reconciliation_bundle_request_witness,
-        compute_reconciliation_bundle_run_id, compute_v6_content_witness,
+        ElementChange, ReconciliationBundleProducer, ReconciliationBundleRequest,
+        ReconciliationBundleRetention, V6Record, compute_reconciliation_bundle_id,
+        compute_reconciliation_bundle_request_witness, compute_reconciliation_bundle_run_id,
+        compute_v6_content_witness,
     };
 
     const V6_FIXTURE: &str =
@@ -1282,6 +1308,92 @@ mod tests {
         code: RetainedCheckpointValidationCode,
     ) -> bool {
         validation.issues.iter().any(|issue| issue.code == code)
+    }
+
+    fn element_change_with_reconciliation_anchor(
+        anchor: &RetainedReconciliationIdentityMapping,
+        retained: bool,
+    ) -> ElementChange {
+        let (reconciliation_id, reconciliation_revision_id, reconciliation_content_witness) =
+            if retained {
+                (
+                    &anchor.retained_reconciliation_id,
+                    &anchor.retained_revision_id,
+                    &anchor.retained_content_witness,
+                )
+            } else {
+                (
+                    &anchor.ephemeral_reconciliation_id,
+                    &anchor.ephemeral_revision_id,
+                    &anchor.ephemeral_content_witness,
+                )
+            };
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "elements.change/3.0",
+            "record_type": "element_change",
+            "change_id": "change:retained-reconciliation-anchor",
+            "revision": 1,
+            "action": "modify",
+            "reason": "Exercise an exact durable reconciliation anchor",
+            "element_ids": ["el:api"],
+            "affected_observed_targets": [{
+                "target_kind": "element",
+                "observed_element_id": "el:api",
+                "after_state_witness":
+                    "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            }],
+            "planned_assertion_anchors": [],
+            "correspondence_anchors": [],
+            "reconciliation_anchors": [{
+                "reconciliation_id": reconciliation_id,
+                "reconciliation_revision_id": reconciliation_revision_id,
+                "reconciliation_content_witness": reconciliation_content_witness
+            }],
+            "bead_refs": [{
+                "reference_version": "4.0",
+                "provider": "beads",
+                "record_kind": "issue",
+                "native_id": "work:retained-anchor"
+            }],
+            "provenance": "managed",
+            "producer": "agent:test",
+            "recorded_at": "2026-07-31T03:00:00Z",
+            "applicability": {"project_id": "project:test"},
+            "outcome": "completed"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn element_change_accepts_only_exact_retained_reconciliation_anchor() {
+        let checkpoint = checkpoint(bundle(), 1, None, "2026-07-31T01:01:00Z");
+        let mapping = checkpoint.promotion.reconciliations[0].clone();
+        let history = [batch(vec![checkpoint], &[])];
+
+        let retained = element_change_with_reconciliation_anchor(&mapping, true);
+        assert!(retained_checkpoint_history_contains_change_anchor(
+            &history,
+            &retained.reconciliation_anchors()[0]
+        ));
+
+        let ephemeral = element_change_with_reconciliation_anchor(&mapping, false);
+        assert!(!retained_checkpoint_history_contains_change_anchor(
+            &history,
+            &ephemeral.reconciliation_anchors()[0]
+        ));
+
+        let mut mixed = retained.reconciliation_anchors()[0].clone();
+        mixed.reconciliation_revision_id = mapping.ephemeral_revision_id;
+        assert!(!retained_checkpoint_history_contains_change_anchor(
+            &history, &mixed
+        ));
+
+        let mut wrong_witness = retained.reconciliation_anchors()[0].clone();
+        wrong_witness.reconciliation_content_witness = witness('f');
+        assert!(!retained_checkpoint_history_contains_change_anchor(
+            &history,
+            &wrong_witness
+        ));
     }
 
     #[test]

@@ -2290,6 +2290,33 @@ pub fn generate_with_registry(
     options: &ScaffoldOptions,
     registry_path: &Path,
 ) -> Result<ScaffoldOutput, ScaffoldError> {
+    generate_with_registry_mode(repo_root, options, registry_path, true)
+}
+
+/// Load the persistent identity registry and generate a scaffold without
+/// persisting newly resolved identities.
+///
+/// This is the check-mode counterpart to [`generate_with_registry`]. It lets a
+/// caller compare generated artifacts while keeping every repository artifact
+/// byte-for-byte read-only, including when the current source would add
+/// registry entries.
+///
+/// # Errors
+/// Returns an error when the registry cannot be loaded or generation fails.
+pub fn generate_with_registry_read_only(
+    repo_root: &Path,
+    options: &ScaffoldOptions,
+    registry_path: &Path,
+) -> Result<ScaffoldOutput, ScaffoldError> {
+    generate_with_registry_mode(repo_root, options, registry_path, false)
+}
+
+fn generate_with_registry_mode(
+    repo_root: &Path,
+    options: &ScaffoldOptions,
+    registry_path: &Path,
+    persist_registry: bool,
+) -> Result<ScaffoldOutput, ScaffoldError> {
     let mut identities = match fs::File::open(registry_path) {
         Ok(file) => Registry::load(file)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Registry::new(),
@@ -2301,7 +2328,7 @@ pub fn generate_with_registry(
         }
     };
     let output = generate(repo_root, options, &default_extractors(), &mut identities)?;
-    if identities.is_dirty() || !registry_path.exists() {
+    if persist_registry && (identities.is_dirty() || !registry_path.exists()) {
         if let Some(parent) = registry_path.parent() {
             fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
                 path: parent.to_path_buf(),
