@@ -269,6 +269,18 @@ directory facts only from its selected source/package inputs, so its
 not proof of complete filesystem, build, artifact, runtime, deployment, or
 ownership absence.
 
+The scaffold performs this derivation once, after repository ignore,
+requested-language, extractor, generated-source, and Cargo workspace
+member/exclude selection. Per-language `FileFacts` never contain directory
+facts. Every walked Cargo manifest is part of the Rust selection-control
+witness, including malformed, workspace-only, and excluded manifests whose
+future edits could change ownership. The nearest manifest is a hard ownership
+boundary: only an included valid `[package]` owns the file, and other boundary
+states do not fall through to an outer package. Directory ancestors are the
+sorted unique ancestors of selected non-generated sources and included Cargo
+packages; ignored-only, generated-only, excluded-only, and symlink-only paths
+therefore mint no directory identity.
+
 This is an additive producer capability but not a transparent change for
 closed-enum consumers: older CCSM readers can reject the new `directory` kind,
 and consumers pinned to source-lens or `source_contains` revision 1 must opt in

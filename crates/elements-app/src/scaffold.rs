@@ -10,7 +10,7 @@ use std::{
 
 use elements_core::{
     ArchitectureModel,
-    datasource::Walker,
+    datasource::{SourceFile, Walker},
     extraction::{Confidence, ExtractionResult, ExtractorRegistry, FileFacts, SymbolKind},
     goextract::GoExtractor,
     jsonl,
@@ -288,9 +288,14 @@ pub fn generate(
         .include_generated(true)
         .walk(repo_root)
         .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
+    let rust_enabled = options.languages.is_empty() || options.languages.contains("rust");
+    let cargo_layout = cargo_layout(repo_root, &files, rust_enabled)?;
     let mut extracted = Vec::new();
     let mut input_witnesses = BTreeMap::new();
     let mut warnings = Vec::new();
+    if rust_enabled {
+        witness_cargo_manifests(&files, &cargo_layout.manifest_inputs, &mut input_witnesses)?;
+    }
     for file in files {
         let candidates = extractors.candidates(&file.relative_path);
         if candidates.is_empty() {
@@ -316,7 +321,11 @@ pub fn generate(
             continue;
         }
         if candidates.iter().any(|plugin| plugin.name() == "rust")
-            && !workspace_allows_rust_file(repo_root, &file.relative_path)
+            && !workspace_allows_rust_file(
+                repo_root,
+                &file.relative_path,
+                &cargo_layout.included_packages,
+            )
         {
             continue;
         }
@@ -352,6 +361,8 @@ pub fn generate(
         &options.languages,
         warnings,
         identities,
+        &cargo_layout.included_packages,
+        &cargo_layout.manifest_directories,
     )
 }
 
@@ -416,6 +427,11 @@ fn source_input_witnesses_for_repository(
         .walk(repo_root)
         .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
     let mut input_witnesses = BTreeMap::new();
+    let rust_enabled = languages.is_empty() || languages.contains("rust");
+    let cargo_layout = cargo_layout(repo_root, &files, rust_enabled)?;
+    if rust_enabled {
+        witness_cargo_manifests(&files, &cargo_layout.manifest_inputs, &mut input_witnesses)?;
+    }
     for file in files {
         let candidates = extractors.candidates(&file.relative_path);
         if candidates.is_empty() {
@@ -431,7 +447,11 @@ fn source_input_witnesses_for_repository(
                 continue;
             }
             if candidates.iter().any(|plugin| plugin.name() == "rust")
-                && !workspace_allows_rust_file(repo_root, &file.relative_path)
+                && !workspace_allows_rust_file(
+                    repo_root,
+                    &file.relative_path,
+                    &cargo_layout.included_packages,
+                )
             {
                 continue;
             }
@@ -562,48 +582,186 @@ fn fixture_artifact_result(path: &Path, content: &[u8]) -> ExtractionResult {
     }
 }
 
-fn workspace_allows_rust_file(repo_root: &Path, file: &Path) -> bool {
-    let Ok(manifest) = fs::read_to_string(repo_root.join("Cargo.toml")) else {
-        return true;
-    };
-    let Ok(manifest) = toml::from_str::<CargoManifest>(&manifest) else {
-        return true;
-    };
-    let Some(workspace) = manifest.workspace else {
-        return true;
-    };
-    let package = nearest_cargo_package(repo_root, file);
-    let Some(package) = package else {
-        return true;
-    };
-    if package == "." {
-        return true;
-    }
-    !workspace
-        .exclude
-        .iter()
-        .any(|pattern| cargo_path_matches(pattern, &package))
-        && (workspace.members.is_empty()
-            || workspace
-                .members
-                .iter()
-                .any(|pattern| cargo_path_matches(pattern, &package)))
+#[derive(Default)]
+struct CargoLayout {
+    included_packages: BTreeSet<String>,
+    manifest_inputs: BTreeSet<String>,
+    manifest_directories: BTreeSet<String>,
 }
 
-fn nearest_cargo_package(repo_root: &Path, file: &Path) -> Option<String> {
+fn witness_cargo_manifests(
+    files: &[SourceFile],
+    manifest_inputs: &BTreeSet<String>,
+    input_witnesses: &mut BTreeMap<String, ContentWitness>,
+) -> Result<(), ScaffoldError> {
+    for file in files.iter().filter(|file| {
+        manifest_inputs.contains(&file.relative_path.to_string_lossy().replace('\\', "/"))
+    }) {
+        let content = fs::read(&file.absolute_path).map_err(|source| ScaffoldError::Io {
+            path: file.absolute_path.clone(),
+            source,
+        })?;
+        input_witnesses.insert(
+            file.relative_path.to_string_lossy().replace('\\', "/"),
+            witness_bytes(b"elements.source-input/1\0", &content),
+        );
+    }
+    Ok(())
+}
+
+fn cargo_layout(
+    _repo_root: &Path,
+    files: &[SourceFile],
+    rust_enabled: bool,
+) -> Result<CargoLayout, ScaffoldError> {
+    if !rust_enabled {
+        return Ok(CargoLayout::default());
+    }
+    let manifest_inputs = files
+        .iter()
+        .filter(|file| {
+            file.relative_path
+                .file_name()
+                .is_some_and(|name| name == "Cargo.toml")
+        })
+        .map(|file| file.relative_path.to_string_lossy().replace('\\', "/"))
+        .collect::<BTreeSet<_>>();
+    let manifest_directories = files
+        .iter()
+        .filter(|file| {
+            file.relative_path
+                .file_name()
+                .is_some_and(|name| name == "Cargo.toml")
+        })
+        .map(|file| manifest_directory(&file.relative_path))
+        .collect::<BTreeSet<_>>();
+    let mut manifests = BTreeMap::new();
+    for file in files.iter().filter(|file| {
+        file.relative_path
+            .file_name()
+            .is_some_and(|name| name == "Cargo.toml")
+    }) {
+        let text = fs::read_to_string(&file.absolute_path).map_err(|source| ScaffoldError::Io {
+            path: file.absolute_path.clone(),
+            source,
+        })?;
+        let Ok(manifest) = toml::from_str::<CargoManifest>(&text) else {
+            continue;
+        };
+        manifests.insert(manifest_directory(&file.relative_path), manifest);
+    }
+    let workspaces = manifests
+        .iter()
+        .filter_map(|(path, manifest)| manifest.workspace.as_ref().map(|value| (path, value)))
+        .collect::<Vec<_>>();
+    let mut included_packages = BTreeSet::new();
+    for (package_path, manifest) in &manifests {
+        if !manifest_has_valid_package(manifest) {
+            continue;
+        }
+        let governing_workspaces = workspaces
+            .iter()
+            .filter(|(workspace_path, _)| repo_path_contains(workspace_path, package_path))
+            .collect::<Vec<_>>();
+        let excluded = governing_workspaces
+            .iter()
+            .any(|(workspace_path, workspace)| {
+                let relative = relative_repo_path(workspace_path, package_path);
+                relative != "."
+                    && workspace
+                        .exclude
+                        .iter()
+                        .any(|pattern| cargo_path_matches(pattern, &relative))
+            });
+        let nearest = governing_workspaces.into_iter().max_by_key(|(path, _)| {
+            if path.as_str() == "." {
+                0
+            } else {
+                path.split('/').count()
+            }
+        });
+        let selected = nearest.is_none_or(|(workspace_path, workspace)| {
+            let relative = relative_repo_path(workspace_path, package_path);
+            relative == "."
+                || workspace
+                    .members
+                    .iter()
+                    .any(|pattern| cargo_path_matches(pattern, &relative))
+        });
+        if selected && !excluded {
+            included_packages.insert(package_path.clone());
+        }
+    }
+    Ok(CargoLayout {
+        included_packages,
+        manifest_inputs,
+        manifest_directories,
+    })
+}
+
+fn manifest_directory(path: &Path) -> String {
+    path.parent().map_or_else(
+        || ".".to_owned(),
+        |parent| {
+            let value = parent.to_string_lossy().replace('\\', "/");
+            if value.is_empty() {
+                ".".to_owned()
+            } else {
+                value
+            }
+        },
+    )
+}
+
+fn repo_path_contains(parent: &str, child: &str) -> bool {
+    parent == "." || child == parent || child.starts_with(&format!("{parent}/"))
+}
+
+fn relative_repo_path(parent: &str, child: &str) -> String {
+    if parent == child {
+        ".".to_owned()
+    } else if parent == "." {
+        child.to_owned()
+    } else {
+        child
+            .strip_prefix(&format!("{parent}/"))
+            .unwrap_or(child)
+            .to_owned()
+    }
+}
+
+fn workspace_allows_rust_file(
+    repo_root: &Path,
+    file: &Path,
+    included_cargo_packages: &BTreeSet<String>,
+) -> bool {
+    match nearest_cargo_boundary(repo_root, file) {
+        Some(CargoBoundary::Package(package)) => included_cargo_packages.contains(&package),
+        Some(CargoBoundary::NonPackage) | None => true,
+    }
+}
+
+enum CargoBoundary {
+    Package(String),
+    NonPackage,
+}
+
+fn nearest_cargo_boundary(repo_root: &Path, file: &Path) -> Option<CargoBoundary> {
     let mut directory = repo_root.join(file).parent()?.to_path_buf();
     loop {
-        if fs::read_to_string(directory.join("Cargo.toml"))
-            .ok()
-            .and_then(|text| toml::from_str::<CargoManifest>(&text).ok())
-            .is_some_and(|manifest| manifest.package.is_some())
-        {
+        if let Ok(text) = fs::read_to_string(directory.join("Cargo.toml")) {
             let path = directory
                 .strip_prefix(repo_root)
                 .ok()?
                 .to_string_lossy()
                 .replace('\\', "/");
-            return Some(if path.is_empty() { ".".into() } else { path });
+            let path = if path.is_empty() { ".".into() } else { path };
+            return Some(
+                toml::from_str::<CargoManifest>(&text)
+                    .ok()
+                    .filter(manifest_has_valid_package)
+                    .map_or(CargoBoundary::NonPackage, |_| CargoBoundary::Package(path)),
+            );
         }
         if directory == repo_root || !directory.pop() {
             return None;
@@ -611,11 +769,19 @@ fn nearest_cargo_package(repo_root: &Path, file: &Path) -> Option<String> {
     }
 }
 
+fn manifest_has_valid_package(manifest: &CargoManifest) -> bool {
+    manifest
+        .package
+        .as_ref()
+        .is_some_and(|package| !package.name.trim().is_empty())
+}
+
 fn cargo_path_matches(pattern: &str, path: &str) -> bool {
     glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches_path(Path::new(path)))
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn records_from_facts(
     repo_root: &Path,
     extracted: &[ExtractionResult],
@@ -623,6 +789,8 @@ fn records_from_facts(
     languages: &BTreeSet<String>,
     mut warnings: Vec<String>,
     identities: &mut Registry,
+    included_cargo_packages: &BTreeSet<String>,
+    cargo_manifest_directories: &BTreeSet<String>,
 ) -> Result<ScaffoldOutput, ScaffoldError> {
     let codebase_id = identities
         .resolve(
@@ -690,6 +858,29 @@ fn records_from_facts(
     ];
     let mut file_ids = BTreeMap::new();
     let mut package_ids = BTreeMap::new();
+    let file_package_paths = extracted
+        .iter()
+        .map(|result| {
+            (
+                result.facts.path.clone(),
+                package_path(repo_root, &result.facts, included_cargo_packages),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut package_keys = extracted
+        .iter()
+        .filter_map(|result| {
+            file_package_paths[&result.facts.path]
+                .as_ref()
+                .map(|path| (result.facts.language.clone(), path.clone()))
+        })
+        .collect::<BTreeSet<_>>();
+    package_keys.extend(
+        included_cargo_packages
+            .iter()
+            .cloned()
+            .map(|path| ("rust".to_owned(), path)),
+    );
     let rust_module_overrides: BTreeMap<String, String> = extracted
         .iter()
         .filter(|result| result.facts.language == "rust")
@@ -710,16 +901,10 @@ fn records_from_facts(
         })
         .collect();
     let mut dependency_ids = BTreeSet::new();
-    for result in extracted {
-        let facts = &result.facts;
-        let package_path = package_path(repo_root, facts);
-        let key = (facts.language.clone(), package_path.clone());
-        if package_ids.contains_key(&key) {
-            continue;
-        }
+    for (language, package_path) in &package_keys {
         let locator = Locator {
             kind: Some(Kind::Package),
-            language: facts.language.clone(),
+            language: language.clone(),
             package_path: package_path.clone(),
             ..Locator::default()
         };
@@ -728,27 +913,80 @@ fn records_from_facts(
             .0
             .id
             .clone();
-        package_ids.insert(key, package_id.clone());
+        package_ids.insert((language.clone(), package_path.clone()), package_id.clone());
         records.push(Record::Element(Box::new(basic_element(
             &package_id,
             ElementKind::Package,
             StructuralLevel::Package,
             package_path.rsplit('/').next().unwrap_or(".").to_owned(),
-            facts.language.clone(),
+            language.clone(),
             semantic_locator(&locator),
         ))));
+    }
+
+    let directory_paths = relevant_directory_paths(extracted, &package_keys);
+    let mut directory_ids = BTreeMap::new();
+    for path in &directory_paths {
+        let locator = Locator {
+            kind: Some(Kind::Directory),
+            repo_relative_path: path.clone(),
+            ..Locator::default()
+        };
+        let directory_id = identities
+            .resolve(Kind::Directory, locator.clone(), "")?
+            .0
+            .id
+            .clone();
+        directory_ids.insert(path.clone(), directory_id.clone());
+        records.push(Record::Element(Box::new(basic_element(
+            &directory_id,
+            ElementKind::Directory,
+            StructuralLevel::Directory,
+            path.rsplit('/').next().unwrap_or(path).to_owned(),
+            String::new(),
+            semantic_locator(&locator),
+        ))));
+    }
+
+    for path in &directory_paths {
+        let directory_id = &directory_ids[path];
+        let parent_path = repo_parent(path);
+        let package_parent =
+            directory_package_parent(path, &parent_path, &package_ids, cargo_manifest_directories);
+        let parent_id = package_parent.or_else(|| {
+            (parent_path != ".")
+                .then(|| directory_ids.get(&parent_path).cloned())
+                .flatten()
+        });
         records.push(containment(
-            &codebase_id,
-            &package_id,
-            ContainmentType::Package,
+            parent_id.as_deref().unwrap_or(&codebase_id),
+            directory_id,
+            ContainmentType::Physical,
             true,
-            "",
+            path,
         ));
     }
+
+    for ((_, package_path), package_id) in &package_ids {
+        let parent_id = if package_path == "." {
+            &codebase_id
+        } else {
+            &directory_ids[package_path]
+        };
+        records.push(containment(
+            parent_id,
+            package_id,
+            ContainmentType::Package,
+            true,
+            package_path,
+        ));
+    }
+
     for result in extracted {
         let facts = &result.facts;
-        let package_path = package_path(repo_root, facts);
-        let package_id = package_ids[&(facts.language.clone(), package_path.clone())].clone();
+        let package_path = file_package_paths[&facts.path].as_ref();
+        let package_id =
+            package_path.map(|path| package_ids[&(facts.language.clone(), path.clone())].clone());
         let locator = Locator {
             kind: Some(Kind::File),
             language: facts.language.clone(),
@@ -835,23 +1073,41 @@ fn records_from_facts(
             functions,
             extensions: BTreeMap::new(),
         })));
+        let file_parent_path = repo_parent(&facts.path);
+        let parent_id = package_path
+            .filter(|package_path| package_path.as_str() == file_parent_path.as_str())
+            .and_then(|package_path| {
+                package_ids.get(&(facts.language.clone(), package_path.clone()))
+            })
+            .or_else(|| directory_ids.get(&file_parent_path))
+            .or(package_id.as_ref())
+            .unwrap_or(&codebase_id);
         records.push(containment(
-            &package_id,
+            parent_id,
             &file_id,
             ContainmentType::File,
             true,
             &facts.path,
         ));
-        emit_declarations(facts, &file_id, &package_path, identities, &mut records)?;
-        emit_relations(facts, &package_path, identities, &mut records)?;
-        if facts.language == "rust" {
+        let locator_package_path = package_path.map_or("", String::as_str);
+        emit_declarations(
+            facts,
+            &file_id,
+            locator_package_path,
+            identities,
+            &mut records,
+        )?;
+        emit_relations(facts, locator_package_path, identities, &mut records)?;
+        if facts.language == "rust"
+            && let (Some(package_id), Some(package_path)) = (&package_id, package_path)
+        {
             emit_rust_structure(
                 repo_root,
                 facts,
                 rust_module_overrides.get(&facts.path).map(String::as_str),
-                &package_id,
+                package_id,
                 &file_id,
-                &package_path,
+                package_path,
                 identities,
                 &mut records,
                 &mut warnings,
@@ -861,6 +1117,7 @@ fn records_from_facts(
     let rust_modules: Vec<_> = extracted
         .iter()
         .filter(|result| result.facts.language == "rust")
+        .filter(|result| file_package_paths[&result.facts.path].is_some())
         .filter_map(|result| {
             Some(RustModuleTarget {
                 package: result.facts.package_name.clone()?,
@@ -874,6 +1131,9 @@ fn records_from_facts(
         })
         .collect();
     for result in extracted {
+        if result.facts.language == "rust" && file_package_paths[&result.facts.path].is_none() {
+            continue;
+        }
         let source = &file_ids[&result.facts.path];
         for import in &result.facts.imports {
             if let Some((_target_path, target)) =
@@ -899,6 +1159,8 @@ fn records_from_facts(
             }
         }
     }
+    refresh_primary_child_counts(&mut records);
+    validate_primary_source_tree(&records, &codebase_id)?;
     records[2..].sort_by_key(record_key);
     let project_id = scaffold_project_id(repo_root, &codebase_id)?;
     let semantic_records = semantic_records_from_scaffold(
@@ -916,6 +1178,80 @@ fn records_from_facts(
         lens_definitions: core_lenses(),
         warnings,
     })
+}
+
+fn refresh_primary_child_counts(records: &mut [Record]) {
+    let child_counts = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Containment(containment) if containment.is_primary => {
+                Some(containment.parent.as_str())
+            }
+            _ => None,
+        })
+        .fold(BTreeMap::<String, usize>::new(), |mut counts, parent| {
+            *counts.entry(parent.to_owned()).or_default() += 1;
+            counts
+        });
+    for record in records {
+        if let Record::Element(element) = record {
+            element.child_count = child_counts
+                .get(&element.common.id)
+                .copied()
+                .unwrap_or_default();
+        }
+    }
+}
+
+fn validate_primary_source_tree(
+    records: &[Record],
+    codebase_id: &str,
+) -> Result<(), ScaffoldError> {
+    let source_elements = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Element(element)
+                if matches!(
+                    element.kind,
+                    ElementKind::Directory | ElementKind::Package | ElementKind::File
+                ) =>
+            {
+                Some(element.common.id.as_str())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut parents = BTreeMap::new();
+    for record in records {
+        if let Record::Containment(containment) = record
+            && containment.is_primary
+            && parents
+                .insert(containment.child.as_str(), containment.parent.as_str())
+                .is_some()
+        {
+            return Err(ScaffoldError::Extraction(format!(
+                "source Element {} has multiple primary parents",
+                containment.child
+            )));
+        }
+    }
+    for element_id in source_elements {
+        let mut current = element_id;
+        let mut visited = BTreeSet::new();
+        while current != codebase_id {
+            if !visited.insert(current) {
+                return Err(ScaffoldError::Extraction(format!(
+                    "primary source containment cycle at {element_id}"
+                )));
+            }
+            current = parents.get(current).copied().ok_or_else(|| {
+                ScaffoldError::Extraction(format!(
+                    "source Element {element_id} has no primary containment path"
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn emit_relations(
@@ -981,34 +1317,74 @@ struct RustModuleTarget {
     id: String,
 }
 
-fn package_path(repo_root: &Path, facts: &elements_core::extraction::FileFacts) -> String {
+fn package_path(
+    repo_root: &Path,
+    facts: &elements_core::extraction::FileFacts,
+    included_cargo_packages: &BTreeSet<String>,
+) -> Option<String> {
     if facts.language == "rust" {
-        let mut directory = repo_root.join(&facts.path).parent().map(Path::to_path_buf);
-        while let Some(current) = directory {
-            if fs::read_to_string(current.join("Cargo.toml"))
-                .is_ok_and(|text| text.lines().any(|line| line.trim() == "[package]"))
-            {
-                return current.strip_prefix(repo_root).ok().map_or_else(
-                    || ".".into(),
-                    |path| {
-                        let value = path.to_string_lossy().replace('\\', "/");
-                        if value.is_empty() { ".".into() } else { value }
-                    },
-                );
+        return match nearest_cargo_boundary(repo_root, Path::new(&facts.path)) {
+            Some(CargoBoundary::Package(path)) if included_cargo_packages.contains(&path) => {
+                Some(path)
             }
-            if current == repo_root {
-                break;
-            }
-            directory = current.parent().map(Path::to_path_buf);
-        }
+            Some(CargoBoundary::Package(_) | CargoBoundary::NonPackage) | None => None,
+        };
     }
-    Path::new(&facts.path).parent().map_or_else(
+    if facts.is_generated {
+        return None;
+    }
+    Some(Path::new(&facts.path).parent().map_or_else(
         || ".".into(),
         |path| {
             let value = path.to_string_lossy().replace('\\', "/");
             if value.is_empty() { ".".into() } else { value }
         },
-    )
+    ))
+}
+
+fn relevant_directory_paths(
+    extracted: &[ExtractionResult],
+    package_keys: &BTreeSet<(String, String)>,
+) -> BTreeSet<String> {
+    let mut directories = BTreeSet::new();
+    for facts in extracted
+        .iter()
+        .map(|result| &result.facts)
+        .filter(|facts| !facts.is_generated)
+    {
+        insert_directory_ancestors(&mut directories, &repo_parent(&facts.path));
+    }
+    for (_, package_path) in package_keys {
+        insert_directory_ancestors(&mut directories, package_path);
+    }
+    directories
+}
+
+fn insert_directory_ancestors(directories: &mut BTreeSet<String>, path: &str) {
+    let mut current = path;
+    while current != "." && !current.is_empty() {
+        directories.insert(current.to_owned());
+        current = current.rsplit_once('/').map_or(".", |(parent, _)| parent);
+    }
+}
+
+fn repo_parent(path: &str) -> String {
+    path.rsplit_once('/')
+        .map_or_else(|| ".".to_owned(), |(parent, _)| parent.to_owned())
+}
+
+fn directory_package_parent(
+    directory_path: &str,
+    parent_path: &str,
+    package_ids: &BTreeMap<(String, String), String>,
+    cargo_manifest_directories: &BTreeSet<String>,
+) -> Option<String> {
+    if cargo_manifest_directories.contains(directory_path) {
+        return None;
+    }
+    package_ids
+        .get(&("rust".to_owned(), parent_path.to_owned()))
+        .cloned()
 }
 
 fn basic_element(
@@ -1799,7 +2175,7 @@ fn semantic_records_from_scaffold(
         let (state, limitation) = match *relationship_type {
             "elements.core/source_contains" => (
                 CoverageState::Partial,
-                "source traversal covers selected repository/package/file Elements; directories and generated exclusions are not complete",
+                "source traversal covers selected source/package inputs and their deterministic ancestor directories; it does not claim complete filesystem, generated-source, symlink, or build coverage",
             ),
             "elements.core/lexically_declares" => (
                 CoverageState::Partial,
@@ -2462,6 +2838,31 @@ mod tests {
 
     use super::*;
 
+    fn source_element_id(output: &ScaffoldOutput, kind: ElementKind, path: &str) -> Option<String> {
+        output.records.iter().find_map(|record| match record {
+            Record::Element(element)
+                if element.kind == kind
+                    && element.semantic_locator.as_ref().is_some_and(|locator| {
+                        locator.repo_relative_path == path || locator.package_path == path
+                    }) =>
+            {
+                Some(element.common.id.clone())
+            }
+            _ => None,
+        })
+    }
+
+    fn primary_parent(output: &ScaffoldOutput, child: &str) -> Option<String> {
+        output.records.iter().find_map(|record| match record {
+            Record::Containment(containment)
+                if containment.is_primary && containment.child == child =>
+            {
+                Some(containment.parent.clone())
+            }
+            _ => None,
+        })
+    }
+
     #[test]
     fn source_contains_directory_endpoints_are_a_new_witnessed_revision() {
         let definitions = relationship_type_definitions().unwrap();
@@ -2510,6 +2911,361 @@ mod tests {
                 if definition.relationship_type_id.as_str() == "elements.core/source_contains"
                     && definition.revision == 1)
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn directory_aggregation_obeys_cargo_boundaries_and_one_primary_tree() {
+        let repo = TempDir::new().unwrap();
+        fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname='root'\nversion='0.1.0'\n[workspace]\nmembers=['crates/**/app?','crates/empty','nested/member','nested/excluded/pkg']\nexclude=['crates/**/skip','nested/excluded/**']\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join("src/lib.rs"), "pub fn root() {}\n").unwrap();
+        fs::write(repo.path().join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(repo.path().join("root.go"), "package root\n").unwrap();
+
+        for (path, manifest) in [
+            (
+                "crates/deep/app1",
+                "[package]\nname='app1'\nversion='0.1.0'\n",
+            ),
+            (
+                "crates/deep/skip",
+                "[package]\nname='skip'\nversion='0.1.0'\n",
+            ),
+            (
+                "nested/member",
+                "[package]\nname='nested-member'\nversion='0.1.0'\n",
+            ),
+            (
+                "nested/excluded/pkg",
+                "[package]\nname='nested-excluded'\nversion='0.1.0'\n",
+            ),
+        ] {
+            fs::create_dir_all(repo.path().join(path).join("src/deep")).unwrap();
+            fs::write(repo.path().join(path).join("Cargo.toml"), manifest).unwrap();
+            fs::write(
+                repo.path().join(path).join("src/deep/lib.rs"),
+                "pub fn selected() {}\n",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(repo.path().join("crates/empty")).unwrap();
+        fs::write(
+            repo.path().join("crates/empty/Cargo.toml"),
+            "[package]\nname='empty'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.path().join("nested")).unwrap();
+        fs::write(
+            repo.path().join("nested/Cargo.toml"),
+            "[workspace]\nmembers=['member','excluded/pkg']\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.path().join("tools/src")).unwrap();
+        fs::write(
+            repo.path().join("tools/Cargo.toml"),
+            "[workspace]\nmembers=[]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("tools/src/loose.rs"),
+            "pub fn loose() {}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.path().join("broken/src")).unwrap();
+        fs::write(
+            repo.path().join("broken/Cargo.toml"),
+            "[package\nname='broken'\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("broken/src/lib.rs"), "pub fn loose() {}\n").unwrap();
+        fs::create_dir_all(repo.path().join("generated/deep")).unwrap();
+        fs::write(
+            repo.path().join("generated/deep/code_generated.go"),
+            "// Code generated by fixture. DO NOT EDIT.\npackage generated\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.path().join("target/ignored")).unwrap();
+        fs::write(
+            repo.path().join("target/ignored/lib.rs"),
+            "pub fn ignored() {}\n",
+        )
+        .unwrap();
+
+        let options = ScaffoldOptions::default();
+        let mut registry = Registry::new();
+        let first = generate(repo.path(), &options, &default_extractors(), &mut registry).unwrap();
+        let retry = generate(repo.path(), &options, &default_extractors(), &mut registry).unwrap();
+        assert_eq!(first.to_jsonl().unwrap(), retry.to_jsonl().unwrap());
+        assert_eq!(
+            first.to_semantic_jsonl().unwrap(),
+            retry.to_semantic_jsonl().unwrap()
+        );
+        assert!(!elements_schema::validate_records(&first.records).has_errors());
+        assert!(!elements_schema::validate_v6_records(&first.semantic_records).has_errors());
+        assert!(first.semantic_records.iter().all(|record| match record {
+            V6Record::ObservedRelationship(relationship)
+                if relationship.relationship_type_id.as_str()
+                    == "elements.core/source_contains" =>
+            {
+                relationship
+                    .relationship_definition_revision_id
+                    .as_ref()
+                    .is_some_and(|id| {
+                        id.as_str() == "relationship-definition:elements.core/source_contains:2"
+                    })
+                    && relationship.relationship_definition_witness.is_some()
+            }
+            _ => true,
+        }));
+        let source_coverage = first
+            .semantic_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservationCoverage(coverage)
+                    if coverage
+                        .relationship_type_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == "elements.core/source_contains") =>
+                {
+                    Some(coverage)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(source_coverage.state, CoverageState::Partial);
+        assert!(
+            source_coverage
+                .limitations
+                .as_deref()
+                .is_some_and(|value| value.contains("does not claim complete filesystem"))
+        );
+
+        let directory_paths = first
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Element(element) if element.kind == ElementKind::Directory => element
+                    .semantic_locator
+                    .as_ref()
+                    .map(|locator| locator.repo_relative_path.clone()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for required in [
+            "src",
+            "crates",
+            "crates/deep",
+            "crates/deep/app1",
+            "crates/deep/app1/src",
+            "crates/deep/app1/src/deep",
+            "crates/empty",
+            "nested",
+            "nested/member",
+            "nested/member/src",
+            "tools",
+            "tools/src",
+            "broken",
+            "broken/src",
+        ] {
+            assert!(directory_paths.contains(required), "missing {required}");
+        }
+        for absent in [
+            ".",
+            "generated",
+            "generated/deep",
+            "target",
+            "target/ignored",
+            "crates/deep/skip",
+            "nested/excluded",
+            "nested/excluded/pkg",
+        ] {
+            assert!(!directory_paths.contains(absent), "unexpected {absent}");
+        }
+
+        let package_keys = first
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Element(element) if element.kind == ElementKind::Package => element
+                    .semantic_locator
+                    .as_ref()
+                    .map(|locator| (locator.language.clone(), locator.package_path.clone())),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for required in [
+            ("rust".to_owned(), ".".to_owned()),
+            ("go".to_owned(), ".".to_owned()),
+            ("rust".to_owned(), "crates/deep/app1".to_owned()),
+            ("rust".to_owned(), "crates/empty".to_owned()),
+            ("rust".to_owned(), "nested/member".to_owned()),
+        ] {
+            assert!(package_keys.contains(&required), "missing {required:?}");
+        }
+        for absent in [
+            ("rust".to_owned(), "tools".to_owned()),
+            ("rust".to_owned(), "broken".to_owned()),
+            ("rust".to_owned(), "crates/deep/skip".to_owned()),
+            ("rust".to_owned(), "nested/excluded/pkg".to_owned()),
+            ("go".to_owned(), "generated/deep".to_owned()),
+        ] {
+            assert!(!package_keys.contains(&absent), "unexpected {absent:?}");
+        }
+
+        let root_rust_package = first
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::Element(element)
+                    if element.kind == ElementKind::Package
+                        && element.semantic_locator.as_ref().is_some_and(|locator| {
+                            locator.language == "rust" && locator.package_path == "."
+                        }) =>
+                {
+                    Some(element.common.id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let app_directory =
+            source_element_id(&first, ElementKind::Directory, "crates/deep/app1").unwrap();
+        let app_package = first
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::Element(element)
+                    if element.kind == ElementKind::Package
+                        && element.semantic_locator.as_ref().is_some_and(|locator| {
+                            locator.language == "rust" && locator.package_path == "crates/deep/app1"
+                        }) =>
+                {
+                    Some(element.common.id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let app_src =
+            source_element_id(&first, ElementKind::Directory, "crates/deep/app1/src").unwrap();
+        assert_eq!(primary_parent(&first, &app_package), Some(app_directory));
+        assert_eq!(primary_parent(&first, &app_src), Some(app_package));
+        let root_build = source_element_id(&first, ElementKind::File, "build.rs").unwrap();
+        assert_eq!(primary_parent(&first, &root_build), Some(root_rust_package));
+
+        let generated = source_element_id(
+            &first,
+            ElementKind::File,
+            "generated/deep/code_generated.go",
+        )
+        .unwrap();
+        let codebase = first
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::Element(element) if element.kind == ElementKind::Codebase => {
+                    Some(element.common.id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(primary_parent(&first, &generated), Some(codebase));
+        for boundary in ["tools", "broken"] {
+            let boundary_id = source_element_id(&first, ElementKind::Directory, boundary).unwrap();
+            assert_eq!(
+                primary_parent(&first, &boundary_id),
+                primary_parent(&first, &generated),
+                "{boundary} must not fall through to the outer Cargo package"
+            );
+        }
+
+        let incoming = first
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Containment(containment) if containment.is_primary => {
+                    Some(containment.child.as_str())
+                }
+                _ => None,
+            })
+            .fold(BTreeMap::<_, usize>::new(), |mut counts, child| {
+                *counts.entry(child).or_default() += 1;
+                counts
+            });
+        for record in &first.records {
+            if let Record::Element(element) = record
+                && matches!(
+                    element.kind,
+                    ElementKind::Directory | ElementKind::Package | ElementKind::File
+                )
+            {
+                assert_eq!(incoming.get(element.common.id.as_str()), Some(&1));
+            }
+        }
+    }
+
+    #[test]
+    fn directory_identity_survives_content_changes_but_not_path_changes() {
+        let repo = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join("a/src")).unwrap();
+        fs::write(repo.path().join("a/src/main.py"), "value = 1\n").unwrap();
+        let mut registry = Registry::new();
+        let first = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["python".into()]),
+            },
+            &default_extractors(),
+            &mut registry,
+        )
+        .unwrap();
+        let first_id = source_element_id(&first, ElementKind::Directory, "a/src").unwrap();
+        let first_file = source_element_id(&first, ElementKind::File, "a/src/main.py").unwrap();
+        let first_package = source_element_id(&first, ElementKind::Package, "a/src").unwrap();
+        fs::write(repo.path().join("a/src/main.py"), "value = 2\n").unwrap();
+        let changed = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["python".into()]),
+            },
+            &default_extractors(),
+            &mut registry,
+        )
+        .unwrap();
+        assert_eq!(
+            source_element_id(&changed, ElementKind::Directory, "a/src"),
+            Some(first_id.clone())
+        );
+        assert_eq!(
+            source_element_id(&changed, ElementKind::File, "a/src/main.py"),
+            Some(first_file)
+        );
+        assert_eq!(
+            source_element_id(&changed, ElementKind::Package, "a/src"),
+            Some(first_package)
+        );
+        assert_ne!(first.source_snapshot, changed.source_snapshot);
+
+        fs::create_dir_all(repo.path().join("b/src")).unwrap();
+        fs::copy(
+            repo.path().join("a/src/main.py"),
+            repo.path().join("b/src/main.py"),
+        )
+        .unwrap();
+        let moved_shape = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["python".into()]),
+            },
+            &default_extractors(),
+            &mut registry,
+        )
+        .unwrap();
+        let second_id = source_element_id(&moved_shape, ElementKind::Directory, "b/src").unwrap();
+        assert_ne!(second_id, first_id);
     }
 
     #[test]

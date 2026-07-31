@@ -66,6 +66,15 @@ manifest with `[package]` creates a package Element; workspace-only, malformed,
 excluded, and out-of-scope manifests do not. These source observations remain
 partial and do not claim complete filesystem or build coverage.
 
+Directory discovery is one repository-level aggregation over the already
+selected extractor results and Cargo package set; language extractors do not
+emit directory facts. When Rust is enabled, every walked `Cargo.toml` is
+witnessed as a selection/control input. The nearest manifest is an ownership
+boundary: an included valid `[package]` owns Rust files, while a workspace-only,
+malformed, or excluded boundary never falls through to an outer package.
+Generated-only or ignored branches do not mint directory Elements, and
+symlinks are never followed.
+
 `reconcile` likewise discovers the project identity, current structural
 snapshot, retained `.elements/elements.v6.jsonl`, current regenerable
 `.elements/elements.observations.jsonl`, and immutable
