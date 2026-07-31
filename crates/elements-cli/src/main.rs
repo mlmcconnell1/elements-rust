@@ -657,15 +657,152 @@ enum PrimaryCommand {
     Reconcile(PrimaryReconcileCli),
     /// Explain one exact reconciliation revision.
     ///
-    /// The default authority is retained v6 records. --from selects one isolated
-    /// ephemeral bundle instead; bundles are never discovered automatically.
+    /// The default authority is canonical retained checkpoint history. --from
+    /// selects one isolated ephemeral bundle; authorities are never merged.
     Explain(PrimaryExplainCli),
+    /// Discover retained reconciliation checkpoint history.
+    Checkpoint(PrimaryCheckpointCli),
     /// Extract deterministic architecture facts from a repository.
     Scaffold(ScaffoldCli),
     /// Approve an exact, digest-bound architecture mutation proposal.
     Approve(PrimaryApproveCli),
     /// Apply an exact, previously approved architecture mutation proposal.
     Apply(PrimaryApplyCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCheckpointCli {
+    #[command(subcommand)]
+    command: PrimaryCheckpointCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimaryCheckpointCommand {
+    /// List bounded checkpoint/run summaries or exact retained result rows.
+    List(PrimaryCheckpointListCli),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum PrimaryCheckpointAspectCli {
+    Local,
+    Aggregate,
+}
+
+impl From<PrimaryCheckpointAspectCli> for arch_schema::ReconciliationAspect {
+    fn from(value: PrimaryCheckpointAspectCli) -> Self {
+        match value {
+            PrimaryCheckpointAspectCli::Local => Self::Local,
+            PrimaryCheckpointAspectCli::Aggregate => Self::Aggregate,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum PrimaryCheckpointStateCli {
+    Satisfied,
+    Missing,
+    Violated,
+    Ambiguous,
+    Indeterminate,
+    Stale,
+    NotApplicable,
+    Superseded,
+}
+
+impl From<PrimaryCheckpointStateCli> for arch_schema::ReconciliationState {
+    fn from(value: PrimaryCheckpointStateCli) -> Self {
+        match value {
+            PrimaryCheckpointStateCli::Satisfied => Self::Satisfied,
+            PrimaryCheckpointStateCli::Missing => Self::Missing,
+            PrimaryCheckpointStateCli::Violated => Self::Violated,
+            PrimaryCheckpointStateCli::Ambiguous => Self::Ambiguous,
+            PrimaryCheckpointStateCli::Indeterminate => Self::Indeterminate,
+            PrimaryCheckpointStateCli::Stale => Self::Stale,
+            PrimaryCheckpointStateCli::NotApplicable => Self::NotApplicable,
+            PrimaryCheckpointStateCli::Superseded => Self::Superseded,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCheckpointListCli {
+    /// Repository root used for canonical retained-history discovery.
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
+    /// Return separately pageable exact reconciliation rows instead of run summaries.
+    #[arg(long)]
+    records: bool,
+    #[arg(long = "checkpoint-revision-id", value_delimiter = ',')]
+    checkpoint_revision_ids: Vec<String>,
+    #[arg(long = "history-id", value_delimiter = ',')]
+    history_ids: Vec<String>,
+    #[arg(long = "run-id", value_delimiter = ',')]
+    run_ids: Vec<String>,
+    /// Exact retained reconciliation revision IDs.
+    #[arg(long = "reconciliation-revision-id", value_delimiter = ',')]
+    reconciliation_revision_ids: Vec<String>,
+    /// Embedded ephemeral revision IDs used only as promotion provenance.
+    #[arg(long = "ephemeral-reconciliation-revision-id", value_delimiter = ',')]
+    ephemeral_reconciliation_revision_ids: Vec<String>,
+    #[arg(long = "planned-assertion-revision-id", value_delimiter = ',')]
+    planned_assertion_revision_ids: Vec<String>,
+    #[arg(long, value_enum, value_delimiter = ',')]
+    aspects: Vec<PrimaryCheckpointAspectCli>,
+    #[arg(long, value_enum, value_delimiter = ',')]
+    states: Vec<PrimaryCheckpointStateCli>,
+    /// Exact typed applicability JSON; repeat for an OR selection.
+    #[arg(long = "applicability", value_parser = parse_checkpoint_applicability)]
+    applicabilities: Vec<arch_schema::ApplicabilityContext>,
+    #[arg(long = "project-id", value_delimiter = ',')]
+    project_ids: Vec<String>,
+    /// Inclusive lower evaluation-time bound.
+    #[arg(long = "evaluated-from")]
+    evaluated_from: Option<String>,
+    /// Inclusive upper evaluation-time bound.
+    #[arg(long = "evaluated-through")]
+    evaluated_through: Option<String>,
+    #[arg(long, value_parser = parse_primary_limit)]
+    limit: Option<usize>,
+    #[arg(long = "byte-budget", value_parser = parse_checkpoint_byte_budget)]
+    byte_budget: Option<usize>,
+    #[arg(long = "token-budget", value_parser = parse_checkpoint_token_budget)]
+    token_budget: Option<usize>,
+    /// Opaque source- and filter-bound continuation from the preceding page.
+    #[arg(long)]
+    continuation: Option<String>,
+}
+
+fn parse_checkpoint_applicability(
+    value: &str,
+) -> Result<arch_schema::ApplicabilityContext, String> {
+    serde_json::from_str(value).map_err(|error| format!("invalid applicability JSON: {error}"))
+}
+
+fn parse_checkpoint_byte_budget(value: &str) -> Result<usize, String> {
+    parse_checkpoint_bound(
+        value,
+        "byte budget",
+        arch_schema::RETAINED_CHECKPOINT_QUERY_MAX_BYTES,
+    )
+}
+
+fn parse_checkpoint_token_budget(value: &str) -> Result<usize, String> {
+    parse_checkpoint_bound(
+        value,
+        "token budget",
+        arch_schema::RETAINED_CHECKPOINT_QUERY_MAX_TOKENS,
+    )
+}
+
+fn parse_checkpoint_bound(value: &str, name: &str, maximum: usize) -> Result<usize, String> {
+    let bound = value
+        .parse::<usize>()
+        .map_err(|_| format!("{name} must be a positive integer"))?;
+    if (1..=maximum).contains(&bound) {
+        Ok(bound)
+    } else {
+        Err(format!("{name} must be between 1 and {maximum}"))
+    }
 }
 
 #[derive(Clone, Debug, Args)]
@@ -2213,6 +2350,113 @@ fn validate_retention_project(
     Ok(())
 }
 
+fn run_primary_checkpoint(
+    options: &PrimaryCheckpointCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let PrimaryCheckpointCommand::List(options) = &options.command;
+    let repository_root = options.repo.as_deref().map_or_else(
+        || {
+            arch_app::robot_impact::repository_root(working_directory)
+                .or_else(|| {
+                    working_directory
+                        .ancestors()
+                        .find(|ancestor| ancestor.join(".elements").is_dir())
+                        .map(Path::to_path_buf)
+                })
+                .unwrap_or_else(|| working_directory.to_path_buf())
+        },
+        |repo| resolve_cli_path(repo, working_directory),
+    );
+    let defaults = arch_schema::RetainedCheckpointQueryPage::default();
+    let request = arch_schema::RetainedCheckpointQueryRequest {
+        view: if options.records {
+            arch_schema::RetainedCheckpointQueryView::ReconciliationRecords
+        } else {
+            arch_schema::RetainedCheckpointQueryView::CheckpointSummaries
+        },
+        filters: arch_schema::RetainedCheckpointQueryFilters {
+            checkpoint_revision_ids: checkpoint_v6_ids(
+                &options.checkpoint_revision_ids,
+                "checkpoint revision",
+            )?,
+            history_ids: checkpoint_v6_ids(&options.history_ids, "checkpoint history")?,
+            run_ids: checkpoint_v6_ids(&options.run_ids, "checkpoint run")?,
+            reconciliation_revision_ids: checkpoint_v6_ids(
+                &options.reconciliation_revision_ids,
+                "retained reconciliation revision",
+            )?,
+            ephemeral_reconciliation_revision_ids: checkpoint_v6_ids(
+                &options.ephemeral_reconciliation_revision_ids,
+                "ephemeral reconciliation revision",
+            )?,
+            planned_assertion_revision_ids: checkpoint_v6_ids(
+                &options.planned_assertion_revision_ids,
+                "planned assertion revision",
+            )?,
+            aspects: options.aspects.iter().copied().map(Into::into).collect(),
+            states: options.states.iter().copied().map(Into::into).collect(),
+            applicabilities: options.applicabilities.clone(),
+            project_ids: options
+                .project_ids
+                .iter()
+                .map(|value| {
+                    arch_schema::ProjectId::new(value).map_err(|error| {
+                        invalid(&format!("invalid checkpoint project ID {value:?}: {error}"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            evaluated: arch_schema::RetainedCheckpointEvaluationRange {
+                from: checkpoint_optional_evaluation_time(
+                    options.evaluated_from.as_deref(),
+                    "evaluation lower bound",
+                )?,
+                through: checkpoint_optional_evaluation_time(
+                    options.evaluated_through.as_deref(),
+                    "evaluation upper bound",
+                )?,
+            },
+        },
+        page: arch_schema::RetainedCheckpointQueryPage {
+            limit: options.limit.unwrap_or(defaults.limit),
+            max_bytes: options.byte_budget.unwrap_or(defaults.max_bytes),
+            max_tokens: options.token_budget.unwrap_or(defaults.max_tokens),
+            continuation: options.continuation.clone(),
+        },
+    };
+    let response = arch_app::retained_reconciliation_checkpoint_query::query_retained_checkpoints(
+        &repository_root,
+        &request,
+    )?;
+    write_primary_workflow_response(&response, stdout)
+}
+
+fn checkpoint_v6_ids(
+    values: &[String],
+    field: &str,
+) -> Result<Vec<arch_schema::V6Identity>, MachineError> {
+    values
+        .iter()
+        .map(|value| {
+            arch_schema::V6Identity::new(value)
+                .map_err(|error| invalid(&format!("invalid {field} ID {value:?}: {error}")))
+        })
+        .collect()
+}
+
+fn checkpoint_optional_evaluation_time(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<arch_schema::RetainedCheckpointEvaluationTime>, MachineError> {
+    value
+        .map(|value| {
+            arch_schema::RetainedCheckpointEvaluationTime::new(value)
+                .map_err(|error| invalid(&format!("invalid {field} {value:?}: {error}")))
+        })
+        .transpose()
+}
+
 fn run_primary_explain(
     options: &PrimaryExplainCli,
     working_directory: &Path,
@@ -2277,7 +2521,18 @@ fn run_primary_explain(
         read_primary_workflow_request(options.input.as_deref(), options.stdin, working_directory)?
     };
     validate_primary_workflow_operation(&request, PrimaryWorkflowOperation::ExplainViolation)?;
-    execute_primary_workflow(&options.artifacts, &request, working_directory, stdout)
+    if options.artifacts.v6_records.is_some() || options.artifacts.change_ledger.is_some() {
+        return Err(invalid(
+            "default explain accepts only canonical retained checkpoint authority; use --from for one explicit ephemeral bundle",
+        ));
+    }
+    let repository_root = primary_workflow_artifact_root(&options.artifacts, working_directory);
+    let response =
+        arch_app::retained_reconciliation_checkpoint_query::explain_retained_reconciliation(
+            &repository_root,
+            &request,
+        )?;
+    write_primary_workflow_response(&response, stdout)
 }
 
 fn read_primary_gate_request<T: serde::de::DeserializeOwned>(
@@ -2521,6 +2776,12 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::Checkpoint(options) => {
+            return match run_primary_checkpoint(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         _ => {}
     }
     let command = match cli.command {
@@ -2625,7 +2886,8 @@ fn run_primary(
         | PrimaryCommand::Approve(_)
         | PrimaryCommand::Apply(_)
         | PrimaryCommand::Reconcile(_)
-        | PrimaryCommand::Explain(_) => {
+        | PrimaryCommand::Explain(_)
+        | PrimaryCommand::Checkpoint(_) => {
             unreachable!("architecture gate commands handled before structural dispatch")
         }
         PrimaryCommand::Scaffold(_) => unreachable!("scaffold handled before structural dispatch"),
@@ -5418,7 +5680,25 @@ mod tests {
         let mut stderr = Vec::new();
         assert_eq!(
             run_from(
-                ["x", "explain", "reconciliation-revision:system-local:1"],
+                ["x", "reconcile", "--retain"],
+                &root.path().join("nested"),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let retained: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let retained_revision_id = retained["reconciliation_mappings"][0]["retained_revision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "explain", &retained_revision_id],
                 &root.path().join("nested"),
                 &mut stdout,
                 &mut stderr,
@@ -5428,17 +5708,28 @@ mod tests {
             String::from_utf8_lossy(&stderr)
         );
         let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(response["operation"], "explain_violation");
-        assert!(!response["retrieval_trace"].as_array().unwrap().is_empty());
+        assert_eq!(response["authority"], "retained_checkpoint_revision");
+        assert_eq!(
+            response["selected"]["retained_revision_id"],
+            retained_revision_id
+        );
+        assert_eq!(response["explanation"]["operation"], "explain_violation");
+        assert!(
+            !response["explanation"]["retrieval_trace"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert!(stderr.is_empty());
 
         fs::write(
             root.path().join("nested/request.json"),
-            br#"{
-                "schema_version":"elements.workflow/1.0",
-                "operation":"explain_violation",
-                "reconciliation_revision_id":"reconciliation-revision:system-local:1"
-            }"#,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "elements.workflow/1.0",
+                "operation": "explain_violation",
+                "reconciliation_revision_id": retained_revision_id
+            }))
+            .unwrap(),
         )
         .unwrap();
         stdout.clear();
@@ -5474,18 +5765,8 @@ mod tests {
         );
         assert_eq!(
             missing["error"]["details"]["selected_authority"],
-            "retained_v6_records"
+            "retained_checkpoint_revision"
         );
-        assert_eq!(
-            missing["error"]["details"]["bare_reconcile_retains_results"],
-            "false"
-        );
-        let follow_up = missing["error"]["details"]["supported_follow_up"]
-            .as_str()
-            .unwrap();
-        assert!(follow_up.contains("reconcile --explainable"));
-        assert!(follow_up.contains("explain <RECONCILIATION_REVISION_ID> --from <BUNDLE>"));
-        assert!(!follow_up.contains("checkpoint"));
     }
 
     #[test]
@@ -6037,9 +6318,9 @@ mod tests {
         );
         let help = String::from_utf8(stdout).unwrap();
         for required in [
-            "default authority is retained v6 records",
+            "default authority is canonical retained checkpoint history",
             "--from <BUNDLE>",
-            "never discovered automatically",
+            "authorities are never merged",
         ] {
             assert!(
                 help.contains(required),

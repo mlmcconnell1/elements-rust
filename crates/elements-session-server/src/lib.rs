@@ -14,6 +14,7 @@ use elements_app::{
     freshness::{FreshnessOptions, assess},
     intent_migration,
     operation_registry::{self, OperationId, Transport},
+    retained_reconciliation_checkpoint_query,
     robot_analysis::shortest_path_response,
     robot_graph::{GraphFilter, cycles_response, graph_page, hotspots_response},
     robot_impact::{ChangeMode, ImpactService},
@@ -38,10 +39,10 @@ use elements_session_protocol::{
     ArchitectureReconciliationItem, ArchitectureReconciliationListParams,
     ArchitectureReconciliationListResult, CancelParams, HierarchyParams, InitializeParams,
     InitializeResult, Message, NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent,
-    RefreshCompleteEvent, RequestId, ResponseError, SearchParams, ServerCapabilities,
-    StructuralOperationAlias, StructuralOperationCapability, V6WorkflowCapabilities,
-    V6WorkflowParams, V6WorkflowResult, Version, VersionRange, ViewParams, canonical_method,
-    error_code, event, method,
+    RefreshCompleteEvent, RequestId, ResponseError, RetainedCheckpointListParams,
+    RetainedCheckpointListResult, SearchParams, ServerCapabilities, StructuralOperationAlias,
+    StructuralOperationCapability, V6WorkflowCapabilities, V6WorkflowParams, V6WorkflowResult,
+    Version, VersionRange, ViewParams, canonical_method, error_code, event, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -84,9 +85,12 @@ fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
         OperationId::ArchitectureAssertionShow => {
             Some(canonical_method::ARCHITECTURE_ASSERTION_SHOW)
         }
-        OperationId::ArchitectureExplain => Some(method::V6_EXPLAIN_VIOLATION),
+        OperationId::ArchitectureExplain => Some(canonical_method::ARCHITECTURE_EXPLAIN),
         OperationId::ArchitectureLensList => Some(method::V6_SHOW_LENS),
         OperationId::ArchitectureReconcile => Some(method::RECONCILE),
+        OperationId::ArchitectureReconciliationCheckpointList => {
+            Some(canonical_method::ARCHITECTURE_RECONCILIATION_CHECKPOINT_LIST)
+        }
         OperationId::ArchitectureReconciliationList => {
             Some(canonical_method::ARCHITECTURE_RECONCILIATION_LIST)
         }
@@ -591,6 +595,12 @@ impl<W: Write> Server<W> {
             }
             canonical_method::ARCHITECTURE_RECONCILIATION_LIST => {
                 self.native_architecture_reconciliation_list(message)?;
+            }
+            canonical_method::ARCHITECTURE_RECONCILIATION_CHECKPOINT_LIST => {
+                self.retained_checkpoint_list(message)?;
+            }
+            canonical_method::ARCHITECTURE_EXPLAIN => {
+                self.retained_checkpoint_explain(message)?;
             }
             method::V6_PROPOSE_ARCHITECTURE
             | method::V6_REVIEW_ARCHITECTURE_PROPOSAL
@@ -1885,6 +1895,114 @@ impl<W: Write> Server<W> {
             })
             .map_err(io::Error::other)?,
         )
+    }
+
+    fn retained_checkpoint_list(&mut self, message: Message) -> io::Result<()> {
+        let params: RetainedCheckpointListParams = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        let repository_root = self.retained_checkpoint_repository_root()?;
+        let mut data = retained_reconciliation_checkpoint_query::query_retained_checkpoints(
+            &repository_root,
+            &params.query,
+        )
+        .map_err(machine_io)?;
+        let data_bytes = serde_json::to_vec(&data).map_err(io::Error::other)?.len();
+        let wrapped_bytes = serde_json::to_vec(&RetainedCheckpointListResult {
+            revision: self.revision,
+            data: data.clone(),
+        })
+        .map_err(io::Error::other)?
+        .len();
+        retained_reconciliation_checkpoint_query::enforce_query_envelope_overhead(
+            &mut data,
+            &params.query,
+            wrapped_bytes.saturating_sub(data_bytes),
+        )
+        .map_err(machine_io)?;
+        self.cancel_checkpoint(message.id.as_ref())?;
+        self.result(
+            message.id,
+            serde_json::to_value(RetainedCheckpointListResult {
+                revision: self.revision,
+                data,
+            })
+            .map_err(io::Error::other)?,
+        )
+    }
+
+    fn retained_checkpoint_explain(&mut self, message: Message) -> io::Result<()> {
+        let params: V6WorkflowParams = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        if params.v6_records.is_some() || params.change_records.is_some() {
+            return Err(machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::InvalidInput,
+                    "canonical architecture.explain accepts only retained checkpoint authority",
+                    false,
+                )
+                .with_detail("selected_authority", "retained_checkpoint_revision"),
+            ));
+        }
+        let request = decode_v6_workflow_request(params.request).map_err(machine_io)?;
+        if !matches!(
+            &request.operation,
+            workflow_v6::WorkflowOperationRequest::ExplainViolation { .. }
+        ) {
+            return Err(machine_io(MachineError::new(
+                elements_app::ErrorKind::InvalidInput,
+                "architecture.explain requires an explain_violation request",
+                false,
+            )));
+        }
+        let repository_root = self.retained_checkpoint_repository_root()?;
+        let mut data = retained_reconciliation_checkpoint_query::explain_retained_reconciliation(
+            &repository_root,
+            &request,
+        )
+        .map_err(machine_io)?;
+        let data_value = serde_json::to_value(&data).map_err(io::Error::other)?;
+        let data_bytes = serde_json::to_vec(&data_value)
+            .map_err(io::Error::other)?
+            .len();
+        let wrapped_bytes = serde_json::to_vec(&V6WorkflowResult {
+            revision: self.revision,
+            data: data_value,
+        })
+        .map_err(io::Error::other)?
+        .len();
+        retained_reconciliation_checkpoint_query::enforce_explanation_envelope_overhead(
+            &mut data,
+            &request,
+            wrapped_bytes.saturating_sub(data_bytes),
+        )
+        .map_err(machine_io)?;
+        self.cancel_checkpoint(message.id.as_ref())?;
+        self.result(
+            message.id,
+            serde_json::to_value(V6WorkflowResult {
+                revision: self.revision,
+                data: serde_json::to_value(data).map_err(io::Error::other)?,
+            })
+            .map_err(io::Error::other)?,
+        )
+    }
+
+    fn retained_checkpoint_repository_root(&self) -> io::Result<PathBuf> {
+        self.context()?.repository_root.clone().ok_or_else(|| {
+            machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::Unsupported,
+                    "retained checkpoint authority requires a repository-backed session",
+                    true,
+                )
+                .with_detail(
+                    "selected_authority",
+                    "canonical_retained_checkpoint_history",
+                ),
+            )
+        })
     }
 
     fn native_assertion_dataset(
@@ -3611,7 +3729,7 @@ mod tests {
             ),
             request(
                 4,
-                canonical_method::ARCHITECTURE_EXPLAIN,
+                method::V6_EXPLAIN_VIOLATION,
                 json!({
                     "session_id": "session-1",
                     "revision": 1,

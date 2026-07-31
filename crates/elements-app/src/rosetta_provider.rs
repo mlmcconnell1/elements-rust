@@ -4,7 +4,9 @@
 //! must not recreate structural selection, traversal, reconciliation, or
 //! provenance semantics. Caller task prose is accepted only as ignored metadata.
 
-use elements_schema::{ApplicabilityContext, ElementChangeLedgerRecord, V6Record};
+use elements_schema::{
+    ApplicabilityContext, ElementChangeLedgerRecord, RetainedCheckpointQueryRequest, V6Record,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,13 +14,14 @@ use crate::{
     DatasetContext, ErrorKind, MachineError,
     freshness::{StructuralFreshnessCode, StructuralFreshnessState},
     operation_registry::{self, MAX_PAGE_ITEMS, OperationBounds, OperationId, Transport},
+    retained_reconciliation_checkpoint_query,
     robot_graph::{self, GraphFilter},
     robot_impact::{ChangeMode, ImpactService},
     robot_read::{self, RobotFilter},
     structural_output::{
         StructuralProjectionRequest, StructuralResponseEnvelope, project_structural_result,
     },
-    workflow_v6::{self, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem},
+    workflow_v6::{self, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem, WorkflowRequest},
 };
 
 pub const ROSETTA_PROVIDER_CONTRACT_VERSION: &str = "elements.rosetta-structural-provider/1.0";
@@ -32,6 +35,8 @@ pub const MAX_IMPACT_DEPTH: usize = 16;
 
 const SUPPORTED_OPERATIONS: &[OperationId] = &[
     OperationId::ArchitectureAssertionList,
+    OperationId::ArchitectureExplain,
+    OperationId::ArchitectureReconciliationCheckpointList,
     OperationId::ArchitectureReconciliationList,
     OperationId::ChangeInspect,
     OperationId::StructuralFreshness,
@@ -57,6 +62,8 @@ impl Default for RosettaAuthorityBoundary {
                 "observed_repository_structure",
                 "accepted_architecture_assertions",
                 "architecture_reconciliation_findings",
+                "retained_reconciliation_checkpoint_history",
+                "exact_historical_reconciliation_explanations",
                 "element_change_provenance",
             ],
             not_authoritative_for: vec![
@@ -213,6 +220,8 @@ pub struct RosettaProviderDataset<'a> {
     pub context: Option<&'a DatasetContext>,
     pub v6_records: Option<&'a [V6Record]>,
     pub change_records: Option<&'a [ElementChangeLedgerRecord]>,
+    /// Exact canonical retained checkpoint artifact bytes. Absence is empty history.
+    pub retained_checkpoint_source: Option<&'a [u8]>,
 }
 
 /// Git range accepted by the canonical impact service.
@@ -282,6 +291,13 @@ pub enum RosettaOperationRequest {
         #[serde(default)]
         workflow_continuation: Option<String>,
     },
+    #[serde(rename = "architecture.reconciliation.checkpoint.list")]
+    RetainedCheckpointHistory {
+        #[serde(default)]
+        query: Box<RetainedCheckpointQueryRequest>,
+    },
+    #[serde(rename = "architecture.explain")]
+    RetainedExplanation { request: Box<WorkflowRequest> },
     #[serde(rename = "change.inspect")]
     ChangeProvenance {
         #[serde(default)]
@@ -298,6 +314,10 @@ impl RosettaOperationRequest {
             Self::Freshness => OperationId::StructuralFreshness,
             Self::AcceptedAssertions { .. } => OperationId::ArchitectureAssertionList,
             Self::ReconciliationFindings { .. } => OperationId::ArchitectureReconciliationList,
+            Self::RetainedCheckpointHistory { .. } => {
+                OperationId::ArchitectureReconciliationCheckpointList
+            }
+            Self::RetainedExplanation { .. } => OperationId::ArchitectureExplain,
             Self::ChangeProvenance { .. } => OperationId::ChangeInspect,
         }
     }
@@ -326,6 +346,9 @@ pub struct RosettaProviderResponse {
     pub degradation: Option<RosettaDegradation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<StructuralResponseEnvelope>,
+    /// Recorded-exact retained history output, independent of structural freshness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_output: Option<Value>,
 }
 
 /// Execute one read-only provider operation over supplied Elements authorities.
@@ -346,6 +369,13 @@ pub fn execute(
                 "use schema_version {ROSETTA_PROVIDER_CONTRACT_VERSION}"
             )),
         );
+    }
+    if matches!(
+        request.operation,
+        RosettaOperationRequest::RetainedCheckpointHistory { .. }
+            | RosettaOperationRequest::RetainedExplanation { .. }
+    ) {
+        return retained_response(dataset, request, operation_id);
     }
     let Some(context) = dataset.context else {
         return degraded(
@@ -378,9 +408,91 @@ pub fn execute(
         authority: RosettaAuthorityBoundary::default(),
         degradation,
         output: Some(output),
+        retained_output: None,
     }
 }
 
+fn retained_response(
+    dataset: RosettaProviderDataset<'_>,
+    provider_request: &RosettaProviderRequest,
+    operation_id: &str,
+) -> RosettaProviderResponse {
+    let source = dataset.retained_checkpoint_source.unwrap_or(&[]);
+    let result: Result<Value, MachineError> = (|| match &provider_request.operation {
+        RosettaOperationRequest::RetainedCheckpointHistory { query } => {
+            let mut data =
+                retained_reconciliation_checkpoint_query::query_retained_checkpoint_bytes(
+                    source, query,
+                )?;
+            let overhead = retained_provider_overhead(operation_id, &data)?;
+            retained_reconciliation_checkpoint_query::enforce_query_envelope_overhead(
+                &mut data, query, overhead,
+            )?;
+            serialize(data)
+        }
+        RosettaOperationRequest::RetainedExplanation { request } => {
+            let mut data =
+                retained_reconciliation_checkpoint_query::explain_retained_reconciliation_bytes(
+                    source, request,
+                )?;
+            let overhead = retained_provider_overhead(operation_id, &data)?;
+            retained_reconciliation_checkpoint_query::enforce_explanation_envelope_overhead(
+                &mut data, request, overhead,
+            )?;
+            serialize(data)
+        }
+        _ => Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            "retained provider dispatch received a structural operation",
+            false,
+        )),
+    })();
+    match result {
+        Ok(value) => current_retained_response(operation_id, value),
+        Err(error) => from_machine_error(operation_id, &error),
+    }
+}
+
+fn retained_provider_overhead(
+    operation_id: &str,
+    data: &impl Serialize,
+) -> Result<usize, MachineError> {
+    let data_value = serialize(data)?;
+    let data_bytes = serde_json::to_vec(&data_value)
+        .map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("serialize retained provider data: {error}"),
+                false,
+            )
+        })?
+        .len();
+    let wrapper = current_retained_response(operation_id, data_value);
+    let wrapped_bytes = serde_json::to_vec(&wrapper)
+        .map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("serialize retained provider response: {error}"),
+                false,
+            )
+        })?
+        .len();
+    Ok(wrapped_bytes.saturating_sub(data_bytes))
+}
+
+fn current_retained_response(operation_id: &str, value: Value) -> RosettaProviderResponse {
+    RosettaProviderResponse {
+        schema_version: ROSETTA_PROVIDER_CONTRACT_VERSION,
+        operation_id: operation_id.into(),
+        state: RosettaProviderState::Current,
+        authority: RosettaAuthorityBoundary::default(),
+        degradation: None,
+        output: None,
+        retained_output: Some(value),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // One exhaustive dispatch over the advertised provider surface.
 fn authoritative_result(
     context: &DatasetContext,
     dataset: RosettaProviderDataset<'_>,
@@ -484,6 +596,12 @@ fn authoritative_result(
             None,
             workflow_continuation.as_deref(),
         ),
+        RosettaOperationRequest::RetainedCheckpointHistory { .. }
+        | RosettaOperationRequest::RetainedExplanation { .. } => Err(MachineError::new(
+            ErrorKind::Internal,
+            "retained provider operation reached structural dispatch",
+            false,
+        )),
     }
 }
 
@@ -710,6 +828,7 @@ fn degraded(
             resolution,
         }),
         output: None,
+        retained_output: None,
     }
 }
 
@@ -732,7 +851,13 @@ mod tests {
     use crate::{
         DEFAULT_SCAFFOLD,
         freshness::{StructuralFreshnessCode, StructuralFreshnessState},
+        reconciliation_bundle::build_reconciliation_bundle,
+        retained_reconciliation_checkpoint_store::retain_reconciliation_checkpoint,
         structural_output::{StructuralDetail, StructuralProjectionRequest},
+        workflow_v6::{
+            WORKFLOW_SCHEMA_VERSION, WorkflowDetail, WorkflowOperationRequest, WorkflowPageRequest,
+            WorkflowRole,
+        },
     };
 
     use super::*;
@@ -788,6 +913,50 @@ mod tests {
         crate::change_provider::decode_v6_workflow_dataset(&architecture, &changes).unwrap()
     }
 
+    fn retained_source(workflow: &crate::change_provider::LoadedV6WorkflowDataset) -> Vec<u8> {
+        let retained = workflow
+            .v6_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::Reconciliation(record) => Some(record.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let bundle = build_reconciliation_bundle(
+            WorkflowDataset {
+                v6_records: &workflow.v6_records,
+                change_records: &workflow.change_records,
+            },
+            &WorkflowRequest {
+                schema_version: WORKFLOW_SCHEMA_VERSION.into(),
+                role: WorkflowRole::Implementer,
+                detail: WorkflowDetail::Expert,
+                page: WorkflowPageRequest::default(),
+                operation: WorkflowOperationRequest::Reconcile {
+                    applicability: retained.applicability,
+                    snapshot: retained.snapshot,
+                    producer_version: retained.producer_version,
+                    evaluated_at: retained.evaluated_at,
+                },
+            },
+        )
+        .unwrap()
+        .bundle;
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        retain_reconciliation_checkpoint(
+            root.path(),
+            &bundle,
+            &elements_schema::compute_retained_checkpoint_source_witness(&[]),
+        )
+        .unwrap();
+        fs::read(
+            root.path()
+                .join(elements_schema::RETAINED_RECONCILIATION_CHECKPOINT_PATH),
+        )
+        .unwrap()
+    }
+
     fn execute_with(
         context: &DatasetContext,
         workflow: &crate::change_provider::LoadedV6WorkflowDataset,
@@ -798,6 +967,7 @@ mod tests {
                 context: Some(context),
                 v6_records: Some(&workflow.v6_records),
                 change_records: Some(&workflow.change_records),
+                retained_checkpoint_source: None,
             },
             request,
         )
@@ -1025,6 +1195,190 @@ mod tests {
             change_items
                 .iter()
                 .all(|item| item["value"]["record_type"].is_string())
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One cross-operation retained provider contract.
+    fn retained_provider_list_and_explain_bypass_structural_authority() {
+        let workflow = workflow_dataset();
+        let source = retained_source(&workflow);
+        let list = provider_request(&serde_json::json!({
+            "operation": "architecture.reconciliation.checkpoint.list",
+            "query": {
+                "view": "reconciliation_records",
+                "page": {
+                    "limit": 1,
+                    "max_bytes": 262_144,
+                    "max_tokens": 65536
+                }
+            }
+        }));
+        let empty_source = [];
+        let empty = execute(
+            RosettaProviderDataset {
+                retained_checkpoint_source: Some(&empty_source),
+                ..RosettaProviderDataset::default()
+            },
+            &list,
+        );
+        let empty = empty.retained_output.unwrap();
+        assert_eq!(empty["page"]["total"], 0);
+        assert_eq!(empty["items"], serde_json::json!([]));
+
+        let isolated = execute(
+            RosettaProviderDataset {
+                retained_checkpoint_source: Some(&source),
+                ..RosettaProviderDataset::default()
+            },
+            &list,
+        );
+        assert_eq!(isolated.state, RosettaProviderState::Current);
+        assert!(isolated.output.is_none());
+        let retained = isolated.retained_output.clone().unwrap();
+        assert_eq!(retained["authority"], "retained_checkpoint_revision");
+        assert_eq!(retained["freshness"], "recorded_exact");
+        assert_eq!(retained["page"]["returned"], 1);
+        assert_eq!(
+            usize::try_from(retained["page"]["returned_bytes"].as_u64().unwrap()).unwrap(),
+            serde_json::to_vec(&isolated).unwrap().len()
+        );
+        let retained_revision_id = retained["items"][0]["value"]["retained_revision_id"]
+            .as_str()
+            .unwrap();
+        let continuation = retained["page"]["continuation"].as_str().unwrap();
+        let second_page = provider_request(&serde_json::json!({
+            "operation": "architecture.reconciliation.checkpoint.list",
+            "query": {
+                "view": "reconciliation_records",
+                "page": {
+                    "limit": 1,
+                    "max_bytes": 262_144,
+                    "max_tokens": 65536,
+                    "continuation": continuation
+                }
+            }
+        }));
+        let second_page = execute(
+            RosettaProviderDataset {
+                retained_checkpoint_source: Some(&source),
+                ..RosettaProviderDataset::default()
+            },
+            &second_page,
+        )
+        .retained_output
+        .unwrap();
+        assert_eq!(second_page["page"]["offset"], 1);
+
+        let filtered = provider_request(&serde_json::json!({
+            "operation": "architecture.reconciliation.checkpoint.list",
+            "query": {
+                "view": "reconciliation_records",
+                "filters": {
+                    "reconciliation_revision_ids": [retained_revision_id]
+                },
+                "page": {
+                    "limit": 8,
+                    "max_bytes": 262_144,
+                    "max_tokens": 65536
+                }
+            }
+        }));
+        let filtered = execute(
+            RosettaProviderDataset {
+                retained_checkpoint_source: Some(&source),
+                ..RosettaProviderDataset::default()
+            },
+            &filtered,
+        )
+        .retained_output
+        .unwrap();
+        assert_eq!(filtered["page"]["total"], 1);
+        assert_eq!(
+            filtered["items"][0]["value"]["retained_revision_id"],
+            retained_revision_id
+        );
+
+        let (root, context) = context();
+        fs::write(root.path().join("current-authority-changed"), b"changed").unwrap();
+        let conflicted = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                v6_records: Some(&[]),
+                change_records: Some(&[]),
+                retained_checkpoint_source: Some(&source),
+            },
+            &list,
+        );
+        assert_eq!(conflicted.retained_output, isolated.retained_output);
+
+        let explain = provider_request(&serde_json::json!({
+            "operation": "architecture.explain",
+            "request": {
+                "schema_version": "elements.workflow/1.0",
+                "role": "implementer",
+                "detail": "expert",
+                "page": {
+                    "limit": 32,
+                    "max_bytes": 262_144,
+                    "max_tokens": 65536
+                },
+                "operation": "explain_violation",
+                "reconciliation_revision_id": retained_revision_id
+            }
+        }));
+        let explained = execute(
+            RosettaProviderDataset {
+                retained_checkpoint_source: Some(&source),
+                ..RosettaProviderDataset::default()
+            },
+            &explain,
+        );
+        assert_eq!(explained.state, RosettaProviderState::Current);
+        let explained = explained.retained_output.unwrap();
+        assert_eq!(explained["authority"], "retained_checkpoint_revision");
+        assert_eq!(
+            explained["selected"]["retained_revision_id"],
+            retained_revision_id
+        );
+        assert_eq!(
+            usize::try_from(
+                explained["explanation"]["page"]["returned_bytes"]
+                    .as_u64()
+                    .unwrap(),
+            )
+            .unwrap(),
+            serde_json::to_vec(&current_retained_response(
+                "architecture.explain",
+                explained.clone()
+            ))
+            .unwrap()
+            .len()
+        );
+
+        let missing = provider_request(&serde_json::json!({
+            "operation": "architecture.explain",
+            "request": {
+                "schema_version": "elements.workflow/1.0",
+                "page": {
+                    "limit": 1,
+                    "max_bytes": 262_144,
+                    "max_tokens": 65536
+                },
+                "operation": "explain_violation",
+                "reconciliation_revision_id": "retained-reconciliation-revision:missing"
+            }
+        }));
+        assert_eq!(
+            execute(
+                RosettaProviderDataset {
+                    retained_checkpoint_source: Some(&source),
+                    ..RosettaProviderDataset::default()
+                },
+                &missing,
+            )
+            .state,
+            RosettaProviderState::Missing
         );
     }
 

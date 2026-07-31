@@ -32,6 +32,7 @@ pub mod planned_assertion_workflow;
 pub mod project_init;
 pub mod reconciliation_bundle;
 pub mod reconciliation_bundle_store;
+pub mod retained_reconciliation_checkpoint_query;
 pub mod retained_reconciliation_checkpoint_store;
 pub mod robot_analysis;
 pub mod robot_graph;

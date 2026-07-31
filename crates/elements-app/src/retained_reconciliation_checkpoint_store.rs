@@ -784,6 +784,40 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::InvalidInput);
         assert!(!canonical(root.path()).exists());
 
+        let mut invalid_timestamp = bundle();
+        invalid_timestamp.change_records.clear();
+        invalid_timestamp.request.evaluated_at = V6Identity::new("not-rfc3339").unwrap();
+        for reconciliation in &mut invalid_timestamp.reconciliations {
+            reconciliation.evaluated_at = invalid_timestamp.request.evaluated_at.clone();
+            reconciliation.content_witness =
+                compute_v6_content_witness(&V6Record::Reconciliation(reconciliation.clone()))
+                    .unwrap();
+        }
+        invalid_timestamp.request.request_content_witness =
+            compute_reconciliation_bundle_request_witness(&invalid_timestamp.request).unwrap();
+        invalid_timestamp.run_id = compute_reconciliation_bundle_run_id(
+            &invalid_timestamp.request.request_content_witness,
+            &invalid_timestamp.source_content_witness,
+            &invalid_timestamp.reconciliations,
+        )
+        .unwrap();
+        invalid_timestamp.bundle_id =
+            compute_reconciliation_bundle_id(&invalid_timestamp.run_id).unwrap();
+        invalid_timestamp.canonicalize();
+        invalid_timestamp.content_witness =
+            compute_reconciliation_bundle_content_witness(&invalid_timestamp).unwrap();
+        let error =
+            retain_reconciliation_checkpoint(root.path(), &invalid_timestamp, &empty_source())
+                .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(
+            error
+                .details
+                .get("issues")
+                .is_some_and(|issues| issues.contains("invalid_evaluation_timestamp"))
+        );
+        assert!(!canonical(root.path()).exists());
+
         fs::write(canonical(root.path()), b"{\"partial\":true}").unwrap();
         let before = fs::read(canonical(root.path())).unwrap();
         let valid_bundle = bundle();

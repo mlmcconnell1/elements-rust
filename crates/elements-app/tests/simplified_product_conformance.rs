@@ -641,6 +641,7 @@ fn rosetta_compatibility_and_v6_projections_retain_parallel_read_authority() {
         context: Some(&context),
         v6_records: Some(&fixture.v6_records),
         change_records: Some(&fixture.change_records),
+        retained_checkpoint_source: None,
     };
     let accepted = provider_request(
         &json!({

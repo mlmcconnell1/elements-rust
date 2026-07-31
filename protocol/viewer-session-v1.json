@@ -11,6 +11,7 @@
     "architecture.explain": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "architecture.lens.list": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "architecture.reconcile": {"params": "AnalysisParams", "result": "ReconciliationProjectionResult"},
+    "architecture.reconciliation.checkpoint.list": {"params": "RetainedCheckpointListParams", "result": "RetainedCheckpointListResult"},
     "architecture.reconciliation.list": {"params": "ArchitectureReconciliationListParams", "result": "ArchitectureReconciliationListResult"},
     "change.inspect": {"params": "ElementChangeParams", "result": "ElementChangeResult"},
     "structural.cycles": {"params": "ViewParams", "result": "ViewResult"},

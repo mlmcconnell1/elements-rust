@@ -5,14 +5,20 @@
 //! bundle is evidence and promotion provenance; it never becomes a second
 //! repository authority and cannot itself be used as a reconciliation anchor.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ContentWitness, EphemeralReconciliationBundle, ProjectId, V6Identity,
+    ApplicabilityContext, ContentWitness, EphemeralReconciliationBundle, ProjectId,
+    ReconciliationAspect, ReconciliationRecord, ReconciliationState, SnapshotWitness, V6Identity,
     compute_reconciliation_bundle_content_witness,
 };
 
@@ -29,6 +35,18 @@ pub const RETAINED_RECONCILIATION_CHECKPOINT_PATH: &str =
 pub const RETAINED_RECONCILIATION_CHECKPOINT_MAX_BATCH_RECORDS: usize = 10_000;
 /// Maximum encoded size of one atomic JSONL batch (including its newline).
 pub const RETAINED_RECONCILIATION_CHECKPOINT_MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Default number of retained checkpoint summaries returned by discovery.
+pub const RETAINED_CHECKPOINT_QUERY_DEFAULT_ITEMS: usize = 32;
+/// Hard item ceiling for one retained checkpoint discovery page.
+pub const RETAINED_CHECKPOINT_QUERY_MAX_ITEMS: usize = 128;
+/// Default complete response byte budget for retained checkpoint discovery.
+pub const RETAINED_CHECKPOINT_QUERY_DEFAULT_BYTES: usize = 1024 * 1024;
+/// Hard complete response byte ceiling for retained checkpoint discovery.
+pub const RETAINED_CHECKPOINT_QUERY_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Default approximate-token budget for retained checkpoint discovery.
+pub const RETAINED_CHECKPOINT_QUERY_DEFAULT_TOKENS: usize = 256 * 1024;
+/// Hard approximate-token ceiling for retained checkpoint discovery.
+pub const RETAINED_CHECKPOINT_QUERY_MAX_TOKENS: usize = 2 * 1024 * 1024;
 
 /// The only reconciliation authorities that consumers may encounter.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -190,6 +208,298 @@ pub struct RetainedCheckpointHistoryRecovery {
     /// Uncommitted final bytes. Recovery may preserve or replace these only
     /// after comparing the committed prefix witness; they are never decoded.
     pub trailing_partial_bytes: Vec<u8>,
+}
+
+/// RFC 3339 instant used by retained checkpoint evaluation-range filters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct RetainedCheckpointEvaluationTime(String);
+
+impl RetainedCheckpointEvaluationTime {
+    /// Validate and retain one exact RFC 3339 spelling.
+    ///
+    /// # Errors
+    /// Rejects values that do not identify an RFC 3339 instant.
+    pub fn new(value: impl Into<String>) -> Result<Self, RetainedCheckpointEvaluationTimeError> {
+        let value = value.into();
+        DateTime::parse_from_rfc3339(&value).map_err(|_| RetainedCheckpointEvaluationTimeError)?;
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Compare this bound with an exact retained evaluation timestamp by instant.
+    ///
+    /// # Errors
+    /// Rejects a retained value that is not itself RFC 3339.
+    pub fn compare_identity(
+        &self,
+        retained: &V6Identity,
+    ) -> Result<Ordering, RetainedCheckpointEvaluationTimeError> {
+        let left = DateTime::parse_from_rfc3339(&self.0)
+            .map_err(|_| RetainedCheckpointEvaluationTimeError)?;
+        let right = DateTime::parse_from_rfc3339(retained.as_str())
+            .map_err(|_| RetainedCheckpointEvaluationTimeError)?;
+        Ok(left.cmp(&right))
+    }
+
+    /// Compare two validated spellings by instant rather than lexically.
+    ///
+    /// # Panics
+    /// Cannot panic because construction and deserialization validate both values.
+    #[must_use]
+    pub fn compare_instant(&self, other: &Self) -> Ordering {
+        let left = DateTime::parse_from_rfc3339(&self.0)
+            .expect("evaluation time constructor validates RFC 3339");
+        let right = DateTime::parse_from_rfc3339(&other.0)
+            .expect("evaluation time constructor validates RFC 3339");
+        left.cmp(&right)
+    }
+
+    /// Stable sortable UTC instant key.
+    ///
+    /// # Panics
+    /// Cannot panic because construction and deserialization validate the value.
+    #[must_use]
+    pub fn instant_key(&self) -> (i64, u32) {
+        let value = DateTime::parse_from_rfc3339(&self.0)
+            .expect("evaluation time constructor validates RFC 3339");
+        (value.timestamp(), value.timestamp_subsec_nanos())
+    }
+}
+
+impl<'de> Deserialize<'de> for RetainedCheckpointEvaluationTime {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Invalid RFC 3339 retained checkpoint evaluation bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetainedCheckpointEvaluationTimeError;
+
+impl fmt::Display for RetainedCheckpointEvaluationTimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("evaluation time must be an RFC 3339 timestamp with an offset")
+    }
+}
+
+impl std::error::Error for RetainedCheckpointEvaluationTimeError {}
+
+/// Explicit inclusive evaluation-time range for retained checkpoint discovery.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointEvaluationRange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RetainedCheckpointEvaluationTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<RetainedCheckpointEvaluationTime>,
+}
+
+/// Typed selectors for retained checkpoint/run discovery.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointQueryFilters {
+    #[serde(default)]
+    pub checkpoint_revision_ids: Vec<V6Identity>,
+    #[serde(default)]
+    pub history_ids: Vec<V6Identity>,
+    #[serde(default)]
+    pub run_ids: Vec<V6Identity>,
+    #[serde(default)]
+    pub reconciliation_revision_ids: Vec<V6Identity>,
+    /// Embedded ephemeral revisions are promotion provenance, never anchors.
+    #[serde(default)]
+    pub ephemeral_reconciliation_revision_ids: Vec<V6Identity>,
+    #[serde(default)]
+    pub planned_assertion_revision_ids: Vec<V6Identity>,
+    #[serde(default)]
+    pub aspects: Vec<ReconciliationAspect>,
+    #[serde(default)]
+    pub states: Vec<ReconciliationState>,
+    #[serde(default)]
+    pub applicabilities: Vec<ApplicabilityContext>,
+    #[serde(default)]
+    pub project_ids: Vec<ProjectId>,
+    #[serde(default)]
+    pub evaluated: RetainedCheckpointEvaluationRange,
+}
+
+/// Progressively disclosed retained checkpoint discovery projection.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedCheckpointQueryView {
+    #[default]
+    CheckpointSummaries,
+    ReconciliationRecords,
+}
+
+/// Hard bounded page request for retained checkpoint discovery.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointQueryPage {
+    #[serde(default = "default_checkpoint_query_items")]
+    pub limit: usize,
+    #[serde(default = "default_checkpoint_query_bytes")]
+    pub max_bytes: usize,
+    #[serde(default = "default_checkpoint_query_tokens")]
+    pub max_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
+}
+
+impl Default for RetainedCheckpointQueryPage {
+    fn default() -> Self {
+        Self {
+            limit: RETAINED_CHECKPOINT_QUERY_DEFAULT_ITEMS,
+            max_bytes: RETAINED_CHECKPOINT_QUERY_DEFAULT_BYTES,
+            max_tokens: RETAINED_CHECKPOINT_QUERY_DEFAULT_TOKENS,
+            continuation: None,
+        }
+    }
+}
+
+const fn default_checkpoint_query_items() -> usize {
+    RETAINED_CHECKPOINT_QUERY_DEFAULT_ITEMS
+}
+
+const fn default_checkpoint_query_bytes() -> usize {
+    RETAINED_CHECKPOINT_QUERY_DEFAULT_BYTES
+}
+
+const fn default_checkpoint_query_tokens() -> usize {
+    RETAINED_CHECKPOINT_QUERY_DEFAULT_TOKENS
+}
+
+/// Strict transport-neutral retained checkpoint discovery request.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointQueryRequest {
+    #[serde(default)]
+    pub view: RetainedCheckpointQueryView,
+    #[serde(default)]
+    pub filters: RetainedCheckpointQueryFilters,
+    #[serde(default)]
+    pub page: RetainedCheckpointQueryPage,
+}
+
+/// Exact retained reconciliation identity disclosed by a checkpoint summary.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointReconciliationSummary {
+    pub ephemeral_reconciliation_id: V6Identity,
+    pub ephemeral_revision_id: V6Identity,
+    pub ephemeral_content_witness: ContentWitness,
+    pub retained_reconciliation_id: V6Identity,
+    pub retained_revision_id: V6Identity,
+    pub retained_content_witness: ContentWitness,
+    pub evidence_record: ReconciliationRecord,
+}
+
+/// Retained history is immutable recorded evidence, not a claim about current inputs.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedCheckpointFreshness {
+    RecordedExact,
+}
+
+/// Count of one reconciliation result state in a complete retained run.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointStateCount {
+    pub state: ReconciliationState,
+    pub count: usize,
+}
+
+/// Scope of summary result counts.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedCheckpointCountsScope {
+    CompleteRun,
+}
+
+/// Complete bounded summary of one retained checkpoint and its exact run.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointSummary {
+    pub freshness: RetainedCheckpointFreshness,
+    pub project_id: ProjectId,
+    pub applicability: ApplicabilityContext,
+    pub evaluated_at: V6Identity,
+    pub source_content_witness: ContentWitness,
+    pub snapshot: SnapshotWitness,
+    pub producer: crate::ReconciliationBundleProducer,
+    pub history_id: V6Identity,
+    pub batch_id: V6Identity,
+    pub batch_content_witness: ContentWitness,
+    pub source_content_witness_before: ContentWitness,
+    pub checkpoint_revision: u64,
+    pub checkpoint_revision_id: V6Identity,
+    pub checkpoint_content_witness: ContentWitness,
+    pub run_id: V6Identity,
+    pub run_content_witness: ContentWitness,
+    pub result_count: usize,
+    pub counts_scope: RetainedCheckpointCountsScope,
+    pub state_counts: Vec<RetainedCheckpointStateCount>,
+}
+
+/// Separately pageable complete exact retained reconciliation row.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointReconciliationRow {
+    pub freshness: RetainedCheckpointFreshness,
+    pub project_id: ProjectId,
+    pub history_id: V6Identity,
+    pub batch_id: V6Identity,
+    pub checkpoint_revision: u64,
+    pub checkpoint_revision_id: V6Identity,
+    pub checkpoint_content_witness: ContentWitness,
+    pub run_id: V6Identity,
+    pub evaluated_at: V6Identity,
+    #[serde(flatten)]
+    pub reconciliation: RetainedCheckpointReconciliationSummary,
+}
+
+/// One progressively disclosed checkpoint summary or exact result row.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum RetainedCheckpointQueryItem {
+    CheckpointSummary(Box<RetainedCheckpointSummary>),
+    ReconciliationRecord(Box<RetainedCheckpointReconciliationRow>),
+}
+
+/// Stable accounting for one retained checkpoint discovery page.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointQueryMetadata {
+    pub offset: usize,
+    pub total: usize,
+    pub returned: usize,
+    pub returned_bytes: usize,
+    pub approximate_tokens: usize,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
+}
+
+/// Bounded deterministic retained checkpoint discovery response.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointQueryResponse {
+    pub schema_version: String,
+    pub authority: ReconciliationAnchorAuthority,
+    pub source_content_witness: ContentWitness,
+    pub view: RetainedCheckpointQueryView,
+    pub freshness: RetainedCheckpointFreshness,
+    pub items: Vec<RetainedCheckpointQueryItem>,
+    pub page: RetainedCheckpointQueryMetadata,
 }
 
 /// A complete-line history decode failure is corruption, not a recoverable tail.

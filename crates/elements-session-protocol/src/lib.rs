@@ -4,7 +4,8 @@ use elements_schema::{
     AffectedObservedTarget, ApplicabilityContext, AssertionLifecycle, ChangeApplicability,
     CorrespondenceChangeAnchor, ObservedElementRecord, PlannedArchitectureAssertion,
     PlannedAssertionChangeAnchor, ReconciliationAspect, ReconciliationChangeAnchor,
-    ReconciliationRecord, ReconciliationState,
+    ReconciliationRecord, ReconciliationState, RetainedCheckpointQueryRequest,
+    RetainedCheckpointQueryResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +67,8 @@ pub mod canonical_method {
     pub const ARCHITECTURE_EXPLAIN: &str = "architecture.explain";
     pub const ARCHITECTURE_LENS_LIST: &str = "architecture.lens.list";
     pub const ARCHITECTURE_RECONCILE: &str = "architecture.reconcile";
+    pub const ARCHITECTURE_RECONCILIATION_CHECKPOINT_LIST: &str =
+        "architecture.reconciliation.checkpoint.list";
     pub const ARCHITECTURE_RECONCILIATION_LIST: &str = "architecture.reconciliation.list";
     pub const CHANGE_INSPECT: &str = "change.inspect";
     pub const STRUCTURAL_CYCLES: &str = "structural.cycles";
@@ -589,6 +592,25 @@ pub struct ArchitectureReconciliationListResult {
     pub items: Vec<ArchitectureReconciliationItem>,
     pub next_page_token: Option<String>,
     pub truncated: bool,
+}
+
+/// Canonical retained checkpoint discovery parameters.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointListParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub query: RetainedCheckpointQueryRequest,
+}
+
+/// Session revision plus the transport-neutral retained query result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpointListResult {
+    pub revision: u64,
+    pub data: RetainedCheckpointQueryResponse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1801,6 +1823,7 @@ mod tests {
             canonical_method::ARCHITECTURE_EXPLAIN,
             canonical_method::ARCHITECTURE_LENS_LIST,
             canonical_method::ARCHITECTURE_RECONCILE,
+            canonical_method::ARCHITECTURE_RECONCILIATION_CHECKPOINT_LIST,
             canonical_method::ARCHITECTURE_RECONCILIATION_LIST,
             canonical_method::CHANGE_INSPECT,
             canonical_method::STRUCTURAL_CYCLES,

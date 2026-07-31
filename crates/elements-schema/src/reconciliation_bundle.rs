@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -72,6 +73,7 @@ pub struct EphemeralReconciliationBundle {
 pub enum ReconciliationBundleValidationCode {
     UnsupportedSchemaVersion,
     BlankRequiredField,
+    InvalidEvaluationTimestamp,
     InvalidRequestWitness,
     InvalidContentWitness,
     DuplicateIdentity,
@@ -334,6 +336,13 @@ fn validate_envelope(
             ReconciliationBundleValidationCode::ProjectMismatch,
             "request.applicability.project_id",
             "must equal bundle project_id",
+        );
+    }
+    if DateTime::parse_from_rfc3339(bundle.request.evaluated_at.as_str()).is_err() {
+        result.error(
+            ReconciliationBundleValidationCode::InvalidEvaluationTimestamp,
+            "request.evaluated_at",
+            "must be an RFC 3339 timestamp",
         );
     }
     validate_envelope_identities(bundle, result);
@@ -1002,6 +1011,37 @@ mod tests {
         let mut value = serde_json::to_value(&bundle).unwrap();
         value["request"]["repository_fallback"] = Value::Bool(true);
         assert!(serde_json::from_value::<EphemeralReconciliationBundle>(value).is_err());
+    }
+
+    #[test]
+    fn non_rfc3339_evaluation_timestamp_is_rejected_after_exact_identity_refresh() {
+        let mut bundle = valid_bundle();
+        bundle.request.evaluated_at = V6Identity::new("not-rfc3339").unwrap();
+        for reconciliation in &mut bundle.reconciliations {
+            reconciliation.evaluated_at = bundle.request.evaluated_at.clone();
+            reconciliation.content_witness = crate::compute_v6_content_witness(
+                &V6Record::Reconciliation(reconciliation.clone()),
+            )
+            .unwrap();
+        }
+        bundle.request.request_content_witness =
+            compute_reconciliation_bundle_request_witness(&bundle.request).unwrap();
+        bundle.run_id = compute_reconciliation_bundle_run_id(
+            &bundle.request.request_content_witness,
+            &bundle.source_content_witness,
+            &bundle.reconciliations,
+        )
+        .unwrap();
+        bundle.bundle_id = compute_reconciliation_bundle_id(&bundle.run_id).unwrap();
+        refresh_witness(&mut bundle);
+
+        let validation = bundle.validate();
+        assert_eq!(validation.issues.len(), 1, "{:#?}", validation.issues);
+        assert_eq!(
+            validation.issues[0].code,
+            ReconciliationBundleValidationCode::InvalidEvaluationTimestamp
+        );
+        assert_eq!(validation.issues[0].field, "request.evaluated_at");
     }
 
     #[test]

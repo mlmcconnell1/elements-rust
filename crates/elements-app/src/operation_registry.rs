@@ -30,6 +30,7 @@ pub enum OperationId {
     ArchitectureMutationPlan,
     ArchitectureObservationCoverageList,
     ArchitectureReconcile,
+    ArchitectureReconciliationCheckpointList,
     ArchitectureReconciliationList,
     ArchitectureRelationshipList,
     ChangeAnchorList,
@@ -67,6 +68,9 @@ impl OperationId {
             Self::ArchitectureMutationPlan => "architecture.mutation.plan",
             Self::ArchitectureObservationCoverageList => "architecture.observation_coverage.list",
             Self::ArchitectureReconcile => "architecture.reconcile",
+            Self::ArchitectureReconciliationCheckpointList => {
+                "architecture.reconciliation.checkpoint.list"
+            }
             Self::ArchitectureReconciliationList => "architecture.reconciliation.list",
             Self::ArchitectureRelationshipList => "architecture.relationship.list",
             Self::ChangeAnchorList => "change.anchor.list",
@@ -95,13 +99,15 @@ impl OperationId {
             Self::ArchitectureAssertionList
             | Self::ArchitectureAssertionShow
             | Self::ArchitectureCorrespondenceList
-            | Self::ArchitectureExplain
             | Self::ArchitectureLensList
             | Self::ArchitectureObservationCoverageList
             | Self::ArchitectureReconcile
             | Self::ArchitectureReconciliationList
             | Self::ArchitectureRelationshipList
             | Self::StructuralSnapshotList => ApplicationService::WorkflowV6,
+            Self::ArchitectureExplain | Self::ArchitectureReconciliationCheckpointList => {
+                ApplicationService::RetainedReconciliationCheckpointQuery
+            }
             Self::ArchitectureMutationApply
             | Self::ArchitectureMutationApprove
             | Self::ArchitectureMutationPlan => ApplicationService::ArchitectureDecisionGate,
@@ -180,6 +186,7 @@ pub enum ApplicationService {
     ChangeProvider,
     Freshness,
     PlannedAssertionWorkflow,
+    RetainedReconciliationCheckpointQuery,
     RobotGraph,
     RobotImpact,
     RobotLayers,
@@ -197,6 +204,9 @@ impl ApplicationService {
             Self::ChangeProvider => "change_provider",
             Self::Freshness => "freshness",
             Self::PlannedAssertionWorkflow => "planned_assertion_workflow",
+            Self::RetainedReconciliationCheckpointQuery => {
+                "retained_reconciliation_checkpoint_query"
+            }
             Self::RobotGraph => "robot_graph",
             Self::RobotImpact => "robot_impact",
             Self::RobotLayers => "robot_layers",
@@ -465,7 +475,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.architecture.explain.response/1.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
-        FreshnessPolicy::DetectAndReport,
+        FreshnessPolicy::RecordedWitness,
         EvidenceCapability::Intrinsic,
         &[
             binding(Transport::DirectCli, "explain", None),
@@ -570,6 +580,29 @@ static OPERATIONS: &[OperationDescriptor] = &[
             alias(Transport::Session, "analysis/reconcile", None),
             alias(Transport::Session, "workflow/reconcile", None),
         ],
+    ),
+    descriptor(
+        OperationId::ArchitectureReconciliationCheckpointList,
+        "elements.retained_reconciliation_checkpoint_query.request/1.0",
+        "elements.retained_reconciliation_checkpoint_query.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "checkpoint", Some("list")),
+            binding(
+                Transport::Session,
+                "architecture.reconciliation.checkpoint.list",
+                None,
+            ),
+            binding(
+                Transport::Provider,
+                "architecture.reconciliation.checkpoint.list",
+                None,
+            ),
+        ],
+        &[],
     ),
     descriptor(
         OperationId::ArchitectureReconciliationList,
@@ -948,6 +981,7 @@ mod tests {
         "architecture.mutation.plan",
         "architecture.observation_coverage.list",
         "architecture.reconcile",
+        "architecture.reconciliation.checkpoint.list",
         "architecture.reconciliation.list",
         "architecture.relationship.list",
         "change.anchor.list",
