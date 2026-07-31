@@ -51,6 +51,7 @@ string_enum!(Stability {
 
 string_enum!(ElementKind {
     Codebase => "codebase",
+    Directory => "directory",
     Package => "package",
     File => "file",
     CrateTarget => "crate_target",
@@ -67,6 +68,7 @@ string_enum!(ElementKind {
 
 string_enum!(StructuralLevel {
     Codebase => "codebase",
+    Directory => "directory",
     Package => "package",
     File => "file",
     CrateTarget => "crate_target",
@@ -587,7 +589,7 @@ fn validate_locator(
                 true,
             );
         }
-        ElementKind::File => {
+        ElementKind::Directory | ElementKind::File => {
             required(
                 validator,
                 "semantic_locator.repo_relative_path",
@@ -677,17 +679,16 @@ fn validate_path(validator: &mut Validator<'_>, field: &str, value: &str, allow_
     if value.is_empty() {
         return;
     }
+    if allow_dot && value == "." {
+        return;
+    }
     if value.starts_with('/')
         || value.as_bytes().get(1) == Some(&b':')
-        || value == ".."
-        || value.starts_with("../")
-        || value.contains("/../")
         || value.contains('\\')
+        || value
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
     {
-        validator.error(field, "must use normalized repo-relative form");
-    } else if !allow_dot && value == "." {
-        validator.error(field, "must identify a file path, not repo root");
-    } else if value.contains("//") || value.starts_with("./") || value.ends_with("/.") {
         validator.error(field, "must use normalized repo-relative form");
     }
 }
@@ -695,6 +696,7 @@ fn validate_path(validator: &mut Validator<'_>, field: &str, value: &str, allow_
 const fn kind_string(kind: ElementKind) -> &'static str {
     match kind {
         ElementKind::Codebase => "codebase",
+        ElementKind::Directory => "directory",
         ElementKind::Package => "package",
         ElementKind::File => "file",
         ElementKind::CrateTarget => "crate_target",
@@ -807,9 +809,82 @@ mod tests {
             "\"crate_target\""
         );
         assert_eq!(
+            serde_json::to_string(&ElementKind::Directory).unwrap(),
+            "\"directory\""
+        );
+        assert_eq!(
+            serde_json::to_string(&StructuralLevel::Directory).unwrap(),
+            "\"directory\""
+        );
+        assert!(ElementKind::Codebase < ElementKind::Directory);
+        assert!(ElementKind::Directory < ElementKind::Package);
+        assert!(StructuralLevel::Codebase < StructuralLevel::Directory);
+        assert!(StructuralLevel::Directory < StructuralLevel::Package);
+        assert_eq!(
             serde_json::to_string(&DependencyKind::TypeReference).unwrap(),
             "\"type_reference\""
         );
+    }
+
+    #[test]
+    fn directory_locator_validation_and_round_trip_are_closed() {
+        let cases = [
+            ("src", false),
+            ("crates/core/src", false),
+            (".", true),
+            ("", true),
+            ("/src", true),
+            ("src/", true),
+            ("src//nested", true),
+            ("src/./nested", true),
+            ("src/../nested", true),
+            ("src\\nested", true),
+        ];
+        for (path, has_errors) in cases {
+            let element = Element {
+                common: CommonFields {
+                    record_type: RecordType::Element,
+                    id: "el:directory-src-000000000000".into(),
+                    provenance: None,
+                    confidence: None,
+                    source: None,
+                },
+                kind: ElementKind::Directory,
+                name: "src".into(),
+                language: String::new(),
+                origin: None,
+                stability: None,
+                structural_level: Some(StructuralLevel::Directory),
+                tags: vec![],
+                semantic_locator: Some(SemanticLocator {
+                    kind: "directory".into(),
+                    repo_relative_path: path.into(),
+                    ..SemanticLocator::default()
+                }),
+                summary: String::new(),
+                loc: 0,
+                public_symbol_count: 0,
+                child_count: 0,
+                dependency_count: 0,
+                parse_confidence: None,
+                warnings: vec![],
+                top_level_symbols: vec![],
+                exports: vec![],
+                classes: vec![],
+                functions: vec![],
+                extensions: BTreeMap::new(),
+            };
+            assert_eq!(
+                validate_record(&Record::Element(Box::new(element.clone()))).has_errors(),
+                has_errors,
+                "directory path {path:?}"
+            );
+            if !has_errors {
+                let encoded = serde_json::to_vec(&element).unwrap();
+                let decoded: Element = serde_json::from_slice(&encoded).unwrap();
+                assert_eq!(decoded, element);
+            }
+        }
     }
 
     #[test]

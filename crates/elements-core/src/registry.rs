@@ -18,6 +18,7 @@ const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Codebase,
+    Directory,
     Package,
     File,
     CrateTarget,
@@ -45,6 +46,7 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Self::Codebase => "codebase",
+            Self::Directory => "directory",
             Self::Package => "package",
             Self::File => "file",
             Self::CrateTarget => "crate_target",
@@ -91,6 +93,7 @@ impl Locator {
         let optional_eq = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
         match self.kind {
             Some(Kind::Codebase) => true,
+            Some(Kind::Directory) => self.repo_relative_path == other.repo_relative_path,
             Some(Kind::Package) => {
                 self.language == other.language && self.package_path == other.package_path
             }
@@ -307,6 +310,7 @@ impl Registry {
             }
         };
         validate_locator(kind, &loc)?;
+        validate_identity_evidence(kind, fp)?;
         self.resolve_filtered(kind, loc, fp, |_| true)
     }
     fn resolve_filtered<F>(
@@ -433,6 +437,7 @@ impl Session<'_> {
             }
         };
         validate_locator(kind, &loc)?;
+        validate_identity_evidence(kind, fp)?;
         let claimed = &self.claimed;
         let incoming = &loc;
         let (id, result) = {
@@ -456,6 +461,13 @@ fn validate_entry(e: &Entry) -> Result<(), RegistryError> {
         )));
     }
     validate_locator(e.kind, &e.current_locator)?;
+    validate_identity_evidence(e.kind, &e.fingerprint)?;
+    if e.kind == Kind::Directory && !e.alias_locators.is_empty() {
+        return Err(RegistryError::Invalid(format!(
+            "directory entry {} cannot carry alias locators",
+            e.id
+        )));
+    }
     for (i, a) in e.alias_locators.iter().enumerate() {
         validate_locator(e.kind, a)?;
         if a.semantically_eq(&e.current_locator)
@@ -468,6 +480,16 @@ fn validate_entry(e: &Entry) -> Result<(), RegistryError> {
         }
     }
     Ok(())
+}
+
+fn validate_identity_evidence(kind: Kind, fingerprint: &str) -> Result<(), RegistryError> {
+    if kind == Kind::Directory && !fingerprint.is_empty() {
+        Err(RegistryError::Invalid(
+            "directory identity does not accept fingerprint evidence".into(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 fn validate_locator(kind: Kind, l: &Locator) -> Result<(), RegistryError> {
     if l.kind != Some(kind) {
@@ -482,6 +504,13 @@ fn validate_locator(kind: Kind, l: &Locator) -> Result<(), RegistryError> {
     };
     match kind {
         Kind::Codebase => Ok(()),
+        Kind::Directory => {
+            req(
+                !l.repo_relative_path.is_empty(),
+                "directory locator requires repo_relative_path",
+            )?;
+            canonical(&l.repo_relative_path, false)
+        }
         Kind::Package => {
             req(
                 !l.language.is_empty() && !l.package_path.is_empty(),
@@ -588,7 +617,7 @@ fn mint_id(kind: Kind, l: &Locator) -> String {
     let hint = match kind {
         Kind::Codebase => "root",
         Kind::Package => l.package_path.rsplit('/').next().unwrap_or("x"),
-        Kind::File => l.repo_relative_path.rsplit('/').next().unwrap_or("x"),
+        Kind::Directory | Kind::File => l.repo_relative_path.rsplit('/').next().unwrap_or("x"),
         Kind::CrateTarget => &l.target_name,
         Kind::Module => &l.module_path,
         _ => l.qualified_name.rsplit('.').next().unwrap_or("x"),
@@ -621,6 +650,13 @@ mod tests {
             kind: Some(Kind::File),
             repo_relative_path: p.into(),
             language: "go".into(),
+            ..Default::default()
+        }
+    }
+    fn directory(p: &str) -> Locator {
+        Locator {
+            kind: Some(Kind::Directory),
+            repo_relative_path: p.into(),
             ..Default::default()
         }
     }
@@ -735,5 +771,71 @@ mod tests {
             ..Default::default()
         };
         assert!(registry.resolve(Kind::Package, locator, "").is_ok());
+    }
+
+    #[test]
+    fn directory_identity_uses_only_the_exact_normalized_locator() {
+        let mut registry = Registry::new();
+        let (first_id, first_result) = {
+            let (entry, result) = registry
+                .resolve(Kind::Directory, directory("src"), "")
+                .unwrap();
+            (entry.id.clone(), result)
+        };
+        assert_eq!(first_result, MatchResult::Minted);
+        let (retry, retry_result) = registry
+            .resolve(Kind::Directory, directory("src"), "")
+            .unwrap();
+        assert_eq!(retry.id, first_id);
+        assert_eq!(retry_result, MatchResult::Current);
+
+        let (moved_id, moved_result) = {
+            let (entry, result) = registry
+                .resolve(Kind::Directory, directory("moved/src"), "")
+                .unwrap();
+            (entry.id.clone(), result)
+        };
+        assert_ne!(moved_id, first_id);
+        assert_eq!(moved_result, MatchResult::Minted);
+        assert!(registry.get(&first_id).unwrap().alias_locators.is_empty());
+        assert!(registry.get(&moved_id).unwrap().alias_locators.is_empty());
+        assert!(
+            registry
+                .resolve(
+                    Kind::Directory,
+                    directory("renamed"),
+                    "sha256:directory-bytes-or-descendants"
+                )
+                .is_err(),
+            "directory fingerprints must never infer rename continuity"
+        );
+
+        let mut bytes = Vec::new();
+        registry.save(&mut bytes).unwrap();
+        let restored = Registry::load(bytes.as_slice()).unwrap();
+        assert_eq!(restored.get(&first_id).unwrap().kind, Kind::Directory);
+        assert_eq!(
+            restored.get(&first_id).unwrap().current_locator,
+            directory("src")
+        );
+    }
+
+    #[test]
+    fn directory_locator_rejects_noncanonical_or_root_paths() {
+        for path in [
+            "",
+            ".",
+            "../src",
+            "src/../nested",
+            "src//nested",
+            "src\\nested",
+        ] {
+            assert!(
+                Registry::new()
+                    .resolve(Kind::Directory, directory(path), "")
+                    .is_err(),
+                "directory path {path:?}"
+            );
+        }
     }
 }

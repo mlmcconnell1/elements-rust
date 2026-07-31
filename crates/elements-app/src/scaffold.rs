@@ -1584,6 +1584,7 @@ fn semantic_locator(locator: &Locator) -> SemanticLocator {
         kind: locator.kind.map_or_else(String::new, |kind| {
             match kind {
                 Kind::Codebase => "codebase",
+                Kind::Directory => "directory",
                 Kind::Package => "package",
                 Kind::File => "file",
                 Kind::CrateTarget => "crate_target",
@@ -1965,7 +1966,7 @@ fn relationship_type_definitions() -> Result<Vec<V6Record>, ScaffoldError> {
             RelationshipCardinalitySemantics::Target,
         ),
     ];
-    definitions
+    let mut records = definitions
         .into_iter()
         .map(
             |(type_id, family, lens, _traversal_hint, cardinality_semantics)| {
@@ -2006,7 +2007,31 @@ fn relationship_type_definitions() -> Result<Vec<V6Record>, ScaffoldError> {
                 finalize_v6(V6Record::RelationshipType(definition))
             },
         )
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let V6Record::RelationshipType(mut source_contains) = records
+        .iter()
+        .find(|record| {
+            matches!(record, V6Record::RelationshipType(definition) if definition.relationship_type_id.as_str() == "elements.core/source_contains")
+        })
+        .expect("built-in source_contains definition exists")
+        .clone()
+    else {
+        unreachable!()
+    };
+    source_contains.id = v6_id("relationship-definition:elements.core/source_contains:2");
+    source_contains.revision = 2;
+    source_contains.content_witness = zero_witness();
+    source_contains.valid_source_kinds = ["codebase", "directory", "package"]
+        .into_iter()
+        .map(v6_id)
+        .collect();
+    source_contains.valid_target_kinds = ["directory", "package", "file"]
+        .into_iter()
+        .map(v6_id)
+        .collect();
+    source_contains.compatibility_version = v6_id("2.0");
+    records.push(finalize_v6(V6Record::RelationshipType(source_contains))?);
+    Ok(records)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2200,6 +2225,7 @@ fn relationship_type_id(value: impl Into<String>) -> RelationshipTypeId {
 fn element_kind_name(kind: ElementKind) -> &'static str {
     match kind {
         ElementKind::Codebase => "codebase",
+        ElementKind::Directory => "directory",
         ElementKind::Package => "package",
         ElementKind::File => "file",
         ElementKind::CrateTarget => "crate_target",
@@ -2435,6 +2461,56 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn source_contains_directory_endpoints_are_a_new_witnessed_revision() {
+        let definitions = relationship_type_definitions().unwrap();
+        let source_contains = definitions
+            .into_iter()
+            .filter_map(|record| match record {
+                V6Record::RelationshipType(definition)
+                    if definition.relationship_type_id.as_str()
+                        == "elements.core/source_contains" =>
+                {
+                    Some(definition)
+                }
+                _ => None,
+            })
+            .max_by_key(|definition| definition.revision)
+            .unwrap();
+        assert_eq!(
+            source_contains.id.as_str(),
+            "relationship-definition:elements.core/source_contains:2"
+        );
+        assert_eq!(source_contains.revision, 2);
+        assert_eq!(source_contains.compatibility_version.as_str(), "2.0");
+        assert_eq!(
+            source_contains
+                .valid_source_kinds
+                .iter()
+                .map(V6Identity::as_str)
+                .collect::<Vec<_>>(),
+            ["codebase", "directory", "package"]
+        );
+        assert_eq!(
+            source_contains
+                .valid_target_kinds
+                .iter()
+                .map(V6Identity::as_str)
+                .collect::<Vec<_>>(),
+            ["directory", "package", "file"]
+        );
+        assert_eq!(
+            source_contains.content_witness,
+            compute_v6_content_witness(&V6Record::RelationshipType(source_contains.clone()))
+                .unwrap()
+        );
+        assert!(relationship_type_definitions().unwrap().into_iter().any(
+            |record| matches!(record, V6Record::RelationshipType(definition)
+                if definition.relationship_type_id.as_str() == "elements.core/source_contains"
+                    && definition.revision == 1)
+        ));
+    }
 
     #[test]
     fn fixture_artifact_classification_is_conservative() {

@@ -127,8 +127,8 @@ them as Tier 1; the protocol as a whole is not Tier 1.
 
 | Artifact family | Target | Rust authority | Evidence | Status |
 |---|---:|---|---|---|
-| CCSM scaffold JSONL | Tier 1 for pinned normalized fixture bytes; Tier 2 schema semantics | schema/model/scaffold/registry services | CCSM fixtures, scaffold corpus and determinism tests, schema tests | Partial: no scaffold rows in the Go baseline manifest. |
-| persistent ID registry | Tier 2 | Rust registry service | registry unit/move tests and scaffold corpus | Partial: semantic tests exist, but no cross-tool artifact manifest row. |
+| CCSM scaffold JSONL | Tier 1 for pinned normalized fixture bytes; Tier 2 schema semantics | schema/model/scaffold/registry services | CCSM fixtures, scaffold corpus and determinism tests, schema tests | Partial: no scaffold rows in the Go baseline manifest. The additive closed `directory` kind requires consumer opt-in and will intentionally change pinned scaffold bytes when directory emission is enabled. |
+| persistent ID registry | Tier 2 | Rust registry service | registry unit/move tests and scaffold corpus | Partial: semantic tests exist, but no cross-tool artifact manifest row. Directory identity is exact-locator-only: moves mint IDs and never create aliases or accept fingerprint evidence. |
 | annotation sidecar | Tier 2 | Rust overlay/enrichment services | enrichment parity and overlay tests | Partial: mutation/read behavior is tested; forward/backward compatibility cases are not indexed in the baseline manifest. |
 | presentation merge JSONL | Tier 1 where pinned | Rust merge service | `testdata/merge/expected.jsonl` exact test | Proven for the pinned minimal golden; broader diagnostics/discovery remain partial. |
 | architecture intent/policy | Tier 2; intentional replacement of Go layer-policy meaning | Rust intent/reconciliation/policy services | intent-policy fixture and goldens; R1 decision | Proven as a Rust contract, not Go semantic parity. Migration requires users to adopt versioned architecture intent. |

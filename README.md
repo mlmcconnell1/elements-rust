@@ -52,6 +52,20 @@ reads and the canonical typed v6 observation projection
 persistent identity registry. `scaffold --check` checks both projections. Do
 not hand-edit any of these generated artifacts.
 
+The source scaffold has a closed `directory` Element kind for relevant physical
+directories. Its locator is the exact normalized, slash-separated,
+repository-relative directory path; `.` is never a directory Element. An
+unchanged locator reuses its registry identity, while a rename or move mints a
+new identity. Directory identity does not use registry aliases, basenames,
+descendant content, fingerprints, or Git history. The source projection uses
+one primary `elements.core/source_contains` tree: ordinary directories contain
+child directories/files; a package-root directory contains its distinct
+package; and a package contains its package-relative directories/files. A root
+package attaches directly to the codebase. Only an included, valid Cargo
+manifest with `[package]` creates a package Element; workspace-only, malformed,
+excluded, and out-of-scope manifests do not. These source observations remain
+partial and do not claim complete filesystem or build coverage.
+
 `reconcile` likewise discovers the project identity, current structural
 snapshot, retained `.elements/elements.v6.jsonl`, current regenerable
 `.elements/elements.observations.jsonl`, and immutable
@@ -135,8 +149,9 @@ Elements assigns every retained artifact to exactly one authority role:
   exact, separate compatibility inputs until their semantics and provenance
   have a lossless native representation;
 - **persistent structural identity** — `elements.registry.jsonl`, including
-  current locators and rename/move aliases; it cannot be reconstructed from one
-  scaffold snapshot;
+  current locators and rename/move aliases where the kind permits them;
+  directory entries deliberately never acquire aliases, and the registry
+  cannot be reconstructed from one scaffold snapshot;
 - **regenerable observed facts** — `elements.scaffold.jsonl` and the canonical
   typed `elements.observations.jsonl` projection, which only explicit scaffold
   refresh may recreate; and

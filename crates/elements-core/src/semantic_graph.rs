@@ -25,7 +25,7 @@ pub use elements_schema::LensDefinition;
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn core_lenses() -> Vec<LensDefinition> {
-    [
+    let mut definitions = [
         (
             "elements.lens/source",
             "Source containment and lexical declarations",
@@ -141,7 +141,21 @@ pub fn core_lenses() -> Vec<LensDefinition> {
             definition
         },
     )
-    .collect()
+    .collect::<Vec<_>>();
+    let mut source = definitions
+        .iter()
+        .find(|definition| definition.lens_id.as_str() == "elements.lens/source")
+        .expect("built-in source lens exists")
+        .clone();
+    source.id = v6_id("lens-definition:elements.lens/source:2");
+    source.revision = 2;
+    source.content_witness = zero_witness();
+    source.element_kinds.insert(1, v6_id("directory"));
+    source.compatibility_version = v6_id("2.0");
+    source.content_witness = compute_v6_content_witness(&V6Record::LensDefinition(source.clone()))
+        .expect("built-in source lens definition serializes");
+    definitions.push(source);
+    definitions
 }
 
 /// A composition condition which consumers must not silently discard.
@@ -875,5 +889,49 @@ mod tests {
         assert!(projection.elements.is_empty());
         assert!(projection.relationships.is_empty());
         assert!(projection.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn source_lens_directory_membership_is_a_new_witnessed_revision() {
+        let source = core_lenses()
+            .into_iter()
+            .filter(|lens| lens.lens_id.as_str() == "elements.lens/source")
+            .max_by_key(|lens| lens.revision)
+            .unwrap();
+        assert_eq!(source.id.as_str(), "lens-definition:elements.lens/source:2");
+        assert_eq!(source.revision, 2);
+        assert_eq!(source.compatibility_version.as_str(), "2.0");
+        assert!(
+            source
+                .element_kinds
+                .iter()
+                .any(|kind| kind.as_str() == "directory")
+        );
+        assert_eq!(
+            source.content_witness,
+            compute_v6_content_witness(&V6Record::LensDefinition(source.clone())).unwrap()
+        );
+        assert_eq!(
+            core_lenses()
+                .into_iter()
+                .filter(|lens| lens.lens_id.as_str() == "elements.lens/source")
+                .map(|lens| lens.revision)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        for lens in core_lenses()
+            .into_iter()
+            .filter(|lens| lens.lens_id.as_str() != "elements.lens/source")
+        {
+            assert_eq!(lens.revision, 1, "{}", lens.lens_id);
+            assert!(
+                lens.element_kinds
+                    .iter()
+                    .all(|kind| kind.as_str() != "directory"),
+                "{} fabricated directory participation",
+                lens.lens_id
+            );
+        }
     }
 }

@@ -229,6 +229,53 @@ The Elements core registry reserves the namespace `elements.core/`. Version
 No core relationship is implicitly transitive. A planned path assertion
 explicitly declares which relationship types may be traversed.
 
+### Physical directory Elements and source containment
+
+The CCSM scaffold's closed `ElementKind` and `StructuralLevel` sets include
+`directory`. A directory semantic locator has exactly one identity-bearing
+path: a non-empty, normalized, slash-separated, non-dot repository-relative
+`repo_relative_path`. Canonical ordering places directory between codebase and
+package. Retrying the exact locator reuses the persistent registry identity.
+A changed locator mints a different identity; basename, descendant set or
+content, fingerprints, and Git history never infer rename/move continuity.
+Directory registry entries accept neither fingerprint evidence nor alias
+locators. A future reviewed transfer contract may add an explicit continuity
+mechanism, but generated registry state and hand-edited aliases may not do so.
+
+The source lens revision 2 adds `directory` membership. The
+`elements.core/source_contains` definition revision 2 permits source kinds
+`codebase`, `directory`, and `package`, and target kinds `directory`, `package`,
+and `file`. Both revision records have new revision identities and canonical
+content witnesses; revision 1 bytes remain immutable historical definitions.
+No new relationship type is introduced.
+
+The primary direct source tree is singular:
+
+- an ordinary directory contains its immediate included child directories and
+  files;
+- a package-root directory contains the distinct package Element declared by
+  its manifest;
+- that package contains its package-relative included directories and files;
+- a root package attaches directly beneath the codebase; and
+- no `.` or empty directory Element is minted.
+
+Only a syntactically valid, included Cargo manifest containing `[package]`
+declares a package. A `[workspace]`-only manifest supplies discovery context but
+not a package Element. Malformed manifests, excluded workspace members,
+out-of-scope manifests, and manifests reached only through ignored, generated,
+or symlink-escaped inputs create no package. The source analyzer derives
+directory facts only from its selected source/package inputs, so its
+`source_contains` coverage stays `partial`: absence of a directory or child is
+not proof of complete filesystem, build, artifact, runtime, deployment, or
+ownership absence.
+
+This is an additive producer capability but not a transparent change for
+closed-enum consumers: older CCSM readers can reject the new `directory` kind,
+and consumers pinned to source-lens or `source_contains` revision 1 must opt in
+to revision 2. Existing package and file identities retain their exact-locator
+rules; inserting directory nodes does not rewrite accepted architecture intent
+or imply Goal or Bead state.
+
 An `elements.relationship_registry/1.0` definition is an immutable retained
 revision. It contains stable `relationship_type_id`, exact revision identity
 and number, content witness, family and default lens, permitted source and

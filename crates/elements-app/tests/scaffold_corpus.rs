@@ -445,14 +445,14 @@ fn semantic_scaffold_round_trips_real_extractors_with_honest_coverage() {
             .iter()
             .filter(|record| matches!(record, V6Record::LensDefinition(_)))
             .count(),
-        7
+        8
     );
     assert_eq!(
         decoded
             .iter()
             .filter(|record| matches!(record, V6Record::RelationshipType(_)))
             .count(),
-        elements_schema::CORE_RELATIONSHIP_TYPES.len()
+        elements_schema::CORE_RELATIONSHIP_TYPES.len() + 1
     );
 
     let observed = decoded
