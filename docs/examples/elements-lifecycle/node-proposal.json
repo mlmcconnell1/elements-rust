@@ -1,0 +1,43 @@
+{
+  "operation": "proposal",
+  "attribution": {
+    "revision_id": "assertion-revision:demo-api:1",
+    "recorded_at": "2026-07-30T12:00:00Z",
+    "provenance": {
+      "kind": "declared",
+      "actor": "user:architect"
+    }
+  },
+  "proposal": {
+    "assertion_id": "plan:demo-api",
+    "project_id": "project:demo",
+    "applicability": {
+      "project_id": "project:demo"
+    },
+    "rationale": "The public API is a reviewed architectural constituent.",
+    "target": {
+      "kind": "node",
+      "name": "Demo API",
+      "description": "The package that owns the public API boundary.",
+      "element_kind": "semantic/package",
+      "direct_realization": "required"
+    },
+    "realization_work_refs": [
+      {
+        "bead_ref": {
+          "reference_version": "4.0",
+          "provider": "beads",
+          "record_kind": "issue",
+          "native_id": "work:demo-api"
+        },
+        "role": "realize",
+        "rationale": "Implement the reviewed API package.",
+        "provenance": {
+          "kind": "declared",
+          "actor": "user:architect"
+        },
+        "recorded_at": "2026-07-30T12:00:00Z"
+      }
+    ]
+  }
+}

@@ -641,6 +641,12 @@ fn records_from_facts(
         |name| name.to_string_lossy().into_owned(),
     );
     let source_snapshot = source_snapshot_metadata(input_witnesses, languages);
+    let mut file_witness_counts = BTreeMap::<String, usize>::new();
+    for result in extracted {
+        if let Some(witness) = input_witnesses.get(&result.facts.path) {
+            *file_witness_counts.entry(witness.to_string()).or_default() += 1;
+        }
+    }
     let mut records = vec![
         Record::Model(Model {
             common: common(RecordType::Model, format!("model:{codebase_id}"), "", 1.0),
@@ -749,8 +755,15 @@ fn records_from_facts(
             repo_relative_path: facts.path.clone(),
             ..Locator::default()
         };
+        // A content witness is a safe move/rename hint only when it identifies
+        // exactly one file in the current extraction. Repeated boilerplate must
+        // not collapse distinct current files onto one persistent identity.
+        let fingerprint = input_witnesses
+            .get(&facts.path)
+            .filter(|witness| file_witness_counts.get(witness.as_str()) == Some(&1))
+            .map_or("", ContentWitness::as_str);
         let file_id = identities
-            .resolve(Kind::File, locator.clone(), "")?
+            .resolve(Kind::File, locator.clone(), fingerprint)?
             .0
             .id
             .clone();

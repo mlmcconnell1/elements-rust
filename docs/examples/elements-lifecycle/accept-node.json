@@ -1,0 +1,20 @@
+{
+  "operation": "transition",
+  "assertion_id": "plan:demo-api",
+  "attribution": {
+    "revision_id": "assertion-revision:demo-api:2",
+    "recorded_at": "2026-07-30T12:10:00Z",
+    "provenance": {
+      "kind": "declared",
+      "actor": "user:architect"
+    }
+  },
+  "transition": {
+    "kind": "accept",
+    "review": {
+      "actor": "user:architect",
+      "authority_witness": "sha256:e61014c42573c11c11d1ec9aefaffaf4d5aea0d7e72e902c207e4befed81cc47",
+      "rationale": "reviewed-demo-api-proposal"
+    }
+  }
+}

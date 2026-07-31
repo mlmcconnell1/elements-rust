@@ -21,8 +21,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{ErrorKind, MachineError};
 
-/// Default retained intent authority used by repository-level workflows.
-pub const DEFAULT_PLANNED_ASSERTION_STORE: &str = ".elements/elements.intent.jsonl";
+/// Default native-v6 architecture authority used by repository-level workflows.
+///
+/// The compatibility-only `.elements/elements.intent.jsonl` stream retains v5
+/// history and must not receive newly reviewed v6 assertions.
+pub const DEFAULT_PLANNED_ASSERTION_STORE: &str = ".elements/elements.v6.jsonl";
 
 /// Reviewable, content-addressed preview of exactly one retained revision append.
 #[derive(Clone, Debug, PartialEq, Serialize)]

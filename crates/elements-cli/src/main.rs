@@ -652,8 +652,8 @@ enum PrimaryCommand {
     Plan(PrimaryPlanCli),
     /// Reconcile observed structure with accepted architecture intent.
     ///
-    /// Bare reconcile is read-only and retains no generated revision. Use
-    /// --explainable or --bundle only when an ephemeral evidence write is intended.
+    /// Bare reconcile is read-only. --explainable and --bundle each create only
+    /// an ephemeral evidence write. --retain explicitly appends canonical repository history.
     Reconcile(PrimaryReconcileCli),
     /// Explain one exact reconciliation revision.
     ///
@@ -854,6 +854,27 @@ struct PrimaryReconcileCli {
     /// Explicitly write one ephemeral explanation bundle at this new path.
     #[arg(long, value_name = "PATH", conflicts_with = "explainable")]
     bundle: Option<PathBuf>,
+    /// Explicitly append one canonical retained reconciliation checkpoint.
+    #[arg(long, conflicts_with_all = ["explainable", "bundle"])]
+    retain: bool,
+    /// Promote only this exact validated ephemeral bundle into retained history.
+    #[arg(
+        long,
+        value_name = "BUNDLE",
+        requires = "retain",
+        conflicts_with_all = [
+            "explainable",
+            "bundle",
+            "input",
+            "stdin",
+            "v6_records",
+            "change_ledger"
+        ]
+    )]
+    from: Option<PathBuf>,
+    /// Exact compare-and-set witness of the retained checkpoint artifact.
+    #[arg(long, value_name = "SHA256", requires = "retain")]
+    expected_checkpoint_source_witness: Option<String>,
     #[command(flatten)]
     artifacts: PrimaryWorkflowArtifactsCli,
 }
@@ -1942,6 +1963,17 @@ struct PrimaryWorkflowOutput<'a> {
     bundle: Option<&'a PrimaryBundleDescriptor>,
 }
 
+#[derive(serde::Serialize)]
+struct PrimaryRetainedCheckpointOutput<'a> {
+    schema_version: &'static str,
+    operation: &'static str,
+    authority: &'static str,
+    canonical_path: PathBuf,
+    canonical_storage_witness: &'a arch_schema::ContentWitness,
+    #[serde(flatten)]
+    receipt: &'a arch_app::retained_reconciliation_checkpoint_store::RetainedCheckpointReceipt,
+}
+
 fn primary_bundle_envelope_overhead(
     response: &arch_app::workflow_v6::WorkflowResponse,
     descriptor: &PrimaryBundleDescriptor,
@@ -2022,6 +2054,9 @@ fn run_primary_reconcile(
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
+    if options.retain {
+        return run_primary_retain(options, working_directory, stdout);
+    }
     let request = if options.input.is_some() || options.stdin {
         read_primary_workflow_request(options.input.as_deref(), options.stdin, working_directory)?
     } else {
@@ -2066,6 +2101,116 @@ fn run_primary_reconcile(
         },
         stdout,
     )
+}
+
+fn run_primary_retain(
+    options: &PrimaryReconcileCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let repository_root = primary_workflow_artifact_root(&options.artifacts, working_directory);
+    let bundle = if let Some(path) = options.from.as_deref() {
+        let path = resolve_cli_path(path, working_directory);
+        arch_app::reconciliation_bundle_store::load_reconciliation_bundle(&path).map_err(
+            |error| {
+                error
+                    .with_detail(
+                        "selected_authority",
+                        "explicit_ephemeral_reconciliation_bundle",
+                    )
+                    .with_detail("bundle_path", path.display().to_string())
+            },
+        )?
+    } else {
+        let request = if options.input.is_some() || options.stdin {
+            read_primary_workflow_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?
+        } else {
+            default_reconcile_request(&repository_root)?
+        };
+        validate_primary_workflow_operation(&request, PrimaryWorkflowOperation::Reconcile)?;
+        let dataset = load_primary_workflow_dataset(&options.artifacts, working_directory)?;
+        arch_app::reconciliation_bundle::build_reconciliation_bundle(
+            arch_app::workflow_v6::WorkflowDataset {
+                v6_records: &dataset.v6_records,
+                change_records: &dataset.change_records,
+            },
+            &request,
+        )?
+        .bundle
+    };
+    validate_retention_project(&repository_root, &bundle)?;
+    let canonical_path = repository_root.join(arch_schema::RETAINED_RECONCILIATION_CHECKPOINT_PATH);
+    let expected_source = options
+        .expected_checkpoint_source_witness
+        .as_deref()
+        .map(|value| {
+            arch_schema::ContentWitness::new(value).map_err(|error| {
+                invalid(&format!(
+                    "invalid --expected-checkpoint-source-witness: {error}"
+                ))
+            })
+        })
+        .transpose()?
+        .map_or_else(
+            || match fs::read(&canonical_path) {
+                Ok(bytes) => Ok(arch_schema::compute_retained_checkpoint_source_witness(
+                    &bytes,
+                )),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Ok(arch_schema::compute_retained_checkpoint_source_witness(&[]))
+                }
+                Err(error) => Err(MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!(
+                        "read retained checkpoint source {}: {error}",
+                        canonical_path.display()
+                    ),
+                    true,
+                )
+                .with_detail("path", canonical_path.display().to_string())),
+            },
+            Ok,
+        )?;
+    let receipt =
+        arch_app::retained_reconciliation_checkpoint_store::retain_reconciliation_checkpoint(
+            &repository_root,
+            &bundle,
+            &expected_source,
+        )?;
+    write_primary_workflow_response(
+        &PrimaryRetainedCheckpointOutput {
+            schema_version: "elements.retained_reconciliation_checkpoint_receipt/1.0",
+            operation: "reconcile_retain",
+            authority: "retained_checkpoint_revision",
+            canonical_path,
+            canonical_storage_witness: &receipt.source_content_witness_after,
+            receipt: &receipt,
+        },
+        stdout,
+    )
+}
+
+fn validate_retention_project(
+    repository_root: &Path,
+    bundle: &arch_schema::EphemeralReconciliationBundle,
+) -> Result<(), MachineError> {
+    let metadata_path = repository_root.join(arch_app::change_provider::DEFAULT_PROJECT_METADATA);
+    let metadata = arch_app::change_provider::load_project_metadata(&metadata_path)?;
+    if metadata.project_id() != &bundle.project_id {
+        return Err(MachineError::new(
+            arch_app::ErrorKind::Conflict,
+            "selected reconciliation bundle belongs to a different Elements project",
+            false,
+        )
+        .with_detail("repository_project_id", metadata.project_id().as_str())
+        .with_detail("bundle_project_id", bundle.project_id.as_str())
+        .with_detail("path", metadata_path.display().to_string()));
+    }
+    Ok(())
 }
 
 fn run_primary_explain(

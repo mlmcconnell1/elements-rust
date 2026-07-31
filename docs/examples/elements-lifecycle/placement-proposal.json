@@ -1,0 +1,38 @@
+{
+  "operation": "proposal",
+  "attribution": {
+    "revision_id": "assertion-revision:demo-api-placement:1",
+    "recorded_at": "2026-07-30T12:02:00Z",
+    "provenance": {
+      "kind": "declared",
+      "actor": "user:architect"
+    }
+  },
+  "proposal": {
+    "assertion_id": "assertion:demo-api-placement",
+    "project_id": "project:demo",
+    "applicability": {
+      "project_id": "project:demo",
+      "semantic_plane": "semantic"
+    },
+    "rationale": "The API remains below the system boundary across unspecified package levels.",
+    "target": {
+      "kind": "placement",
+      "ancestor": {
+        "planned_element_id": "plan:demo-system"
+      },
+      "descendant": {
+        "planned_element_id": "plan:demo-api"
+      },
+      "match": "descendant_path",
+      "composition_type_ids": [
+        "elements.core/semantic_member_of"
+      ],
+      "allowed_intermediate_kinds": [
+        "semantic/package"
+      ],
+      "prohibited_intermediate_kinds": []
+    },
+    "realization_work_refs": []
+  }
+}

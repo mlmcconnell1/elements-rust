@@ -167,12 +167,15 @@ architecture semantics.
 The quickstart is intentionally narrow. Detailed and compatibility-oriented
 material remains available here:
 
+- [`docs/elements-lifecycle.md`](docs/elements-lifecycle.md) — current primary
+  CLI workflows for greenfield, brownfield, managed evolution, maintenance,
+  and CI/release verification
 - [`docs/architecture/product-boundary.md`](docs/architecture/product-boundary.md)
   — authoritative ownership, simplification inventory, and measured baseline
 - [`templates/agents_info.md`](templates/agents_info.md) — full expert agent
   guide, architecture boundaries, protocol, and quality gates
 - [`docs/architecture/planned-intent-workflow.md`](docs/architecture/planned-intent-workflow.md)
-  — planned architecture lifecycle, authoring, reconciliation, and migration
+  — compatibility-only v5 lifecycle, authoring, and migration history
 - [`docs/architecture/change-ledger.md`](docs/architecture/change-ledger.md) —
   append-only exact Element-change history and provider resolution
 - [`docs/architecture/policy-governed-automation.md`](docs/architecture/policy-governed-automation.md)

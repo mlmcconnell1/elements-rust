@@ -1,0 +1,32 @@
+{
+  "operation": "proposal",
+  "attribution": {
+    "revision_id": "assertion-revision:demo-api-members:1",
+    "recorded_at": "2026-07-30T12:03:00Z",
+    "provenance": {
+      "kind": "declared",
+      "actor": "user:architect"
+    }
+  },
+  "proposal": {
+    "assertion_id": "assertion:demo-api-members",
+    "project_id": "project:demo",
+    "applicability": {
+      "project_id": "project:demo",
+      "semantic_plane": "semantic"
+    },
+    "rationale": "The API has at least one semantic member without claiming exhaustive coverage.",
+    "target": {
+      "kind": "cardinality",
+      "subject": {
+        "planned_element_id": "plan:demo-api"
+      },
+      "relationship_type_id": "elements.core/semantic_member_of",
+      "direction": "outgoing",
+      "minimum": 1,
+      "maximum": "unbounded",
+      "membership": "open"
+    },
+    "realization_work_refs": []
+  }
+}

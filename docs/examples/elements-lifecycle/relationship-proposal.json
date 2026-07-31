@@ -1,0 +1,35 @@
+{
+  "operation": "proposal",
+  "attribution": {
+    "revision_id": "assertion-revision:demo-no-storage-bypass:1",
+    "recorded_at": "2026-07-30T12:01:00Z",
+    "provenance": {
+      "kind": "declared",
+      "actor": "user:architect"
+    }
+  },
+  "proposal": {
+    "assertion_id": "assertion:demo-no-storage-bypass",
+    "project_id": "project:demo",
+    "applicability": {
+      "project_id": "project:demo",
+      "semantic_plane": "semantic"
+    },
+    "rationale": "The API must not bypass the reviewed storage boundary.",
+    "target": {
+      "kind": "relationship",
+      "source": {
+        "planned_element_id": "plan:demo-api"
+      },
+      "target": {
+        "planned_element_id": "plan:demo-storage"
+      },
+      "relationship_type_id": "elements.core/depends_on",
+      "strength": "prohibited",
+      "match": {
+        "kind": "direct"
+      }
+    },
+    "realization_work_refs": []
+  }
+}

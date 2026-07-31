@@ -15,8 +15,9 @@ use elements_core::{
     registry::{Entry as RegistryEntry, Registry},
 };
 use elements_schema::{
-    Annotation, ContentWitness, ElementChangeLedgerRecord, ProjectMetadata, V6Record,
-    decode_v6_record, validate_v6_records,
+    Annotation, ContentWitness, ElementChangeLedgerRecord, ProjectMetadata,
+    RetainedReconciliationCheckpointBatch, V6Record, decode_v6_record,
+    validate_retained_checkpoint_history, validate_v6_records,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,6 +51,7 @@ pub enum StorageFormat {
     RegistryJsonl,
     ScaffoldJsonl,
     ChangeLedgerJsonl,
+    RetainedCheckpointJsonl,
     Jsonl,
     Json,
     OpaqueText,
@@ -311,6 +313,16 @@ pub fn storage_manifest() -> StorageManifest {
             false,
             false,
             "immutable Element changes and amendments",
+        ),
+        artifact(
+            "retained_reconciliation_checkpoints",
+            elements_schema::RETAINED_RECONCILIATION_CHECKPOINT_PATH,
+            StorageRole::AppendOnlyHistory,
+            StorageFormat::RetainedCheckpointJsonl,
+            true,
+            false,
+            false,
+            "bounded immutable reconciliation evidence closures and exact retained revision history",
         ),
         artifact(
             "architecture_decisions",
@@ -747,6 +759,25 @@ fn validate_artifact(format: StorageFormat, bytes: &[u8]) -> Result<ArtifactVali
                 .collect::<Result<Vec<ElementChangeLedgerRecord>, _>>()?;
             ElementChangeLedger::replay(records.iter().cloned())
                 .map_err(|error| error.to_string())?;
+            Ok((records.len(), None, None))
+        }
+        StorageFormat::RetainedCheckpointJsonl => {
+            let records = json_lines(bytes)?
+                .into_iter()
+                .map(|line| serde_json::from_str(&line).map_err(|error| error.to_string()))
+                .collect::<Result<Vec<RetainedReconciliationCheckpointBatch>, _>>()?;
+            let validation = validate_retained_checkpoint_history(&records);
+            if let Some(issue) = validation.issues.first() {
+                return Err(format!(
+                    "{} {}: {}",
+                    serde_json::to_value(issue.code)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "invalid_checkpoint_history".into()),
+                    issue.field,
+                    issue.message
+                ));
+            }
             Ok((records.len(), None, None))
         }
         StorageFormat::ScaffoldJsonl | StorageFormat::Jsonl => {

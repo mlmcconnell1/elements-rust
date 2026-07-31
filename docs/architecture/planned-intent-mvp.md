@@ -1,5 +1,10 @@
 # Planned architecture intent MVP
 
+Status: retained v5 compatibility and migration reference. New architecture
+work uses native v6 assertions and the canonical `plan`, `reconcile`, `explain`,
+`approve`, and `apply` verbs documented in
+[`../elements-lifecycle.md`](../elements-lifecycle.md).
+
 ## Purpose
 
 Planned architecture intent records desired structure independently of the
