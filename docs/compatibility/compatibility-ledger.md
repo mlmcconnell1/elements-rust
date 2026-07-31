@@ -71,28 +71,32 @@ the differential baseline actually assigns a tier.
 
 ## Enrichment command ledger
 
-The R1 review establishes Tier 2 as the target for enrichment semantics. It does
-not make an unimplemented Go command compatible. Commands marked “proposed Tier
-3” require maintainer approval before they satisfy the policy.
+The Rust `enrich` family is a first-class CLI surface with canonical top-level,
+family, and per-command help generated from its parser. The R1 review still
+establishes Tier 2 as the target for cross-implementation enrichment semantics;
+first-class Rust status does not make an unimplemented Go command compatible.
+Commands marked “proposed Tier 3” require maintainer approval before they
+satisfy the compatibility policy.
 
 | Go command | Rust replacement | Evidence | Status and migration decision |
 |---|---|---|---|
 | `enrich list` | Candidate: `enrich pending`/`enrich progress`; no exact route | Selection services exist | Deferred, proposed Tier 3 consolidation. Scripts using complete/all listing must migrate only after an equivalent documented query exists. |
-| `enrich pending` | same command | enrichment parity fixture and CLI dispatch | Partial Tier 2; no shipped-binary differential case in the compatibility manifest. |
-| `enrich request` | same command | enrichment parity fixture and CLI dispatch | Partial Tier 2; format/source/filter combinations are not fully captured. |
+| `enrich pending` | same command | enrichment parity fixture, CLI dispatch, and shipped-binary help/switch coverage | First-class Rust command; partial Tier 2 because no Go differential case is assigned in the compatibility manifest. |
+| `enrich request` | same command | enrichment parity fixture, CLI dispatch, and shipped-binary help/switch coverage | First-class Rust command; partial Tier 2 because format/source/filter combinations are not fully captured against Go. |
 | `enrich handoff` | Candidate: `enrich request`; no alias | Shared request semantics | Deferred, proposed Tier 3 alias retirement. Existing automation must replace `handoff` with `request`; approval and a tested diagnostic are missing. |
 | `enrich next` | No Rust CLI route | Priority selection library exists | Deferred, proposed Tier 3 removal or redesign. Centrality/package/cluster/hotspot strategy users have no command-compatible migration yet. |
 | `enrich dashboard` | Candidate: `enrich progress`; no equivalent flags | progress/view services | Deferred, proposed Tier 3 consolidation. Layer/depth/sort consumers need a replacement contract before removal. |
 | `enrich lint` | No Rust CLI route | validation/audit services exist | Gap at Tier 2 unless explicitly deprecated. Strict nonzero-exit automation has no documented replacement. |
-| `enrich audit` | same command | enrichment parity/audit services and CLI dispatch | Partial Tier 2; discovery and multi-pair behavior are not captured in the compatibility manifest. |
+| `enrich audit` | same command | enrichment parity/audit services, CLI dispatch, and shipped-binary help coverage | First-class Rust command; partial Tier 2 because discovery and multi-pair behavior are not captured against Go. |
 | `enrich show` | No Rust CLI route | Node/enrichment view services exist | Gap at Tier 2 unless explicitly replaced by a documented robot-node/provenance workflow. Tag-source output has no replacement evidence. |
-| `enrich import` | same command | enrichment parity mutation tests and CLI dispatch | Partial Tier 2. Several Go flags (`--diff`, `--stamp`, `--format`) lack Rust surface/evidence. |
-| `enrich upsert` | same command | enrichment parity mutation tests and CLI dispatch | Partial Tier 2. Entry/risk scores, timestamps, repeatable flag spelling, stamping, and output summaries are not fully surface-compatible. |
+| `enrich import` | same command | enrichment parity mutation tests, CLI dispatch, and shipped-binary help/switch coverage | First-class Rust command; partial Tier 2. Several Go flags (`--diff`, `--stamp`, `--format`) lack Rust surface/evidence. |
+| `enrich upsert` | same command | enrichment parity mutation tests, CLI dispatch, and shipped-binary help/switch coverage | First-class Rust command; partial Tier 2. Entry/risk scores, timestamps, repeatable flag spelling, stamping, and output summaries are not fully surface-compatible. |
 | `enrich stub` | No Rust route | None | Deferred, proposed Tier 3 retirement. It emitted heuristic hints and is not authoritative semantic evidence; users must generate explicit annotations instead. |
 | `enrich delete` | No Rust route | None | Gap. Mutation parity or an approved retirement with a safe annotation-removal workflow is required. |
 | `enrich rollup-packages` | No Rust route | Rust read-time inheritance/rollup services | Deferred, proposed Tier 3 retirement. Materialized package annotations should migrate to read-time authoritative rollups, with a documented data migration. |
-| Rust-only `enrich progress` | Rust authoritative addition | R1 review; application and CLI tests | Tier 2 Rust contract, partial evidence. This is additive and does not by itself replace every Go dashboard/list behavior. |
-| Rust-only `enrich reconciliation`, `policy`, `freshness` | Rust authoritative additions | intent-policy goldens, freshness tests, R1 review | Tier 2 Rust contracts. These implement post-Go product semantics and are not Go byte-parity targets. |
+| Rust-only `enrich progress` | Rust authoritative addition | R1 review; application, CLI, and shipped-binary help tests | First-class Tier 2 Rust contract. This is additive and does not by itself replace every Go dashboard/list behavior. |
+| Rust-only `enrich reconciliation`, `freshness` | Rust authoritative additions | intent-policy goldens, freshness tests, R1 review, and shipped-binary help tests | First-class Tier 2 Rust contracts. These implement post-Go product semantics and are not Go byte-parity targets. |
+| Former Rust-only `enrich policy` | No callable route | rejection test and primary help inventory | Retired; it is neither parsed nor advertised as a generalized policy evaluator. |
 
 ## Session protocol ledger
 
@@ -145,7 +149,8 @@ The following are not approved deviations yet:
    and `rollup-packages`, with tested migration commands and maintainer approval.
 2. Implement or explicitly retire `enrich lint`, `show`, and `delete`; each has
    observable behavior with no complete Rust replacement.
-3. Decide the human help/topic and legacy environment-variable migration.
+3. Decide the remaining legacy Go help/topic and environment-variable migration;
+   the current Rust family and every accepted switch are now parser-derived and tested.
 4. Add fixture-manifest rows for every implemented robot command, scaffold,
    merge, enrichment, and session family. Internal determinism tests do not
    substitute for an assigned differential tier.

@@ -75,6 +75,34 @@ malformed, or excluded boundary never falls through to an outer package.
 Generated-only or ignored branches do not mint directory Elements, and
 symlinks are never followed.
 
+## Semantic enrichment
+
+`enrich` is a first-class command family for direct semantic evidence about
+observed Elements. Annotations are stored separately from generated structure,
+normally in `.elements/elements.annotations.jsonl`, and never create or accept
+planned architecture. Discover the complete live surface with:
+
+```bash
+elements-rust enrich --help
+elements-rust enrich request --help
+elements-rust enrich upsert --help
+```
+
+The family provides `request`, `pending`, and `progress` for selecting and
+authoring enrichment; `audit` for repository coverage; `import` and `upsert`
+for validated sidecar mutations; and `reconciliation` and `freshness` for
+read-only derived views. Selection commands support exact IDs, path prefixes,
+language, CCSM kind (including `directory`), scope, coverage status, and bounds
+where applicable. `request` additionally controls source capture, dependency
+caps, token budget, compact output, and JSON/JSONL framing. Mutation commands
+support explicit scaffold/sidecar paths, strict ID validation, and dry-run;
+`upsert` exposes field setters and matching clear switches.
+
+Read commands emit JSON on stdout. Applied `import` and `upsert` operations
+write their mutation summary to stderr; `upsert --dry-run` emits the prospective
+annotation on stdout. Every accepted switch, value domain, and default is
+documented by the corresponding `elements-rust enrich <COMMAND> --help` page.
+
 `reconcile` likewise discovers the project identity, current structural
 snapshot, retained `.elements/elements.v6.jsonl`, current regenerable
 `.elements/elements.observations.jsonl`, and immutable

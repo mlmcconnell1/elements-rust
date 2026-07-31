@@ -590,7 +590,7 @@ fn policy_assessment(
             )],
             vec![action(
                 RefreshActionCode::ReconcilePolicy,
-                "elements-rust enrich policy",
+                "elements-rust enrich reconciliation",
                 FreshnessReasonCode::NoApplicableIntent,
             )],
         );
@@ -1120,6 +1120,15 @@ mod tests {
         assert_eq!(
             intent.refresh_actions[0].code,
             RefreshActionCode::ReviewIntent
+        );
+        let policy = &report.artifacts[3];
+        assert_eq!(
+            policy.refresh_actions[0].code,
+            RefreshActionCode::ReconcilePolicy
+        );
+        assert_eq!(
+            policy.refresh_actions[0].command,
+            "elements-rust enrich reconciliation"
         );
         assert_eq!(
             serde_json::to_value(&report).unwrap(),

@@ -68,6 +68,46 @@ enum CoverageCli {
     Partial,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum EnrichKindCli {
+    Codebase,
+    Directory,
+    Package,
+    File,
+    #[value(name = "crate_target")]
+    CrateTarget,
+    Module,
+    Type,
+    Interface,
+    Class,
+    Function,
+    Const,
+    Var,
+    Method,
+    Field,
+}
+
+impl From<EnrichKindCli> for ElementKind {
+    fn from(value: EnrichKindCli) -> Self {
+        match value {
+            EnrichKindCli::Codebase => Self::Codebase,
+            EnrichKindCli::Directory => Self::Directory,
+            EnrichKindCli::Package => Self::Package,
+            EnrichKindCli::File => Self::File,
+            EnrichKindCli::CrateTarget => Self::CrateTarget,
+            EnrichKindCli::Module => Self::Module,
+            EnrichKindCli::Type => Self::Type,
+            EnrichKindCli::Interface => Self::Interface,
+            EnrichKindCli::Class => Self::Class,
+            EnrichKindCli::Function => Self::Function,
+            EnrichKindCli::Const => Self::Const,
+            EnrichKindCli::Var => Self::Var,
+            EnrichKindCli::Method => Self::Method,
+            EnrichKindCli::Field => Self::Field,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum SourceModeCli {
     None,
@@ -84,178 +124,303 @@ enum RequestFormat {
     Jsonl,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust enrich request")]
+#[derive(Clone, Debug, Args)]
 struct EnrichRequestCli {
+    /// Structural scaffold whose Element IDs will be enriched.
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
+    /// Annotation sidecar; defaults to the sidecar adjacent to the scaffold.
     #[arg(long = "file")]
     annotations: Option<PathBuf>,
+    /// Repository root used for safe source capture.
     #[arg(long)]
     repo: Option<PathBuf>,
+    /// Select only annotations whose direct enrichment is incomplete.
     #[arg(long)]
     pending: bool,
+    /// Select missing or partial annotations; omitted means all unless --pending.
     #[arg(long, value_enum)]
     status: Option<CoverageCli>,
+    /// Element population considered for enrichment.
     #[arg(long, value_enum, default_value_t)]
     scope: EnrichScopeCli,
+    /// Exact Element ID or repository-relative path; repeat to select several.
     #[arg(long = "id")]
     ids: Vec<String>,
+    /// Select Elements whose repository-relative paths start with this prefix.
     #[arg(long, default_value = "")]
     path_prefix: String,
+    /// Select Elements with this exact language.
     #[arg(long, default_value = "")]
     language: String,
-    #[arg(long)]
-    kind: Option<String>,
+    /// Select one exact CCSM Element kind.
+    #[arg(long, value_enum)]
+    kind: Option<EnrichKindCli>,
+    /// Maximum number of request bundles to emit.
     #[arg(long)]
     limit: Option<usize>,
+    /// Omit bulky scaffold fields and, unless explicit, source text.
     #[arg(long)]
     compact: bool,
+    /// Source context per bundle; defaults to full, or none with implicit --compact.
     #[arg(long, value_enum)]
     source: Option<SourceModeCli>,
+    /// Maximum source lines in excerpt mode.
     #[arg(long, default_value_t = 80)]
     excerpt_lines: usize,
+    /// Maximum forward dependency IDs per bundle.
     #[arg(long)]
     max_deps: Option<usize>,
+    /// Maximum reverse dependency IDs per bundle.
     #[arg(long)]
     max_reverse_deps: Option<usize>,
+    /// Approximate total request-context token budget.
     #[arg(long)]
     token_budget: Option<usize>,
+    /// Serialize the result as one JSON array or one JSON object per line.
     #[arg(long, value_enum, default_value_t)]
     format: RequestFormat,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust enrich import")]
+#[derive(Clone, Debug, Args)]
 struct EnrichImportCli {
+    /// Structural scaffold whose IDs validate strict annotation imports.
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
+    /// Annotation sidecar to update; defaults adjacent to the scaffold.
     #[arg(long = "file")]
     annotations: Option<PathBuf>,
+    /// JSON object, JSON array, or JSONL input; omit to read stdin.
     #[arg(long)]
     input: Option<PathBuf>,
+    /// Read annotation input from stdin.
     #[arg(long)]
     stdin: bool,
+    /// Reject annotation IDs absent from the selected scaffold.
     #[arg(long)]
     strict: bool,
+    /// Validate and report the batch without writing the sidecar.
     #[arg(long)]
     dry_run: bool,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust enrich upsert")]
+#[derive(Clone, Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 struct EnrichUpsertCli {
+    /// Structural scaffold whose IDs validate strict annotation updates.
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
+    /// Annotation sidecar to update; defaults adjacent to the scaffold.
     #[arg(long = "file")]
     annotations: Option<PathBuf>,
+    /// One complete annotation JSON object; when present, field setters are ignored.
     #[arg(long)]
     input: Option<PathBuf>,
+    /// Read one complete annotation from stdin; when present, field setters are ignored.
     #[arg(long)]
     stdin: bool,
+    /// Canonical Element ID or exact resolvable repository-relative path.
     #[arg(long)]
     id: Option<String>,
+    /// Replace the direct semantic summary.
     #[arg(long)]
     summary: Option<String>,
+    /// Replace the direct architectural layer.
     #[arg(long)]
     layer: Option<String>,
+    /// Replace AI confidence with a value from 0 through 1.
     #[arg(long)]
     confidence: Option<f64>,
+    /// Replace direct enrichment notes.
     #[arg(long)]
     notes: Option<String>,
+    /// Replace tags with a comma-delimited list.
     #[arg(long, value_delimiter = ',')]
     tags: Option<Vec<String>>,
+    /// Replace owners with a comma-delimited list.
     #[arg(long, value_delimiter = ',')]
     owners: Option<Vec<String>>,
+    /// Replace responsibilities with a comma-delimited list.
     #[arg(long, value_delimiter = ',')]
     responsibilities: Option<Vec<String>>,
+    /// Clear the direct summary.
     #[arg(long)]
     clear_summary: bool,
+    /// Clear the direct architectural layer.
     #[arg(long)]
     clear_layer: bool,
+    /// Clear direct AI confidence.
     #[arg(long)]
     clear_confidence: bool,
+    /// Clear direct enrichment notes.
     #[arg(long)]
     clear_notes: bool,
+    /// Clear all direct tags.
     #[arg(long)]
     clear_tags: bool,
+    /// Clear all direct owners.
     #[arg(long)]
     clear_owners: bool,
+    /// Clear all direct responsibilities.
     #[arg(long)]
     clear_responsibilities: bool,
+    /// Reject an annotation ID absent from the selected scaffold.
     #[arg(long)]
     strict: bool,
+    /// Print the prospective annotation without writing the sidecar.
     #[arg(long)]
     dry_run: bool,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust enrich view")]
-struct EnrichViewCli {
+#[derive(Clone, Debug, Args)]
+struct EnrichDatasetCli {
+    /// Structural scaffold paired with the annotation sidecar.
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
+    /// Annotation sidecar; defaults adjacent to the scaffold.
     #[arg(long = "file")]
     annotations: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Args)]
+struct EnrichApplicabilityCli {
+    /// Exact applicability repository.
+    #[arg(long, default_value = "")]
+    repository: String,
+    /// Exact applicability branch.
+    #[arg(long, default_value = "")]
+    branch: String,
+    /// Exact applicability profile.
+    #[arg(long, default_value = "")]
+    profile: String,
+    /// Exact applicability environment.
+    #[arg(long, default_value = "")]
+    environment: String,
+    /// Changed Element ID used for incremental evaluation; repeat as needed.
+    #[arg(long = "changed-id")]
+    changed_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+struct EnrichProgressCli {
+    #[command(flatten)]
+    dataset: EnrichDatasetCli,
+    /// Element population used by progress.
     #[arg(long, value_enum, default_value_t)]
     scope: EnrichScopeCli,
+    /// Direct-annotation coverage selected by progress; omitted means pending.
     #[arg(long, value_enum)]
     status: Option<CoverageCli>,
+    /// Maximum number of progress entries.
     #[arg(long)]
     limit: Option<usize>,
     /// Emit JSON without presentation whitespace.
     #[arg(long)]
     compact: bool,
-    #[arg(long, default_value = "")]
-    repository: String,
-    #[arg(long, default_value = "")]
-    branch: String,
-    #[arg(long, default_value = "")]
-    profile: String,
-    #[arg(long, default_value = "")]
-    environment: String,
-    #[arg(long = "changed-id")]
-    changed_ids: Vec<String>,
-    #[arg(long)]
-    assessments: Option<PathBuf>,
-    #[arg(long = "derived-output")]
-    derived_outputs: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust enrich pending")]
+#[derive(Clone, Debug, Args)]
+struct EnrichReconciliationCli {
+    #[command(flatten)]
+    dataset: EnrichDatasetCli,
+    #[command(flatten)]
+    applicability: EnrichApplicabilityCli,
+    /// Emit JSON without presentation whitespace.
+    #[arg(long)]
+    compact: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+struct EnrichFreshnessCli {
+    #[command(flatten)]
+    dataset: EnrichDatasetCli,
+    #[command(flatten)]
+    applicability: EnrichApplicabilityCli,
+    /// Assessment JSONL consulted by freshness.
+    #[arg(long)]
+    assessments: Option<PathBuf>,
+    /// Derived output inspected by freshness; repeat as needed.
+    #[arg(long = "derived-output")]
+    derived_outputs: Vec<PathBuf>,
+    /// Emit JSON without presentation whitespace.
+    #[arg(long)]
+    compact: bool,
+}
+
+#[derive(Clone, Debug, Args)]
 struct EnrichPendingCli {
+    /// Structural scaffold paired with the annotation sidecar.
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
+    /// Annotation sidecar; defaults adjacent to the scaffold.
     #[arg(long = "file")]
     annotations: Option<PathBuf>,
+    /// Element population considered for enrichment.
     #[arg(long, value_enum, default_value_t)]
     scope: EnrichScopeCli,
+    /// Select missing or partial direct annotations; omitted means pending.
     #[arg(long, value_enum)]
     status: Option<CoverageCli>,
+    /// Exact Element ID or repository-relative path; repeat to select several.
     #[arg(long = "id")]
     ids: Vec<String>,
+    /// Select Elements whose repository-relative paths start with this prefix.
     #[arg(long, default_value = "")]
     path_prefix: String,
+    /// Select Elements with this exact language.
     #[arg(long, default_value = "")]
     language: String,
-    #[arg(long)]
-    kind: Option<String>,
+    /// Select one exact CCSM Element kind.
+    #[arg(long, value_enum)]
+    kind: Option<EnrichKindCli>,
+    /// Maximum number of pending entries to emit.
     #[arg(long)]
     limit: Option<usize>,
+    /// Emit only aggregate direct-enrichment coverage.
     #[arg(long)]
     summary: bool,
+    /// Emit one pending entry per JSON line instead of a JSON document.
     #[arg(long)]
     jsonl: bool,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust enrich audit")]
+#[derive(Clone, Debug, Args)]
 struct EnrichAuditCli {
+    /// Audit one scaffold; omit to discover every repository scaffold.
     #[arg(long)]
     scaffold: Option<PathBuf>,
+    /// Annotation sidecar override, valid only for a single scaffold audit.
     #[arg(long = "file")]
     annotations: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(
+    after_help = "Enrichment is direct semantic evidence about observed Elements. It never creates or accepts planned architecture. Read commands write JSON to stdout; import and applied upsert write their mutation summary to stderr."
+)]
+struct EnrichCli {
+    #[command(subcommand)]
+    command: EnrichCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum EnrichCommand {
+    /// Build bounded context bundles for authoring annotations.
+    Request(EnrichRequestCli),
+    /// List Elements with missing or partial direct enrichment.
+    Pending(EnrichPendingCli),
+    /// Audit enrichment coverage for one scaffold or a discovered repository.
+    Audit(EnrichAuditCli),
+    /// Validate and atomically import annotation records.
+    Import(EnrichImportCli),
+    /// Insert or patch one annotation record.
+    Upsert(EnrichUpsertCli),
+    /// Report direct enrichment coverage and prioritized pending entries.
+    Progress(EnrichProgressCli),
+    /// Reconcile observed Elements with applicable intent using enrichment context.
+    Reconciliation(EnrichReconciliationCli),
+    /// Assess structural, annotation, assessment, and derived-output freshness.
+    Freshness(EnrichFreshnessCli),
 }
 
 const DEFAULT_INTENT: &str = ".elements/elements.intent.jsonl";
@@ -641,6 +806,8 @@ struct PrimaryInitCli {
 enum PrimaryCommand {
     /// Safely bootstrap the minimum canonical Elements project storage.
     Init(PrimaryInitCli),
+    /// Author, inspect, and validate semantic annotations for observed Elements.
+    Enrich(EnrichCli),
     /// Summarize the current structural architecture.
     Summary(PrimaryReadCli),
     /// Resolve one exact Element ID or repository-relative path.
@@ -2750,6 +2917,12 @@ fn run_primary(
         Err(error) => return clap_status(&error, stdout, stderr),
     };
     match &cli.command {
+        PrimaryCommand::Enrich(_) => {
+            let PrimaryCommand::Enrich(options) = cli.command else {
+                unreachable!("matched enrich command")
+            };
+            return run_enrich(options, working_directory, stdout, stderr);
+        }
         PrimaryCommand::Init(options) => {
             return match run_primary_init(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -2817,6 +2990,7 @@ fn run_primary(
         command => command,
     };
     let initialized = match command {
+        PrimaryCommand::Enrich(_) => unreachable!("enrich handled before structural dispatch"),
         PrimaryCommand::Init(_) => unreachable!("init handled before structural dispatch"),
         PrimaryCommand::Summary(read) => primary_invocation(
             StructuralCommand::Summary,
@@ -2991,27 +3165,48 @@ where
         Some("change") => run_change(arguments, working_directory, stdout, stderr),
         Some("capabilities") => run_capabilities(arguments, working_directory, stdout, stderr),
         Some("intent") => run_intent(arguments, working_directory, stdout, stderr),
-        Some("enrich") => run_enrich_compat(arguments, working_directory, stdout, stderr),
         Some(_) | None => run_primary(arguments, working_directory, stdout, stderr),
     }
 }
 
-fn run_enrich_compat(
-    arguments: Vec<OsString>,
+fn run_enrich(
+    cli: EnrichCli,
     working_directory: &Path,
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    match arguments.get(2).and_then(|value| value.to_str()) {
-        Some("request") => run_enrich_request(arguments, working_directory, stdout, stderr),
-        Some("pending") => run_enrich_pending(arguments, working_directory, stdout, stderr),
-        Some("audit") => run_enrich_audit(arguments, working_directory, stdout, stderr),
-        Some("import") => run_enrich_import(arguments, working_directory, stderr),
-        Some("upsert") => run_enrich_upsert(arguments, working_directory, stdout, stderr),
-        Some("progress" | "reconciliation" | "freshness") => {
-            run_enrich_view(arguments, working_directory, stdout, stderr)
+    match cli.command {
+        EnrichCommand::Request(options) => {
+            run_enrich_request(options, working_directory, stdout, stderr)
         }
-        _ => mutation_error(stderr, "unknown enrich compatibility command"),
+        EnrichCommand::Pending(options) => {
+            run_enrich_pending(options, working_directory, stdout, stderr)
+        }
+        EnrichCommand::Audit(options) => {
+            run_enrich_audit(options, working_directory, stdout, stderr)
+        }
+        EnrichCommand::Import(options) => run_enrich_import(&options, working_directory, stderr),
+        EnrichCommand::Upsert(options) => {
+            run_enrich_upsert(options, working_directory, stdout, stderr)
+        }
+        EnrichCommand::Progress(options) => run_enrich_view(
+            EnrichViewOptions::Progress(options),
+            working_directory,
+            stdout,
+            stderr,
+        ),
+        EnrichCommand::Reconciliation(options) => run_enrich_view(
+            EnrichViewOptions::Reconciliation(options),
+            working_directory,
+            stdout,
+            stderr,
+        ),
+        EnrichCommand::Freshness(options) => run_enrich_view(
+            EnrichViewOptions::Freshness(options),
+            working_directory,
+            stdout,
+            stderr,
+        ),
     }
 }
 
@@ -3805,20 +4000,12 @@ const fn enrichment_scope(scope: EnrichScopeCli) -> arch_app::enrich_selection::
 }
 
 fn run_enrich_pending(
-    mut arguments: Vec<OsString>,
+    cli: EnrichPendingCli,
     cwd: &std::path::Path,
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    arguments.drain(1..=2);
-    let cli = match EnrichPendingCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => return clap_status(&error, stdout, stderr),
-    };
-    let kind = match cli.kind.as_deref().map(parse_element_kind).transpose() {
-        Ok(kind) => kind,
-        Err(error) => return mutation_error(stderr, &error),
-    };
+    let kind = cli.kind.map(ElementKind::from);
     let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
         Ok(context) => context,
         Err(error) => return mutation_error(stderr, &error.message),
@@ -3881,16 +4068,11 @@ fn run_enrich_pending(
 }
 
 fn run_enrich_audit(
-    mut arguments: Vec<OsString>,
+    cli: EnrichAuditCli,
     cwd: &std::path::Path,
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    arguments.drain(1..=2);
-    let cli = match EnrichAuditCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => return clap_status(&error, stdout, stderr),
-    };
     let paths = if let Some(path) = cli.scaffold {
         vec![if path.is_absolute() {
             path
@@ -3940,35 +4122,12 @@ fn clap_status(
 }
 
 fn run_enrich_request(
-    mut arguments: Vec<OsString>,
+    cli: EnrichRequestCli,
     working_directory: &std::path::Path,
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    arguments.drain(1..=2);
-    let cli = match EnrichRequestCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => {
-            let failed = error.use_stderr();
-            let _ = if failed {
-                write!(stderr, "{error}")
-            } else {
-                write!(stdout, "{error}")
-            };
-            return if failed {
-                ExitStatus::Failure
-            } else {
-                ExitStatus::Success
-            };
-        }
-    };
-    let kind = match cli.kind.as_deref().map(parse_element_kind).transpose() {
-        Ok(kind) => kind,
-        Err(message) => {
-            let _ = writeln!(stderr, "elements-rust: {message}");
-            return ExitStatus::Failure;
-        }
-    };
+    let kind = cli.kind.map(ElementKind::from);
     let dataset = if cli.scaffold.is_absolute() {
         cli.scaffold.clone()
     } else {
@@ -4046,16 +4205,6 @@ fn run_enrich_request(
     }
 }
 
-fn parse_element_kind(value: &str) -> Result<ElementKind, String> {
-    serde_json::from_value(serde_json::Value::String(value.to_owned()))
-        .map_err(|_| format!("unknown enrichment kind {value:?}"))
-}
-
-fn mutation_args(mut arguments: Vec<OsString>) -> Vec<OsString> {
-    arguments.drain(1..=2);
-    arguments
-}
-
 fn mutation_context(
     cli_scaffold: &std::path::Path,
     annotations: Option<&std::path::Path>,
@@ -4091,22 +4240,10 @@ fn read_mutation_input(
 }
 
 fn run_enrich_import(
-    arguments: Vec<OsString>,
+    cli: &EnrichImportCli,
     cwd: &std::path::Path,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    let cli = match EnrichImportCli::try_parse_from(mutation_args(arguments)) {
-        Ok(cli) => cli,
-        Err(error) => {
-            let failed = error.use_stderr();
-            let _ = write!(stderr, "{error}");
-            return if failed {
-                ExitStatus::Failure
-            } else {
-                ExitStatus::Success
-            };
-        }
-    };
     let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
         Ok(value) => value,
         Err(error) => return mutation_error(stderr, &error.message),
@@ -4144,23 +4281,11 @@ fn run_enrich_import(
 }
 
 fn run_enrich_upsert(
-    arguments: Vec<OsString>,
+    cli: EnrichUpsertCli,
     cwd: &std::path::Path,
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    let cli = match EnrichUpsertCli::try_parse_from(mutation_args(arguments)) {
-        Ok(cli) => cli,
-        Err(error) => {
-            let failed = error.use_stderr();
-            let _ = write!(stderr, "{error}");
-            return if failed {
-                ExitStatus::Failure
-            } else {
-                ExitStatus::Success
-            };
-        }
-    };
     let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
         Ok(value) => value,
         Err(error) => return mutation_error(stderr, &error.message),
@@ -4243,97 +4368,102 @@ fn mutation_error(stderr: &mut impl io::Write, message: &str) -> ExitStatus {
     ExitStatus::Failure
 }
 
+#[derive(Clone, Debug)]
+enum EnrichViewOptions {
+    Progress(EnrichProgressCli),
+    Reconciliation(EnrichReconciliationCli),
+    Freshness(EnrichFreshnessCli),
+}
+
+impl EnrichViewOptions {
+    fn dataset(&self) -> &EnrichDatasetCli {
+        match self {
+            Self::Progress(cli) => &cli.dataset,
+            Self::Reconciliation(cli) => &cli.dataset,
+            Self::Freshness(cli) => &cli.dataset,
+        }
+    }
+
+    const fn compact(&self) -> bool {
+        match self {
+            Self::Progress(cli) => cli.compact,
+            Self::Reconciliation(cli) => cli.compact,
+            Self::Freshness(cli) => cli.compact,
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)] // one parser-to-service mapping for related view commands
 fn run_enrich_view(
-    mut arguments: Vec<OsString>,
+    cli: EnrichViewOptions,
     cwd: &std::path::Path,
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    let command = arguments
-        .get(2)
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_owned();
-    arguments.drain(1..=2);
-    let cli = match EnrichViewCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => {
-            let failed = error.use_stderr();
-            let _ = if failed {
-                write!(stderr, "{error}")
-            } else {
-                write!(stdout, "{error}")
-            };
-            return if failed {
-                ExitStatus::Failure
-            } else {
-                ExitStatus::Success
-            };
-        }
-    };
-    let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
+    let dataset = cli.dataset();
+    let context = match mutation_context(&dataset.scaffold, dataset.annotations.as_deref(), cwd) {
         Ok(value) => value,
         Err(error) => return mutation_error(stderr, &error.message),
     };
-    let value = if command == "progress" {
-        let options = arch_app::enrich_selection::PendingOptions {
-            scope: match cli.scope {
-                EnrichScopeCli::Production => {
-                    arch_app::enrich_selection::EnrichmentScope::Production
-                }
-                EnrichScopeCli::Files => arch_app::enrich_selection::EnrichmentScope::Files,
-                EnrichScopeCli::Packages => arch_app::enrich_selection::EnrichmentScope::Packages,
-                EnrichScopeCli::ProductionPackages => {
-                    arch_app::enrich_selection::EnrichmentScope::ProductionPackages
-                }
-                EnrichScopeCli::All => arch_app::enrich_selection::EnrichmentScope::All,
-            },
-            status: match cli.status {
-                Some(CoverageCli::Missing) => arch_app::enrich_selection::CoverageFilter::Missing,
-                Some(CoverageCli::Partial) => arch_app::enrich_selection::CoverageFilter::Partial,
-                None => arch_app::enrich_selection::CoverageFilter::Pending,
-            },
-            limit: cli.limit,
-            ..arch_app::enrich_selection::PendingOptions::default()
-        };
-        serde_json::to_value(arch_app::enrich_views::progress(&context, &options)).map_err(
-            |error| MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false),
-        )
-    } else if command == "freshness" {
-        let intent = arch_app::enrich_views::intent_options(
-            cli.repository,
-            cli.branch,
-            cli.profile,
-            cli.environment,
-            cli.changed_ids.into_iter().collect(),
-        );
-        serde_json::to_value(arch_app::freshness::assess(
-            &context,
-            &arch_app::freshness::FreshnessOptions {
-                intent,
-                assessment_path: cli.assessments,
-                derived_outputs: cli.derived_outputs,
-            },
-        ))
-        .map_err(|error| MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false))
-    } else {
-        let intent = arch_app::enrich_views::intent_options(
-            cli.repository,
-            cli.branch,
-            cli.profile,
-            cli.environment,
-            cli.changed_ids.into_iter().collect(),
-        );
-        arch_app::enrich_views::reconciliation(&context, &intent).and_then(|value| {
-            serde_json::to_value(value).map_err(|error| {
+    let compact = cli.compact();
+    let value = match cli {
+        EnrichViewOptions::Progress(cli) => {
+            let options = arch_app::enrich_selection::PendingOptions {
+                scope: enrichment_scope(cli.scope),
+                status: match cli.status {
+                    Some(CoverageCli::Missing) => {
+                        arch_app::enrich_selection::CoverageFilter::Missing
+                    }
+                    Some(CoverageCli::Partial) => {
+                        arch_app::enrich_selection::CoverageFilter::Partial
+                    }
+                    None => arch_app::enrich_selection::CoverageFilter::Pending,
+                },
+                limit: cli.limit,
+                ..arch_app::enrich_selection::PendingOptions::default()
+            };
+            serde_json::to_value(arch_app::enrich_views::progress(&context, &options)).map_err(
+                |error| MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false),
+            )
+        }
+        EnrichViewOptions::Freshness(cli) => {
+            let intent = arch_app::enrich_views::intent_options(
+                cli.applicability.repository,
+                cli.applicability.branch,
+                cli.applicability.profile,
+                cli.applicability.environment,
+                cli.applicability.changed_ids.into_iter().collect(),
+            );
+            serde_json::to_value(arch_app::freshness::assess(
+                &context,
+                &arch_app::freshness::FreshnessOptions {
+                    intent,
+                    assessment_path: cli.assessments,
+                    derived_outputs: cli.derived_outputs,
+                },
+            ))
+            .map_err(|error| {
                 MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false)
             })
-        })
+        }
+        EnrichViewOptions::Reconciliation(cli) => {
+            let intent = arch_app::enrich_views::intent_options(
+                cli.applicability.repository,
+                cli.applicability.branch,
+                cli.applicability.profile,
+                cli.applicability.environment,
+                cli.applicability.changed_ids.into_iter().collect(),
+            );
+            arch_app::enrich_views::reconciliation(&context, &intent).and_then(|value| {
+                serde_json::to_value(value).map_err(|error| {
+                    MachineError::new(arch_app::ErrorKind::Internal, error.to_string(), false)
+                })
+            })
+        }
     };
     match value {
         Ok(value) => {
-            let serialized = if cli.compact {
+            let serialized = if compact {
                 serde_json::to_writer(&mut *stdout, &value)
             } else {
                 serde_json::to_writer_pretty(&mut *stdout, &value)
@@ -6275,6 +6405,7 @@ mod tests {
             "cycles",
             "layers",
             "impact",
+            "enrich",
             "plan",
             "reconcile",
             "explain",
@@ -6284,7 +6415,7 @@ mod tests {
         ] {
             assert!(help.contains(command), "top-level help omitted {command}");
         }
-        for retired in ["--robot-", "context", "hotspots", "rollup", "enrich"] {
+        for retired in ["--robot-", "context", "hotspots", "rollup"] {
             assert!(
                 !help.contains(retired),
                 "primary help exposed compatibility surface {retired}"

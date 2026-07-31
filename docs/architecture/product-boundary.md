@@ -136,7 +136,7 @@ not retain the current spelling or dispatch path.
 | top-level `change` | `inspect`, `resolve`, `append`, `correct`, `invalidate`, `supersede` | **retain** immutable provenance services; expose reads and canonical mutations through the registry | `.3`, `.7` |
 | top-level `intent` | `validate`, `resolve`, `view`, `import`, `upsert`, `mapping`, `promotion`, `promote`, `migrate-v4`, `migration-check`, `migration-audit-v5`, `migration-v6-audit`, `migration-v6-apply` | **migrate/replace** with v6 planned assertions, one evaluator, and the decision gate; keep exact legacy recovery/audit reads compatibility-only until retirement | `.8`-`.10`, `.12` |
 | top-level `automation` | `capabilities`, `execute` | **retire** generalized governance and agent-execution framing after the local decision gate is verified | `.8`, `.12` |
-| top-level `enrich` | `request`, `pending`, `audit`, `import`, `upsert`, `progress`, `reconciliation`, `policy`, `freshness` | **migrate/replace** authored annotation semantics into retained architecture records; keep necessary read/audit compatibility during cutover | `.6`, `.9`, `.10`, `.12` |
+| top-level `enrich` | `request`, `pending`, `audit`, `import`, `upsert`, `progress`, `reconciliation`, `freshness` | **retain as a first-class CLI family** while direct annotation evidence remains supported; keep annotations separate from generated structure and planned architecture | `.6`, `.9`, `.10`, `.12` |
 | top-level `merge` | presentation JSONL export | **compatibility-only**; not a primary structural or provider contract | `.12` |
 | top-level `session` | framed viewer server | **replace** its parallel method manifest and dispatch with registry-backed negotiation/handlers; retain the lifecycle transport | `.3`, `.7`, `.12` |
 | robot reads | `help`, `summary`, `node`, `search`, `graph`, `cycles`, `hotspots`, `layers`, `violations`, `topo-sort`, `shortest-path`, `diff`, `progress`, `rollup`, `impact` | **replace** retained structural behavior with primary verbs; callable `--robot-*` parsing is retired, while hidden deprecated registry mappings remain recovery metadata pending demonstrated consumer migration | `.3`-`.6`, `.12` |
@@ -154,11 +154,11 @@ Where a family contains different outcomes, the exact leaf classification is:
 | `intent promotion`, `promote` | **replace** with decision-gate plan/approve/apply |
 | `intent migrate-v4`, `migration-check`, `migration-audit-v5` | **compatibility-only** exact recovery/audit |
 | `intent migration-v6-audit`, `migration-v6-apply` | **migrate** retained v5 records into the canonical v6 role |
-| `enrich request`, `pending`, `progress` | **replace** with registry-backed summary/search projections |
-| `enrich audit`, `freshness` | **replace** with explicit scaffold check and common freshness |
-| `enrich import`, `upsert` | **migrate** authored annotations into the canonical retained role |
-| `enrich reconciliation` | **replace** with the single v6 `reconcile` evaluator |
-| `enrich policy` | **retire** parallel generalized policy evaluation |
+| `enrich request`, `pending`, `progress` | **retain** as direct annotation selection and authoring support |
+| `enrich audit`, `freshness` | **retain** as explicit annotation-coverage and freshness views |
+| `enrich import`, `upsert` | **retain** as validated direct annotation-sidecar mutations |
+| `enrich reconciliation` | **retain** as the annotation-aware compatibility view over the single evaluator |
+| former `enrich policy` | **retired**; parallel generalized policy evaluation is not callable or advertised |
 | robot `help` | **replace** with registry-derived capability discovery |
 | robot `summary`, `node`, `search`, `graph`, `cycles`, `layers`, `impact`, `plan`, `plan-node`, `reconcile` | **replace** with the same-named primary verb or its mode |
 | robot `hotspots`, `topo-sort`, `shortest-path` | **compatibility-only** graph analysis modes during cutover; absorb under `graph` before retirement |
@@ -357,9 +357,11 @@ answer content per fixed byte budget by keeping those diagnostics behind
 
 The sizes are `wc -c` counts including the trailing newline, using
 `target/debug/elements-rust .elements/elements.scaffold.jsonl <QUERY>` except
-for `--robot-help`, which needs no dataset. The 34 non-robot leaves are
-`scaffold` + `capabilities` + six `change` + thirteen `intent` + two
-`automation` + nine `enrich` + `merge` + `session`. The robot clap group adds
+for `--robot-help`, which needs no dataset. The historical 34 non-robot leaves
+were `scaffold` + `capabilities` + six `change` + thirteen `intent` + two
+`automation` + nine historical `enrich` leaves + `merge` + `session`. The
+current Rust first-class `enrich` family advertises the eight callable commands
+listed above and excludes the retired `policy` leaf. The robot clap group adds
 20 callable modes; its baseline manifest accidentally omits callable
 `--robot-diff`, hence the advertised count of 19.
 

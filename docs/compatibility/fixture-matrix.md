@@ -97,7 +97,7 @@ Go CLI currently supports both forms.
 | `--robot-impact` and `--robot-diff` | impact-diff | Working tree/staged/ref-pair semantics, affected nodes, additions/removals/changes, git diagnostics. |
 | Scaffold | every language fixture, mixed-language aggregate, live pinned repo | Exact normalized JSONL, registry IDs, warnings/confidence, deterministic record order, second-run checksum. |
 | Overlay/merge | self-host, overlay-conflict | Merge precedence, deterministic facts unchanged, annotation provenance, stale/applicability behavior. |
-| Enrichment | minimal writable copy, self-host, overlay-conflict | pending/request/upsert/import/audit/progress contracts, batch partial failure, stderr summaries. |
+| Enrichment | minimal writable copy, self-host, overlay-conflict | First-class top-level/family/per-command help and accepted switches; pending/request/upsert/import/audit/progress contracts; batch partial failure; stdout/stderr discipline. |
 | Session protocol | minimal, cyclic, self-host, malformed | Handshake/capabilities, revision on responses, typed errors, cancellation, pagination, progress/model-change events, clean shutdown and crash behavior. |
 | Directory consumers | generated temporary Rust workspace and live self-host scaffold | Exact directory kind/path/empty-language/primary-parent fields across summary, node, search, graph, hierarchy, layers, rollup, impact, Rosetta anchors, source lens, and framed protocol responses. Directory-only nodes contribute to total node counts but are not fabricated as packages, architectural file nodes, dependency endpoints, or non-source lens memberships. |
 
