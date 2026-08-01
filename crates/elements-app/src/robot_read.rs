@@ -32,6 +32,8 @@ pub struct RobotFilter {
 pub struct SummaryResponse {
     pub total_nodes: usize,
     pub total_edges: usize,
+    /// Edges with exactly one endpoint selected by the scope/filter.
+    pub boundary_edges: usize,
     pub components: usize,
     pub node_kinds: BTreeMap<String, usize>,
     pub languages: BTreeMap<String, usize>,
@@ -172,6 +174,8 @@ pub struct RelatedDependency {
     pub source: String,
     #[serde(serialize_with = "serialize_number")]
     pub confidence: f64,
+    /// `in_scope` or `boundary` relative to the node query filter.
+    pub target_scope: &'static str,
 }
 #[derive(Debug, Serialize)]
 pub struct RelatedNode {
@@ -247,7 +251,12 @@ pub fn filter_facets(ctx: &DatasetContext) -> FilterFacets {
 pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
     let elements = filtered(ctx, f);
     let ids: BTreeSet<_> = elements.iter().map(|e| e.common.id.as_str()).collect();
-    let graph = ArchitectureGraph::from_model(&ctx.model).subgraph(ids.iter().copied());
+    let complete_graph = ArchitectureGraph::from_model(&ctx.model);
+    let graph = complete_graph.subgraph(ids.iter().copied());
+    let boundary_edges = complete_graph
+        .dependency_edges()
+        .filter(|edge| ids.contains(edge.source()) != ids.contains(edge.target()))
+        .count();
     let (mut nk, mut langs) = (BTreeMap::new(), BTreeMap::new());
     let (mut prod, mut tests, mut generated) = (0, 0, 0);
     let mut dirs = BTreeSet::new();
@@ -280,8 +289,8 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
     let mut hotspots = elements
         .iter()
         .map(|e| {
-            let fi = graph.dependencies_to(&e.common.id).len();
-            let fo = graph.dependencies_from(&e.common.id).len();
+            let fi = complete_graph.dependencies_to(&e.common.id).len();
+            let fo = complete_graph.dependencies_from(&e.common.id).len();
             Hotspot {
                 id: e.common.id.clone(),
                 path: path(e),
@@ -359,7 +368,8 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
     entrypoints.sort_by(|left, right| left.path.cmp(&right.path));
     SummaryResponse {
         total_nodes: elements.len(),
-        total_edges: graph.dependency_edges().count(),
+        total_edges: graph.dependency_edges().count() + boundary_edges,
+        boundary_edges,
         components: weak_components(&graph),
         node_kinds: nk,
         languages: langs,
@@ -412,13 +422,11 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         .model
         .dependencies_from(&e.common.id)
         .into_iter()
-        .filter(|dependency| visible.contains(&dependency.target))
         .collect::<Vec<_>>();
     let rev = ctx
         .model
         .dependencies_to(&e.common.id)
         .into_iter()
-        .filter(|dependency| visible.contains(&dependency.source))
         .collect::<Vec<_>>();
     let parents = ctx
         .model
@@ -449,11 +457,11 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         .map_or_else(String::new, |c| c.parent.clone());
     let mut related_dependencies = deps
         .iter()
-        .map(|d| related_dependency(ctx, d, &d.target))
+        .map(|d| related_dependency(ctx, d, &d.target, visible.contains(&d.target)))
         .collect::<Vec<_>>();
     let mut related_reverse = rev
         .iter()
-        .map(|d| related_dependency(ctx, d, &d.source))
+        .map(|d| related_dependency(ctx, d, &d.source, visible.contains(&d.source)))
         .collect::<Vec<_>>();
     related_dependencies.sort_by(|left, right| {
         left.target_display_name
@@ -1309,7 +1317,12 @@ fn source(p: Option<Provenance>) -> String {
     }
     .into()
 }
-fn related_dependency(ctx: &DatasetContext, d: &Dependency, target: &str) -> RelatedDependency {
+fn related_dependency(
+    ctx: &DatasetContext,
+    d: &Dependency,
+    target: &str,
+    target_in_scope: bool,
+) -> RelatedDependency {
     let e = ctx.model.element(target);
     RelatedDependency {
         target_id: target.into(),
@@ -1323,6 +1336,11 @@ fn related_dependency(ctx: &DatasetContext, d: &Dependency, target: &str) -> Rel
         .into(),
         source: source(d.common.provenance),
         confidence: d.common.confidence.unwrap_or(1.0),
+        target_scope: if target_in_scope {
+            "in_scope"
+        } else {
+            "boundary"
+        },
     }
 }
 fn related_node(ctx: &DatasetContext, c: &Containment, id: &str) -> RelatedNode {
@@ -1439,6 +1457,41 @@ where
 mod hierarchy_tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[test]
+    fn test_scope_summary_and_node_report_production_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"test-a\",\"kind\":\"file\",\"name\":\"a_test.py\",\"tags\":[\"test\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"tests/a_test.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"prod-a\",\"kind\":\"file\",\"name\":\"a.py\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"src/a.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"prod-b\",\"kind\":\"file\",\"name\":\"b.py\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"src/b.py\"}}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"edge-a\",\"source\":\"test-a\",\"target\":\"prod-a\",\"kind\":\"import\"}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"edge-b\",\"source\":\"test-a\",\"target\":\"prod-b\",\"kind\":\"import\"}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let filter = RobotFilter {
+            scope: "tests".into(),
+            ..RobotFilter::default()
+        };
+
+        let overview = summary(&context, &filter);
+        assert_eq!(overview.total_nodes, 1);
+        assert_eq!(overview.total_edges, 2);
+        assert_eq!(overview.boundary_edges, 2);
+        assert_eq!(overview.components, 1);
+        let detail = node(&context, "test-a", &filter).unwrap();
+        assert_eq!(detail.total_dependencies, 2);
+        assert!(
+            detail
+                .dependencies
+                .iter()
+                .all(|edge| edge.target_scope == "boundary")
+        );
+    }
 
     #[test]
     fn semantic_tags_merge_search_filter_and_report_inheritance_provenance() {

@@ -987,6 +987,7 @@ struct PrimaryReadCli {
     /// Git worktree for repository-aware operations.
     #[arg(long, value_name = "PATH")]
     repo: Option<PathBuf>,
+    /// Select primary nodes. Dependency edges crossing the selection remain visible with boundary endpoints.
     #[arg(long, value_enum, default_value_t = Scope::All)]
     scope: Scope,
     #[arg(long, default_value = "all")]

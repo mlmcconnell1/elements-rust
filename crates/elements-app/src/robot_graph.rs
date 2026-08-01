@@ -59,6 +59,8 @@ pub struct GraphNode {
     pub language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_parent_id: Option<String>,
+    /// `in_scope` for selected nodes, `boundary` for dependency endpoints retained for context.
+    pub scope_role: &'static str,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -84,6 +86,10 @@ pub struct GraphResponse {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<DependencyRef>,
     pub containments: Vec<ContainmentRef>,
+    /// Number of selected nodes; boundary endpoint nodes are excluded.
+    pub in_scope_nodes: usize,
+    /// Dependency edges with exactly one selected endpoint.
+    pub boundary_edges: usize,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -150,7 +156,7 @@ pub fn budgeted_graph_response(
     let mut best = None;
     for count in 0..=ids.len() {
         let allowed = ids.iter().take(count).cloned().collect::<BTreeSet<_>>();
-        let page = graph_for_allowed(model, &graph, &allowed);
+        let page = graph_for_allowed(model, &graph, &allowed, false);
         let end = offset + count;
         let truncated = end < total_nodes;
         let candidate = make_budgeted_graph(
@@ -244,6 +250,8 @@ pub struct CyclesResponse {
     pub cycle_entries: Vec<CycleEntry>,
     pub cycle_count: usize,
     pub truncated: bool,
+    /// Incident dependency edges excluded from SCC calculation because one endpoint is out of scope.
+    pub boundary_edges: usize,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -261,6 +269,7 @@ pub struct HotspotEntry {
 #[derive(Debug, Serialize, PartialEq)]
 pub struct HotspotsResponse {
     pub hotspots: Vec<HotspotEntry>,
+    pub boundary_edges: usize,
 }
 
 #[must_use]
@@ -271,7 +280,7 @@ pub fn graph_response(model: &ArchitectureModel, filter: &GraphFilter) -> GraphR
         .filter(|n| filter.includes(n))
         .map(|n| n.common.id.clone())
         .collect::<BTreeSet<_>>();
-    graph_for_allowed(model, &graph, &allowed)
+    graph_for_allowed(model, &graph, &allowed, true)
 }
 
 /// Return a deterministic bounded graph neighborhood for long-lived viewers.
@@ -333,7 +342,7 @@ pub fn graph_page(
     let end = offset.saturating_add(page_ids.len()).min(total_nodes);
     let truncated = end < total_nodes;
     GraphPage {
-        graph: graph_for_allowed(model, &graph, &page_ids),
+        graph: graph_for_allowed(model, &graph, &page_ids, false),
         total_nodes,
         next_page_offset: truncated.then_some(end),
         truncated,
@@ -344,8 +353,29 @@ fn graph_for_allowed(
     model: &ArchitectureModel,
     graph: &ArchitectureGraph,
     allowed: &BTreeSet<String>,
+    retain_boundary: bool,
 ) -> GraphResponse {
-    let nodes = allowed
+    let boundary_ids = graph
+        .dependency_edges()
+        .filter_map(|edge| {
+            if !retain_boundary {
+                return None;
+            }
+            match (
+                allowed.contains(edge.source()),
+                allowed.contains(edge.target()),
+            ) {
+                (true, false) => Some(edge.target().to_owned()),
+                (false, true) => Some(edge.source().to_owned()),
+                _ => None,
+            }
+        })
+        .collect::<BTreeSet<_>>();
+    let visible = allowed
+        .union(&boundary_ids)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let nodes = visible
         .iter()
         .filter_map(|id| graph.node(id))
         .map(|n| GraphNode {
@@ -357,11 +387,19 @@ fn graph_for_allowed(
                 .primary_parent(&n.common.id)
                 .filter(|c| allowed.contains(&c.parent))
                 .map(|c| c.parent.clone()),
+            scope_role: if allowed.contains(&n.common.id) {
+                "in_scope"
+            } else {
+                "boundary"
+            },
         })
         .collect();
     let mut edges = graph
         .dependency_edges()
-        .filter(|e| allowed.contains(e.source()) && allowed.contains(e.target()))
+        .filter(|e| {
+            allowed.contains(e.source()) && allowed.contains(e.target())
+                || retain_boundary && (allowed.contains(e.source()) || allowed.contains(e.target()))
+        })
         .filter_map(|e| model.dependency(e.id()))
         .map(|e| DependencyRef {
             source_id: e.source.clone(),
@@ -395,6 +433,15 @@ fn graph_for_allowed(
         nodes,
         edges,
         containments,
+        in_scope_nodes: allowed.len(),
+        boundary_edges: if retain_boundary {
+            graph
+                .dependency_edges()
+                .filter(|edge| allowed.contains(edge.source()) != allowed.contains(edge.target()))
+                .count()
+        } else {
+            0
+        },
     }
 }
 
@@ -407,6 +454,11 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
         .map(|n| n.common.id.as_str())
         .collect::<Vec<_>>();
     let induced = graph.subgraph(keep);
+    let selected = induced.node_ids().collect::<BTreeSet<_>>();
+    let boundary_edges = graph
+        .dependency_edges()
+        .filter(|edge| selected.contains(edge.source()) != selected.contains(edge.target()))
+        .count();
     let mut values = cycles(&induced);
     let total_cycles = values.len();
     if let Some(limit) = filter.limit {
@@ -484,6 +536,7 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
         truncated: values.len() < total_cycles,
         cycles: values,
         cycle_entries: entries,
+        boundary_edges,
     }
 }
 
@@ -496,11 +549,16 @@ pub fn hotspots_response(model: &ArchitectureModel, filter: &GraphFilter) -> Hot
         .filter(|node| filter.includes(node))
         .map(|node| node.common.id.as_str())
         .collect::<Vec<_>>();
+    let selected = keep.iter().copied().collect::<BTreeSet<_>>();
+    let boundary_edges = graph
+        .dependency_edges()
+        .filter(|edge| selected.contains(edge.source()) != selected.contains(edge.target()))
+        .count();
     let induced = graph.subgraph(keep);
     let mut hotspots = induced
         .node_ids()
         .filter_map(|id| {
-            let metrics = degree_metrics(&induced, id)?;
+            let metrics = degree_metrics(&graph, id)?;
             let n = induced.node(id)?;
             let (rolled_in, rolled_out) = if n.kind == ElementKind::File {
                 (metrics.fan_in, metrics.fan_out)
@@ -522,7 +580,10 @@ pub fn hotspots_response(model: &ArchitectureModel, filter: &GraphFilter) -> Hot
         .collect::<Vec<_>>();
     hotspots.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
     hotspots.truncate(limit);
-    HotspotsResponse { hotspots }
+    HotspotsResponse {
+        hotspots,
+        boundary_edges,
+    }
 }
 
 fn rolled_degree(
@@ -720,6 +781,50 @@ mod tests {
     }
 
     #[test]
+    fn test_scope_retains_production_dependency_boundaries() {
+        let m = model(&[
+            r#"{"record_type":"element","id":"opaque-test-a","kind":"file","name":"a_test.py","tags":["test"]}"#,
+            r#"{"record_type":"element","id":"opaque-test-b","kind":"file","name":"b_test.py","tags":["test"]}"#,
+            r#"{"record_type":"element","id":"opaque-prod-a","kind":"file","name":"a.py"}"#,
+            r#"{"record_type":"element","id":"opaque-prod-b","kind":"file","name":"b.py"}"#,
+            r#"{"record_type":"dependency","id":"ta-pa","source":"opaque-test-a","target":"opaque-prod-a","kind":"import"}"#,
+            r#"{"record_type":"dependency","id":"ta-pb","source":"opaque-test-a","target":"opaque-prod-b","kind":"import"}"#,
+            r#"{"record_type":"dependency","id":"tb-pa","source":"opaque-test-b","target":"opaque-prod-a","kind":"import"}"#,
+        ]);
+        let filter = GraphFilter {
+            tests_only: true,
+            kinds: [ElementKind::File].into(),
+            ..GraphFilter::default()
+        };
+
+        let response = graph_response(&m, &filter);
+        assert_eq!(response.in_scope_nodes, 2);
+        assert_eq!(response.nodes.len(), 4);
+        assert_eq!(response.edges.len(), 3);
+        assert_eq!(response.boundary_edges, 3);
+        assert!(
+            response
+                .nodes
+                .iter()
+                .filter(|node| node.scope_role == "in_scope")
+                .count()
+                == 2
+        );
+        assert!(
+            response
+                .nodes
+                .iter()
+                .filter(|node| node.scope_role == "boundary")
+                .count()
+                == 2
+        );
+        assert_eq!(cycles_response(&m, &filter).boundary_edges, 3);
+        let hotspots = hotspots_response(&m, &filter);
+        assert_eq!(hotspots.boundary_edges, 3);
+        assert_eq!(hotspots.hotspots[0].fan_out, 2);
+    }
+
+    #[test]
     fn directory_graph_preserves_primary_source_containment_neighborhoods() {
         let m = model(&[
             r#"{"record_type":"element","id":"repo","kind":"codebase","name":"repo","semantic_locator":{"kind":"codebase"}}"#,
@@ -826,6 +931,7 @@ mod tests {
                 &m,
                 &ArchitectureGraph::from_model(&m),
                 &BTreeSet::from(["file:a".into()]),
+                false,
             ),
             16_000,
             3,
