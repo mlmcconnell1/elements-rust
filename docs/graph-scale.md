@@ -2,7 +2,7 @@
 
 `elements-core` includes a deterministic, dependency-free release-mode scale
 harness. It covers model and graph construction, strongly connected
-components, shortest paths, reverse closure, degree metrics, layer grouping,
+weakly connected dependency-graph components, shortest paths, reverse closure, degree metrics, layer grouping,
 and architecture rollup.
 
 ```bash

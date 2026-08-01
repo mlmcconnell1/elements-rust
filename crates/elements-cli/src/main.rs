@@ -808,7 +808,7 @@ enum PrimaryCommand {
     Init(PrimaryInitCli),
     /// Author, inspect, and validate semantic annotations for observed Elements.
     Enrich(EnrichCli),
-    /// Summarize the current structural architecture.
+    /// Summarize structure, including weakly connected components of the selected dependency graph.
     Summary(PrimaryReadCli),
     /// Resolve one exact Element ID or repository-relative path.
     Node(PrimaryExactCli),

@@ -34,7 +34,12 @@ pub struct SummaryResponse {
     pub total_edges: usize,
     /// Edges with exactly one endpoint selected by the scope/filter.
     pub boundary_edges: usize,
+    /// Compatibility alias for `weakly_connected_components`.
     pub components: usize,
+    /// Weakly connected components in the selected induced dependency graph.
+    /// Isolated nodes each count once; edge direction, self-loops, and parallel
+    /// edges do not change connectivity. Boundary endpoints are excluded.
+    pub weakly_connected_components: usize,
     pub node_kinds: BTreeMap<String, usize>,
     pub languages: BTreeMap<String, usize>,
     pub production_files: usize,
@@ -397,11 +402,13 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         })
         .collect::<Vec<_>>();
     entrypoints.sort_by(|left, right| left.path.cmp(&right.path));
+    let weakly_connected_components = weak_components(&graph);
     SummaryResponse {
         total_nodes: elements.len(),
         total_edges: graph.dependency_edges().count() + boundary_edges,
         boundary_edges,
-        components: weak_components(&graph),
+        components: weakly_connected_components,
+        weakly_connected_components,
         node_kinds: nk,
         languages: langs,
         production_files: prod,
@@ -1591,6 +1598,7 @@ mod hierarchy_tests {
         assert_eq!(overview.total_edges, 2);
         assert_eq!(overview.boundary_edges, 2);
         assert_eq!(overview.components, 1);
+        assert_eq!(overview.weakly_connected_components, 1);
         let detail = node(&context, "test-a", &filter).unwrap();
         assert_eq!(detail.total_dependencies, 2);
         assert!(
@@ -1605,6 +1613,39 @@ mod hierarchy_tests {
                 .iter()
                 .all(|edge| edge.target_scope == "boundary")
         );
+    }
+
+    #[test]
+    fn weak_component_metric_defines_isolates_loops_parallel_edges_and_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"test-a\",\"kind\":\"file\",\"name\":\"a_test.py\",\"tags\":[\"test\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"tests/a_test.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"test-b\",\"kind\":\"file\",\"name\":\"b_test.py\",\"tags\":[\"test\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"tests/b_test.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"test-c\",\"kind\":\"file\",\"name\":\"c_test.py\",\"tags\":[\"test\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"tests/c_test.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"test-d\",\"kind\":\"file\",\"name\":\"d_test.py\",\"tags\":[\"test\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"tests/d_test.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"prod\",\"kind\":\"file\",\"name\":\"prod.py\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"src/prod.py\"}}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"parallel-a\",\"source\":\"test-a\",\"target\":\"test-b\",\"kind\":\"import\"}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"parallel-b\",\"source\":\"test-a\",\"target\":\"test-b\",\"kind\":\"call\"}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"self\",\"source\":\"test-c\",\"target\":\"test-c\",\"kind\":\"call\"}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"boundary\",\"source\":\"test-d\",\"target\":\"prod\",\"kind\":\"import\"}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let overview = summary(
+            &context,
+            &RobotFilter {
+                scope: "tests".into(),
+                ..RobotFilter::default()
+            },
+        );
+
+        assert_eq!(overview.total_nodes, 4);
+        assert_eq!(overview.boundary_edges, 1);
+        assert_eq!(overview.weakly_connected_components, 3);
+        assert_eq!(overview.components, overview.weakly_connected_components);
     }
 
     #[test]

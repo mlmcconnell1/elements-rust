@@ -37,6 +37,17 @@ fn canonical_graph_requires_an_exact_anchor_and_uses_the_common_envelope() {
 }
 
 #[test]
+fn canonical_summary_names_weak_dependency_components() {
+    let dataset = fixture();
+    let response = run(&["summary", "--dataset", dataset.to_str().unwrap()]);
+    assert_eq!(
+        response["result"]["weakly_connected_components"],
+        response["result"]["components"]
+    );
+    assert!(response["result"]["weakly_connected_components"].is_number());
+}
+
+#[test]
 fn canonical_cycles_and_layers_share_projection_controls() {
     let dataset = fixture();
     for operation in ["cycles", "layers"] {
