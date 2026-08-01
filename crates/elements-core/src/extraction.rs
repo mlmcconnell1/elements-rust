@@ -45,6 +45,15 @@ pub enum ImportKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportFact {
+    /// Module named by the import statement. For `from pkg import name`, this
+    /// is `pkg`; `raw` remains the backwards-compatible resolution spelling.
+    pub module: Option<String>,
+    /// Name selected by a Python `from` import, before any local alias.
+    pub imported_name: Option<String>,
+    /// Resolved module target when the selected name is itself a submodule.
+    pub imported_path: Option<String>,
+    /// True when an `__init__.py` exposes a name from another module.
+    pub is_reexport: bool,
     pub raw: String,
     pub resolved_path: Option<String>,
     pub kind: ImportKind,

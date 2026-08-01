@@ -99,6 +99,9 @@ string_enum!(CargoTargetKind {
 
 string_enum!(DependencyKind {
     Import => "import",
+    RuntimeImport => "runtime_import",
+    SymbolImport => "symbol_import",
+    ReExport => "re_export",
     TypeReference => "type_reference",
     Call => "call",
     Implements => "implements",

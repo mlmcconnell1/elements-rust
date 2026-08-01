@@ -1136,26 +1136,72 @@ fn records_from_facts(
         }
         let source = &file_ids[&result.facts.path];
         for import in &result.facts.imports {
-            if let Some((_target_path, target)) =
-                resolve_internal_import(&result.facts, import, &file_ids, &rust_modules)
-            {
-                let dependency_id = format!("dependency:{source}:{target}:{}", import.raw);
-                if !dependency_ids.insert(dependency_id.clone()) {
-                    continue;
+            let runtime_target =
+                resolve_internal_import(&result.facts, import, &file_ids, &rust_modules);
+            if let Some((_target_path, target)) = runtime_target {
+                // Importing a sibling through the package facade while that
+                // facade is executing does not create a recursive file load.
+                if target != source || import.imported_name.is_none() {
+                    let dependency_id = format!("dependency:{source}:{target}:{}", import.raw);
+                    if dependency_ids.insert(dependency_id.clone()) {
+                        records.push(Record::Dependency(Dependency {
+                            common: dependency_common(
+                                RecordType::Dependency,
+                                dependency_id,
+                                import.confidence.get(),
+                            ),
+                            source: source.clone(),
+                            target: target.clone(),
+                            kind: if import.imported_name.is_some() {
+                                DependencyKind::RuntimeImport
+                            } else {
+                                DependencyKind::Import
+                            },
+                            direction: "outbound".into(),
+                            optional: false,
+                            extensions: BTreeMap::new(),
+                        }));
+                    }
                 }
-                records.push(Record::Dependency(Dependency {
-                    common: dependency_common(
-                        RecordType::Dependency,
-                        dependency_id,
-                        import.confidence.get(),
-                    ),
-                    source: source.clone(),
-                    target: target.clone(),
-                    kind: DependencyKind::Import,
-                    direction: "outbound".into(),
-                    optional: false,
-                    extensions: BTreeMap::new(),
-                }));
+            }
+            if let Some(name) = import.imported_name.as_deref() {
+                let structural_path = import
+                    .imported_path
+                    .as_ref()
+                    .or(import.resolved_path.as_ref());
+                if let Some(path) = structural_path
+                    && let Some(target) = file_ids.get(path)
+                {
+                    let kind = if import.is_reexport {
+                        DependencyKind::ReExport
+                    } else {
+                        DependencyKind::SymbolImport
+                    };
+                    let kind_name = serde_json::to_value(kind)
+                        .expect("dependency kind serializes")
+                        .as_str()
+                        .expect("dependency kind is a string")
+                        .to_owned();
+                    let dependency_id = format!("dependency:{source}:{target}:{kind_name}:{name}");
+                    if dependency_ids.insert(dependency_id.clone()) {
+                        records.push(Record::Dependency(Dependency {
+                            common: dependency_common(
+                                RecordType::Dependency,
+                                dependency_id,
+                                import.confidence.get(),
+                            ),
+                            source: source.clone(),
+                            target: target.clone(),
+                            kind,
+                            direction: "outbound".into(),
+                            optional: false,
+                            extensions: BTreeMap::from([(
+                                "imported_name".into(),
+                                serde_json::Value::String(name.into()),
+                            )]),
+                        }));
+                    }
+                }
             }
         }
     }
@@ -3413,6 +3459,61 @@ mod tests {
         assert!(first.records.iter().any(|record| matches!(record,
             Record::Element(element) if element.name == "main.py"
         )));
+    }
+
+    #[test]
+    fn python_from_imports_separate_runtime_symbol_and_reexport_edges() {
+        let repo = TempDir::new().expect("temp repo");
+        fs::create_dir_all(repo.path().join("sample")).expect("package");
+        fs::write(
+            repo.path().join("sample/__init__.py"),
+            "from .implementation import exported\n__all__ = ['exported']\n",
+        )
+        .expect("facade");
+        fs::write(
+            repo.path().join("sample/implementation.py"),
+            "def exported(): pass\n",
+        )
+        .expect("implementation");
+        fs::write(repo.path().join("sample/tool.py"), "VALUE = 1\n").expect("submodule");
+        fs::write(repo.path().join("consumer.py"), "from sample import tool\n").expect("consumer");
+
+        let output = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["python".into()]),
+            },
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .expect("generate Python scaffold");
+        let dependencies = output
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Dependency(dependency) => Some(dependency),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(dependencies.iter().any(|dependency| {
+            dependency.kind == DependencyKind::RuntimeImport
+                && dependency.extensions.get("imported_name") == None
+        }));
+        assert!(dependencies.iter().any(|dependency| {
+            dependency.kind == DependencyKind::SymbolImport
+                && dependency.extensions.get("imported_name")
+                    == Some(&serde_json::Value::String("tool".into()))
+        }));
+        assert!(dependencies.iter().any(|dependency| {
+            dependency.kind == DependencyKind::ReExport
+                && dependency.extensions.get("imported_name")
+                    == Some(&serde_json::Value::String("exported".into()))
+        }));
+        assert!(
+            dependencies
+                .iter()
+                .all(|dependency| dependency.source != dependency.target)
+        );
     }
 
     #[test]

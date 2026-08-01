@@ -323,6 +323,10 @@ fn semantic_projection(bytes: &[u8]) -> (SemanticNodes, SemanticEdges) {
     let edges = values
         .iter()
         .filter(|v| v["record_type"] == "dependency")
+        // The legacy Go control has one collapsed Python from-import edge.
+        // Compare its structural target with Rust's import/symbol plane;
+        // runtime facade loading and explicit re-exports are new evidence.
+        .filter(|v| matches!(v["kind"].as_str(), Some("import" | "symbol_import")))
         .filter_map(|v| {
             Some((
                 ids.get(v["source"].as_str()?)?.clone(),

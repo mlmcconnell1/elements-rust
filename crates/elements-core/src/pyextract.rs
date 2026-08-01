@@ -3,7 +3,7 @@ use crate::extraction::{
     Confidence, ExtractionInput, ExtractionResult, ExtractionWarning, Extractor, ExtractorError,
     FileFacts, ImportFact, ImportKind, SymbolFact, SymbolKind,
 };
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PythonExtractor;
@@ -93,12 +93,22 @@ fn imports(
     w: &mut Vec<ExtractionWarning>,
 ) -> Vec<ImportFact> {
     let mut out = Vec::new();
+    let explicit_exports = explicit_exports(src);
     for statement in logical_statements(path, src, w) {
         for code in statement.code.split(';').map(str::trim) {
             if let Some(names) = code.strip_prefix("import ") {
                 for raw in comma_separated(names) {
                     if let Some(raw) = raw.split_whitespace().next() {
-                        out.push(import(root, path, module, raw, statement.line, w));
+                        out.push(import(
+                            root,
+                            path,
+                            module,
+                            raw,
+                            None,
+                            false,
+                            statement.line,
+                            w,
+                        ));
                     }
                 }
             } else if let Some(rest) = code.strip_prefix("from ") {
@@ -111,21 +121,38 @@ fn imports(
                     w.push(import_syntax_warning(path, statement.line));
                 } else if raw.chars().all(|c| c == '.') {
                     for name in comma_separated(names) {
-                        if let Some(name) = name.split_whitespace().next()
+                        if let Some((name, binding)) = imported_binding(name)
                             && name != "*"
                         {
                             out.push(import(
                                 root,
                                 path,
                                 module,
-                                &format!("{raw}{name}"),
+                                raw,
+                                Some(name),
+                                explicit_exports.contains(binding),
                                 statement.line,
                                 w,
                             ));
                         }
                     }
                 } else {
-                    out.push(import(root, path, module, raw, statement.line, w));
+                    for name in comma_separated(names) {
+                        if let Some((name, binding)) = imported_binding(name)
+                            && name != "*"
+                        {
+                            out.push(import(
+                                root,
+                                path,
+                                module,
+                                raw,
+                                Some(name),
+                                explicit_exports.contains(binding),
+                                statement.line,
+                                w,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -282,6 +309,47 @@ fn comma_separated(names: &str) -> impl Iterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
+fn imported_binding(name: &str) -> Option<(&str, &str)> {
+    let mut parts = name.split_whitespace();
+    let imported = parts.next()?;
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("as"), Some(binding), None) => Some((imported, binding)),
+        (None, None, None) => Some((imported, imported)),
+        _ => None,
+    }
+}
+
+fn explicit_exports(src: &str) -> BTreeSet<String> {
+    let Some((_, tail)) = src.split_once("__all__") else {
+        return BTreeSet::new();
+    };
+    let Some(start) = tail.find('[') else {
+        return BTreeSet::new();
+    };
+    let tail = &tail[start + 1..];
+    let Some(end) = tail.find(']') else {
+        return BTreeSet::new();
+    };
+    let mut exports = BTreeSet::new();
+    let mut chars = tail[..end].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\'' && ch != '"' {
+            continue;
+        }
+        let mut name = String::new();
+        for next in chars.by_ref() {
+            if next == ch {
+                break;
+            }
+            name.push(next);
+        }
+        if !name.is_empty() {
+            exports.insert(name);
+        }
+    }
+    exports
+}
+
 fn import_syntax_warning(path: &Path, line: usize) -> ExtractionWarning {
     ExtractionWarning {
         code: "python.import_unsupported".into(),
@@ -295,11 +363,16 @@ fn import(
     path: &Path,
     module: &str,
     raw: &str,
+    imported_name: Option<&str>,
+    explicit_reexport: bool,
     line: usize,
     w: &mut Vec<ExtractionWarning>,
 ) -> ImportFact {
-    let absolute = resolve(module, raw);
+    let is_package_init = path.file_name().is_some_and(|name| name == "__init__.py");
+    let absolute = resolve(module, raw, is_package_init);
     let resolved = module_file(root, &absolute);
+    let imported_path =
+        imported_name.and_then(|name| module_file(root, &format!("{absolute}.{name}")));
     let (kind, c) = if raw.starts_with('.') && resolved.is_none() {
         w.push(ExtractionWarning {
             code: "python.import_unresolved".into(),
@@ -318,19 +391,25 @@ fn import(
         (ImportKind::External, 0.7)
     };
     ImportFact {
-        raw: raw.into(),
+        module: imported_name.map(|_| raw.to_owned()),
+        imported_name: imported_name.map(str::to_owned),
+        imported_path,
+        is_reexport: is_package_init && explicit_reexport,
+        raw: raw.to_owned(),
         resolved_path: resolved,
         kind,
         confidence: Confidence::new(c).expect("valid"),
     }
 }
-fn resolve(module: &str, raw: &str) -> String {
+fn resolve(module: &str, raw: &str, is_package_init: bool) -> String {
     let dots = raw.chars().take_while(|c| *c == '.').count();
     if dots == 0 {
         return raw.into();
     }
     let mut v = module.split('.').collect::<Vec<_>>();
-    v.pop();
+    if !is_package_init {
+        v.pop();
+    }
     for _ in 1..dots {
         v.pop();
     }
@@ -644,7 +723,18 @@ from .other import (
             .iter()
             .map(|fact| fact.raw.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(raw, ["os", "json", ".util", ".other"]);
+        assert_eq!(raw, ["os", "json", ".", ".other", ".other"]);
+        let selected = result
+            .facts
+            .imports
+            .iter()
+            .filter_map(|fact| fact.imported_name.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(selected, ["util", "first", "second"]);
+        assert_eq!(
+            result.facts.imports[2].imported_path.as_deref(),
+            Some("app/util.py")
+        );
         assert!(
             result
                 .facts
@@ -679,5 +769,42 @@ from .other import (
         assert_eq!(result.warnings.len(), 1);
         assert_eq!(result.warnings[0].code, "python.import_unsupported");
         assert_eq!(result.warnings[0].line, Some(1));
+    }
+
+    #[test]
+    fn from_import_keeps_facade_selected_name_and_submodule_target() {
+        let repo = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join("package/module")).unwrap();
+        fs::write(repo.path().join("package/__init__.py"), "").unwrap();
+        fs::write(repo.path().join("package/submodule.py"), "").unwrap();
+        fs::write(repo.path().join("package/module/__init__.py"), "").unwrap();
+
+        let result = run(
+            repo.path(),
+            "consumer.py",
+            b"from package.module import symbol\nfrom package import submodule\n",
+        );
+        assert_eq!(result.facts.imports.len(), 2);
+        assert_eq!(
+            result.facts.imports[0].module.as_deref(),
+            Some("package.module")
+        );
+        assert_eq!(
+            result.facts.imports[0].imported_name.as_deref(),
+            Some("symbol")
+        );
+        assert_eq!(
+            result.facts.imports[0].resolved_path.as_deref(),
+            Some("package/module/__init__.py")
+        );
+        assert_eq!(result.facts.imports[0].imported_path, None);
+        assert_eq!(
+            result.facts.imports[1].resolved_path.as_deref(),
+            Some("package/__init__.py")
+        );
+        assert_eq!(
+            result.facts.imports[1].imported_path.as_deref(),
+            Some("package/submodule.py")
+        );
     }
 }

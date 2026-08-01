@@ -108,6 +108,25 @@ as `direct_import`; imports involving a package endpoint are reported as
 `el:file-*` IDs as package references change to `direct_import` consistently in
 node, graph, and cycle output.
 
+Python `from package.module import name` scaffolds two different relationship
+planes. `runtime_import` records the module file Python executes, while
+`symbol_import` records the selected name's defining module (or a resolvable
+`package.name` submodule). When the source is `__init__.py`, that structural edge
+is `re_export` instead. The selected spelling is retained as the dependency's
+`imported_name` extension. Package-facade self-loads are omitted, so cycle reports
+do not turn `from . import sibling` into an artificial self-cycle; cycles through
+distinct runtime module files remain genuine.
+
+The 2026-08-01 HHP-Lab re-evaluation used a fresh Python-only scaffold and
+reported five file SCCs with the new relationship kinds. The CLI SCC
+(`cli/__init__.py` -> `cli/main.py` -> `cli/commands.py` -> the `cli` facade) is
+a genuine package-initialization cycle. The recipe-executor SCC is different:
+`recipe/probes.py` imports the executor inside a function, so it is a real lazy
+dependency but not a module-initialization cycle. It is no longer confused with
+the executor facade's 51 explicit `__all__` re-exports. This also records the
+remaining coverage boundary: cycle analysis does not yet distinguish module-scope
+and function-local runtime imports.
+
 For every command family, capture `--help`, missing arguments, invalid enum/filter,
 missing file, unreadable repository, and unsupported output format. TOON support is
 captured separately from the documented fallback-to-JSON diagnostic.

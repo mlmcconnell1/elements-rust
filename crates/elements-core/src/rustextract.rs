@@ -159,6 +159,10 @@ fn extract_items(items: &[Item], facts: &mut FileFacts, repo_root: &Path, relati
                 facts
                     .imports
                     .extend(paths.into_iter().map(|raw| ImportFact {
+                        module: None,
+                        imported_name: None,
+                        imported_path: None,
+                        is_reexport: false,
                         kind: classify_import(&raw),
                         raw,
                         resolved_path: None,
@@ -286,6 +290,10 @@ fn extract_items(items: &[Item], facts: &mut FileFacts, repo_root: &Path, relati
             Item::ExternCrate(value) => {
                 let raw = value.ident.to_string();
                 facts.imports.push(ImportFact {
+                    module: None,
+                    imported_name: None,
+                    imported_path: None,
+                    is_reexport: false,
                     kind: classify_import(&raw),
                     raw,
                     resolved_path: None,
@@ -302,6 +310,10 @@ fn extract_items(items: &[Item], facts: &mut FileFacts, repo_root: &Path, relati
                 )
                 .map(|path| slash_path(&path));
                 facts.imports.push(ImportFact {
+                    module: None,
+                    imported_name: None,
+                    imported_path: None,
+                    is_reexport: false,
                     raw,
                     kind: if resolved_path.is_some() {
                         ImportKind::Internal
