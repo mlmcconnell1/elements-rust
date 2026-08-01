@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use elements_core::{ArchitectureGraph, ArchitectureModel, cycles, degree_metrics};
 use elements_schema::{Element, ElementKind, Provenance};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Default)]
 pub struct GraphFilter {
@@ -49,7 +50,7 @@ pub struct NodeRef {
     pub display_name: String,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct GraphNode {
     pub id: String,
     pub kind: ElementKind,
@@ -63,7 +64,7 @@ pub struct GraphNode {
     pub scope_role: &'static str,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct DependencyRef {
     pub source_id: String,
     pub target_id: String,
@@ -72,7 +73,7 @@ pub struct DependencyRef {
     pub confidence: f64,
     pub source: String,
 }
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ContainmentRef {
     pub parent_id: String,
     pub child_id: String,
@@ -112,6 +113,10 @@ pub struct GraphBudgetMetadata {
     pub returned_edges: usize,
     pub returned_containments: usize,
     pub omitted_sections: Vec<String>,
+    /// Digest of the complete filtered graph shared by every page.
+    pub result_witness: String,
+    /// Edge and containment endpoints are stable element IDs, including across pages.
+    pub endpoint_identity: &'static str,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -138,34 +143,32 @@ pub fn budgeted_graph_response(
     byte_budget: usize,
     continuation_token: Option<&str>,
 ) -> Result<BudgetedGraphResponse, String> {
-    let offset = decode_graph_budget_token(continuation_token)?;
     let complete = graph_response(model, filter);
+    let witness = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&complete).map_err(|e| e.to_string())?)
+    );
+    let offset = decode_graph_budget_token(continuation_token, &witness)?;
     let total_nodes = complete.nodes.len();
-    if offset > total_nodes {
-        return Err("graph continuation token is beyond the available nodes".into());
-    }
     let total_edges = complete.edges.len();
     let total_containments = complete.containments.len();
-    let ids = complete
-        .nodes
-        .iter()
-        .skip(offset)
-        .map(|node| node.id.clone())
-        .collect::<Vec<_>>();
-    let graph = ArchitectureGraph::from_model(model);
+    let total_units = total_nodes + total_edges + total_containments;
+    if offset > total_units {
+        return Err("graph continuation token is beyond the available structural result".into());
+    }
     let mut best = None;
-    for count in 0..=ids.len() {
-        let allowed = ids.iter().take(count).cloned().collect::<BTreeSet<_>>();
-        let page = graph_for_allowed(model, &graph, &allowed, false);
+    for count in 0..=total_units.saturating_sub(offset) {
+        let page = graph_unit_slice(&complete, offset, count);
         let end = offset + count;
-        let truncated = end < total_nodes;
+        let truncated = end < total_units;
         let candidate = make_budgeted_graph(
             page,
             byte_budget,
             total_nodes,
             total_edges,
             total_containments,
-            truncated.then(|| format!("graph-budget-v1:{end}")),
+            &witness,
+            truncated.then(|| format!("graph-budget-v2:{}:{end}", &witness[..16])),
         );
         let size = serde_json::to_vec_pretty(&candidate)
             .map_err(|error| format!("serialize graph budget response: {error}"))?
@@ -175,13 +178,48 @@ pub fn budgeted_graph_response(
             break;
         }
         // A resumable page must advance. Accept an empty page only for an empty/exhausted graph.
-        if count > 0 || offset == total_nodes {
+        if count > 0 || offset == total_units {
             best = Some(candidate);
         }
     }
     best.ok_or_else(|| {
-        format!("byte budget {byte_budget} is too small for graph response metadata")
+        let minimum = make_budgeted_graph(graph_unit_slice(&complete, offset, 1), byte_budget,
+            total_nodes, total_edges, total_containments, &witness,
+            (offset + 1 < total_units).then(|| format!("graph-budget-v2:{}:{}", &witness[..16], offset + 1)));
+        let bytes = serde_json::to_vec_pretty(&minimum).map_or(0, |value| value.len() + 1);
+        format!("byte budget {byte_budget} is too small; minimum indivisible structural unit requires {bytes} bytes")
     })
+}
+
+fn graph_unit_slice(complete: &GraphResponse, offset: usize, count: usize) -> GraphResponse {
+    let end = offset.saturating_add(count);
+    let nodes_end = complete.nodes.len();
+    let edges_end = nodes_end + complete.edges.len();
+    GraphResponse {
+        nodes: complete
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i >= offset && *i < end)
+            .map(|(_, v)| v.clone())
+            .collect(),
+        edges: complete
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| nodes_end + *i >= offset && nodes_end + *i < end)
+            .map(|(_, v)| v.clone())
+            .collect(),
+        containments: complete
+            .containments
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| edges_end + *i >= offset && edges_end + *i < end)
+            .map(|(_, v)| v.clone())
+            .collect(),
+        in_scope_nodes: complete.in_scope_nodes,
+        boundary_edges: complete.boundary_edges,
+    }
 }
 
 fn make_budgeted_graph(
@@ -190,6 +228,7 @@ fn make_budgeted_graph(
     total_nodes: usize,
     total_edges: usize,
     total_containments: usize,
+    result_witness: &str,
     continuation_token: Option<String>,
 ) -> BudgetedGraphResponse {
     let returned_nodes = graph.nodes.len();
@@ -217,18 +256,26 @@ fn make_budgeted_graph(
             returned_edges,
             returned_containments,
             omitted_sections,
+            result_witness: format!("sha256:{result_witness}"),
+            endpoint_identity: "stable_element_id_across_pages",
         },
         continuation_token,
         truncated,
     }
 }
 
-fn decode_graph_budget_token(token: Option<&str>) -> Result<usize, String> {
+fn decode_graph_budget_token(token: Option<&str>, witness: &str) -> Result<usize, String> {
     let Some(token) = token else { return Ok(0) };
-    token
-        .strip_prefix("graph-budget-v1:")
-        .and_then(|offset| offset.parse().ok())
-        .ok_or_else(|| "invalid graph continuation token".into())
+    let mut parts = token
+        .strip_prefix("graph-budget-v2:")
+        .unwrap_or_default()
+        .split(':');
+    let token_witness = parts.next();
+    let offset = parts.next().and_then(|value| value.parse().ok());
+    if token_witness != Some(&witness[..16]) || parts.next().is_some() || offset.is_none() {
+        return Err("invalid or stale graph continuation token".into());
+    }
+    Ok(offset.unwrap_or_default())
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -967,7 +1014,8 @@ mod tests {
             3,
             2,
             0,
-            Some("graph-budget-v1:1".into()),
+            &"0".repeat(64),
+            Some("graph-budget-v2:0000000000000000:1".into()),
         ))
         .unwrap()
         .len()
@@ -977,9 +1025,11 @@ mod tests {
         assert!(first.graph.edges.is_empty());
         assert_eq!(first.budget.total_nodes, 3);
         assert_eq!(first.budget.total_edges, 2);
-        assert_eq!(
-            first.continuation_token.as_deref(),
-            Some("graph-budget-v1:1")
+        assert!(
+            first
+                .continuation_token
+                .as_deref()
+                .is_some_and(|token| token.starts_with("graph-budget-v2:"))
         );
         assert!(serde_json::to_vec_pretty(&first).unwrap().len() < one_node_size);
         let second =
@@ -1011,27 +1061,39 @@ mod tests {
                 ));
             }
         }
+        let dependency_count = records.len() - 40;
+        for child in 1..40 {
+            records.push(format!(
+                r#"{{"record_type":"containment","id":"contains-{child:02}","parent":"file:00","child":"file:{child:02}","containment_type":"declaration","is_primary":true}}"#
+            ));
+        }
         let refs = records.iter().map(String::as_str).collect::<Vec<_>>();
         let m = model(&refs);
         let budget = 1_400;
         let mut token = None;
         let mut seen = BTreeSet::new();
+        let mut seen_edges = BTreeSet::new();
+        let mut seen_containments = BTreeSet::new();
+        let all_ids = (0..40)
+            .map(|index| format!("file:{index:02}"))
+            .collect::<BTreeSet<_>>();
         loop {
             let page =
                 budgeted_graph_response(&m, &GraphFilter::default(), budget, token.as_deref())
                     .unwrap();
             assert!(serde_json::to_vec_pretty(&page).unwrap().len() < budget);
             assert!(page.graph.edges.iter().all(|edge| {
-                page.graph
-                    .nodes
-                    .iter()
-                    .any(|node| node.id == edge.source_id)
-                    && page
-                        .graph
-                        .nodes
-                        .iter()
-                        .any(|node| node.id == edge.target_id)
+                all_ids.contains(&edge.source_id) && all_ids.contains(&edge.target_id)
             }));
+            for edge in &page.graph.edges {
+                assert!(seen_edges.insert((edge.source_id.clone(), edge.target_id.clone())));
+            }
+            for containment in &page.graph.containments {
+                assert!(
+                    seen_containments
+                        .insert((containment.parent_id.clone(), containment.child_id.clone()))
+                );
+            }
             for node in &page.graph.nodes {
                 assert!(seen.insert(node.id.clone()), "continuation repeated a node");
             }
@@ -1041,5 +1103,23 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 40);
+        assert_eq!(seen_edges.len(), dependency_count);
+        assert_eq!(seen_containments.len(), 39);
+
+        let first = budgeted_graph_response(&m, &GraphFilter::default(), 30_000, None).unwrap();
+        let changed = model(&[
+            r#"{"record_type":"element","id":"different","kind":"file","name":"different"}"#,
+        ]);
+        assert!(
+            budgeted_graph_response(
+                &changed,
+                &GraphFilter::default(),
+                30_000,
+                first.continuation_token.as_deref()
+            )
+            .is_err()
+        );
+        let error = budgeted_graph_response(&m, &GraphFilter::default(), 1, None).unwrap_err();
+        assert!(error.contains("minimum indivisible structural unit requires"));
     }
 }
