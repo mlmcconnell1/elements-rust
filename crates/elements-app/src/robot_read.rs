@@ -1,7 +1,7 @@
 //! Stable summary, node, and search services shared by CLI and session clients.
 
 use crate::{DatasetContext, ErrorKind, MachineError, robot_graph::dependency_kind};
-use elements_core::{ArchitectureGraph, LookupError, cycles};
+use elements_core::{ArchitectureGraph, LookupError, cycles, degree_metrics};
 use elements_schema::{
     Containment, ContainmentType, Dependency, Element, ElementKind, Origin, Provenance,
 };
@@ -68,6 +68,16 @@ pub struct Hotspot {
     pub path: String,
     pub fan_in: usize,
     pub fan_out: usize,
+    /// Incoming dependency relations, including parallel relation kinds.
+    pub incoming_edges: usize,
+    /// Distinct source nodes with a dependency on this node.
+    pub unique_dependent_nodes: usize,
+    /// Outgoing dependency relations, including parallel relation kinds.
+    pub outgoing_edges: usize,
+    /// Distinct target nodes this node depends on.
+    pub unique_dependency_nodes: usize,
+    /// Formula used by `score`.
+    pub score_basis: &'static str,
     pub score: usize,
 }
 #[derive(Debug, Serialize)]
@@ -108,7 +118,7 @@ pub struct PackageSummary {
     pub test_files: usize,
     pub has_tests: bool,
     pub is_test_only: bool,
-    /// LOC owned by this package and all structurally nested packages.
+    /// Default package LOC measure: this package and all structurally nested packages.
     pub loc: usize,
     /// Explicit alias for recursive package LOC.
     pub recursive_loc: usize,
@@ -185,6 +195,14 @@ pub struct NodeResponse {
     pub primary_parent_id: String,
     pub fan_in: usize,
     pub fan_out: usize,
+    /// Incoming dependency relations, including parallel relation kinds.
+    pub incoming_edges: usize,
+    /// Distinct source nodes with a dependency on this node.
+    pub unique_dependent_nodes: usize,
+    /// Outgoing dependency relations, including parallel relation kinds.
+    pub outgoing_edges: usize,
+    /// Distinct target nodes this node depends on.
+    pub unique_dependency_nodes: usize,
     pub rolled_up_fan_in: usize,
     pub rolled_up_fan_out: usize,
     pub total_dependencies: usize,
@@ -329,11 +347,18 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         .map(|e| {
             let fi = complete_graph.dependencies_to(&e.common.id).len();
             let fo = complete_graph.dependencies_from(&e.common.id).len();
+            let metrics = degree_metrics(&complete_graph, &e.common.id)
+                .expect("summary element must exist in the complete graph");
             Hotspot {
                 id: e.common.id.clone(),
                 path: path(e),
                 fan_in: fi,
                 fan_out: fo,
+                incoming_edges: fi,
+                unique_dependent_nodes: metrics.unique_fan_in,
+                outgoing_edges: fo,
+                unique_dependency_nodes: metrics.unique_fan_out,
+                score_basis: "incoming_edges + outgoing_edges",
                 score: fi + fo,
             }
         })
@@ -818,6 +843,18 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         primary_parent_id: primary,
         fan_in: rev.len(),
         fan_out: deps.len(),
+        incoming_edges: rev.len(),
+        unique_dependent_nodes: rev
+            .iter()
+            .map(|edge| &edge.source)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        outgoing_edges: deps.len(),
+        unique_dependency_nodes: deps
+            .iter()
+            .map(|edge| &edge.target)
+            .collect::<BTreeSet<_>>()
+            .len(),
         rolled_up_fan_in: rev.len(),
         rolled_up_fan_out: deps.len(),
         total_dependencies: deps.len(),
@@ -1963,6 +2000,21 @@ mod hierarchy_tests {
         assert_eq!(overview.boundary_edges, 1);
         assert_eq!(overview.weakly_connected_components, 3);
         assert_eq!(overview.components, overview.weakly_connected_components);
+        let target = overview
+            .hotspots
+            .iter()
+            .find(|entry| entry.id == "test-b")
+            .unwrap();
+        assert_eq!(
+            (target.incoming_edges, target.unique_dependent_nodes),
+            (2, 1)
+        );
+        assert_eq!(target.score_basis, "incoming_edges + outgoing_edges");
+        let source = node(&context, "test-a", &RobotFilter::default()).unwrap();
+        assert_eq!(
+            (source.outgoing_edges, source.unique_dependency_nodes),
+            (2, 1)
+        );
     }
 
     #[test]

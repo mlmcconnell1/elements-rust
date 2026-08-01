@@ -1603,13 +1603,16 @@ fn execute_structural(
             serde_json::to_value(search(context, query, &read_filter(&invocation.options)))
         }
         StructuralCommand::Graph(query) => {
-            let mut anchored_filter =
-                graph_anchor_filter(context, query, &filter, invocation.options.compact)?;
+            let mut anchored_filter = graph_anchor_filter(context, query, &filter)?;
             if invocation.options.kinds.0.is_empty() {
                 anchored_filter.kinds.clear();
             }
             let mut graph = graph_response(&context.model, &anchored_filter);
-            if let Some(limit) = invocation.options.limit {
+            if let Some(limit) = invocation
+                .options
+                .limit
+                .or(invocation.options.compact.then_some(25))
+            {
                 bound_graph_units(&mut graph, limit);
             }
             serde_json::to_value(graph)
@@ -1679,7 +1682,6 @@ fn graph_anchor_filter(
     context: &DatasetContext,
     query: &str,
     base: &GraphFilter,
-    compact: bool,
 ) -> Result<GraphFilter, MachineError> {
     let resolved = node(context, query, &RobotFilter::default())?;
     let anchor_id = resolved.id.clone();
@@ -1699,11 +1701,7 @@ fn graph_anchor_filter(
     prioritized.extend(resolved.parents.into_iter().map(|parent| parent.related_id));
     prioritized.extend(resolved.children.into_iter().map(|child| child.related_id));
     let mut neighborhood = BTreeSet::new();
-    let node_limit = base.limit.or(compact.then_some(25)).unwrap_or(usize::MAX);
     for id in prioritized {
-        if neighborhood.len() == node_limit {
-            break;
-        }
         neighborhood.insert(id);
     }
     if let Some(allowed) = &base.allowed_ids {
@@ -6440,6 +6438,52 @@ mod tests {
             assert!(stdout.is_empty());
             assert!(!stderr.is_empty());
         }
+    }
+
+    #[test]
+    fn compact_graph_reports_implicit_selection_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let mut records = vec![
+            serde_json::json!({"record_type":"element","id":"anchor","kind":"file","name":"anchor.py","semantic_locator":{"kind":"file","language":"python","repo_relative_path":"anchor.py"}}).to_string(),
+        ];
+        for index in 0..30 {
+            records.push(
+                serde_json::json!({"record_type":"element","id":format!("node-{index:02}"),"kind":"file","name":format!("node_{index:02}.py"),"semantic_locator":{"kind":"file","language":"python","repo_relative_path":format!("node_{index:02}.py")}}).to_string(),
+            );
+            records.push(
+                serde_json::json!({"record_type":"dependency","id":format!("edge-{index:02}"),"source":"anchor","target":format!("node-{index:02}"),"kind":"import"}).to_string(),
+            );
+        }
+        fs::write(root.path().join("data.jsonl"), records.join("\n")).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = run_from(
+            [
+                "x",
+                "graph",
+                "anchor",
+                "--dataset",
+                "data.jsonl",
+                "--compact",
+            ],
+            root.path(),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(
+            status,
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let graph: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let graph = &graph["result"];
+        assert_eq!(graph["selection_limit"], 25, "{graph:#}");
+        assert_eq!(graph["selection_total_items"], 61);
+        assert_eq!(graph["selection_truncated"], true);
+        assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(graph["edges"].as_array().unwrap().len(), 24);
+        assert!(stderr.is_empty());
     }
 
     #[test]

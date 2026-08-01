@@ -1346,6 +1346,14 @@ pub struct NodeProjection {
     pub primary_parent_id: String,
     pub fan_in: usize,
     pub fan_out: usize,
+    #[serde(default)]
+    pub incoming_edges: usize,
+    #[serde(default)]
+    pub unique_dependent_nodes: usize,
+    #[serde(default)]
+    pub outgoing_edges: usize,
+    #[serde(default)]
+    pub unique_dependency_nodes: usize,
     pub rolled_up_fan_in: usize,
     pub rolled_up_fan_out: usize,
     pub total_dependencies: usize,
