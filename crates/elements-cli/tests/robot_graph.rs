@@ -53,3 +53,29 @@ fn canonical_cycles_and_layers_share_projection_controls() {
         assert_eq!(response["bounds"]["truncated"], false);
     }
 }
+
+#[test]
+fn canonical_layers_discloses_unlabeled_example_caps() {
+    let dataset = fixture();
+    let response = run(&[
+        "layers",
+        "--dataset",
+        dataset.to_str().unwrap(),
+        "--limit",
+        "1",
+    ]);
+    let result = &response["result"];
+    assert_eq!(result["total_layers"], 0);
+    assert_eq!(result["layers_returned"], 0);
+    assert_eq!(result["layers_truncated"], false);
+    assert_eq!(result["unlabeled_total"], 4);
+    assert_eq!(result["unlabeled_returned"], 1);
+    assert_eq!(result["unlabeled_truncated"], true);
+    assert_eq!(
+        result["truncated_sections"],
+        serde_json::json!(["unlabeled_examples"])
+    );
+    assert_eq!(result["truncated"], true);
+    assert_eq!(response["bounds"]["truncated"], false);
+    assert!(response["continuation_token"].is_null());
+}

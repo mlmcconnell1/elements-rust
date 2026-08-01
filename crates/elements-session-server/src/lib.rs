@@ -1284,12 +1284,21 @@ impl<W: Write> Server<W> {
                 let mut value = serde_json::to_value(value).map_err(io::Error::other)?;
                 if kinds_truncated {
                     value["truncated"] = Value::Bool(true);
+                    append_truncated_section(&mut value, "requested_kinds");
                 }
-                if let Some(groups) = value.get_mut("layers").and_then(Value::as_array_mut)
-                    && groups.len() > page_size
-                {
-                    groups.truncate(page_size);
+                let layers_returned = value
+                    .get_mut("layers")
+                    .and_then(Value::as_array_mut)
+                    .filter(|groups| groups.len() > page_size)
+                    .map(|groups| {
+                        groups.truncate(page_size);
+                        groups.len()
+                    });
+                if let Some(layers_returned) = layers_returned {
                     value["truncated"] = Value::Bool(true);
+                    value["layers_returned"] = json!(layers_returned);
+                    value["layers_truncated"] = Value::Bool(true);
+                    append_truncated_section(&mut value, "layers");
                 }
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
@@ -2317,6 +2326,20 @@ impl<W: Write> Server<W> {
                 }),
             },
         )
+    }
+}
+
+fn append_truncated_section(value: &mut Value, section: &str) {
+    let sections = value
+        .as_object_mut()
+        .expect("layer response serializes as an object")
+        .entry("truncated_sections")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let sections = sections
+        .as_array_mut()
+        .expect("truncated_sections serializes as an array");
+    if !sections.iter().any(|candidate| candidate == section) {
+        sections.push(Value::String(section.to_owned()));
     }
 }
 

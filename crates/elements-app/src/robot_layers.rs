@@ -32,7 +32,12 @@ pub struct LayerGroup {
     pub source: String,
     pub node_ids: Vec<String>,
     pub nodes: Vec<LayerNode>,
+    /// Total members before the per-layer example cap.
     pub count: usize,
+    /// Members present in `nodes` and `node_ids`.
+    pub returned: usize,
+    /// Whether the per-layer example cap omitted members.
+    pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub top_dirs: Vec<String>,
 }
@@ -47,9 +52,23 @@ pub struct LayersResponse {
     pub architectural_node_total: usize,
     pub architectural_node_covered: usize,
     pub layers: Vec<LayerGroup>,
+    /// Bounded examples of nodes without an effective layer assignment.
     pub unlabeled: Vec<String>,
+    /// Total unlabeled nodes before the example cap.
+    pub unlabeled_total: usize,
+    /// Unlabeled examples present in this response.
+    pub unlabeled_returned: usize,
+    /// Whether the unlabeled example cap omitted nodes.
+    pub unlabeled_truncated: bool,
     pub total_nodes: usize,
     pub total_layers: usize,
+    /// Layer groups present in this response.
+    pub layers_returned: usize,
+    /// Whether the transport-specific layer-group cap omitted groups.
+    pub layers_truncated: bool,
+    /// Nested result collections that omitted data; separate from envelope pagination.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub truncated_sections: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -161,6 +180,7 @@ pub struct InspectionStep {
 }
 
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersResponse {
     let mut nodes = context
         .model
@@ -203,7 +223,10 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
         });
     }
     let total_layers = grouped.len();
-    let truncated = grouped.values().any(|(_, nodes)| nodes.len() > cap) || unlabeled.len() > cap;
+    let layer_nodes_truncated = grouped.values().any(|(_, nodes)| nodes.len() > cap);
+    let unlabeled_total = unlabeled.len();
+    let unlabeled_truncated = unlabeled_total > cap;
+    let truncated = layer_nodes_truncated || unlabeled_truncated;
     let layers: Vec<LayerGroup> = grouped
         .into_iter()
         .map(|(layer, (source, all))| {
@@ -217,6 +240,7 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
                 .take(cap)
                 .collect();
             let nodes = all.into_iter().take(cap).collect::<Vec<_>>();
+            let returned = nodes.len();
             let node_ids = nodes.iter().map(|n| n.id.clone()).collect();
             LayerGroup {
                 layer,
@@ -224,6 +248,8 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
                 node_ids,
                 nodes,
                 count,
+                returned,
+                truncated: returned < count,
                 top_dirs,
             }
         })
@@ -231,6 +257,15 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
     if cap != usize::MAX {
         unlabeled.truncate(cap);
     }
+    let unlabeled_returned = unlabeled.len();
+    let truncated_sections = [
+        layer_nodes_truncated.then_some("layer_nodes"),
+        unlabeled_truncated.then_some("unlabeled_examples"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+    .collect();
     LayersResponse {
         scope: normalized_scope(&options.scope),
         kinds: if options.kind_names.is_empty() {
@@ -245,8 +280,14 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
         architectural_node_covered,
         layers,
         unlabeled,
+        unlabeled_total,
+        unlabeled_returned,
+        unlabeled_truncated,
         total_nodes,
         total_layers,
+        layers_returned: total_layers,
+        layers_truncated: false,
+        truncated_sections,
         truncated,
     }
 }

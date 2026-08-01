@@ -935,6 +935,7 @@ struct PrimaryCheckpointListCli {
     /// Inclusive upper evaluation-time bound.
     #[arg(long = "evaluated-through")]
     evaluated_through: Option<String>,
+    /// Maximum examples returned per layer and in the unlabeled example list; exact totals and truncation fields remain authoritative.
     #[arg(long, value_parser = parse_primary_limit)]
     limit: Option<usize>,
     #[arg(long = "byte-budget", value_parser = parse_checkpoint_byte_budget)]

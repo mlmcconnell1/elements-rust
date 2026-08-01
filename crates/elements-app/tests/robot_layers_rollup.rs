@@ -60,9 +60,35 @@ fn without_r1_projection_explanations(mut value: Value) -> Value {
     value
 }
 
+fn without_layer_collection_disclosure(mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        for field in [
+            "unlabeled_total",
+            "unlabeled_returned",
+            "unlabeled_truncated",
+            "layers_returned",
+            "layers_truncated",
+            "truncated_sections",
+        ] {
+            object.remove(field);
+        }
+    }
+    if let Some(layers) = value.get_mut("layers").and_then(Value::as_array_mut) {
+        for layer in layers {
+            if let Some(object) = layer.as_object_mut() {
+                object.remove("returned");
+                object.remove("truncated");
+            }
+        }
+    }
+    value
+}
+
 #[test]
 fn minimal_layers_matches_pinned_go_contract() {
-    let actual = serde_json::to_value(layers(&minimal(), &LayersOptions::default())).unwrap();
+    let actual = without_layer_collection_disclosure(
+        serde_json::to_value(layers(&minimal(), &LayersOptions::default())).unwrap(),
+    );
     assert_eq!(
         actual,
         json!({
@@ -97,6 +123,10 @@ fn layers_limit_is_per_layer_and_does_not_change_totals() {
     let value = layers(&context, &options);
     assert_eq!(value.total_nodes, 4);
     assert_eq!(value.unlabeled.len(), 1);
+    assert_eq!(value.unlabeled_total, 4);
+    assert_eq!(value.unlabeled_returned, 1);
+    assert!(value.unlabeled_truncated);
+    assert_eq!(value.truncated_sections, ["unlabeled_examples"]);
     options.limit = None;
     assert_eq!(layers(&context, &options).unlabeled.len(), 4);
 }
@@ -150,18 +180,20 @@ fn selfhost_production_layers_and_rollup_match_pinned_go_baselines() {
         return;
     }
     let context = DatasetContext::load(Some(&repository), &root()).unwrap();
-    let mut layers_actual = serde_json::to_value(layers(
-        &context,
-        &LayersOptions {
-            scope: "production".into(),
-            kind_names: vec!["file".into(), "package".into()],
-            kinds: BTreeSet::from([ElementKind::File, ElementKind::Package]),
-            limit: Some(5),
-            compact: true,
-            allowed_ids: None,
-        },
-    ))
-    .unwrap();
+    let mut layers_actual = without_layer_collection_disclosure(
+        serde_json::to_value(layers(
+            &context,
+            &LayersOptions {
+                scope: "production".into(),
+                kind_names: vec!["file".into(), "package".into()],
+                kinds: BTreeSet::from([ElementKind::File, ElementKind::Package]),
+                limit: Some(5),
+                compact: true,
+                allowed_ids: None,
+            },
+        ))
+        .unwrap(),
+    );
     assert_eq!(layers_actual["truncated"], true);
     layers_actual.as_object_mut().unwrap().remove("truncated");
     let rollup_actual = serde_json::to_value(rollup(
