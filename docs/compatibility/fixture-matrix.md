@@ -101,6 +101,13 @@ Go CLI currently supports both forms.
 | Session protocol | minimal, cyclic, self-host, malformed | Handshake/capabilities, revision on responses, typed errors, cancellation, pagination, progress/model-change events, clean shutdown and crash behavior. |
 | Directory consumers | generated temporary Rust workspace and live self-host scaffold | Exact directory kind/path/empty-language/primary-parent fields across summary, node, search, graph, hierarchy, layers, rollup, impact, Rosetta anchors, source lens, and framed protocol responses. Directory-only nodes contribute to total node counts but are not fabricated as packages, architectural file nodes, dependency endpoints, or non-source lens memberships. |
 
+Import relationship presentation is based on resolved endpoint element kinds, not
+canonical ID spelling. An import whose source and target are both files is reported
+as `direct_import`; imports involving a package endpoint are reported as
+`package_reference`. Consequently, older projections that misclassified current
+`el:file-*` IDs as package references change to `direct_import` consistently in
+node, graph, and cycle output.
+
 For every command family, capture `--help`, missing arguments, invalid enum/filter,
 missing file, unreadable repository, and unsupported output format. TOON support is
 captured separately from the documented fallback-to-JSON diagnostic.

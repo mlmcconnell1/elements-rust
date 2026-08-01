@@ -404,7 +404,7 @@ fn graph_for_allowed(
         .map(|e| DependencyRef {
             source_id: e.source.clone(),
             target_id: e.target.clone(),
-            kind: dependency_kind(e),
+            kind: dependency_kind(model, e),
             confidence: e.common.confidence.unwrap_or(1.0),
             source: provenance(e.common.provenance),
         })
@@ -500,17 +500,7 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
                 .iter()
                 .flat_map(|id| model.dependencies_from(id))
                 .filter(|edge| members.contains(edge.target.as_str()))
-                .map(|edge| {
-                    if edge.kind == elements_schema::DependencyKind::Import {
-                        if granularity == "file" {
-                            "direct_import".to_owned()
-                        } else {
-                            "package_reference".to_owned()
-                        }
-                    } else {
-                        dependency_kind(edge)
-                    }
-                })
+                .map(|edge| dependency_kind(model, edge))
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
@@ -689,14 +679,23 @@ fn provenance(value: Option<Provenance>) -> String {
     }
     .into()
 }
-fn dependency_kind(e: &elements_schema::Dependency) -> String {
+pub(crate) fn dependency_kind(
+    model: &ArchitectureModel,
+    e: &elements_schema::Dependency,
+) -> String {
     e.extensions
         .get("edge_kind")
         .and_then(|v| v.as_str())
         .map_or_else(
             || {
                 let endpoints_are_files =
-                    e.source.starts_with("file:") && e.target.starts_with("file:");
+                    [e.source.as_str(), e.target.as_str()]
+                        .into_iter()
+                        .all(|id| {
+                            model
+                                .element(id)
+                                .is_some_and(|element| element.kind == ElementKind::File)
+                        });
                 if e.kind == elements_schema::DependencyKind::Import {
                     return if endpoints_are_files {
                         "direct_import"
@@ -913,6 +912,37 @@ mod tests {
         assert_eq!(entry.relation_kinds, ["direct_import"]);
         assert!(entry.interpretation.contains("not_a_package_cycle"));
         assert!(entry.interpretation.contains("not_a_policy_violation"));
+    }
+
+    #[test]
+    fn import_kind_is_derived_from_endpoint_elements_not_id_spelling() {
+        let m = model(&[
+            r#"{"record_type":"element","id":"el:file-source-abcd","kind":"file","name":"source.py"}"#,
+            r#"{"record_type":"element","id":"opaque-target","kind":"file","name":"target.py"}"#,
+            r#"{"record_type":"element","id":"opaque-package","kind":"package","name":"pkg"}"#,
+            r#"{"record_type":"dependency","id":"files","source":"el:file-source-abcd","target":"opaque-target","kind":"import"}"#,
+            r#"{"record_type":"dependency","id":"package","source":"opaque-target","target":"opaque-package","kind":"import"}"#,
+        ]);
+
+        let response = graph_response(&m, &GraphFilter::default());
+        let kinds = response
+            .edges
+            .iter()
+            .map(|edge| {
+                (
+                    edge.source_id.as_str(),
+                    edge.target_id.as_str(),
+                    edge.kind.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                ("el:file-source-abcd", "opaque-target", "direct_import"),
+                ("opaque-target", "opaque-package", "package_reference"),
+            ]
+        );
     }
 
     #[test]

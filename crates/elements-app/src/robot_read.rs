@@ -1,6 +1,6 @@
 //! Stable summary, node, and search services shared by CLI and session clients.
 
-use crate::{DatasetContext, ErrorKind, MachineError};
+use crate::{DatasetContext, ErrorKind, MachineError, robot_graph::dependency_kind};
 use elements_core::{ArchitectureGraph, LookupError, cycles};
 use elements_schema::{
     Containment, ContainmentType, Dependency, Element, ElementKind, Origin, Provenance,
@@ -1329,11 +1329,7 @@ fn related_dependency(
         target_kind: e.map_or_else(String::new, |e| kind(e.kind)),
         target_path: e.map_or_else(String::new, path),
         target_display_name: e.map_or_else(String::new, name),
-        kind: match serde_json::to_value(d.kind).unwrap().as_str().unwrap() {
-            "import" => "direct_import",
-            v => v,
-        }
-        .into(),
+        kind: dependency_kind(&ctx.model, d),
         source: source(d.common.provenance),
         confidence: d.common.confidence.unwrap_or(1.0),
         target_scope: if target_in_scope {
@@ -1485,6 +1481,12 @@ mod hierarchy_tests {
         assert_eq!(overview.components, 1);
         let detail = node(&context, "test-a", &filter).unwrap();
         assert_eq!(detail.total_dependencies, 2);
+        assert!(
+            detail
+                .dependencies
+                .iter()
+                .all(|edge| edge.kind == "direct_import")
+        );
         assert!(
             detail
                 .dependencies
