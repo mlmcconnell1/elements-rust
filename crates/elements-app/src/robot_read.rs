@@ -75,12 +75,17 @@ pub struct Entrypoint {
 pub struct PackageSummary {
     pub id: String,
     pub path: String,
+    /// Files owned by this package without crossing into a nested package.
     pub file_count: usize,
+    /// Files owned by this package and all structurally nested packages.
+    pub recursive_file_count: usize,
     pub production_files: usize,
     pub test_files: usize,
     pub has_tests: bool,
     pub is_test_only: bool,
     pub loc: usize,
+    /// LOC owned by this package without crossing into a nested package.
+    pub direct_loc: usize,
     pub fan_in: usize,
     pub fan_out: usize,
     pub rolled_up_fan_in: usize,
@@ -99,6 +104,7 @@ pub struct HierarchyItem {
     pub display_name: String,
     pub children: Option<Vec<Value>>,
     pub total_children: usize,
+    pub children_truncated: bool,
 }
 
 /// One bounded hierarchy row for the long-lived viewer session.
@@ -304,7 +310,11 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
     hotspots.truncate(f.limit.unwrap_or(5));
     let (mut packages, mut hierarchy) = (Vec::new(), Vec::new());
     for p in elements.iter().filter(|e| e.kind == ElementKind::Package) {
-        let files = child_files(ctx, p)
+        let direct_files = child_files(ctx, p)
+            .into_iter()
+            .filter(|e| ids.contains(e.common.id.as_str()))
+            .collect::<Vec<_>>();
+        let files = recursive_child_files(ctx, p)
             .into_iter()
             .filter(|e| ids.contains(e.common.id.as_str()))
             .collect::<Vec<_>>();
@@ -316,12 +326,14 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         packages.push(PackageSummary {
             id: p.common.id.clone(),
             path: path(p),
-            file_count: files.len(),
+            file_count: direct_files.len(),
+            recursive_file_count: files.len(),
             production_files: pr,
             test_files: t,
             has_tests: t > 0,
             is_test_only: !files.is_empty() && pr == 0,
-            loc: p.loc,
+            loc: files.iter().map(|file| file.loc).sum(),
+            direct_loc: direct_files.iter().map(|file| file.loc).sum(),
             fan_in: graph.dependencies_to(&p.common.id).len(),
             fan_out: graph.dependencies_from(&p.common.id).len(),
             rolled_up_fan_in: rfi,
@@ -330,13 +342,32 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             summary: a.map_or_else(String::new, |v| v.summary.clone()),
             layer: a.map_or_else(String::new, |v| v.ai.architectural_layer.clone()),
         });
+        let mut package_children = nested_package_children(ctx, p)
+            .into_iter()
+            .filter(|child| ids.contains(child.common.id.as_str()))
+            .map(|child| {
+                serde_json::json!({
+                    "id": child.common.id,
+                    "kind": "package",
+                    "path": path(child),
+                    "display_name": name(child),
+                })
+            })
+            .collect::<Vec<_>>();
+        let total_package_children = package_children.len();
+        package_children.truncate(f.limit.unwrap_or(if f.compact {
+            10
+        } else {
+            MAX_LEGACY_HIERARCHY_CHILDREN
+        }));
         hierarchy.push(HierarchyItem {
             id: p.common.id.clone(),
             kind: "package".into(),
             path: path(p),
             display_name: name(p),
-            children: None,
-            total_children: 0,
+            total_children: total_package_children,
+            children_truncated: package_children.len() < total_package_children,
+            children: (!package_children.is_empty()).then_some(package_children),
         });
     }
     packages.sort_by(|left, right| {
@@ -491,6 +522,15 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         );
     }
     let provenance = Value::Object(provenance);
+    let node_loc = if e.kind == ElementKind::Package {
+        recursive_child_files(ctx, e)
+            .into_iter()
+            .filter(|file| visible.contains(&file.common.id))
+            .map(|file| file.loc)
+            .sum()
+    } else {
+        e.loc
+    };
     Ok(NodeResponse {
         id: e.common.id.clone(),
         kind: kind(e.kind),
@@ -513,7 +553,7 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         ai: serde_json::to_value(a.ai).unwrap_or_default(),
         annotation_provenance: provenance,
         facts: Facts {
-            loc: e.loc,
+            loc: node_loc,
             is_test: is_test(e),
             is_generated: is_generated(e),
         },
@@ -1199,6 +1239,78 @@ fn child_files<'a>(ctx: &'a DatasetContext, e: &Element) -> Vec<&'a Element> {
     files.sort_by(|left, right| left.common.id.cmp(&right.common.id));
     files
 }
+
+/// Returns every file below a package in the primary source hierarchy,
+/// including files owned by structurally nested packages.
+fn recursive_child_files<'a>(ctx: &'a DatasetContext, package: &Element) -> Vec<&'a Element> {
+    let mut files = Vec::new();
+    let mut pending = vec![package];
+    let mut visited = BTreeSet::new();
+    while let Some(parent) = pending.pop() {
+        if !visited.insert(parent.common.id.as_str()) {
+            continue;
+        }
+        for relation in ctx.model.children_of_parent(&parent.common.id) {
+            let Some(child) = ctx.model.element(&relation.child) else {
+                continue;
+            };
+            let is_source_child = if has_directory_elements(ctx) {
+                source_hierarchy_child(parent, relation, child)
+            } else {
+                relation.is_primary
+            };
+            if !is_source_child {
+                continue;
+            }
+            match child.kind {
+                ElementKind::File => files.push(child),
+                ElementKind::Directory | ElementKind::Package => pending.push(child),
+                _ => {}
+            }
+        }
+    }
+    files.sort_by(|left, right| left.common.id.cmp(&right.common.id));
+    files.dedup_by(|left, right| left.common.id == right.common.id);
+    files
+}
+
+/// Projects the nearest package descendants through directory containment.
+/// This keeps primary ownership unambiguous while making package nesting
+/// visible to package-oriented summary clients.
+fn nested_package_children<'a>(ctx: &'a DatasetContext, package: &Element) -> Vec<&'a Element> {
+    let mut packages = Vec::new();
+    let mut pending = ctx
+        .model
+        .children_of_parent(&package.common.id)
+        .into_iter()
+        .filter_map(|edge| ctx.model.element(&edge.child).map(|child| (edge, child)))
+        .filter(|(edge, child)| source_hierarchy_child(package, edge, child))
+        .map(|(_, child)| child)
+        .collect::<Vec<_>>();
+    let mut visited = BTreeSet::new();
+    while let Some(element) = pending.pop() {
+        if !visited.insert(element.common.id.as_str()) {
+            continue;
+        }
+        if element.kind == ElementKind::Package {
+            packages.push(element);
+            continue;
+        }
+        if element.kind != ElementKind::Directory {
+            continue;
+        }
+        pending.extend(
+            ctx.model
+                .children_of_parent(&element.common.id)
+                .into_iter()
+                .filter_map(|edge| ctx.model.element(&edge.child).map(|child| (edge, child)))
+                .filter(|(edge, child)| source_hierarchy_child(element, edge, child))
+                .map(|(_, child)| child),
+        );
+    }
+    packages.sort_by_key(|element| path(element));
+    packages
+}
 fn rolled_package_fan(
     ctx: &DatasetContext,
     graph: &ArchitectureGraph,
@@ -1720,6 +1832,73 @@ mod hierarchy_tests {
         )
         .unwrap();
         assert_eq!(declarations.items[0].id, "function-run");
+    }
+
+    #[test]
+    fn package_summary_rolls_up_scoped_loc_and_projects_nested_packages() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"repo\",\"kind\":\"codebase\",\"name\":\"repo\",\"semantic_locator\":{\"kind\":\"codebase\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"dir-root\",\"kind\":\"directory\",\"name\":\"hhplab\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"hhplab\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"pkg-root\",\"kind\":\"package\",\"name\":\"hhplab\",\"language\":\"python\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"python\",\"package_path\":\"hhplab\",\"repo_relative_path\":\"hhplab\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file-root\",\"kind\":\"file\",\"name\":\"__init__.py\",\"language\":\"python\",\"loc\":5,\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"hhplab/__init__.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"dir-acs\",\"kind\":\"directory\",\"name\":\"acs\",\"semantic_locator\":{\"kind\":\"directory\",\"repo_relative_path\":\"hhplab/acs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"pkg-acs\",\"kind\":\"package\",\"name\":\"acs\",\"language\":\"python\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"python\",\"package_path\":\"hhplab/acs\",\"repo_relative_path\":\"hhplab/acs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file-acs\",\"kind\":\"file\",\"name\":\"core.py\",\"language\":\"python\",\"loc\":8,\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"hhplab/acs/core.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file-test\",\"kind\":\"file\",\"name\":\"test_core.py\",\"language\":\"python\",\"loc\":3,\"tags\":[\"test\"],\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"hhplab/acs/test_core.py\"}}\n",
+                "{\"record_type\":\"containment\",\"id\":\"c1\",\"parent\":\"repo\",\"child\":\"dir-root\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"c2\",\"parent\":\"dir-root\",\"child\":\"pkg-root\",\"containment_type\":\"package\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"c3\",\"parent\":\"pkg-root\",\"child\":\"file-root\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"c4\",\"parent\":\"pkg-root\",\"child\":\"dir-acs\",\"containment_type\":\"physical\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"c5\",\"parent\":\"dir-acs\",\"child\":\"pkg-acs\",\"containment_type\":\"package\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"c6\",\"parent\":\"pkg-acs\",\"child\":\"file-acs\",\"containment_type\":\"file\",\"is_primary\":true}\n",
+                "{\"record_type\":\"containment\",\"id\":\"c7\",\"parent\":\"pkg-acs\",\"child\":\"file-test\",\"containment_type\":\"file\",\"is_primary\":true}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+
+        let overview = summary(&context, &RobotFilter::default());
+        let parent = overview
+            .packages
+            .iter()
+            .find(|item| item.id == "pkg-root")
+            .unwrap();
+        assert_eq!((parent.file_count, parent.direct_loc), (1, 5));
+        assert_eq!((parent.recursive_file_count, parent.loc), (3, 16));
+        let parent_hierarchy = overview
+            .hierarchy
+            .iter()
+            .find(|item| item.id == "pkg-root")
+            .unwrap();
+        assert_eq!(parent_hierarchy.total_children, 1);
+        assert_eq!(
+            parent_hierarchy.children.as_ref().unwrap()[0]["id"],
+            "pkg-acs"
+        );
+
+        let production = summary(
+            &context,
+            &RobotFilter {
+                is_test: Some(false),
+                ..RobotFilter::default()
+            },
+        );
+        let parent = production
+            .packages
+            .iter()
+            .find(|item| item.id == "pkg-root")
+            .unwrap();
+        assert_eq!((parent.recursive_file_count, parent.loc), (2, 13));
+        assert_eq!(
+            node(&context, "pkg-root", &RobotFilter::default())
+                .unwrap()
+                .facts
+                .loc,
+            16
+        );
     }
 
     #[test]
