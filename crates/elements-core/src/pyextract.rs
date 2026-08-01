@@ -23,7 +23,7 @@ impl Extractor for PythonExtractor {
         let path = norm(i.relative_path);
         let src = String::from_utf8_lossy(i.content);
         let module = module_name(i.repo_root, i.relative_path);
-        let mut warnings = syntax_warnings(&path, &src);
+        let mut warnings = Vec::new();
         let imports = imports(i.repo_root, i.relative_path, &module, &src, &mut warnings);
         let symbols = symbols(&module, &src);
         let confidence = if warnings.is_empty() {
@@ -93,33 +93,202 @@ fn imports(
     w: &mut Vec<ExtractionWarning>,
 ) -> Vec<ImportFact> {
     let mut out = Vec::new();
-    for (n, line) in src.lines().enumerate() {
-        let code = line.split('#').next().unwrap_or("").trim();
-        if let Some(s) = code.strip_prefix("import ") {
-            for raw in s.split(',').filter_map(|x| x.split_whitespace().next()) {
-                out.push(import(root, path, module, raw, n + 1, w));
-            }
-        } else if let Some(s) = code.strip_prefix("from ")
-            && let Some((raw, names)) = s.split_once(" import ")
-        {
-            let raw = raw.trim();
-            if raw.chars().all(|c| c == '.') {
-                for name in names.split(',').filter_map(|v| v.split_whitespace().next()) {
-                    out.push(import(
-                        root,
-                        path,
-                        module,
-                        &format!("{raw}{name}"),
-                        n + 1,
-                        w,
-                    ));
+    for statement in logical_statements(path, src, w) {
+        for code in statement.code.split(';').map(str::trim) {
+            if let Some(names) = code.strip_prefix("import ") {
+                for raw in comma_separated(names) {
+                    if let Some(raw) = raw.split_whitespace().next() {
+                        out.push(import(root, path, module, raw, statement.line, w));
+                    }
                 }
-            } else {
-                out.push(import(root, path, module, raw, n + 1, w));
+            } else if let Some(rest) = code.strip_prefix("from ") {
+                let Some((raw, names)) = rest.split_once(" import ") else {
+                    w.push(import_syntax_warning(path, statement.line));
+                    continue;
+                };
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    w.push(import_syntax_warning(path, statement.line));
+                } else if raw.chars().all(|c| c == '.') {
+                    for name in comma_separated(names) {
+                        if let Some(name) = name.split_whitespace().next()
+                            && name != "*"
+                        {
+                            out.push(import(
+                                root,
+                                path,
+                                module,
+                                &format!("{raw}{name}"),
+                                statement.line,
+                                w,
+                            ));
+                        }
+                    }
+                } else {
+                    out.push(import(root, path, module, raw, statement.line, w));
+                }
             }
         }
     }
     out
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct LogicalStatement {
+    code: String,
+    line: usize,
+}
+
+fn logical_statements(
+    path: &Path,
+    src: &str,
+    warnings: &mut Vec<ExtractionWarning>,
+) -> Vec<LogicalStatement> {
+    let chars = src.chars().collect::<Vec<_>>();
+    let mut statements = Vec::new();
+    let mut code = String::new();
+    let mut delimiters = Vec::new();
+    let mut line = 1;
+    let mut statement_line = 1;
+    let mut quote = None;
+    let mut triple = false;
+    let mut escaped = false;
+    let mut comment = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if comment {
+            if ch == '\n' {
+                comment = false;
+            } else {
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if triple
+                && ch == q
+                && chars.get(i + 1) == Some(&q)
+                && chars.get(i + 2) == Some(&q)
+            {
+                quote = None;
+                triple = false;
+                i += 3;
+                continue;
+            } else if !triple && ch == q {
+                quote = None;
+            }
+            if ch == '\n' {
+                line += 1;
+                code.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '#' {
+            comment = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            remove_string_prefix(&mut code);
+            quote = Some(ch);
+            triple = chars.get(i + 1) == Some(&ch) && chars.get(i + 2) == Some(&ch);
+            i += if triple { 3 } else { 1 };
+            code.push(' ');
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => delimiters.push(ch),
+            ')' | ']' | '}' => {
+                let expected = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    '}' => '{',
+                    _ => unreachable!(),
+                };
+                if delimiters.pop() != Some(expected) {
+                    warnings.push(warning(&norm(path)));
+                    delimiters.clear();
+                }
+            }
+            '\n' => {
+                let continued = code.trim_end().ends_with('\\');
+                if continued {
+                    code.truncate(code.trim_end().len() - 1);
+                }
+                if delimiters.is_empty() && !continued {
+                    push_statement(&mut statements, &mut code, statement_line);
+                    statement_line = line + 1;
+                } else {
+                    code.push(' ');
+                }
+                line += 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        code.push(ch);
+        i += 1;
+    }
+    push_statement(&mut statements, &mut code, statement_line);
+    if quote.is_some() || !delimiters.is_empty() {
+        warnings.push(warning(&norm(path)));
+    }
+    statements
+}
+
+fn remove_string_prefix(code: &mut String) {
+    let prefix_len = code
+        .chars()
+        .rev()
+        .take_while(|ch| matches!(ch.to_ascii_lowercase(), 'r' | 'u' | 'b' | 'f'))
+        .count()
+        .min(3);
+    let start = code.len().saturating_sub(prefix_len);
+    if prefix_len > 0
+        && code[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_')
+    {
+        code.truncate(start);
+    }
+}
+
+fn push_statement(out: &mut Vec<LogicalStatement>, code: &mut String, line: usize) {
+    let trimmed = code.trim();
+    if !trimmed.is_empty() {
+        out.push(LogicalStatement {
+            code: trimmed.to_owned(),
+            line,
+        });
+    }
+    code.clear();
+}
+
+fn comma_separated(names: &str) -> impl Iterator<Item = &str> {
+    names
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn import_syntax_warning(path: &Path, line: usize) -> ExtractionWarning {
+    ExtractionWarning {
+        code: "python.import_unsupported".into(),
+        message: "unsupported Python import statement syntax".into(),
+        path: norm(path),
+        line: Some(line),
+    }
 }
 fn import(
     root: &Path,
@@ -336,23 +505,6 @@ fn arity(s: &str) -> usize {
             .count()
     }
 }
-fn syntax_warnings(path: &str, src: &str) -> Vec<ExtractionWarning> {
-    let mut stack = Vec::new();
-    for c in src.chars() {
-        match c {
-            '(' | '[' | '{' => stack.push(c),
-            ')' if stack.pop() != Some('(') => return vec![warning(path)],
-            ']' if stack.pop() != Some('[') => return vec![warning(path)],
-            '}' if stack.pop() != Some('{') => return vec![warning(path)],
-            _ => {}
-        }
-    }
-    if stack.is_empty() {
-        vec![]
-    } else {
-        vec![warning(path)]
-    }
-}
 fn warning(p: &str) -> ExtractionWarning {
     ExtractionWarning {
         code: "python.parse_partial".into(),
@@ -458,5 +610,74 @@ mod tests {
         assert_eq!(method.kind, SymbolKind::Method);
         assert_eq!(method.arity, Some(1));
         assert!(method.is_async);
+    }
+
+    #[test]
+    fn imports_only_executable_statements() {
+        let repo = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join("app")).unwrap();
+        fs::write(repo.path().join("app/__init__.py"), "").unwrap();
+        fs::write(repo.path().join("app/current.py"), "").unwrap();
+        fs::write(repo.path().join("app/util.py"), "").unwrap();
+        fs::write(repo.path().join("app/other.py"), "").unwrap();
+        let source = br#""""Usage:
+    from app import current
+    import app.current
+"""
+# import ignored.comment
+EXAMPLE = "from app import ignored"
+def documented():
+    '''import app.current'''
+    return "import app.current"
+import os, json as codec
+from . import util as helper
+from .other import (
+    first,
+    second as renamed,
+)
+"#;
+
+        let result = run(repo.path(), "app/current.py", source);
+        let raw = result
+            .facts
+            .imports
+            .iter()
+            .map(|fact| fact.raw.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(raw, ["os", "json", ".util", ".other"]);
+        assert!(
+            result
+                .facts
+                .imports
+                .iter()
+                .all(|fact| fact.resolved_path.as_deref() != Some("app/current.py"))
+        );
+        assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn executable_self_import_is_retained() {
+        let repo = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join("app")).unwrap();
+        fs::write(repo.path().join("app/__init__.py"), "").unwrap();
+        fs::write(repo.path().join("app/current.py"), "import app.current\n").unwrap();
+
+        let result = run(repo.path(), "app/current.py", b"import app.current\n");
+        assert_eq!(result.facts.imports.len(), 1);
+        assert_eq!(
+            result.facts.imports[0].resolved_path.as_deref(),
+            Some("app/current.py")
+        );
+        assert_eq!(result.facts.imports[0].kind, ImportKind::Internal);
+    }
+
+    #[test]
+    fn malformed_import_has_deterministic_warning() {
+        let repo = TempDir::new().unwrap();
+        let result = run(repo.path(), "bad.py", b"from package nope\n");
+        assert!(result.facts.imports.is_empty());
+        assert_eq!(result.warnings.len(), 1);
+        assert_eq!(result.warnings[0].code, "python.import_unsupported");
+        assert_eq!(result.warnings[0].line, Some(1));
     }
 }
