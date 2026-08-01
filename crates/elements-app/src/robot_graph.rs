@@ -15,6 +15,8 @@ pub struct GraphFilter {
     pub limit: Option<usize>,
     /// When present, restrict to IDs selected by the shared semantic filter.
     pub allowed_ids: Option<BTreeSet<String>>,
+    /// Exact neighborhood anchor, emitted before adjacent nodes when present.
+    pub anchor_id: Option<String>,
 }
 
 impl GraphFilter {
@@ -94,6 +96,13 @@ pub struct GraphResponse {
     pub in_scope_nodes: usize,
     /// Dependency edges with exactly one selected endpoint.
     pub boundary_edges: usize,
+    /// Total graph units before an explicit CLI result limit was applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_total_items: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_limit: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub selection_truncated: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -222,6 +231,9 @@ fn graph_unit_slice(complete: &GraphResponse, offset: usize, count: usize) -> Gr
             .collect(),
         in_scope_nodes: complete.in_scope_nodes,
         boundary_edges: complete.boundary_edges,
+        selection_total_items: complete.selection_total_items,
+        selection_limit: complete.selection_limit,
+        selection_truncated: complete.selection_truncated,
     }
 }
 
@@ -332,7 +344,19 @@ pub fn graph_response(model: &ArchitectureModel, filter: &GraphFilter) -> GraphR
         .filter(|n| filter.includes(n))
         .map(|n| n.common.id.clone())
         .collect::<BTreeSet<_>>();
-    graph_for_allowed(model, &graph, &allowed, true)
+    // An anchored query has already selected its explicit neighborhood. Expanding
+    // boundary endpoints again would turn one hotspot into a repository-scale graph.
+    let mut response = graph_for_allowed(model, &graph, &allowed, filter.anchor_id.is_none());
+    if let Some(anchor_id) = &filter.anchor_id {
+        response.nodes.sort_by_key(|node| node.id != *anchor_id);
+        response
+            .edges
+            .sort_by_key(|edge| edge.source_id != *anchor_id && edge.target_id != *anchor_id);
+        response.containments.sort_by_key(|containment| {
+            containment.parent_id != *anchor_id && containment.child_id != *anchor_id
+        });
+    }
+    response
 }
 
 /// Return a deterministic bounded graph neighborhood for long-lived viewers.
@@ -499,6 +523,9 @@ fn graph_for_allowed(
         } else {
             0
         },
+        selection_total_items: None,
+        selection_limit: None,
+        selection_truncated: false,
     }
 }
 

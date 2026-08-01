@@ -2855,6 +2855,7 @@ fn graph_filter(p: &ViewParams, context: Option<&DatasetContext>) -> GraphFilter
         kinds,
         limit: Some(p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize),
         allowed_ids: context.map(|context| filtered_ids(context, &filter(p))),
+        anchor_id: None,
     }
 }
 

@@ -9,7 +9,7 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 
-use arch_app::robot_graph::{GraphFilter, cycles_response, graph_response};
+use arch_app::robot_graph::{GraphFilter, GraphResponse, cycles_response, graph_response};
 use arch_app::robot_impact::{ChangeMode, ImpactService};
 use arch_app::robot_layers::{LayersOptions, layers as layers_response};
 use arch_app::robot_read::{RobotFilter, filtered_ids, node, search, summary};
@@ -1603,11 +1603,16 @@ fn execute_structural(
             serde_json::to_value(search(context, query, &read_filter(&invocation.options)))
         }
         StructuralCommand::Graph(query) => {
-            let mut anchored_filter = graph_anchor_filter(context, query, &filter)?;
+            let mut anchored_filter =
+                graph_anchor_filter(context, query, &filter, invocation.options.compact)?;
             if invocation.options.kinds.0.is_empty() {
                 anchored_filter.kinds.clear();
             }
-            serde_json::to_value(graph_response(&context.model, &anchored_filter))
+            let mut graph = graph_response(&context.model, &anchored_filter);
+            if let Some(limit) = invocation.options.limit {
+                bound_graph_units(&mut graph, limit);
+            }
+            serde_json::to_value(graph)
         }
         StructuralCommand::Cycles => serde_json::to_value(cycles_response(&context.model, &filter)),
         StructuralCommand::Layers => serde_json::to_value(layers_response(
@@ -1634,27 +1639,73 @@ fn execute_structural(
     })
 }
 
+fn bound_graph_units(graph: &mut GraphResponse, limit: usize) {
+    let total_items = graph.nodes.len() + graph.edges.len() + graph.containments.len();
+    graph.selection_total_items = Some(total_items);
+    graph.selection_limit = Some(limit);
+    graph.selection_truncated = total_items > limit;
+    let mut remaining = limit;
+    let keep_anchor = usize::from(!graph.nodes.is_empty() && remaining > 0);
+    remaining = remaining.saturating_sub(keep_anchor);
+    graph.edges.truncate(remaining);
+    remaining -= graph.edges.len();
+    graph.nodes.truncate(keep_anchor + remaining);
+    remaining = remaining.saturating_sub(graph.nodes.len().saturating_sub(keep_anchor));
+    graph.containments.truncate(remaining);
+    graph.in_scope_nodes = graph
+        .nodes
+        .iter()
+        .filter(|node| node.scope_role == "in_scope")
+        .count();
+    graph.boundary_edges = graph
+        .edges
+        .iter()
+        .filter(|edge| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == edge.source_id)
+                .map(|node| node.scope_role == "in_scope")
+                != graph
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == edge.target_id)
+                    .map(|node| node.scope_role == "in_scope")
+        })
+        .count();
+}
+
 fn graph_anchor_filter(
     context: &DatasetContext,
     query: &str,
     base: &GraphFilter,
+    compact: bool,
 ) -> Result<GraphFilter, MachineError> {
     let resolved = node(context, query, &RobotFilter::default())?;
-    let mut neighborhood = BTreeSet::from([resolved.id]);
-    neighborhood.extend(
+    let anchor_id = resolved.id.clone();
+    let mut prioritized = vec![resolved.id];
+    prioritized.extend(
         resolved
             .dependencies
             .into_iter()
             .map(|dependency| dependency.target_id),
     );
-    neighborhood.extend(
+    prioritized.extend(
         resolved
             .reverse_dependencies
             .into_iter()
             .map(|dependency| dependency.target_id),
     );
-    neighborhood.extend(resolved.parents.into_iter().map(|parent| parent.related_id));
-    neighborhood.extend(resolved.children.into_iter().map(|child| child.related_id));
+    prioritized.extend(resolved.parents.into_iter().map(|parent| parent.related_id));
+    prioritized.extend(resolved.children.into_iter().map(|child| child.related_id));
+    let mut neighborhood = BTreeSet::new();
+    let node_limit = base.limit.or(compact.then_some(25)).unwrap_or(usize::MAX);
+    for id in prioritized {
+        if neighborhood.len() == node_limit {
+            break;
+        }
+        neighborhood.insert(id);
+    }
     if let Some(allowed) = &base.allowed_ids {
         neighborhood.retain(|id| allowed.contains(id));
     }
@@ -1664,6 +1715,7 @@ fn graph_anchor_filter(
         kinds: base.kinds.clone(),
         limit: base.limit,
         allowed_ids: Some(neighborhood),
+        anchor_id: Some(anchor_id),
     })
 }
 
@@ -1783,6 +1835,7 @@ fn graph_filter(options: &StructuralOptions, context: &DatasetContext) -> GraphF
         kinds,
         limit: options.limit,
         allowed_ids: Some(filtered_ids(context, &read_filter(options))),
+        anchor_id: None,
     }
 }
 

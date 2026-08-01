@@ -51,7 +51,6 @@ pub struct SummaryResponse {
     pub hotspots: Vec<Hotspot>,
     pub packages: Vec<PackageSummary>,
     pub hierarchy: Vec<HierarchyItem>,
-    pub entrypoints: Option<Vec<Entrypoint>>,
     /// Capability state for static Python packaging entry-point analysis.
     pub packaging_entrypoints_status: &'static str,
     pub packaging_entrypoints: Vec<PackagingEntrypoint>,
@@ -109,11 +108,18 @@ pub struct PackageSummary {
     pub test_files: usize,
     pub has_tests: bool,
     pub is_test_only: bool,
+    /// LOC owned by this package and all structurally nested packages.
     pub loc: usize,
+    /// Explicit alias for recursive package LOC.
+    pub recursive_loc: usize,
     /// LOC owned by this package without crossing into a nested package.
     pub direct_loc: usize,
+    /// Rolled-up incoming dependencies; package summaries use aggregate metrics by default.
     pub fan_in: usize,
+    /// Rolled-up outgoing dependencies; package summaries use aggregate metrics by default.
     pub fan_out: usize,
+    pub direct_fan_in: usize,
+    pub direct_fan_out: usize,
     pub rolled_up_fan_in: usize,
     pub rolled_up_fan_out: usize,
     pub in_cycle: bool,
@@ -349,6 +355,9 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         let rfi = rolled_package_fan(ctx, &graph, p, &files, true);
         let rfo = rolled_package_fan(ctx, &graph, p, &files, false);
         let a = ctx.overlay.projection_for(&p.common.id);
+        let recursive_loc = files.iter().map(|file| file.loc).sum();
+        let direct_fan_in = graph.dependencies_to(&p.common.id).len();
+        let direct_fan_out = graph.dependencies_from(&p.common.id).len();
         packages.push(PackageSummary {
             id: p.common.id.clone(),
             path: path(p),
@@ -358,10 +367,13 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
             test_files: t,
             has_tests: t > 0,
             is_test_only: !files.is_empty() && pr == 0,
-            loc: files.iter().map(|file| file.loc).sum(),
+            loc: recursive_loc,
+            recursive_loc,
             direct_loc: direct_files.iter().map(|file| file.loc).sum(),
-            fan_in: graph.dependencies_to(&p.common.id).len(),
-            fan_out: graph.dependencies_from(&p.common.id).len(),
+            fan_in: rfi,
+            fan_out: rfo,
+            direct_fan_in,
+            direct_fan_out,
             rolled_up_fan_in: rfi,
             rolled_up_fan_out: rfo,
             in_cycle: false,
@@ -408,21 +420,6 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
     cycle_highlights.sort();
     cycle_highlights.dedup();
     cycle_highlights.truncate(if f.compact { 3 } else { 10 });
-    let mut entrypoints = elements
-        .iter()
-        .filter_map(|element| {
-            let annotation = ctx.overlay.projection_for(&element.common.id);
-            let score = annotation.map_or(0.0, |value| value.ai.entry_point_score);
-            let has_main = element_has_main(element);
-            (has_main || score >= 0.7).then(|| Entrypoint {
-                id: element.common.id.clone(),
-                path: path(element),
-                has_main,
-                entry_point_score: score,
-            })
-        })
-        .collect::<Vec<_>>();
-    entrypoints.sort_by(|left, right| left.path.cmp(&right.path));
     let packaging = packaging_entrypoints(ctx);
     let weakly_connected_components = weak_components(&graph);
     SummaryResponse {
@@ -442,7 +439,6 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         hotspots,
         packages,
         hierarchy,
-        entrypoints: (!entrypoints.is_empty()).then_some(entrypoints),
         packaging_entrypoints_status: packaging.status,
         packaging_entrypoints: packaging.items,
         packaging_entrypoint_diagnostics: packaging.diagnostics,
@@ -1456,13 +1452,17 @@ fn node_is_test_only(ctx: &DatasetContext, e: &Element) -> bool {
 }
 fn child_files<'a>(ctx: &'a DatasetContext, e: &Element) -> Vec<&'a Element> {
     if !has_directory_elements(ctx) {
-        return ctx
+        let mut files = ctx
             .model
             .children_of_parent(&e.common.id)
             .into_iter()
             .filter_map(|relation| ctx.model.element(&relation.child))
             .filter(|child| child.kind == ElementKind::File)
-            .collect();
+            .collect::<Vec<_>>();
+        add_package_path_files(ctx, e, false, &mut files);
+        files.sort_by(|left, right| left.common.id.cmp(&right.common.id));
+        files.dedup_by(|left, right| left.common.id == right.common.id);
+        return files;
     }
 
     let mut files = Vec::new();
@@ -1486,7 +1486,9 @@ fn child_files<'a>(ctx: &'a DatasetContext, e: &Element) -> Vec<&'a Element> {
             }
         }
     }
+    add_package_path_files(ctx, e, false, &mut files);
     files.sort_by(|left, right| left.common.id.cmp(&right.common.id));
+    files.dedup_by(|left, right| left.common.id == right.common.id);
     files
 }
 
@@ -1519,6 +1521,7 @@ fn recursive_child_files<'a>(ctx: &'a DatasetContext, package: &Element) -> Vec<
             }
         }
     }
+    add_package_path_files(ctx, package, true, &mut files);
     files.sort_by(|left, right| left.common.id.cmp(&right.common.id));
     files.dedup_by(|left, right| left.common.id == right.common.id);
     files
@@ -1558,8 +1561,57 @@ fn nested_package_children<'a>(ctx: &'a DatasetContext, package: &Element) -> Ve
                 .map(|(_, child)| child),
         );
     }
+    if let Some(parent_path) = element_package_path(package) {
+        let prefix = format!("{parent_path}/");
+        packages.extend(ctx.model.elements().filter(|candidate| {
+            candidate.kind == ElementKind::Package
+                && candidate.common.id != package.common.id
+                && element_package_path(candidate).is_some_and(|candidate_path| {
+                    candidate_path
+                        .strip_prefix(&prefix)
+                        .is_some_and(|relative| !relative.is_empty() && !relative.contains('/'))
+                })
+        }));
+    }
     packages.sort_by_key(|element| path(element));
+    packages.dedup_by(|left, right| left.common.id == right.common.id);
     packages
+}
+
+fn add_package_path_files<'a>(
+    ctx: &'a DatasetContext,
+    package: &Element,
+    recursive: bool,
+    files: &mut Vec<&'a Element>,
+) {
+    let Some(package_path) = element_package_path(package) else {
+        return;
+    };
+    let nested_prefix = format!("{package_path}/");
+    files.extend(ctx.model.elements().filter(|candidate| {
+        candidate.kind == ElementKind::File
+            && candidate.semantic_locator.as_ref().is_some_and(|locator| {
+                if !locator.package_path.is_empty() {
+                    locator.package_path == package_path
+                        || recursive && locator.package_path.starts_with(&nested_prefix)
+                } else {
+                    let file_directory = locator
+                        .repo_relative_path
+                        .rsplit_once('/')
+                        .map_or("", |(directory, _)| directory);
+                    file_directory == package_path
+                        || recursive && file_directory.starts_with(&nested_prefix)
+                }
+            })
+    }));
+}
+
+fn element_package_path(element: &Element) -> Option<&str> {
+    element
+        .semantic_locator
+        .as_ref()
+        .map(|locator| locator.package_path.as_str())
+        .filter(|path| !path.is_empty())
 }
 fn rolled_package_fan(
     ctx: &DatasetContext,
@@ -1607,11 +1659,6 @@ fn package_ancestor<'a>(ctx: &'a DatasetContext, id: &'a str) -> Option<&'a str>
         current = &ctx.model.primary_parent(current)?.parent;
     }
     None
-}
-fn element_has_main(e: &Element) -> bool {
-    bool_ext(e, "has_main")
-        || e.functions.iter().any(|function| function.name == "main")
-        || e.top_level_symbols.iter().any(|symbol| symbol == "main")
 }
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip predicate requires a reference
 fn is_zero_f64(value: &f64) -> bool {
@@ -2322,6 +2369,56 @@ mod hierarchy_tests {
                 .facts
                 .loc,
             16
+        );
+    }
+
+    #[test]
+    fn package_paths_supply_hierarchy_and_recursive_loc_without_package_containments() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"pkg-root\",\"kind\":\"package\",\"name\":\"hhplab\",\"language\":\"python\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"python\",\"package_path\":\"hhplab\",\"repo_relative_path\":\"hhplab\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"pkg-cli\",\"kind\":\"package\",\"name\":\"cli\",\"language\":\"python\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"python\",\"package_path\":\"hhplab/cli\",\"repo_relative_path\":\"hhplab/cli\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"pkg-ingest\",\"kind\":\"package\",\"name\":\"ingest\",\"language\":\"python\",\"semantic_locator\":{\"kind\":\"package\",\"language\":\"python\",\"package_path\":\"hhplab/cli/ingest\",\"repo_relative_path\":\"hhplab/cli/ingest\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file-root\",\"kind\":\"file\",\"name\":\"paths.py\",\"language\":\"python\",\"loc\":5,\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"hhplab/paths.py\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file-ingest\",\"kind\":\"file\",\"name\":\"acs.py\",\"language\":\"python\",\"loc\":8,\"semantic_locator\":{\"kind\":\"file\",\"language\":\"python\",\"repo_relative_path\":\"hhplab/cli/ingest/acs.py\"}}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let overview = summary(&context, &RobotFilter::default());
+        let root_package = overview
+            .packages
+            .iter()
+            .find(|item| item.id == "pkg-root")
+            .unwrap();
+        assert_eq!(
+            (root_package.file_count, root_package.recursive_file_count),
+            (1, 2)
+        );
+        assert_eq!(
+            (root_package.direct_loc, root_package.recursive_loc),
+            (5, 13)
+        );
+        let root_hierarchy = overview
+            .hierarchy
+            .iter()
+            .find(|item| item.id == "pkg-root")
+            .unwrap();
+        assert_eq!(root_hierarchy.total_children, 1);
+        assert_eq!(
+            root_hierarchy.children.as_ref().unwrap()[0]["id"],
+            "pkg-cli"
+        );
+        let cli_hierarchy = overview
+            .hierarchy
+            .iter()
+            .find(|item| item.id == "pkg-cli")
+            .unwrap();
+        assert_eq!(
+            cli_hierarchy.children.as_ref().unwrap()[0]["id"],
+            "pkg-ingest"
         );
     }
 
