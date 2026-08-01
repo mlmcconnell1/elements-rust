@@ -28,6 +28,9 @@ pub enum OperationId {
     ArchitectureMutationApply,
     ArchitectureMutationApprove,
     ArchitectureMutationPlan,
+    ArchitectureMutationBatchApply,
+    ArchitectureMutationBatchApprove,
+    ArchitectureMutationBatchPlan,
     ArchitectureObservationCoverageList,
     ArchitectureReconcile,
     ArchitectureReconciliationCheckpointList,
@@ -66,6 +69,9 @@ impl OperationId {
             Self::ArchitectureMutationApply => "architecture.mutation.apply",
             Self::ArchitectureMutationApprove => "architecture.mutation.approve",
             Self::ArchitectureMutationPlan => "architecture.mutation.plan",
+            Self::ArchitectureMutationBatchApply => "architecture.mutation.batch.apply",
+            Self::ArchitectureMutationBatchApprove => "architecture.mutation.batch.approve",
+            Self::ArchitectureMutationBatchPlan => "architecture.mutation.batch.plan",
             Self::ArchitectureObservationCoverageList => "architecture.observation_coverage.list",
             Self::ArchitectureReconcile => "architecture.reconcile",
             Self::ArchitectureReconciliationCheckpointList => {
@@ -110,7 +116,10 @@ impl OperationId {
             }
             Self::ArchitectureMutationApply
             | Self::ArchitectureMutationApprove
-            | Self::ArchitectureMutationPlan => ApplicationService::ArchitectureDecisionGate,
+            | Self::ArchitectureMutationPlan
+            | Self::ArchitectureMutationBatchApply
+            | Self::ArchitectureMutationBatchApprove
+            | Self::ArchitectureMutationBatchPlan => ApplicationService::ArchitectureDecisionGate,
             Self::ChangeAnchorList | Self::ChangeResolve => ApplicationService::ChangeProvider,
             Self::ChangeAppend
             | Self::ChangeCorrect
@@ -523,6 +532,56 @@ static OPERATIONS: &[OperationDescriptor] = &[
         &[
             binding(Transport::DirectCli, "approve", None),
             binding(Transport::Session, "architecture.mutation.approve", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureMutationBatchApply,
+        "elements.architecture.mutation-batch-apply.request/1.0",
+        "elements.architecture.mutation-batch-apply.response/1.0",
+        MutabilityClass::GuardedMutation,
+        OperationBounds::collection(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "batch-apply", None),
+            binding(
+                Transport::Session,
+                "architecture.mutation.batch.apply",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureMutationBatchApprove,
+        "elements.architecture.mutation-batch-approve.request/1.0",
+        "elements.architecture.mutation-batch-approve.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "batch-approve", None),
+            binding(
+                Transport::Session,
+                "architecture.mutation.batch.approve",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureMutationBatchPlan,
+        "elements.architecture.mutation-batch-plan.request/1.0",
+        "elements.architecture.mutation-batch-plan.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "batch-plan", None),
+            binding(Transport::Session, "architecture.mutation.batch.plan", None),
         ],
         &[],
     ),
@@ -978,6 +1037,9 @@ mod tests {
         "architecture.lens.list",
         "architecture.mutation.apply",
         "architecture.mutation.approve",
+        "architecture.mutation.batch.apply",
+        "architecture.mutation.batch.approve",
+        "architecture.mutation.batch.plan",
         "architecture.mutation.plan",
         "architecture.observation_coverage.list",
         "architecture.reconcile",

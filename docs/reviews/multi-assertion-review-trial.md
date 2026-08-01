@@ -1,11 +1,11 @@
 # Multi-assertion architecture review trial
 
-Status: completed discovery trial for
-`elements-rust-validate-advanced-elements-workflows-b37.1`.
+Status: discovery trial completed; bounded design reconsidered after the
+HHP-Lab seven-assertion correctness case on 2026-08-01.
 
 Trial date: 2026-08-01. CLI: locally built `elements-rust` on `main`.
 
-## Decision
+## Original decision
 
 The existing one-plan/one-assertion gate is sufficient for the exercised
 system slice. The trial found ordinary JSON-authoring and repeated-review
@@ -107,3 +107,29 @@ one source witness/digest, impose deterministic assertion order, provide
 all-or-nothing apply and recovery, and retain every per-assertion identity. It
 must not grow into an organizational quorum system or generalized transaction
 framework.
+
+## HHP-Lab reconsideration and bounded decision
+
+HHP-Lab subsequently selected seven already-proposed assertion revisions for
+one human acceptance decision. Seven independent acceptance plans could not
+represent that decision: all were bound to the same canonical stream witness,
+and applying the first necessarily made the other six approved plans stale.
+Sequential regeneration would create six newly reviewed digests and expose
+partially normative architecture. This is an atomicity and audit-integrity
+requirement, not authoring inconvenience, so it crosses the threshold above.
+
+Elements therefore supports a deliberately narrow atomic acceptance batch:
+`batch-plan`, `batch-approve`, and `batch-apply`. A batch contains 1 through 32
+exact current proposed revisions. Items are sorted by stable assertion ID; one
+digest covers the source-stream witness, every prior revision/content witness,
+every generated accepted revision, complete warnings, and canonical append
+bytes. One decision accepts, rejects, or defers the complete digest. Apply
+revalidates the stream and every item under the repository mutation locks,
+validates the complete prospective history, and replaces the stream once. It
+never applies a subset. The receipt retains every item and both stream
+witnesses, and an exact retry or post-commit receipt recovery cannot duplicate
+revisions.
+
+This does not introduce cross-file transactions, organizational authority,
+quorums, delegation, or general execution. Use the existing single-assertion
+gate unless multiple proposed revisions genuinely form one acceptance fact.

@@ -13,6 +13,11 @@ use crate::{ContentWitness, PlannedArchitectureAssertion, V6Identity};
 /// Version of the complete, content-addressed architecture mutation plan.
 pub const ARCHITECTURE_MUTATION_PLAN_SCHEMA_VERSION: &str =
     "elements.architecture_mutation_plan/1.0";
+/// Version of the additive bounded atomic assertion-acceptance plan.
+pub const ARCHITECTURE_BATCH_ACCEPTANCE_PLAN_SCHEMA_VERSION: &str =
+    "elements.architecture_batch_acceptance_plan/1.0";
+/// Maximum number of assertions reviewed in one atomic decision.
+pub const ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS: usize = 32;
 /// Version of append-only architecture plan, decision, and application records.
 pub const ARCHITECTURE_DECISION_LEDGER_SCHEMA_VERSION: &str =
     "elements.architecture_decision_ledger/1.0";
@@ -154,6 +159,80 @@ pub struct ArchitectureMutationPlan {
     pub append_jsonl: String,
 }
 
+/// One complete item in a bounded atomic acceptance plan.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureBatchAcceptancePlanItem {
+    pub assertion_id: V6Identity,
+    pub previous_revision_id: V6Identity,
+    pub previous_content_witness: ContentWitness,
+    pub record: PlannedArchitectureAssertion,
+    pub append_jsonl: String,
+    /// Complete validation warnings for this item; never truncated.
+    pub warnings: Vec<String>,
+}
+
+/// One digest-addressed decision over a complete, canonically ordered item set.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureBatchAcceptancePlan {
+    pub schema_version: String,
+    pub scope: ArchitectureMutationScope,
+    pub operation: ArchitectureMutationOperation,
+    pub source_content_witness: ContentWitness,
+    pub plan_digest: ContentWitness,
+    pub items: Vec<ArchitectureBatchAcceptancePlanItem>,
+}
+
+impl ArchitectureBatchAcceptancePlan {
+    /// Validates completeness, canonical ordering, identities, and public bounds.
+    ///
+    /// # Errors
+    /// Rejects foreign schemas, invalid bounds or ordering, incomplete items,
+    /// noncanonical append payloads, and plans beyond the encoded byte limit.
+    pub fn validate(&self) -> Result<(), ArchitectureDecisionSchemaError> {
+        if self.schema_version != ARCHITECTURE_BATCH_ACCEPTANCE_PLAN_SCHEMA_VERSION
+            || self.scope != ArchitectureMutationScope::PlannedArchitectureAssertions
+            || self.operation != ArchitectureMutationOperation::Accept
+        {
+            return Err(ArchitectureDecisionSchemaError::new(
+                "unsupported architecture batch acceptance plan",
+            ));
+        }
+        if self.items.is_empty() || self.items.len() > ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS {
+            return Err(ArchitectureDecisionSchemaError::new(format!(
+                "architecture batch acceptance plan must contain 1..={ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS} items"
+            )));
+        }
+        let mut previous: Option<&str> = None;
+        for item in &self.items {
+            if previous.is_some_and(|value| value >= item.assertion_id.as_str()) {
+                return Err(ArchitectureDecisionSchemaError::new(
+                    "architecture batch items must have unique ascending assertion identities",
+                ));
+            }
+            previous = Some(item.assertion_id.as_str());
+            if item.record.assertion_id != item.assertion_id
+                || !item.append_jsonl.ends_with('\n')
+                || item.append_jsonl.lines().count() != 1
+            {
+                return Err(ArchitectureDecisionSchemaError::new(
+                    "architecture batch item identity or append payload is invalid",
+                ));
+            }
+        }
+        let encoded = serde_json::to_vec(self).map_err(|error| {
+            ArchitectureDecisionSchemaError::new(format!("serialize batch plan: {error}"))
+        })?;
+        if encoded.len() > ARCHITECTURE_MUTATION_PLAN_MAX_BYTES {
+            return Err(ArchitectureDecisionSchemaError::new(format!(
+                "architecture batch acceptance plan exceeds {ARCHITECTURE_MUTATION_PLAN_MAX_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl ArchitectureMutationPlan {
     /// Validates the fixed scope, complete mutation identity, and encoded bound.
     ///
@@ -240,13 +319,42 @@ pub struct ArchitectureApplicationReceipt {
     pub record_witness: ContentWitness,
 }
 
+/// Per-assertion audit identity retained by an atomic batch receipt.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureBatchApplicationReceiptItem {
+    pub assertion_id: V6Identity,
+    pub previous_revision_id: V6Identity,
+    pub previous_content_witness: ContentWitness,
+    pub revision_id: V6Identity,
+    pub revision_content_witness: ContentWitness,
+}
+
+/// Immutable evidence for one complete atomic batch application.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureBatchApplicationReceipt {
+    pub schema_version: String,
+    pub decision_witness: ContentWitness,
+    pub actor: V6Identity,
+    pub applied_at: V6Identity,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness_before: ContentWitness,
+    pub source_content_witness_after: ContentWitness,
+    pub items: Vec<ArchitectureBatchApplicationReceiptItem>,
+    pub outcome: ArchitectureApplicationOutcome,
+    pub record_witness: ContentWitness,
+}
+
 /// Supported append-only architecture gate ledger records.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "record_type", rename_all = "snake_case")]
 pub enum ArchitectureDecisionLedgerRecord {
     ArchitectureMutationPlan(Box<ArchitectureMutationPlan>),
+    ArchitectureBatchAcceptancePlan(Box<ArchitectureBatchAcceptancePlan>),
     ArchitectureDecision(ArchitectureDecisionRecord),
     ArchitectureApplicationReceipt(ArchitectureApplicationReceipt),
+    ArchitectureBatchApplicationReceipt(ArchitectureBatchApplicationReceipt),
 }
 
 /// Validation failure for the minimal architecture decision schema.

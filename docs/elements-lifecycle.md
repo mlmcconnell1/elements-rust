@@ -257,6 +257,46 @@ below. See
 [`change-ledger.md`](architecture/change-ledger.md) for the wire shape.
 Elements records what changed; it does not close the Bead or assess the Goal.
 
+### Atomic acceptance of one bounded assertion set
+
+Use batch acceptance only when several current `proposed` revisions are one
+human architecture decision and exposing an accepted subset would be
+incorrect. The batch is limited to 32 items. Each selection in
+`seven-acceptances.json` contains `assertion_id`, its exact current
+`revision_id` and `content_witness`, plus the attribution for the generated
+accepted revision and its attributable `review`. For the HHP-Lab case the
+array contains exactly these seven stable IDs:
+
+```json
+{
+  "selections": [
+    {"assertion_id":"assertion:hhp:api","revision_id":"assertion-revision:hhp:api:1","content_witness":"sha256:<64-hex>","attribution":{"revision_id":"assertion-revision:hhp:api:2","recorded_at":"2026-08-01T23:30:00Z","provenance":{"kind":"declared","actor":"user:reviewer"}},"review":{"actor":"user:reviewer","authority_witness":"sha256:<64-hex>","rationale":"Accept HHP-Lab architecture slice"}},
+    {"assertion_id":"assertion:hhp:auth","revision_id":"assertion-revision:hhp:auth:1","content_witness":"sha256:<64-hex>","attribution":{"revision_id":"assertion-revision:hhp:auth:2","recorded_at":"2026-08-01T23:30:01Z","provenance":{"kind":"declared","actor":"user:reviewer"}},"review":{"actor":"user:reviewer","authority_witness":"sha256:<64-hex>","rationale":"Accept HHP-Lab architecture slice"}},
+    {"assertion_id":"assertion:hhp:data","revision_id":"assertion-revision:hhp:data:1","content_witness":"sha256:<64-hex>","attribution":{"revision_id":"assertion-revision:hhp:data:2","recorded_at":"2026-08-01T23:30:02Z","provenance":{"kind":"declared","actor":"user:reviewer"}},"review":{"actor":"user:reviewer","authority_witness":"sha256:<64-hex>","rationale":"Accept HHP-Lab architecture slice"}},
+    {"assertion_id":"assertion:hhp:events","revision_id":"assertion-revision:hhp:events:1","content_witness":"sha256:<64-hex>","attribution":{"revision_id":"assertion-revision:hhp:events:2","recorded_at":"2026-08-01T23:30:03Z","provenance":{"kind":"declared","actor":"user:reviewer"}},"review":{"actor":"user:reviewer","authority_witness":"sha256:<64-hex>","rationale":"Accept HHP-Lab architecture slice"}},
+    {"assertion_id":"assertion:hhp:jobs","revision_id":"assertion-revision:hhp:jobs:1","content_witness":"sha256:<64-hex>","attribution":{"revision_id":"assertion-revision:hhp:jobs:2","recorded_at":"2026-08-01T23:30:04Z","provenance":{"kind":"declared","actor":"user:reviewer"}},"review":{"actor":"user:reviewer","authority_witness":"sha256:<64-hex>","rationale":"Accept HHP-Lab architecture slice"}},
+    {"assertion_id":"assertion:hhp:storage","revision_id":"assertion-revision:hhp:storage:1","content_witness":"sha256:<64-hex>","attribution":{"revision_id":"assertion-revision:hhp:storage:2","recorded_at":"2026-08-01T23:30:05Z","provenance":{"kind":"declared","actor":"user:reviewer"}},"review":{"actor":"user:reviewer","authority_witness":"sha256:<64-hex>","rationale":"Accept HHP-Lab architecture slice"}},
+    {"assertion_id":"assertion:hhp:web","revision_id":"assertion-revision:hhp:web:1","content_witness":"sha256:<64-hex>","attribution":{"revision_id":"assertion-revision:hhp:web:2","recorded_at":"2026-08-01T23:30:06Z","provenance":{"kind":"declared","actor":"user:reviewer"}},"review":{"actor":"user:reviewer","authority_witness":"sha256:<64-hex>","rationale":"Accept HHP-Lab architecture slice"}}
+  ]
+}
+```
+
+Replace the witness placeholders with current values, then retain, decide,
+and apply the one digest:
+
+```bash
+elements-rust batch-plan --input seven-acceptances.json --repo . >batch-plan.json
+PLAN_DIGEST=$(jq -r '.plan_digest' batch-plan.json)
+elements-rust batch-approve "$PLAN_DIGEST" --actor user:reviewer \
+  --reason 'accept the complete HHP-Lab slice' --decided-at 2026-08-01T23:31:00Z --repo .
+elements-rust batch-apply "$PLAN_DIGEST" --actor user:reviewer \
+  --applied-at 2026-08-01T23:32:00Z --repo .
+```
+
+The plan and append order are assertion-ID order regardless of input order.
+Any stale, missing, duplicate, non-proposed, or altered item rejects the whole
+batch before the canonical stream changes.
+
 ## 5. Architecture-preserving maintenance and refactor
 
 Goals owns any desired maintenance outcome and constraints. Elements proves

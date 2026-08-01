@@ -824,6 +824,8 @@ enum PrimaryCommand {
     Impact(PrimaryImpactCli),
     /// Preview and retain one exact digest-addressable architecture mutation.
     Plan(PrimaryPlanCli),
+    /// Preview and retain one bounded atomic proposed-assertion acceptance batch.
+    BatchPlan(PrimaryPlanCli),
     /// Reconcile observed structure with accepted architecture intent.
     ///
     /// Bare reconcile is read-only. --explainable and --bundle each create only
@@ -840,8 +842,12 @@ enum PrimaryCommand {
     Scaffold(ScaffoldCli),
     /// Approve an exact, digest-bound architecture mutation proposal.
     Approve(PrimaryApproveCli),
+    /// Decide one exact retained atomic acceptance batch.
+    BatchApprove(PrimaryApproveCli),
     /// Apply an exact, previously approved architecture mutation proposal.
     Apply(PrimaryApplyCli),
+    /// Atomically apply one exact accepted batch.
+    BatchApply(PrimaryApplyCli),
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1542,6 +1548,40 @@ struct PrimaryArchitectureDecisionRequest {
 #[serde(deny_unknown_fields)]
 struct PrimaryArchitectureApplyRequest {
     plan: arch_schema::ArchitectureMutationPlan,
+    actor: arch_schema::V6Identity,
+    applied_at: arch_schema::V6Identity,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryBatchPlanRequest {
+    selections: Vec<PrimaryBatchAcceptanceSelection>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryBatchAcceptanceSelection {
+    assertion_id: arch_schema::V6Identity,
+    revision_id: arch_schema::V6Identity,
+    content_witness: arch_schema::ContentWitness,
+    attribution: PrimaryRevisionAttribution,
+    review: PrimaryReviewAttribution,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryBatchDecisionRequest {
+    plan: arch_schema::ArchitectureBatchAcceptancePlan,
+    decision: arch_schema::ArchitectureDecisionDisposition,
+    actor: arch_schema::V6Identity,
+    reason: String,
+    decided_at: arch_schema::V6Identity,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryBatchApplyRequest {
+    plan: arch_schema::ArchitectureBatchAcceptancePlan,
     actor: arch_schema::V6Identity,
     applied_at: arch_schema::V6Identity,
 }
@@ -2863,6 +2903,123 @@ fn run_primary_plan(
     write_primary_json(&plan, stdout)
 }
 
+fn run_primary_batch_plan(
+    options: &PrimaryPlanCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request: PrimaryBatchPlanRequest =
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let selections = request
+        .selections
+        .into_iter()
+        .map(
+            |selection| arch_app::planned_assertion_workflow::BatchAcceptanceSelection {
+                assertion_id: selection.assertion_id,
+                revision_id: selection.revision_id,
+                content_witness: selection.content_witness,
+                attribution: selection.attribution.into(),
+                review: selection.review.into(),
+            },
+        )
+        .collect();
+    let plan = arch_app::architecture_decision_gate::plan_batch_acceptance(&root, selections)?;
+    if !options.ephemeral {
+        arch_app::architecture_decision_gate::retain_batch_plan(&root, &plan)?;
+    }
+    write_primary_json(&plan, stdout)
+}
+
+fn run_primary_batch_approve(
+    options: &PrimaryApproveCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let root = primary_gate_root(&options.repo, working_directory);
+    let request = if let Some(digest) = options.plan_digest.as_deref() {
+        let digest = arch_schema::ContentWitness::new(digest)
+            .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+        PrimaryBatchDecisionRequest {
+            plan: arch_app::architecture_decision_gate::retained_batch_plan(&root, &digest)?,
+            decision: options.decision.unwrap_or_default().into(),
+            actor: arch_schema::V6Identity::new(
+                options
+                    .actor
+                    .clone()
+                    .ok_or_else(|| invalid("digest approval requires --actor"))?,
+            )
+            .map_err(|error| invalid(&format!("invalid approval actor: {error}")))?,
+            reason: options
+                .reason
+                .clone()
+                .unwrap_or_else(|| "reviewed exact atomic acceptance batch".into()),
+            decided_at: arch_schema::V6Identity::new(
+                options
+                    .decided_at
+                    .clone()
+                    .ok_or_else(|| invalid("digest approval requires --decided-at"))?,
+            )
+            .map_err(|error| invalid(&format!("invalid decision timestamp: {error}")))?,
+        }
+    } else {
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
+    };
+    arch_app::architecture_decision_gate::retain_batch_plan(&root, &request.plan)?;
+    let response = arch_app::architecture_decision_gate::record_batch_decision(
+        &root,
+        &request.plan,
+        arch_app::architecture_decision_gate::ArchitectureDecisionInput {
+            decision: request.decision,
+            actor: request.actor,
+            reason: request.reason,
+            decided_at: request.decided_at,
+        },
+    )?;
+    write_primary_json(&response, stdout)
+}
+
+fn run_primary_batch_apply(
+    options: &PrimaryApplyCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let root = primary_gate_root(&options.repo, working_directory);
+    let request = if let Some(digest) = options.plan_digest.as_deref() {
+        let digest = arch_schema::ContentWitness::new(digest)
+            .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+        PrimaryBatchApplyRequest {
+            plan: arch_app::architecture_decision_gate::retained_batch_plan(&root, &digest)?,
+            actor: arch_schema::V6Identity::new(
+                options
+                    .actor
+                    .clone()
+                    .ok_or_else(|| invalid("digest application requires --actor"))?,
+            )
+            .map_err(|error| invalid(&format!("invalid application actor: {error}")))?,
+            applied_at: arch_schema::V6Identity::new(
+                options
+                    .applied_at
+                    .clone()
+                    .ok_or_else(|| invalid("digest application requires --applied-at"))?,
+            )
+            .map_err(|error| invalid(&format!("invalid application timestamp: {error}")))?,
+        }
+    } else {
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
+    };
+    arch_app::architecture_decision_gate::retain_batch_plan(&root, &request.plan)?;
+    let response = arch_app::architecture_decision_gate::apply_approved_batch(
+        &root,
+        &request.plan,
+        &arch_app::architecture_decision_gate::ArchitectureApplyInput {
+            actor: request.actor,
+            applied_at: request.applied_at,
+        },
+    )?;
+    write_primary_json(&response, stdout)
+}
+
 fn run_primary_approve(
     options: &PrimaryApproveCli,
     working_directory: &Path,
@@ -2988,14 +3145,32 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::BatchPlan(options) => {
+            return match run_primary_batch_plan(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Approve(options) => {
             return match run_primary_approve(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::BatchApprove(options) => {
+            return match run_primary_batch_approve(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Apply(options) => {
             return match run_primary_apply(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::BatchApply(options) => {
+            return match run_primary_batch_apply(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
                 Err(error) => machine_failure(stderr, error),
             };
@@ -3120,8 +3295,11 @@ fn run_primary(
             )
         }
         PrimaryCommand::Plan(_)
+        | PrimaryCommand::BatchPlan(_)
         | PrimaryCommand::Approve(_)
+        | PrimaryCommand::BatchApprove(_)
         | PrimaryCommand::Apply(_)
+        | PrimaryCommand::BatchApply(_)
         | PrimaryCommand::Reconcile(_)
         | PrimaryCommand::Explain(_)
         | PrimaryCommand::Checkpoint(_) => {

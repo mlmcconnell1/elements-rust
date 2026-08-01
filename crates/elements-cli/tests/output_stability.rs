@@ -97,7 +97,17 @@ fn enrich_is_a_first_class_command_with_complete_help() {
     assert!(top.status.success());
     assert!(top.stderr.is_empty());
     let top_help = String::from_utf8(top.stdout).unwrap();
-    assert!(top_help.contains("enrich      Author, inspect, and validate semantic annotations"));
+    assert!(top_help.lines().any(|line| {
+        line.split_whitespace().next() == Some("enrich")
+            && line.contains("Author, inspect, and validate semantic annotations")
+    }));
+    for command in ["batch-plan", "batch-approve", "batch-apply"] {
+        assert!(
+            top_help
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(command))
+        );
+    }
 
     let family = run(&["enrich", "--help"]);
     assert!(family.status.success());

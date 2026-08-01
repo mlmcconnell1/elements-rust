@@ -9,11 +9,12 @@ use std::{
 };
 
 use elements_core::planned_assertions::{
-    AssertionProposal, AssertionTransition, RetainedAssertions, RevisionAttribution,
+    AssertionProposal, AssertionTransition, RetainedAssertions, ReviewAttribution,
+    RevisionAttribution,
 };
 use elements_schema::{
-    ApplicabilityContext, ContentWitness, PlannedArchitectureAssertion, V6Identity, V6Record,
-    decode_v6_record,
+    ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS, ApplicabilityContext, AssertionLifecycle,
+    ContentWitness, PlannedArchitectureAssertion, V6Identity, V6Record, decode_v6_record,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -55,6 +56,36 @@ pub struct AssertionApplyResponse {
     pub proposal_digest: String,
     pub source_content_witness_before: String,
     pub source_content_witness_after: String,
+    pub byte_count: usize,
+}
+
+/// Exact current assertion and attribution selected for one atomic acceptance.
+#[derive(Clone, Debug)]
+pub struct BatchAcceptanceSelection {
+    pub assertion_id: V6Identity,
+    pub revision_id: V6Identity,
+    pub content_witness: ContentWitness,
+    pub attribution: RevisionAttribution,
+    pub review: ReviewAttribution,
+}
+
+/// Canonically ordered preview of a bounded, atomic acceptance batch.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BatchAcceptancePreview {
+    pub source_content_witness: String,
+    pub proposal_digest: String,
+    pub items: Vec<AssertionMutationPreview>,
+}
+
+/// Result of applying or exactly retrying a complete batch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BatchAcceptanceApplyResponse {
+    pub status: &'static str,
+    pub dry_run: bool,
+    pub proposal_digest: String,
+    pub source_content_witness_before: String,
+    pub source_content_witness_after: String,
+    pub records: Vec<PlannedArchitectureAssertion>,
     pub byte_count: usize,
 }
 
@@ -147,6 +178,236 @@ pub fn preview_transition(
     let operation = transition.operation();
     let record = histories.preview_transition(assertion_id, attribution, transition)?;
     build_preview(operation, &loaded.bytes, previous, record)
+}
+
+/// Builds one deterministic acceptance preview over an exact bounded set.
+///
+/// # Errors
+/// Rejects invalid bounds, duplicates, missing or stale revisions, and non-proposed items.
+pub fn preview_batch_acceptance(
+    path: &Path,
+    mut selections: Vec<BatchAcceptanceSelection>,
+) -> Result<BatchAcceptancePreview, MachineError> {
+    if selections.is_empty() || selections.len() > ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS {
+        return Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "batch acceptance must select 1..={ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS} assertions"
+            ),
+            false,
+        ));
+    }
+    selections.sort_by(|left, right| left.assertion_id.as_str().cmp(right.assertion_id.as_str()));
+    for pair in selections.windows(2) {
+        if pair[0].assertion_id == pair[1].assertion_id {
+            return Err(MachineError::new(
+                ErrorKind::InvalidInput,
+                "batch acceptance contains a duplicate assertion identity",
+                false,
+            ));
+        }
+    }
+    let loaded = LoadedIntent::read(path)?;
+    let histories = loaded.histories()?;
+    let mut items = Vec::with_capacity(selections.len());
+    for selection in selections {
+        let current = histories
+            .current(selection.assertion_id.as_str())
+            .ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::NotFound,
+                    "batch assertion is not retained",
+                    false,
+                )
+                .with_detail("assertion_id", selection.assertion_id.to_string())
+            })?;
+        if current.id != selection.revision_id
+            || current.content_witness != selection.content_witness
+        {
+            return Err(MachineError::new(
+                ErrorKind::StaleState,
+                "batch assertion revision or content witness is not current",
+                true,
+            )
+            .with_detail("assertion_id", selection.assertion_id.to_string()));
+        }
+        if current.lifecycle != AssertionLifecycle::Proposed {
+            return Err(MachineError::new(
+                ErrorKind::Conflict,
+                "batch acceptance requires proposed current assertions",
+                false,
+            )
+            .with_detail("assertion_id", selection.assertion_id.to_string()));
+        }
+        let record = histories.preview_transition(
+            selection.assertion_id.as_str(),
+            selection.attribution,
+            AssertionTransition::Accept(selection.review),
+        )?;
+        items.push(build_preview(
+            "accept",
+            &loaded.bytes,
+            Some((current.id.to_string(), current.content_witness.to_string())),
+            record,
+        )?);
+    }
+    let source_content_witness = content_witness(&loaded.bytes);
+    let proposal_digest = batch_preview_digest(&source_content_witness, &items)?;
+    Ok(BatchAcceptancePreview {
+        source_content_witness,
+        proposal_digest,
+        items,
+    })
+}
+
+/// Applies all selected acceptance revisions under one file lock and replacement.
+///
+/// # Errors
+/// Rejects altered previews, stale sources or item heads, partial history, and I/O failures.
+#[allow(clippy::too_many_lines)]
+pub fn apply_batch_acceptance_with_options(
+    path: &Path,
+    preview: &BatchAcceptancePreview,
+    dry_run: bool,
+) -> Result<BatchAcceptanceApplyResponse, MachineError> {
+    if preview.items.is_empty()
+        || preview.items.len() > ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS
+        || batch_preview_digest(&preview.source_content_witness, &preview.items)?
+            != preview.proposal_digest
+    {
+        return Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            "invalid batch acceptance preview",
+            false,
+        ));
+    }
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(acquire_store_lock(path)?)
+    };
+    let loaded = LoadedIntent::read(path)?;
+    let all_retained = preview
+        .items
+        .iter()
+        .all(|item| loaded.by_revision_id.get(item.record.id.as_str()) == Some(&item.record));
+    if all_retained {
+        let mut expected_offset = None;
+        let mut after_offset = 0usize;
+        for item in &preview.items {
+            let (start, end) = loaded.revision_byte_range(&item.record.id)?;
+            if expected_offset.is_none() {
+                let exact_prefix = content_witness(&loaded.bytes[..start]);
+                let separated_prefix = start.checked_sub(1).filter(|offset| {
+                    loaded.bytes[*offset] == b'\n'
+                        && content_witness(&loaded.bytes[..*offset])
+                            == preview.source_content_witness
+                });
+                if exact_prefix != preview.source_content_witness && separated_prefix.is_none() {
+                    return Err(MachineError::new(
+                        ErrorKind::Conflict,
+                        "retained batch does not begin at its exact source witness",
+                        false,
+                    ));
+                }
+            } else if expected_offset != Some(start) {
+                return Err(MachineError::new(
+                    ErrorKind::Conflict,
+                    "retained batch revisions are not one contiguous atomic append",
+                    false,
+                ));
+            }
+            expected_offset = Some(end);
+            after_offset = end;
+        }
+        let after = &loaded.bytes[..after_offset];
+        return Ok(BatchAcceptanceApplyResponse {
+            status: "already_applied",
+            dry_run,
+            proposal_digest: preview.proposal_digest.clone(),
+            source_content_witness_before: preview.source_content_witness.clone(),
+            source_content_witness_after: content_witness(after),
+            records: preview
+                .items
+                .iter()
+                .map(|item| item.record.clone())
+                .collect(),
+            byte_count: after_offset,
+        });
+    }
+    if preview
+        .items
+        .iter()
+        .any(|item| loaded.by_revision_id.contains_key(item.record.id.as_str()))
+    {
+        return Err(MachineError::new(
+            ErrorKind::Conflict,
+            "partial batch application is retained",
+            false,
+        ));
+    }
+    let actual_source = content_witness(&loaded.bytes);
+    if actual_source != preview.source_content_witness {
+        return Err(MachineError::new(
+            ErrorKind::StaleState,
+            "batch source stream changed after preview",
+            true,
+        )
+        .with_detail("expected_source_witness", &preview.source_content_witness)
+        .with_detail("actual_source_witness", actual_source));
+    }
+    let histories = loaded.histories()?;
+    for item in &preview.items {
+        verify_preview_digest(item)?;
+        if canonical_append_jsonl(&item.record)? != item.append_jsonl {
+            return Err(MachineError::new(
+                ErrorKind::InvalidInput,
+                "batch append bytes are not canonical",
+                false,
+            ));
+        }
+        let current = histories.current(&item.assertion_id);
+        if current.is_none_or(|current| {
+            Some(current.id.as_str()) != item.previous_revision_id.as_deref()
+                || Some(current.content_witness.as_str())
+                    != item.previous_content_witness.as_deref()
+                || current.lifecycle != AssertionLifecycle::Proposed
+        }) {
+            return Err(MachineError::new(
+                ErrorKind::StaleState,
+                "batch assertion changed after preview",
+                true,
+            )
+            .with_detail("assertion_id", &item.assertion_id));
+        }
+    }
+    let records = preview
+        .items
+        .iter()
+        .map(|item| item.record.clone())
+        .collect::<Vec<_>>();
+    let mut prospective = loaded.assertions;
+    prospective.extend(records.iter().cloned());
+    RetainedAssertions::try_from_records(prospective)?;
+    let mut after = loaded.bytes;
+    if !after.is_empty() && !after.ends_with(b"\n") {
+        after.push(b'\n');
+    }
+    for item in &preview.items {
+        after.extend_from_slice(item.append_jsonl.as_bytes());
+    }
+    if !dry_run {
+        crate::merge::write_file(path, &after)?;
+    }
+    Ok(BatchAcceptanceApplyResponse {
+        status: if dry_run { "dry_run" } else { "applied" },
+        dry_run,
+        proposal_digest: preview.proposal_digest.clone(),
+        source_content_witness_before: preview.source_content_witness.clone(),
+        source_content_witness_after: content_witness(&after),
+        records,
+        byte_count: after.len(),
+    })
 }
 
 /// Applies an exact preview atomically, or reports an unchanged successful retry.
@@ -591,7 +852,7 @@ fn verify_preview_digest(preview: &AssertionMutationPreview) -> Result<(), Machi
     }
 }
 
-fn preview_digest(preview: &AssertionMutationPreview) -> Result<String, MachineError> {
+pub(crate) fn preview_digest(preview: &AssertionMutationPreview) -> Result<String, MachineError> {
     #[derive(Serialize)]
     struct DigestInput<'a> {
         operation: &'a str,
@@ -620,6 +881,32 @@ fn preview_digest(preview: &AssertionMutationPreview) -> Result<String, MachineE
     })?;
     let mut digest = Sha256::new();
     digest.update(b"elements.intent/4.0-planned-assertion-preview/1\0");
+    digest.update(bytes);
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
+fn batch_preview_digest(
+    source_content_witness: &str,
+    items: &[AssertionMutationPreview],
+) -> Result<String, MachineError> {
+    #[derive(Serialize)]
+    struct DigestInput<'a> {
+        source_content_witness: &'a str,
+        items: &'a [AssertionMutationPreview],
+    }
+    let bytes = serde_json::to_vec(&DigestInput {
+        source_content_witness,
+        items,
+    })
+    .map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("serialize batch acceptance digest: {error}"),
+            true,
+        )
+    })?;
+    let mut digest = Sha256::new();
+    digest.update(b"elements.architecture-batch-acceptance-preview/1\0");
     digest.update(bytes);
     Ok(format!("sha256:{:x}", digest.finalize()))
 }
