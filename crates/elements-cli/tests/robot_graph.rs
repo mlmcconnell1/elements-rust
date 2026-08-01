@@ -45,6 +45,14 @@ fn canonical_summary_names_weak_dependency_components() {
         response["result"]["components"]
     );
     assert!(response["result"]["weakly_connected_components"].is_number());
+    assert_eq!(
+        response["result"]["packaging_entrypoints_status"],
+        "unsupported"
+    );
+    assert_eq!(
+        response["result"]["packaging_entrypoints"],
+        serde_json::json!([])
+    );
 }
 
 #[test]

@@ -1,0 +1,6 @@
+[project]
+name = "entrypoint-root-fixture"
+version = "0.1.0"
+
+[project.gui-scripts]
+desktop = "root_app:launch"

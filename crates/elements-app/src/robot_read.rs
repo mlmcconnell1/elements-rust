@@ -52,6 +52,11 @@ pub struct SummaryResponse {
     pub packages: Vec<PackageSummary>,
     pub hierarchy: Vec<HierarchyItem>,
     pub entrypoints: Option<Vec<Entrypoint>>,
+    /// Capability state for static Python packaging entry-point analysis.
+    pub packaging_entrypoints_status: &'static str,
+    pub packaging_entrypoints: Vec<PackagingEntrypoint>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packaging_entrypoint_diagnostics: Vec<String>,
     pub scope: String,
     pub kinds: Vec<String>,
     pub coverage_mode: &'static str,
@@ -75,6 +80,22 @@ pub struct Entrypoint {
     #[serde(skip_serializing_if = "is_zero_f64")]
     #[serde(serialize_with = "serialize_number")]
     pub entry_point_score: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PackagingEntrypoint {
+    pub name: String,
+    pub group: String,
+    pub declared_target: String,
+    pub module: String,
+    pub symbol: String,
+    pub resolution_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct PackageSummary {
@@ -402,6 +423,7 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         })
         .collect::<Vec<_>>();
     entrypoints.sort_by(|left, right| left.path.cmp(&right.path));
+    let packaging = packaging_entrypoints(ctx);
     let weakly_connected_components = weak_components(&graph);
     SummaryResponse {
         total_nodes: elements.len(),
@@ -421,6 +443,9 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         packages,
         hierarchy,
         entrypoints: (!entrypoints.is_empty()).then_some(entrypoints),
+        packaging_entrypoints_status: packaging.status,
+        packaging_entrypoints: packaging.items,
+        packaging_entrypoint_diagnostics: packaging.diagnostics,
         scope: f.scope.clone(),
         kinds: if f.kinds.is_empty() {
             vec!["all".into()]
@@ -434,6 +459,224 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         ),
         follow_ups: vec![],
     }
+}
+
+struct PackagingEntrypointAnalysis {
+    status: &'static str,
+    items: Vec<PackagingEntrypoint>,
+    diagnostics: Vec<String>,
+}
+
+fn packaging_entrypoints(ctx: &DatasetContext) -> PackagingEntrypointAnalysis {
+    let python_files = ctx
+        .model
+        .elements()
+        .filter(|element| element.kind == ElementKind::File && element.language == "python")
+        .collect::<Vec<_>>();
+    if python_files.is_empty() {
+        return PackagingEntrypointAnalysis {
+            status: "unsupported",
+            items: Vec::new(),
+            diagnostics: vec!["Python packaging entry-point analysis requires Python files".into()],
+        };
+    }
+    let Some(root) = ctx.repository_root.as_ref() else {
+        return PackagingEntrypointAnalysis {
+            status: "unsupported",
+            items: Vec::new(),
+            diagnostics: vec![
+                "Python packaging entry-point analysis requires a repository root".into(),
+            ],
+        };
+    };
+    let manifest_path = root.join("pyproject.toml");
+    let source = match std::fs::read_to_string(&manifest_path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return PackagingEntrypointAnalysis {
+                status: "supported_empty",
+                items: Vec::new(),
+                diagnostics: Vec::new(),
+            };
+        }
+        Err(error) => {
+            return PackagingEntrypointAnalysis {
+                status: "unresolved",
+                items: Vec::new(),
+                diagnostics: vec![format!("read pyproject.toml: {error}")],
+            };
+        }
+    };
+    let document = match toml::from_str::<toml::Value>(&source) {
+        Ok(document) => document,
+        Err(error) => {
+            return PackagingEntrypointAnalysis {
+                status: "unresolved",
+                items: Vec::new(),
+                diagnostics: vec![format!("parse pyproject.toml: {error}")],
+            };
+        }
+    };
+    let declarations = packaging_declarations(&document);
+    let mut items = declarations
+        .into_iter()
+        .map(|(group, name, target)| {
+            resolve_packaging_entrypoint(&python_files, group, name, target)
+        })
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| {
+        left.group
+            .cmp(&right.group)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let unresolved = items
+        .iter()
+        .filter(|item| item.resolution_status == "unresolved")
+        .count();
+    let status = if items.is_empty() {
+        "supported_empty"
+    } else if unresolved == items.len() {
+        "unresolved"
+    } else {
+        "populated"
+    };
+    PackagingEntrypointAnalysis {
+        status,
+        diagnostics: items
+            .iter()
+            .filter_map(|item| item.diagnostic.clone())
+            .collect(),
+        items,
+    }
+}
+
+fn packaging_declarations(document: &toml::Value) -> Vec<(String, String, String)> {
+    let Some(project) = document.get("project") else {
+        return Vec::new();
+    };
+    let mut declarations = Vec::new();
+    for (key, group) in [
+        ("scripts", "console_scripts"),
+        ("gui-scripts", "gui_scripts"),
+    ] {
+        if let Some(table) = project.get(key).and_then(toml::Value::as_table) {
+            declarations.extend(table.iter().map(|(name, target)| {
+                (
+                    group.to_owned(),
+                    name.clone(),
+                    target.as_str().unwrap_or_default().to_owned(),
+                )
+            }));
+        }
+    }
+    if let Some(groups) = project.get("entry-points").and_then(toml::Value::as_table) {
+        for (group, entries) in groups {
+            if let Some(entries) = entries.as_table() {
+                declarations.extend(entries.iter().map(|(name, target)| {
+                    (
+                        group.clone(),
+                        name.clone(),
+                        target.as_str().unwrap_or_default().to_owned(),
+                    )
+                }));
+            }
+        }
+    }
+    declarations
+}
+
+fn resolve_packaging_entrypoint(
+    python_files: &[&Element],
+    group: String,
+    name: String,
+    declared_target: String,
+) -> PackagingEntrypoint {
+    let parsed = declared_target
+        .split_once(':')
+        .and_then(|(module, symbol)| {
+            let module = module.trim();
+            let symbol = symbol.trim();
+            valid_python_path(module).then_some(())?;
+            valid_python_path(symbol).then(|| (module.to_owned(), symbol.to_owned()))
+        });
+    let Some((module, symbol)) = parsed else {
+        return unresolved_entrypoint(group, name, declared_target, "target must be module:symbol");
+    };
+    let module_path = module.replace('.', "/");
+    let element = python_files.iter().copied().find(|element| {
+        let candidate = path(element);
+        candidate == format!("{module_path}.py")
+            || candidate == format!("{module_path}/__init__.py")
+            || candidate == format!("src/{module_path}.py")
+            || candidate == format!("src/{module_path}/__init__.py")
+    });
+    let Some(element) = element else {
+        return unresolved_entrypoint(
+            group,
+            name,
+            declared_target,
+            "module was not found in the scaffold",
+        );
+    };
+    let qualified = format!("{module}.{symbol}");
+    if !element
+        .top_level_symbols
+        .iter()
+        .any(|candidate| candidate == &qualified)
+    {
+        return PackagingEntrypoint {
+            name,
+            group,
+            declared_target,
+            module,
+            symbol,
+            resolution_status: "unresolved",
+            target_id: Some(element.common.id.clone()),
+            target_path: Some(path(element)),
+            diagnostic: Some(format!(
+                "symbol {qualified} was not found in the scaffold module"
+            )),
+        };
+    }
+    PackagingEntrypoint {
+        name,
+        group,
+        declared_target,
+        module,
+        symbol,
+        resolution_status: "resolved",
+        target_id: Some(element.common.id.clone()),
+        target_path: Some(path(element)),
+        diagnostic: None,
+    }
+}
+
+fn unresolved_entrypoint(
+    group: String,
+    name: String,
+    declared_target: String,
+    diagnostic: &str,
+) -> PackagingEntrypoint {
+    PackagingEntrypoint {
+        name,
+        group,
+        declared_target,
+        module: String::new(),
+        symbol: String::new(),
+        resolution_status: "unresolved",
+        target_id: None,
+        target_path: None,
+        diagnostic: Some(diagnostic.into()),
+    }
+}
+
+fn valid_python_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('.').all(|segment| {
+            let mut chars = segment.chars();
+            chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                && chars.all(|c| c == '_' || c.is_alphanumeric())
+        })
 }
 
 /// Resolve a canonical ID or exact repository path.
@@ -1571,7 +1814,34 @@ where
 #[cfg(test)]
 mod hierarchy_tests {
     use super::*;
+    use crate::scaffold::{ScaffoldOptions, default_extractors, generate};
+    use elements_core::registry::Registry;
     use std::{fs, path::Path};
+
+    fn python_fixture_context(name: &str) -> DatasetContext {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/python-entrypoints")
+            .join(name);
+        let output = generate(
+            &fixture,
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["python".into()]),
+            },
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .expect("generate Python entry-point fixture");
+        let artifact = tempfile::NamedTempFile::new().expect("artifact");
+        fs::write(
+            artifact.path(),
+            output.to_jsonl().expect("serialize scaffold"),
+        )
+        .expect("write scaffold");
+        let mut context =
+            DatasetContext::load(Some(artifact.path()), &fixture).expect("load fixture");
+        context.repository_root = Some(fixture);
+        context
+    }
 
     #[test]
     fn test_scope_summary_and_node_report_production_boundaries() {
@@ -1646,6 +1916,119 @@ mod hierarchy_tests {
         assert_eq!(overview.boundary_edges, 1);
         assert_eq!(overview.weakly_connected_components, 3);
         assert_eq!(overview.components, overview.weakly_connected_components);
+    }
+
+    #[test]
+    fn python_packaging_entrypoints_cover_src_layout_multiple_and_unresolved_targets() {
+        let overview = summary(
+            &python_fixture_context("src-layout"),
+            &RobotFilter::default(),
+        );
+
+        assert_eq!(
+            overview.packaging_entrypoints_status, "populated",
+            "{:?}",
+            overview.packaging_entrypoint_diagnostics
+        );
+        assert_eq!(overview.packaging_entrypoints.len(), 6);
+        assert_eq!(overview.packaging_entrypoints[0].name, "alpha");
+        assert_eq!(
+            overview.packaging_entrypoints[0].target_path.as_deref(),
+            Some("src/sample/cli.py")
+        );
+        assert_eq!(
+            overview.packaging_entrypoints[0].resolution_status,
+            "resolved"
+        );
+        assert_eq!(overview.packaging_entrypoints[1].name, "broken");
+        assert_eq!(
+            overview.packaging_entrypoints[1].resolution_status,
+            "unresolved"
+        );
+        assert_eq!(overview.packaging_entrypoints[2].name, "hhplab");
+        assert_eq!(
+            overview.packaging_entrypoints[2].declared_target,
+            "hhplab.cli.main:app"
+        );
+        assert_eq!(
+            overview.packaging_entrypoints[2].resolution_status,
+            "resolved"
+        );
+        assert_eq!(overview.packaging_entrypoints[3].name, "missing");
+        assert_eq!(
+            overview.packaging_entrypoints[3].resolution_status,
+            "unresolved"
+        );
+        assert_eq!(overview.packaging_entrypoints[5].group, "sample.plugins");
+        assert_eq!(overview.packaging_entrypoints[5].name, "plugin");
+        assert_eq!(overview.packaging_entrypoint_diagnostics.len(), 2);
+    }
+
+    #[test]
+    fn python_packaging_entrypoints_cover_root_layout() {
+        let overview = summary(
+            &python_fixture_context("root-layout"),
+            &RobotFilter::default(),
+        );
+
+        assert_eq!(
+            overview.packaging_entrypoints_status, "populated",
+            "{:?}",
+            overview.packaging_entrypoint_diagnostics
+        );
+        assert_eq!(overview.packaging_entrypoints.len(), 1);
+        let desktop = &overview.packaging_entrypoints[0];
+        assert_eq!(desktop.group, "gui_scripts");
+        assert_eq!(desktop.name, "desktop");
+        assert_eq!(desktop.target_path.as_deref(), Some("root_app.py"));
+        assert_eq!(desktop.resolution_status, "resolved");
+    }
+
+    #[test]
+    fn python_packaging_entrypoint_capability_distinguishes_empty_and_unsupported() {
+        let repo = tempfile::tempdir().expect("repo");
+        fs::write(repo.path().join("app.py"), "VALUE = 1\n").expect("Python source");
+        let output = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["python".into()]),
+            },
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .expect("generate Python scaffold");
+        let artifact = tempfile::NamedTempFile::new().expect("artifact");
+        fs::write(
+            artifact.path(),
+            output.to_jsonl().expect("serialize scaffold"),
+        )
+        .expect("write scaffold");
+        let mut context = DatasetContext::load(Some(artifact.path()), repo.path()).expect("load");
+        context.repository_root = Some(repo.path().to_owned());
+        let supported = summary(&context, &RobotFilter::default());
+        assert_eq!(supported.packaging_entrypoints_status, "supported_empty");
+        assert!(supported.packaging_entrypoints.is_empty());
+
+        fs::write(repo.path().join("pyproject.toml"), "[project.scripts\n")
+            .expect("malformed manifest");
+        let malformed = summary(&context, &RobotFilter::default());
+        assert_eq!(malformed.packaging_entrypoints_status, "unresolved");
+        assert!(malformed.packaging_entrypoints.is_empty());
+        assert_eq!(malformed.packaging_entrypoint_diagnostics.len(), 1);
+
+        let unsupported = summary(
+            &DatasetContext::load(
+                Some(
+                    &Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../testdata/ccsm/minimal.jsonl"),
+                ),
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+            )
+            .expect("minimal fixture"),
+            &RobotFilter::default(),
+        );
+        assert_eq!(unsupported.packaging_entrypoints_status, "unsupported");
+        assert!(unsupported.packaging_entrypoints.is_empty());
     }
 
     #[test]

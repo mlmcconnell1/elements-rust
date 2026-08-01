@@ -1,0 +1,13 @@
+[project]
+name = "entrypoint-src-fixture"
+version = "0.1.0"
+
+[project.scripts]
+alpha = "sample.cli:main"
+broken = "sample.cli"
+hhplab = "hhplab.cli.main:app"
+missing = "sample.cli:absent"
+zeta = "sample.cli:app"
+
+[project.entry-points."sample.plugins"]
+plugin = "sample.plugin:Plugin"
