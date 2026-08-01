@@ -159,6 +159,7 @@ fn import_fact(raw: &str, module: Option<&str>) -> ImportFact {
         imported_name: None,
         imported_path: None,
         is_reexport: false,
+        scope: crate::extraction::ImportScope::Module,
         raw: raw.into(),
         resolved_path: Some(raw.into()),
         kind,

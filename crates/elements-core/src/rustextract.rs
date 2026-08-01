@@ -163,6 +163,7 @@ fn extract_items(items: &[Item], facts: &mut FileFacts, repo_root: &Path, relati
                         imported_name: None,
                         imported_path: None,
                         is_reexport: false,
+                        scope: crate::extraction::ImportScope::Module,
                         kind: classify_import(&raw),
                         raw,
                         resolved_path: None,
@@ -294,6 +295,7 @@ fn extract_items(items: &[Item], facts: &mut FileFacts, repo_root: &Path, relati
                     imported_name: None,
                     imported_path: None,
                     is_reexport: false,
+                    scope: crate::extraction::ImportScope::Module,
                     kind: classify_import(&raw),
                     raw,
                     resolved_path: None,
@@ -314,6 +316,7 @@ fn extract_items(items: &[Item], facts: &mut FileFacts, repo_root: &Path, relati
                     imported_name: None,
                     imported_path: None,
                     is_reexport: false,
+                    scope: crate::extraction::ImportScope::Module,
                     raw,
                     kind: if resolved_path.is_some() {
                         ImportKind::Internal

@@ -43,6 +43,12 @@ pub enum ImportKind {
     Unresolved,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportScope {
+    Module,
+    Local,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportFact {
     /// Module named by the import statement. For `from pkg import name`, this
@@ -54,6 +60,9 @@ pub struct ImportFact {
     pub imported_path: Option<String>,
     /// True when an `__init__.py` exposes a name from another module.
     pub is_reexport: bool,
+    /// Lexical execution scope of the import. Local imports execute only when
+    /// their containing function or class body is evaluated.
+    pub scope: ImportScope,
     pub raw: String,
     pub resolved_path: Option<String>,
     pub kind: ImportKind,

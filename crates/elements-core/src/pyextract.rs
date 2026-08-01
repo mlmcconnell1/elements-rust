@@ -1,7 +1,7 @@
 //! Conservative deterministic Python source extraction.
 use crate::extraction::{
     Confidence, ExtractionInput, ExtractionResult, ExtractionWarning, Extractor, ExtractorError,
-    FileFacts, ImportFact, ImportKind, SymbolFact, SymbolKind,
+    FileFacts, ImportFact, ImportKind, ImportScope, SymbolFact, SymbolKind,
 };
 use std::{collections::BTreeSet, path::Path};
 
@@ -94,7 +94,14 @@ fn imports(
 ) -> Vec<ImportFact> {
     let mut out = Vec::new();
     let explicit_exports = explicit_exports(src);
+    let mut lexical_scopes = Vec::new();
     for statement in logical_statements(path, src, w) {
+        lexical_scopes.retain(|indent| statement.indent > *indent);
+        let scope = if lexical_scopes.is_empty() {
+            ImportScope::Module
+        } else {
+            ImportScope::Local
+        };
         for code in statement.code.split(';').map(str::trim) {
             if let Some(names) = code.strip_prefix("import ") {
                 for raw in comma_separated(names) {
@@ -106,6 +113,7 @@ fn imports(
                             raw,
                             None,
                             false,
+                            scope,
                             statement.line,
                             w,
                         ));
@@ -119,23 +127,6 @@ fn imports(
                 let raw = raw.trim();
                 if raw.is_empty() {
                     w.push(import_syntax_warning(path, statement.line));
-                } else if raw.chars().all(|c| c == '.') {
-                    for name in comma_separated(names) {
-                        if let Some((name, binding)) = imported_binding(name)
-                            && name != "*"
-                        {
-                            out.push(import(
-                                root,
-                                path,
-                                module,
-                                raw,
-                                Some(name),
-                                explicit_exports.contains(binding),
-                                statement.line,
-                                w,
-                            ));
-                        }
-                    }
                 } else {
                     for name in comma_separated(names) {
                         if let Some((name, binding)) = imported_binding(name)
@@ -148,6 +139,7 @@ fn imports(
                                 raw,
                                 Some(name),
                                 explicit_exports.contains(binding),
+                                scope,
                                 statement.line,
                                 w,
                             ));
@@ -155,6 +147,14 @@ fn imports(
                     }
                 }
             }
+        }
+        let code = statement.code.trim_start();
+        if (code.starts_with("def ")
+            || code.starts_with("async def ")
+            || code.starts_with("class "))
+            && code.trim_end().ends_with(':')
+        {
+            lexical_scopes.push(statement.indent);
         }
     }
     out
@@ -164,6 +164,7 @@ fn imports(
 struct LogicalStatement {
     code: String,
     line: usize,
+    indent: usize,
 }
 
 fn logical_statements(
@@ -291,9 +292,14 @@ fn remove_string_prefix(code: &mut String) {
 fn push_statement(out: &mut Vec<LogicalStatement>, code: &mut String, line: usize) {
     let trimmed = code.trim();
     if !trimmed.is_empty() {
+        let indent = code
+            .chars()
+            .take_while(|ch| matches!(ch, ' ' | '\t'))
+            .count();
         out.push(LogicalStatement {
             code: trimmed.to_owned(),
             line,
+            indent,
         });
     }
     code.clear();
@@ -358,6 +364,7 @@ fn import_syntax_warning(path: &Path, line: usize) -> ExtractionWarning {
         line: Some(line),
     }
 }
+#[allow(clippy::too_many_arguments)] // import resolution keeps all source evidence explicit
 fn import(
     root: &Path,
     path: &Path,
@@ -365,6 +372,7 @@ fn import(
     raw: &str,
     imported_name: Option<&str>,
     explicit_reexport: bool,
+    scope: ImportScope,
     line: usize,
     w: &mut Vec<ExtractionWarning>,
 ) -> ImportFact {
@@ -395,6 +403,7 @@ fn import(
         imported_name: imported_name.map(str::to_owned),
         imported_path,
         is_reexport: is_package_init && explicit_reexport,
+        scope,
         raw: raw.to_owned(),
         resolved_path: resolved,
         kind,
@@ -759,6 +768,31 @@ from .other import (
             Some("app/current.py")
         );
         assert_eq!(result.facts.imports[0].kind, ImportKind::Internal);
+    }
+
+    #[test]
+    fn distinguishes_module_and_function_or_class_local_imports() {
+        let repo = TempDir::new().unwrap();
+        let result = run(
+            repo.path(),
+            "app/current.py",
+            b"import os\nif True:\n    import json\ndef load():\n    import pathlib\nclass Factory:\n    import logging\n",
+        );
+
+        assert_eq!(
+            result
+                .facts
+                .imports
+                .iter()
+                .map(|fact| fact.scope)
+                .collect::<Vec<_>>(),
+            [
+                ImportScope::Module,
+                ImportScope::Module,
+                ImportScope::Local,
+                ImportScope::Local
+            ]
+        );
     }
 
     #[test]

@@ -72,6 +72,9 @@ pub struct DependencyRef {
     #[serde(serialize_with = "serialize_number")]
     pub confidence: f64,
     pub source: String,
+    /// Python import execution scope when provided by syntax-aware extraction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_scope: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ContainmentRef {
@@ -286,6 +289,8 @@ pub struct CycleEntry {
     pub top_dirs: Vec<String>,
     /// Dependency relations participating in this strongly connected component.
     pub relation_kinds: Vec<String>,
+    /// Whether every participating import executes during module initialization.
+    pub cycle_scope: String,
     /// Structural level of the nodes in the component (`file`, `package`, or `mixed`).
     pub granularity: String,
     /// Explicit semantic qualification; an SCC is not itself a policy violation.
@@ -454,6 +459,11 @@ fn graph_for_allowed(
             kind: dependency_kind(model, e),
             confidence: e.common.confidence.unwrap_or(1.0),
             source: provenance(e.common.provenance),
+            import_scope: e
+                .extensions
+                .get("import_scope")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
         })
         .collect::<Vec<_>>();
     // Go emits dependency groups in visible source-node order. The graph's
@@ -551,6 +561,18 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
+            let cycle_scope = if ids
+                .iter()
+                .flat_map(|id| model.dependencies_from(id))
+                .filter(|edge| members.contains(edge.target.as_str()))
+                .all(|edge| {
+                    edge.extensions.get("import_scope").and_then(|v| v.as_str()) != Some("local")
+                }) {
+                "initialization"
+            } else {
+                "lazy_runtime_dependency"
+            }
+            .to_owned();
             let interpretation = match granularity.as_str() {
                 "file" => "file_dependency_scc;not_a_package_cycle;not_a_policy_violation",
                 "package" => "package_dependency_scc;not_a_policy_violation",
@@ -563,6 +585,7 @@ pub fn cycles_response(model: &ArchitectureModel, filter: &GraphFilter) -> Cycle
                 nodes,
                 top_dirs,
                 relation_kinds,
+                cycle_scope,
                 granularity,
                 interpretation,
             }
@@ -808,6 +831,7 @@ mod tests {
         assert_eq!(c.cycle_count, 1);
         assert_eq!(c.cycle_entries[0].top_dirs, ["pkg"]);
         assert_eq!(c.cycle_entries[0].relation_kinds, ["direct_import"]);
+        assert_eq!(c.cycle_entries[0].cycle_scope, "initialization");
         assert_eq!(c.cycle_entries[0].granularity, "file");
         assert_eq!(
             c.cycle_entries[0].interpretation,
@@ -824,6 +848,23 @@ mod tests {
         let root_only = graph_page(&m, &filter, Some("a"), 0, 0, 10);
         assert_eq!(root_only.graph.nodes[0].id, "a");
         assert_eq!(root_only.total_nodes, 1);
+    }
+
+    #[test]
+    fn mixed_scope_scc_is_reported_as_lazy_runtime_dependency() {
+        let m = model(&[
+            r#"{"record_type":"element","id":"a","kind":"file","name":"a.py"}"#,
+            r#"{"record_type":"element","id":"b","kind":"file","name":"b.py"}"#,
+            r#"{"record_type":"dependency","id":"ab","source":"a","target":"b","kind":"runtime_import","import_scope":"module"}"#,
+            r#"{"record_type":"dependency","id":"ba","source":"b","target":"a","kind":"runtime_import","import_scope":"local"}"#,
+        ]);
+
+        let response = cycles_response(&m, &GraphFilter::default());
+        assert_eq!(response.cycle_count, 1);
+        assert_eq!(
+            response.cycle_entries[0].cycle_scope,
+            "lazy_runtime_dependency"
+        );
     }
 
     #[test]

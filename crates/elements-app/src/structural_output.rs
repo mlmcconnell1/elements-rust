@@ -23,7 +23,17 @@ pub const MIN_STRUCTURAL_OUTPUT_BYTES: usize = 512;
 
 const CURSOR_PREFIX: &str = "structural-page-v1";
 const PRIMARY_COLLECTION_KEYS: &[&str] = &[
-    "items", "nodes", "results", "matches", "findings", "cycles", "layers", "affected", "plans",
+    "items",
+    "nodes",
+    "edges",
+    "containments",
+    "results",
+    "matches",
+    "findings",
+    "cycles",
+    "layers",
+    "affected",
+    "plans",
     "records",
 ];
 
@@ -160,23 +170,32 @@ fn bounded_page(
     omissions: &[StructuralOmission],
     offset: usize,
 ) -> Result<StructuralResponseEnvelope, MachineError> {
-    let collection_key = primary_collection_key(projected);
-    let total_items = collection_key
-        .and_then(|key| projected.get(key))
-        .and_then(Value::as_array)
-        .map_or(1, Vec::len);
-    if offset > total_items || (collection_key.is_none() && offset != 0) {
+    let collection_keys = collection_keys(projected);
+    let total_items = if collection_keys.is_empty() {
+        1
+    } else {
+        collection_keys
+            .iter()
+            .filter_map(|key| projected.get(*key).and_then(Value::as_array))
+            .map(Vec::len)
+            .sum()
+    };
+    if offset > total_items || (collection_keys.is_empty() && offset != 0) {
         return Err(invalid_projection(
             "STRUCTURAL_CONTINUATION_RANGE",
             "continuation offset is outside the authoritative result",
         ));
     }
 
-    let mut returned_items = collection_key.map_or(1, |_| total_items.saturating_sub(offset));
+    let mut returned_items = if collection_keys.is_empty() {
+        1
+    } else {
+        total_items.saturating_sub(offset)
+    };
     loop {
         let next_offset = offset.saturating_add(returned_items);
         let truncated = next_offset < total_items;
-        let result = page_result(projected, collection_key, offset, returned_items)?;
+        let result = page_result(projected, &collection_keys, offset, returned_items)?;
         let continuation = truncated.then(|| {
             encode_continuation(operation_id, request.detail, result_witness, next_offset)
         });
@@ -206,7 +225,7 @@ fn bounded_page(
         if size <= request.maximum_bytes {
             return Ok(envelope);
         }
-        if collection_key.is_none() || returned_items <= 1 {
+        if collection_keys.is_empty() || returned_items <= 1 {
             return Err(invalid_projection(
                 "STRUCTURAL_OUTPUT_BUDGET_TOO_SMALL",
                 format!(
@@ -215,46 +234,57 @@ fn bounded_page(
                 ),
             ));
         }
-        returned_items -= 1;
+        // Shrink geometrically: dense multi-collection graphs can contain
+        // thousands of units, and cloning/serializing once per omitted unit
+        // makes bounded output itself unbounded work.
+        returned_items = (returned_items / 2).max(1);
     }
 }
 
 fn page_result(
     projected: &Value,
-    collection_key: Option<&str>,
+    collection_keys: &[&str],
     offset: usize,
     returned_items: usize,
 ) -> Result<Value, MachineError> {
-    let Some(key) = collection_key else {
+    if collection_keys.is_empty() {
         return Ok(projected.clone());
-    };
+    }
     let mut result = projected.clone();
-    let items = result
-        .get_mut(key)
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| internal_projection("selected collection is not an array"))?;
     let end = offset
         .checked_add(returned_items)
         .ok_or_else(|| invalid_projection("STRUCTURAL_CONTINUATION_RANGE", "offset overflow"))?;
-    *items = items
-        .get(offset..end)
-        .ok_or_else(|| {
-            invalid_projection(
-                "STRUCTURAL_CONTINUATION_RANGE",
-                "continuation page is outside the authoritative result",
-            )
-        })?
-        .to_vec();
+    let mut collection_start = 0;
+    for key in collection_keys {
+        let items = result
+            .get_mut(*key)
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| internal_projection("selected collection is not an array"))?;
+        let collection_end = collection_start + items.len();
+        let slice_start = offset.saturating_sub(collection_start).min(items.len());
+        let slice_end = end.saturating_sub(collection_start).min(items.len());
+        *items = if slice_start < slice_end {
+            items[slice_start..slice_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        collection_start = collection_end;
+    }
     Ok(result)
 }
 
-fn primary_collection_key(result: &Value) -> Option<&'static str> {
-    PRIMARY_COLLECTION_KEYS.iter().copied().find(|key| {
+fn collection_keys(result: &Value) -> Vec<&'static str> {
+    let keys = PRIMARY_COLLECTION_KEYS.iter().copied().filter(|key| {
         result
             .get(*key)
             .and_then(Value::as_array)
             .is_some_and(|items| !items.is_empty())
-    })
+    });
+    if result.get("nodes").is_some() && result.get("edges").is_some() {
+        keys.collect()
+    } else {
+        keys.take(1).collect()
+    }
 }
 
 fn concise_projection(authoritative: &Value) -> (Value, Vec<StructuralOmission>) {
@@ -491,6 +521,42 @@ mod tests {
         assert_eq!(paged, ids(&source));
         assert_eq!(first.result_witness, last_witness);
         assert_eq!(continuation, None);
+    }
+
+    #[test]
+    fn graph_pages_advance_across_nodes_edges_and_containments() {
+        let source = serde_json::json!({
+            "nodes": (0..40).map(|index| serde_json::json!({"id": format!("node:{index}"), "detail": "x".repeat(80)})).collect::<Vec<_>>(),
+            "edges": (0..40).map(|index| serde_json::json!({"source_id": format!("node:{index}"), "target_id": format!("node:{}", (index + 1) % 40), "kind": "direct_import"})).collect::<Vec<_>>(),
+            "containments": (0..40).map(|index| serde_json::json!({"parent_id": "root", "child_id": format!("node:{index}")})).collect::<Vec<_>>(),
+        });
+        let request = StructuralProjectionRequest {
+            maximum_bytes: 2_000,
+            ..StructuralProjectionRequest::default()
+        };
+        let mut returned = [0; 3];
+        let mut continuation = None;
+        loop {
+            let page = project_structural_result(
+                "structural.graph",
+                &source,
+                &freshness(),
+                &StructuralProjectionRequest {
+                    continuation,
+                    ..request.clone()
+                },
+            )
+            .unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() < request.maximum_bytes);
+            for (slot, key) in returned.iter_mut().zip(["nodes", "edges", "containments"]) {
+                *slot += page.result[key].as_array().unwrap().len();
+            }
+            continuation = page.continuation;
+            if continuation.is_none() {
+                break;
+            }
+        }
+        assert_eq!(returned, [40, 40, 40]);
     }
 
     #[test]

@@ -1159,7 +1159,16 @@ fn records_from_facts(
                             },
                             direction: "outbound".into(),
                             optional: false,
-                            extensions: BTreeMap::new(),
+                            extensions: BTreeMap::from([(
+                                "import_scope".into(),
+                                serde_json::Value::String(
+                                    match import.scope {
+                                        elements_core::extraction::ImportScope::Module => "module",
+                                        elements_core::extraction::ImportScope::Local => "local",
+                                    }
+                                    .into(),
+                                ),
+                            )]),
                         }));
                     }
                 }
@@ -1195,10 +1204,26 @@ fn records_from_facts(
                             kind,
                             direction: "outbound".into(),
                             optional: false,
-                            extensions: BTreeMap::from([(
-                                "imported_name".into(),
-                                serde_json::Value::String(name.into()),
-                            )]),
+                            extensions: BTreeMap::from([
+                                (
+                                    "imported_name".into(),
+                                    serde_json::Value::String(name.into()),
+                                ),
+                                (
+                                    "import_scope".into(),
+                                    serde_json::Value::String(
+                                        match import.scope {
+                                            elements_core::extraction::ImportScope::Module => {
+                                                "module"
+                                            }
+                                            elements_core::extraction::ImportScope::Local => {
+                                                "local"
+                                            }
+                                        }
+                                        .into(),
+                                    ),
+                                ),
+                            ]),
                         }));
                     }
                 }
@@ -3497,7 +3522,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(dependencies.iter().any(|dependency| {
             dependency.kind == DependencyKind::RuntimeImport
-                && dependency.extensions.get("imported_name") == None
+                && !dependency.extensions.contains_key("imported_name")
         }));
         assert!(dependencies.iter().any(|dependency| {
             dependency.kind == DependencyKind::SymbolImport
