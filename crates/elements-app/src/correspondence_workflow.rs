@@ -1,18 +1,85 @@
-//! Read-only native v6 correspondence and retained v5 binding resolution.
+//! Native v6 correspondence queries and reviewed append-only authoring.
 
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    fs::OpenOptions,
+    io,
+    path::{Path, PathBuf},
+};
 
 use elements_core::correspondence::{
     CorrespondencePage, CorrespondenceResolution, RetainedCorrespondences,
 };
 use elements_schema::{
-    ApplicabilityContext, IntentLifecycle, IntentRecord, PrimaryRealizationDeclaration, ProjectId,
-    Provenance, V5_INTENT_SCHEMA_VERSION, decode_v6_record,
+    ApplicabilityContext, ContentWitness, CorrespondenceRevision, IntentLifecycle, IntentRecord,
+    PrimaryRealizationDeclaration, ProjectId, Provenance, V5_INTENT_SCHEMA_VERSION, V6Identity,
+    V6Record, decode_v6_record,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{ErrorKind, MachineError};
+
+pub const DEFAULT_CORRESPONDENCE_LEDGER: &str = ".elements/elements.correspondence-decisions.jsonl";
+const DEFAULT_V6_AUTHORITY: &str = ".elements/elements.v6.jsonl";
+const DEFAULT_V6_OBSERVATIONS: &str = ".elements/elements.observations.jsonl";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrespondenceMutationPlan {
+    pub schema_version: String,
+    pub source_content_witness: ContentWitness,
+    pub plan_digest: ContentWitness,
+    pub record: CorrespondenceRevision,
+    pub append_jsonl: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrespondenceDecisionDisposition {
+    Accept,
+    Reject,
+    Defer,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrespondenceDecision {
+    pub schema_version: String,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness: ContentWitness,
+    pub decision: CorrespondenceDecisionDisposition,
+    pub actor: V6Identity,
+    pub reason: String,
+    pub decided_at: V6Identity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrespondenceApplicationReceipt {
+    pub schema_version: String,
+    pub plan_digest: ContentWitness,
+    pub actor: V6Identity,
+    pub applied_at: V6Identity,
+    pub correspondence_id: V6Identity,
+    pub revision_id: V6Identity,
+    pub content_witness: ContentWitness,
+    pub source_content_witness_before: ContentWitness,
+    pub source_content_witness_after: ContentWitness,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "record_type", rename_all = "snake_case")]
+enum CorrespondenceGateRecord {
+    #[serde(rename = "correspondence_mutation_plan")]
+    Plan(Box<CorrespondenceMutationPlan>),
+    #[serde(rename = "correspondence_decision")]
+    Decision(CorrespondenceDecision),
+    #[serde(rename = "correspondence_application_receipt")]
+    Receipt(CorrespondenceApplicationReceipt),
+}
 
 /// A retained v5 binding reference. This is deliberately not a v6 correspondence.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -346,6 +413,339 @@ fn io_error(operation: &str, path: &Path, error: &io::Error) -> MachineError {
     .with_detail("path", path.display().to_string())
 }
 
+/// Builds an exact, write-free correspondence append plan.
+///
+/// # Errors
+/// Rejects malformed, stale, or incompletely witnessed inputs.
+pub fn plan_correspondence(
+    repository_root: &Path,
+    record: CorrespondenceRevision,
+) -> Result<CorrespondenceMutationPlan, MachineError> {
+    let authority_path = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let source = fs::read(&authority_path)
+        .map_err(|error| io_error("read v6 architecture authority", &authority_path, &error))?;
+    let retained =
+        RetainedCorrespondences::try_from_records(composed_records(repository_root, &source)?)
+            .map_err(|error| invalid(error.to_string()))?;
+    let record = retained
+        .preview_append(record)
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut append_jsonl =
+        serde_json::to_string(&record).map_err(|error| internal(error.to_string()))?;
+    append_jsonl.push('\n');
+    let source_content_witness = bytes_witness(&source)?;
+    let plan_digest = plan_witness(&source_content_witness, &record, &append_jsonl)?;
+    Ok(CorrespondenceMutationPlan {
+        schema_version: "elements.correspondence-mutation-plan/1.0".into(),
+        source_content_witness,
+        plan_digest,
+        record,
+        append_jsonl,
+    })
+}
+
+/// Retains a digest-addressed plan for separate review.
+///
+/// # Errors
+/// Rejects altered or stale plans, digest collisions, and persistence failures.
+pub fn retain_correspondence_plan(
+    repository_root: &Path,
+    plan: &CorrespondenceMutationPlan,
+) -> Result<&'static str, MachineError> {
+    validate_plan(repository_root, plan)?;
+    let _ledger_lock = acquire_lock(&repository_root.join(DEFAULT_CORRESPONDENCE_LEDGER))?;
+    let mut records = gate_records(repository_root)?;
+    if let Some(existing) = records.iter().find_map(|record| match record {
+        CorrespondenceGateRecord::Plan(value) if value.plan_digest == plan.plan_digest => {
+            Some(value.as_ref())
+        }
+        _ => None,
+    }) {
+        return if existing == plan {
+            Ok("already_retained")
+        } else {
+            Err(conflict("correspondence plan digest collision"))
+        };
+    }
+    records.push(CorrespondenceGateRecord::Plan(Box::new(plan.clone())));
+    write_gate_records(repository_root, &records)?;
+    Ok("retained")
+}
+
+/// Loads one exact retained correspondence plan.
+///
+/// # Errors
+/// Rejects malformed ledger data or an unknown digest.
+pub fn retained_correspondence_plan(
+    repository_root: &Path,
+    digest: &ContentWitness,
+) -> Result<CorrespondenceMutationPlan, MachineError> {
+    gate_records(repository_root)?
+        .into_iter()
+        .find_map(|record| match record {
+            CorrespondenceGateRecord::Plan(plan) if &plan.plan_digest == digest => Some(*plan),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::NotFound,
+                "correspondence plan is not retained",
+                false,
+            )
+        })
+}
+
+/// Records an attributable decision without applying the correspondence.
+///
+/// # Errors
+/// Rejects stale plans, invalid attribution, conflicting decisions, or I/O failures.
+pub fn decide_correspondence(
+    repository_root: &Path,
+    plan: &CorrespondenceMutationPlan,
+    decision: CorrespondenceDecisionDisposition,
+    actor: V6Identity,
+    reason: String,
+    decided_at: V6Identity,
+) -> Result<CorrespondenceDecision, MachineError> {
+    validate_plan(repository_root, plan)?;
+    validate_review(&actor, &reason, &decided_at)?;
+    let _ledger_lock = acquire_lock(&repository_root.join(DEFAULT_CORRESPONDENCE_LEDGER))?;
+    let candidate = CorrespondenceDecision {
+        schema_version: "elements.correspondence-decision/1.0".into(),
+        plan_digest: plan.plan_digest.clone(),
+        source_content_witness: plan.source_content_witness.clone(),
+        decision,
+        actor,
+        reason,
+        decided_at,
+    };
+    let mut records = gate_records(repository_root)?;
+    if let Some(existing) = records.iter().find_map(|record| match record {
+        CorrespondenceGateRecord::Decision(value) if value.plan_digest == candidate.plan_digest => {
+            Some(value)
+        }
+        _ => None,
+    }) {
+        return if existing == &candidate {
+            Ok(existing.clone())
+        } else {
+            Err(conflict(
+                "correspondence plan already has a different decision",
+            ))
+        };
+    }
+    records.push(CorrespondenceGateRecord::Decision(candidate.clone()));
+    write_gate_records(repository_root, &records)?;
+    Ok(candidate)
+}
+
+/// Applies one accepted exact plan and retains an immutable receipt.
+///
+/// # Errors
+/// Rejects missing approval, actor mismatch, stale authority, replay, or I/O failures.
+pub fn apply_correspondence(
+    repository_root: &Path,
+    plan: &CorrespondenceMutationPlan,
+    actor: V6Identity,
+    applied_at: V6Identity,
+) -> Result<CorrespondenceApplicationReceipt, MachineError> {
+    validate_review(&actor, "apply accepted correspondence", &applied_at)?;
+    let _ledger_lock = acquire_lock(&repository_root.join(DEFAULT_CORRESPONDENCE_LEDGER))?;
+    let mut ledger = gate_records(repository_root)?;
+    if let Some(receipt) = ledger.iter().find_map(|record| match record {
+        CorrespondenceGateRecord::Receipt(value) if value.plan_digest == plan.plan_digest => {
+            Some(value)
+        }
+        _ => None,
+    }) {
+        return if receipt.actor == actor && receipt.applied_at == applied_at {
+            Ok(receipt.clone())
+        } else {
+            Err(conflict("correspondence plan was already applied"))
+        };
+    }
+    let decision = ledger
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            CorrespondenceGateRecord::Decision(value) if value.plan_digest == plan.plan_digest => {
+                Some(value)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| conflict("correspondence plan has no retained decision"))?;
+    if decision.decision != CorrespondenceDecisionDisposition::Accept || decision.actor != actor {
+        return Err(conflict(
+            "correspondence must be applied by its accepting actor",
+        ));
+    }
+    let authority_path = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let _lock = acquire_lock(&authority_path)?;
+    validate_plan(repository_root, plan)?;
+    let mut bytes = fs::read(&authority_path)
+        .map_err(|error| io_error("read v6 architecture authority", &authority_path, &error))?;
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(plan.append_jsonl.as_bytes());
+    crate::merge::write_file(&authority_path, &bytes)?;
+    let receipt = CorrespondenceApplicationReceipt {
+        schema_version: "elements.correspondence-application/1.0".into(),
+        plan_digest: plan.plan_digest.clone(),
+        actor,
+        applied_at,
+        correspondence_id: plan.record.correspondence_id.clone(),
+        revision_id: plan.record.revision_id.clone(),
+        content_witness: plan.record.content_witness.clone(),
+        source_content_witness_before: plan.source_content_witness.clone(),
+        source_content_witness_after: bytes_witness(&bytes)?,
+    };
+    ledger.push(CorrespondenceGateRecord::Receipt(receipt.clone()));
+    write_gate_records(repository_root, &ledger)?;
+    Ok(receipt)
+}
+
+fn validate_plan(root: &Path, plan: &CorrespondenceMutationPlan) -> Result<(), MachineError> {
+    let canonical =
+        serde_json::to_string(&plan.record).map_err(|error| internal(error.to_string()))? + "\n";
+    if plan.schema_version != "elements.correspondence-mutation-plan/1.0"
+        || canonical != plan.append_jsonl
+        || plan_witness(
+            &plan.source_content_witness,
+            &plan.record,
+            &plan.append_jsonl,
+        )? != plan.plan_digest
+    {
+        return Err(invalid("invalid or altered correspondence plan"));
+    }
+    let path = root.join(DEFAULT_V6_AUTHORITY);
+    let authority = fs::read(&path)
+        .map_err(|error| io_error("read v6 architecture authority", &path, &error))?;
+    if bytes_witness(&authority)? != plan.source_content_witness {
+        return Err(MachineError::new(
+            ErrorKind::StaleState,
+            "v6 architecture authority changed after correspondence planning",
+            true,
+        ));
+    }
+    let mut records = composed_records(root, &authority)?;
+    records.push(V6Record::Correspondence(plan.record.clone()));
+    RetainedCorrespondences::try_from_records(records)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(())
+}
+
+fn composed_records(root: &Path, authority: &[u8]) -> Result<Vec<V6Record>, MachineError> {
+    let mut records = decode_records(authority)?;
+    let observations = root.join(DEFAULT_V6_OBSERVATIONS);
+    if observations.is_file() {
+        records.extend(decode_records(&fs::read(&observations).map_err(
+            |error| io_error("read v6 observations", &observations, &error),
+        )?)?);
+    }
+    Ok(records)
+}
+
+fn decode_records(bytes: &[u8]) -> Result<Vec<V6Record>, MachineError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| decode_v6_record(line).map_err(|error| invalid(error.to_string())))
+        .collect()
+}
+
+fn bytes_witness(bytes: &[u8]) -> Result<ContentWitness, MachineError> {
+    ContentWitness::new(format!("sha256:{:x}", Sha256::digest(bytes)))
+        .map_err(|error| internal(error.to_string()))
+}
+fn plan_witness(
+    source: &ContentWitness,
+    record: &CorrespondenceRevision,
+    append: &str,
+) -> Result<ContentWitness, MachineError> {
+    bytes_witness(
+        &serde_json::to_vec(&(source, record, append))
+            .map_err(|error| internal(error.to_string()))?,
+    )
+}
+
+fn gate_records(root: &Path) -> Result<Vec<CorrespondenceGateRecord>, MachineError> {
+    let path = root.join(DEFAULT_CORRESPONDENCE_LEDGER);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(io_error(
+                "read correspondence decision ledger",
+                &path,
+                &error,
+            ));
+        }
+    };
+    std::str::from_utf8(&bytes)
+        .map_err(|error| invalid(error.to_string()))?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).map_err(|error| {
+                invalid(format!("invalid correspondence decision ledger: {error}"))
+            })
+        })
+        .collect()
+}
+
+fn write_gate_records(
+    root: &Path,
+    records: &[CorrespondenceGateRecord],
+) -> Result<(), MachineError> {
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, record).map_err(|error| internal(error.to_string()))?;
+        bytes.push(b'\n');
+    }
+    crate::merge::write_file(&root.join(DEFAULT_CORRESPONDENCE_LEDGER), &bytes)
+}
+
+fn validate_review(
+    actor: &V6Identity,
+    reason: &str,
+    timestamp: &V6Identity,
+) -> Result<(), MachineError> {
+    if actor.as_str().is_empty()
+        || reason.trim().is_empty()
+        || !elements_schema::is_canonical_whole_second_utc_timestamp(timestamp.as_str())
+    {
+        return Err(invalid(
+            "correspondence review requires an actor, nonblank reason, and canonical whole-second UTC timestamp",
+        ));
+    }
+    Ok(())
+}
+
+fn acquire_lock(path: &Path) -> Result<fs::File, MachineError> {
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| io_error("open correspondence lock", &lock_path, &error))?;
+    file.lock()
+        .map_err(|error| io_error("lock correspondence authority", &lock_path, &error))?;
+    Ok(file)
+}
+
+fn invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message, false)
+}
+fn conflict(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::Conflict, message, false)
+}
+fn internal(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::Internal, message, true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -353,6 +753,84 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    fn correspondence_fixture() -> (String, String, CorrespondenceRevision) {
+        let mut authority = String::new();
+        let mut observations = String::new();
+        let mut correspondence = None;
+        for line in include_str!("../../../testdata/specification-v6/wire-contracts.jsonl").lines()
+        {
+            match decode_v6_record(line).unwrap() {
+                V6Record::PlannedAssertion(_) => {
+                    authority.push_str(line);
+                    authority.push('\n');
+                }
+                V6Record::Correspondence(value) => correspondence = Some(value),
+                V6Record::Reconciliation(_) => {}
+                _ => {
+                    observations.push_str(line);
+                    observations.push('\n');
+                }
+            }
+        }
+        (authority, observations, correspondence.unwrap())
+    }
+
+    #[test]
+    fn correspondence_plan_review_apply_is_separate_stale_safe_and_retryable() {
+        let temp = tempdir().unwrap();
+        let (authority, observations, record) = correspondence_fixture();
+        fs::create_dir_all(temp.path().join(".elements")).unwrap();
+        fs::write(temp.path().join(DEFAULT_V6_AUTHORITY), &authority).unwrap();
+        fs::write(temp.path().join(DEFAULT_V6_OBSERVATIONS), observations).unwrap();
+
+        let plan = plan_correspondence(temp.path(), record).unwrap();
+        assert_eq!(
+            retain_correspondence_plan(temp.path(), &plan).unwrap(),
+            "retained"
+        );
+        let actor = V6Identity::new("user:architect").unwrap();
+        let decided_at = V6Identity::new("2026-08-02T05:30:00Z").unwrap();
+        decide_correspondence(
+            temp.path(),
+            &plan,
+            CorrespondenceDecisionDisposition::Accept,
+            actor.clone(),
+            "reviewed exact observed counterpart".into(),
+            decided_at,
+        )
+        .unwrap();
+        let applied_at = V6Identity::new("2026-08-02T05:31:00Z").unwrap();
+        let receipt =
+            apply_correspondence(temp.path(), &plan, actor.clone(), applied_at.clone()).unwrap();
+        assert_eq!(receipt.revision_id, plan.record.revision_id);
+        assert_eq!(
+            apply_correspondence(temp.path(), &plan, actor, applied_at).unwrap(),
+            receipt
+        );
+        assert!(
+            fs::read_to_string(temp.path().join(DEFAULT_V6_AUTHORITY))
+                .unwrap()
+                .contains("correspondence_revision")
+        );
+    }
+
+    #[test]
+    fn correspondence_plan_rejects_stale_authority() {
+        let temp = tempdir().unwrap();
+        let (authority, observations, record) = correspondence_fixture();
+        fs::create_dir_all(temp.path().join(".elements")).unwrap();
+        fs::write(temp.path().join(DEFAULT_V6_AUTHORITY), &authority).unwrap();
+        fs::write(temp.path().join(DEFAULT_V6_OBSERVATIONS), observations).unwrap();
+        let plan = plan_correspondence(temp.path(), record).unwrap();
+        fs::write(
+            temp.path().join(DEFAULT_V6_AUTHORITY),
+            format!("{authority}\n"),
+        )
+        .unwrap();
+        let error = retain_correspondence_plan(temp.path(), &plan).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
+    }
 
     const V5_REVISION_1: &str = r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:api:1","planned_element_id":"plan:api","revision":1,"content_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"API","specificity":"file","lifecycle":"proposed","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"el:api-old"},"realization_binding_revision_id":"binding:api:1"}"#;
     const V5_REVISION_2: &str = r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:api:2","planned_element_id":"plan:api","revision":2,"content_witness":"sha256:2222222222222222222222222222222222222222222222222222222222222222","recorded_at":"2026-07-23T01:00:00Z","provenance":"declared","project_id":"project:test","name":"API","specificity":"file","lifecycle":"accepted","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"el:api"},"realization_binding_revision_id":"binding:api:1"}"#;

@@ -658,6 +658,23 @@ pub fn execute_dataset(
         }
     };
     items.sort_by_key(item_sort_key);
+    let missing_correspondence_count = items
+        .iter()
+        .filter(|item| {
+            matches!(item, WorkflowItem::ReconciliationProjection(value)
+                if value.record.subcode.as_str() == elements_core::reconciliation_v6::subcode::ENDPOINT_MISSING)
+        })
+        .count();
+    if missing_correspondence_count > 0 {
+        omissions.push(WorkflowOmission {
+            reason: "reviewed_correspondence_missing",
+            record_type: "correspondence_revision",
+            count: missing_correspondence_count,
+            follow_up: Some(
+                "elements-rust correspondence candidates <ASSERTION_ID> --repo .".into(),
+            ),
+        });
+    }
     if request.detail == WorkflowDetail::Concise {
         let hidden = expert_item_count(&items, operation);
         if hidden > 0 {

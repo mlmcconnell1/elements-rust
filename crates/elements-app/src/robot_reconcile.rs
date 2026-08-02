@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::{DatasetContext, ErrorKind, MachineError};
 
 pub const DEFAULT_INTENT_FILE: &str = "elements.intent.jsonl";
+pub const DEFAULT_V6_ARCHITECTURE_FILE: &str = "elements.v6.jsonl";
 
 #[derive(Clone, Debug, Default)]
 pub struct IntentEvaluationOptions {
@@ -98,6 +99,25 @@ pub fn reconciliation(
     let report = match intent::read_file(&path) {
         Ok(report) => report,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let v6_path = path.with_file_name(DEFAULT_V6_ARCHITECTURE_FILE);
+            if v6_path.is_file() {
+                return Ok(ReconciliationResponse {
+                    status: "native_v6_intent_loaded",
+                    intent_path: v6_path,
+                    awaiting_review_count: 0,
+                    reasons: vec![EvaluationReason {
+                        code: "native_v6_requires_primary_reconciliation",
+                        message: "canonical native v6 architecture is loaded; enrichment reconciliation does not reinterpret it as compatibility intent",
+                        count: 1,
+                    }],
+                    actions: vec![EvaluationAction {
+                        code: "use_primary_v6_reconciliation",
+                        command: "elements-rust reconcile --repo .",
+                        requires_human_approval: false,
+                    }],
+                    result: ReconciliationResult::default(),
+                });
+            }
             return Ok(ReconciliationResponse {
                 status: "no_intent_loaded",
                 intent_path: path,
@@ -283,6 +303,21 @@ mod tests {
         let empty = reconciliation(&context, &IntentEvaluationOptions::default()).unwrap();
         assert_eq!(empty.status, "no_intent_loaded");
 
+        fs::write(
+            root.path().join(DEFAULT_V6_ARCHITECTURE_FILE),
+            "{\"schema_version\":\"elements.system/6.0\"}\n",
+        )
+        .unwrap();
+        let native = reconciliation(&context, &IntentEvaluationOptions::default()).unwrap();
+        assert_eq!(native.status, "native_v6_intent_loaded");
+        assert_eq!(
+            native.reasons[0].code,
+            "native_v6_requires_primary_reconciliation"
+        );
+        assert_eq!(
+            native.actions[0].command,
+            "elements-rust reconcile --repo ."
+        );
         fs::write(intent_path(&context), "{broken\n").unwrap();
         let error = reconciliation(&context, &IntentEvaluationOptions::default()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidInput);

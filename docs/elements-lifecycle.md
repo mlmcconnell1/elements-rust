@@ -534,6 +534,44 @@ It does not establish Goal fulfillment.
 It does not establish Bead completion.
 It does not define or authorize release policy.
 
+## Review planned-to-observed correspondence
+
+Accepted native-v6 assertions do not acquire source counterparts from names,
+layer annotations, or structural similarity. When reconciliation reports
+`endpoint.no_current_counterpart`, inspect bounded candidates without selecting
+one:
+
+```bash
+elements-rust correspondence candidates assertion:application \
+  --repo . --query recipe --limit 20
+```
+
+Candidate output is advisory and requires human review. Author one complete
+`elements.correspondence/2.0` record with exact assertion, observation,
+snapshot, applicability, analyzer, provenance, and witness inputs, then use the
+separate digest-bound steps:
+
+```bash
+elements-rust correspondence plan --repo . --input correspondence.json >plan.json
+PLAN_DIGEST=$(jq -r '.plan.plan_digest' plan.json)
+elements-rust correspondence approve "$PLAN_DIGEST" --repo . \
+  --actor user:architect --decision accept --reason 'reviewed exact counterpart' \
+  --decided-at 2026-08-02T06:00:00Z
+elements-rust correspondence apply "$PLAN_DIGEST" --repo . \
+  --actor user:architect --applied-at 2026-08-02T06:01:00Z
+elements-rust reconcile --repo .
+```
+
+`plan --ephemeral` is write-free. Approval does not mutate architecture. Apply
+rechecks the exact authority witness under repository-local locks and appends
+the reviewed correspondence or rejects stale state. Ambiguous and no-match
+records may retain honest evidence, but never fabricate a primary counterpart.
+
+`enrich reconciliation` is the compatibility enrichment evaluator. If native
+`.elements/elements.v6.jsonl` exists without legacy `elements.intent.jsonl`, it
+returns `native_v6_intent_loaded` and directs the caller to primary `reconcile`
+instead of claiming no intent was loaded.
+
 ## Historical references
 
 [`planned-intent-workflow.md`](architecture/planned-intent-workflow.md) and

@@ -822,6 +822,8 @@ enum PrimaryCommand {
     Layers(PrimaryReadCli),
     /// Analyze structural impact from repository changes.
     Impact(PrimaryImpactCli),
+    /// Discover and author reviewed planned-to-observed correspondence.
+    Correspondence(PrimaryCorrespondenceCli),
     /// Preview and retain one exact digest-addressable architecture mutation.
     Plan(PrimaryPlanCli),
     /// Preview and retain one bounded atomic proposed-assertion acceptance batch.
@@ -848,6 +850,77 @@ enum PrimaryCommand {
     Apply(PrimaryApplyCli),
     /// Atomically apply one exact accepted batch.
     BatchApply(PrimaryApplyCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCorrespondenceCli {
+    #[command(subcommand)]
+    command: PrimaryCorrespondenceCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimaryCorrespondenceCommand {
+    /// List bounded observed candidates without selecting a counterpart.
+    Candidates(PrimaryCorrespondenceCandidatesCli),
+    /// Build and optionally retain an exact append plan from a correspondence record.
+    Plan(PrimaryCorrespondencePlanCli),
+    /// Record an attributable accept, reject, or defer decision for a retained plan.
+    Approve(PrimaryCorrespondenceApproveCli),
+    /// Apply an accepted retained plan with exact compare-and-set validation.
+    Apply(PrimaryCorrespondenceApplyCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCorrespondenceCandidatesCli {
+    /// Exact stable assertion ID or assertion revision ID.
+    assertion: String,
+    /// Optional case-insensitive literal filter over observed ID, name, kind, and locator.
+    #[arg(long)]
+    query: Option<String>,
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCorrespondencePlanCli {
+    /// JSON file containing one elements.correspondence/2.0 record.
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Do not retain the digest-addressed plan.
+    #[arg(long)]
+    ephemeral: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCorrespondenceApproveCli {
+    plan_digest: String,
+    #[arg(long)]
+    actor: String,
+    #[arg(long, value_enum, default_value = "accept")]
+    decision: PrimaryDecisionCli,
+    #[arg(long)]
+    reason: String,
+    #[arg(long)]
+    decided_at: String,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCorrespondenceApplyCli {
+    plan_digest: String,
+    #[arg(long)]
+    actor: String,
+    #[arg(long)]
+    applied_at: String,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -3116,6 +3189,128 @@ fn run_primary_apply(
 }
 
 #[allow(clippy::too_many_lines)]
+fn run_primary_correspondence(
+    options: &PrimaryCorrespondenceCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    use arch_app::correspondence_workflow as correspondence;
+    match &options.command {
+        PrimaryCorrespondenceCommand::Candidates(options) => {
+            if options.limit == 0 || options.limit > 1000 {
+                return Err(invalid(
+                    "correspondence candidate limit must be in 1..=1000",
+                ));
+            }
+            let root = primary_gate_root(&options.repo, working_directory);
+            let records = arch_app::change_provider::load_composed_v6_workflow_dataset(
+                &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+                &root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+                &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+            )?
+            .v6_records;
+            let assertion = records
+                .iter()
+                .filter_map(|record| match record {
+                    arch_schema::V6Record::PlannedAssertion(value)
+                        if value.assertion_id.as_str() == options.assertion
+                            || value.id.as_str() == options.assertion =>
+                    {
+                        Some(value)
+                    }
+                    _ => None,
+                })
+                .max_by_key(|value| value.revision)
+                .ok_or_else(|| {
+                    MachineError::new(
+                        arch_app::ErrorKind::NotFound,
+                        "planned assertion was not found",
+                        false,
+                    )
+                })?;
+            let query = options.query.as_deref().unwrap_or("").to_lowercase();
+            let candidates = records.iter().filter_map(|record| match record {
+                arch_schema::V6Record::ObservedElement(value)
+                    if value.applicability.project_id == assertion.applicability.project_id => {
+                    let locator = value.semantic_locator.as_ref().and_then(|value| serde_json::to_string(value).ok()).unwrap_or_default();
+                    let searchable = format!("{} {} {} {}", value.id, value.name.as_deref().unwrap_or(""), value.element_kind, locator).to_lowercase();
+                    searchable.contains(&query).then(|| serde_json::json!({"observed_element_id": value.id, "observed_state_witness": value.content_witness, "observed_semantic_plane": value.applicability.semantic_plane, "name": value.name, "element_kind": value.element_kind, "semantic_locator": value.semantic_locator, "snapshot": value.snapshot}))
+                }
+                _ => None,
+            }).take(options.limit).collect::<Vec<_>>();
+            write_primary_json(
+                &serde_json::json!({"status": "candidates_only_no_selection", "assertion_id": assertion.assertion_id, "assertion_revision_id": assertion.id, "requires_human_review": true, "candidates": candidates}),
+                stdout,
+            )
+        }
+        PrimaryCorrespondenceCommand::Plan(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let record = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            let plan = correspondence::plan_correspondence(&root, record)?;
+            let status = if options.ephemeral {
+                "previewed"
+            } else {
+                correspondence::retain_correspondence_plan(&root, &plan)?
+            };
+            write_primary_json(&serde_json::json!({"status": status, "plan": plan}), stdout)
+        }
+        PrimaryCorrespondenceCommand::Approve(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let digest = arch_schema::ContentWitness::new(&options.plan_digest)
+                .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+            let plan = correspondence::retained_correspondence_plan(&root, &digest)?;
+            let decision = match options.decision {
+                PrimaryDecisionCli::Accept => {
+                    correspondence::CorrespondenceDecisionDisposition::Accept
+                }
+                PrimaryDecisionCli::Reject => {
+                    correspondence::CorrespondenceDecisionDisposition::Reject
+                }
+                PrimaryDecisionCli::Defer => {
+                    correspondence::CorrespondenceDecisionDisposition::Defer
+                }
+            };
+            let record = correspondence::decide_correspondence(
+                &root,
+                &plan,
+                decision,
+                arch_schema::V6Identity::new(&options.actor)
+                    .map_err(|error| invalid(&format!("invalid actor: {error}")))?,
+                options.reason.clone(),
+                arch_schema::V6Identity::new(&options.decided_at)
+                    .map_err(|error| invalid(&format!("invalid decision timestamp: {error}")))?,
+            )?;
+            write_primary_json(
+                &serde_json::json!({"status": "recorded", "record": record}),
+                stdout,
+            )
+        }
+        PrimaryCorrespondenceCommand::Apply(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let digest = arch_schema::ContentWitness::new(&options.plan_digest)
+                .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+            let plan = correspondence::retained_correspondence_plan(&root, &digest)?;
+            let receipt = correspondence::apply_correspondence(
+                &root,
+                &plan,
+                arch_schema::V6Identity::new(&options.actor)
+                    .map_err(|error| invalid(&format!("invalid actor: {error}")))?,
+                arch_schema::V6Identity::new(&options.applied_at)
+                    .map_err(|error| invalid(&format!("invalid application timestamp: {error}")))?,
+            )?;
+            write_primary_json(
+                &serde_json::json!({"status": "applied", "receipt": receipt}),
+                stdout,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_primary(
     arguments: Vec<OsString>,
     working_directory: &Path,
@@ -3171,6 +3366,12 @@ fn run_primary(
         }
         PrimaryCommand::BatchApply(options) => {
             return match run_primary_batch_apply(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::Correspondence(options) => {
+            return match run_primary_correspondence(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
                 Err(error) => machine_failure(stderr, error),
             };
@@ -3295,6 +3496,7 @@ fn run_primary(
             )
         }
         PrimaryCommand::Plan(_)
+        | PrimaryCommand::Correspondence(_)
         | PrimaryCommand::BatchPlan(_)
         | PrimaryCommand::Approve(_)
         | PrimaryCommand::BatchApprove(_)
