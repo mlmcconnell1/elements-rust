@@ -3698,6 +3698,181 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn semantic_members_page_as_rust_owned_assertion_hierarchy() {
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir_all(&elements).unwrap();
+        let dataset = elements.join("elements.scaffold.jsonl");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        let fixture = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/specification-v6/wire-contracts.jsonl"),
+        )
+        .unwrap();
+        let template_records = fixture
+            .lines()
+            .map(|line| serde_json::from_str::<elements_schema::V6Record>(line).unwrap())
+            .collect::<Vec<_>>();
+        let parent_template = template_records
+            .iter()
+            .find_map(|record| match record {
+                elements_schema::V6Record::PlannedAssertion(value)
+                    if value.assertion_id.as_str() == "plan:system" =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let relationship_template = template_records
+            .iter()
+            .find_map(|record| match record {
+                elements_schema::V6Record::PlannedAssertion(value)
+                    if value.assertion_id.as_str() == "assertion:no-bypass" =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let mut planned = vec![parent_template.clone()];
+        for index in 1..=3 {
+            let child_id = format!("plan:application-child-{index}");
+            let mut child = parent_template.clone();
+            child.assertion_id = elements_schema::V6Identity::new(&child_id).unwrap();
+            child.id = elements_schema::V6Identity::new(format!(
+                "assertion-revision:application-child-{index}:1"
+            ))
+            .unwrap();
+            child.rationale = format!("Application child {index}");
+            child.content_witness =
+                elements_schema::ContentWitness::new(format!("sha256:{}", "0".repeat(64))).unwrap();
+            child.content_witness = elements_schema::compute_v6_content_witness(
+                &elements_schema::V6Record::PlannedAssertion(child.clone()),
+            )
+            .unwrap();
+
+            let mut membership = relationship_template.clone();
+            membership.assertion_id = elements_schema::V6Identity::new(format!(
+                "assertion:application-child-{index}-member"
+            ))
+            .unwrap();
+            membership.id = elements_schema::V6Identity::new(format!(
+                "assertion-revision:application-child-{index}-member:1"
+            ))
+            .unwrap();
+            membership.rationale = format!("Application child {index} is a semantic member");
+            let elements_schema::PlannedAssertionTarget::Relationship {
+                source,
+                target,
+                relationship_type_id,
+                strength,
+                match_semantics,
+                ..
+            } = &mut membership.target
+            else {
+                unreachable!()
+            };
+            *source = serde_json::from_value(json!({"planned_element_id": child_id})).unwrap();
+            *target = serde_json::from_value(json!({"planned_element_id": "plan:system"})).unwrap();
+            *relationship_type_id = Some(
+                elements_schema::RelationshipTypeId::new("elements.core/semantic_member_of")
+                    .unwrap(),
+            );
+            *strength = elements_schema::AssertionStrength::Required;
+            *match_semantics = elements_schema::RelationshipMatch::Direct;
+            membership.content_witness =
+                elements_schema::ContentWitness::new(format!("sha256:{}", "0".repeat(64))).unwrap();
+            membership.content_witness = elements_schema::compute_v6_content_witness(
+                &elements_schema::V6Record::PlannedAssertion(membership.clone()),
+            )
+            .unwrap();
+            planned.extend([child, membership]);
+        }
+        let mut authority = String::new();
+        for assertion in planned {
+            authority.push_str(&serde_json::to_string(&assertion).unwrap());
+            authority.push('\n');
+        }
+        fs::write(elements.join("elements.v6.jsonl"), authority).unwrap();
+        fs::write(elements.join("elements.changes.jsonl"), "").unwrap();
+
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":{"min":{"major":1,"minor":2},"max":{"major":1,"minor":2}},"client":{"name":"viewer","version":"1"},"capabilities":{"progressive_hierarchy":true}}),
+            ),
+            request(2, method::OPEN, json!({"input":dataset})),
+            request(
+                3,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"page_size":2}),
+            ),
+            request(
+                4,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"page_size":2,"page_token":"architecture-assertion-list-v1:2"}),
+            ),
+            request(
+                5,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:system"},"page_size":2}),
+            ),
+            request(
+                6,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:system"},"page_size":2,"page_token":"architecture-assertion-list-v1:2"}),
+            ),
+        ];
+        let output = replies_in(&messages, root.path().to_path_buf());
+        let result = |id| {
+            output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+        };
+        let roots = result(3)["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(result(4)["data"]["items"].as_array().unwrap())
+            .collect::<Vec<_>>();
+        let parent = roots
+            .iter()
+            .find(|item| item["projection"]["assertion"]["assertion_id"] == "plan:system")
+            .unwrap();
+        assert_eq!(parent["projection"]["total_children"], 3);
+        assert_eq!(parent["projection"]["children_truncated"], true);
+        let children = result(5)["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(result(6)["data"]["items"].as_array().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(children.len(), 3);
+        assert!(
+            children
+                .iter()
+                .all(|item| item["projection"]["parent_id"] == "plan:system"
+                    && item["raw_assertion"]["target"]["kind"] == "node")
+        );
+        assert_eq!(
+            result(5)["next_page_token"],
+            "architecture-assertion-list-v1:2"
+        );
+        assert_eq!(result(6)["truncated"], false);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn native_v3_change_reconciliation_and_explanation_preserve_exact_history() {
         let root = tempfile::tempdir().unwrap();
         let elements = root.path().join(".elements");
