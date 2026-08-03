@@ -670,6 +670,24 @@ pub fn validate_review_packet(packet: &ReviewPacket) -> ReviewPacketValidationRe
             "revision 1 has no predecessor; later revisions require both predecessor fields",
         );
     }
+    let invalid_attribution = match packet.disposition {
+        ReviewPacketDisposition::Proposed => {
+            packet.attribution.approver.is_some() || packet.attribution.executor.is_some()
+        }
+        ReviewPacketDisposition::Accepted => packet.attribution.approver.is_none(),
+        ReviewPacketDisposition::Rejected
+        | ReviewPacketDisposition::Deferred
+        | ReviewPacketDisposition::Superseded => {
+            packet.attribution.approver.is_none() || packet.attribution.executor.is_some()
+        }
+    };
+    if invalid_attribution {
+        result.error(
+            ReviewPacketValidationCode::InvalidDisposition,
+            "attribution",
+            "proposed packets have proposer-only attribution; decided packets require an approver, and only accepted packets may have an executor",
+        );
+    }
     let mut identities = BTreeSet::new();
     let mut previous_identity: Option<&str> = None;
     for (index, member) in packet.members.iter().enumerate() {
@@ -899,5 +917,31 @@ mod tests {
                 .iter()
                 .any(|issue| issue.code == ReviewPacketValidationCode::InvalidLineage)
         );
+    }
+
+    #[test]
+    fn validation_rejects_disposition_attribution_mismatches() {
+        let cases = [
+            (ReviewPacketDisposition::Proposed, true, false),
+            (ReviewPacketDisposition::Proposed, false, true),
+            (ReviewPacketDisposition::Accepted, false, false),
+            (ReviewPacketDisposition::Rejected, true, true),
+            (ReviewPacketDisposition::Deferred, false, false),
+        ];
+        for (disposition, with_approver, with_executor) in cases {
+            let mut packet = packet();
+            packet.disposition = disposition;
+            let actor = ReviewPacketPrincipal {
+                kind: ReviewPacketPrincipalKind::Human,
+                id: V6Identity::new("user:reviewer").unwrap(),
+            };
+            packet.attribution.approver = with_approver.then(|| actor.clone());
+            packet.attribution.executor = with_executor.then_some(actor);
+            packet.content_witness = compute_review_packet_content_witness(&packet).unwrap();
+            assert!(packet.validate().issues.iter().any(|issue| {
+                issue.code == ReviewPacketValidationCode::InvalidDisposition
+                    && issue.field == "attribution"
+            }));
+        }
     }
 }

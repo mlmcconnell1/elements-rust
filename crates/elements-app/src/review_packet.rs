@@ -128,6 +128,18 @@ impl ReviewPacketService {
         proposal: ReviewPacketProposal,
         role: ReviewPacketProjectionRole,
     ) -> Result<ReviewPacketProjection, MachineError> {
+        if proposal.packet.lineage.revision != 1
+            || proposal.packet.lineage.previous_revision_handle.is_some()
+            || proposal.packet.lineage.previous_content_witness.is_some()
+            || proposal.packet.disposition != ReviewPacketDisposition::Proposed
+            || proposal.packet.attribution.approver.is_some()
+            || proposal.packet.attribution.executor.is_some()
+        {
+            return Err(invalid_packet(
+                "a proposal must be revision 1 with no predecessor, proposed disposition, and proposer-only attribution"
+                    .into(),
+            ));
+        }
         proposal.packet.validate().issues.first().map_or_else(
             || {
                 retain_packet(repository_root, &proposal.packet).map(|status| {
@@ -816,6 +828,45 @@ mod tests {
         assert_eq!(first, second);
         assert!(!String::from_utf8_lossy(&encoded).contains("append_jsonl"));
         assert!(encoded.len() <= elements_schema::REVIEW_PACKET_PROJECTION_MAX_BYTES);
+    }
+
+    #[test]
+    fn service_rejects_non_initial_or_predecided_proposals_without_writing() {
+        let cases = [
+            (2, ReviewPacketDisposition::Proposed, false, false),
+            (1, ReviewPacketDisposition::Accepted, true, false),
+            (1, ReviewPacketDisposition::Rejected, true, false),
+            (1, ReviewPacketDisposition::Accepted, true, true),
+        ];
+        for (revision, disposition, with_approver, with_executor) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut candidate = packet();
+            candidate.lineage.revision = revision;
+            if revision > 1 {
+                candidate.lineage.revision_handle =
+                    ReviewPacketRevisionHandle::new("packet:service:2").unwrap();
+                candidate.lineage.previous_revision_handle =
+                    Some(ReviewPacketRevisionHandle::new("packet:service:1").unwrap());
+                candidate.lineage.previous_content_witness = Some(witness('9'));
+            }
+            candidate.disposition = disposition;
+            let actor = ReviewPacketPrincipal {
+                kind: ReviewPacketPrincipalKind::Human,
+                id: V6Identity::new("user:reviewer").unwrap(),
+            };
+            candidate.attribution.approver = with_approver.then(|| actor.clone());
+            candidate.attribution.executor = with_executor.then_some(actor);
+            candidate.content_witness = compute_review_packet_content_witness(&candidate).unwrap();
+
+            let error = ReviewPacketService::propose(
+                root.path(),
+                ReviewPacketProposal { packet: candidate },
+                ReviewPacketProjectionRole::Reviewer,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidInput);
+            assert!(!root.path().join(DEFAULT_REVIEW_PACKET_STORE).exists());
+        }
     }
 
     #[test]

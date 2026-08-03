@@ -6657,6 +6657,93 @@ mod tests {
     }
 
     #[test]
+    fn review_packet_cli_rejects_preaccepted_proposal_without_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut record: arch_schema::PlannedArchitectureAssertion = serde_json::from_value(
+            serde_json::json!({
+                "schema_version": "elements.intent/4.0",
+                "record_type": "planned_architecture_assertion",
+                "id": "assertion-revision:cli:1",
+                "assertion_id": "plan:cli",
+                "revision": 1,
+                "content_witness": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+                "recorded_at": "2026-08-03T20:30:00Z",
+                "project_id": "project:test",
+                "lifecycle": "proposed",
+                "applicability": {"project_id":"project:test"},
+                "provenance": {"kind":"declared","actor":"agent:test"},
+                "rationale": "review CLI",
+                "target": {"kind":"node","name":"CLI","description":"CLI","element_kind":"file","direct_realization":"required"}
+            }),
+        )
+        .unwrap();
+        record.content_witness = arch_schema::compute_v6_content_witness(
+            &arch_schema::V6Record::PlannedAssertion(record.clone()),
+        )
+        .unwrap();
+        let append_jsonl = format!("{}\n", serde_json::to_string(&record).unwrap());
+        let mut packet: arch_schema::ReviewPacket = serde_json::from_value(serde_json::json!({
+            "schema_version": arch_schema::REVIEW_PACKET_SCHEMA_VERSION,
+            "lineage": {"packet_handle":"packet:cli","revision_handle":"packet:cli:1","revision":1},
+            "source_content_witness": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "project_id": "project:test",
+            "title": "CLI review",
+            "summary": "Review the CLI placement",
+            "atomicity": "all_members_or_none",
+            "disposition": "accepted",
+            "attribution": {
+                "proposer": {"kind":"agent","id":"agent:test"},
+                "approver": {"kind":"human","id":"user:reviewer"}
+            },
+            "discussion_references": [],
+            "members": [{
+                "assertion_id": record.assertion_id,
+                "assertion_revision_id": record.id,
+                "assertion_content_witness": record.content_witness,
+                "plan_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                "append_jsonl": append_jsonl,
+                "record": record
+            }],
+            "recorded_at": "2026-08-03T20:31:00Z",
+            "content_witness": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }))
+        .unwrap();
+        packet.content_witness =
+            arch_schema::compute_review_packet_content_witness(&packet).unwrap();
+        fs::write(
+            root.path().join("packet.json"),
+            serde_json::to_vec(&packet).unwrap(),
+        )
+        .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "elements-rust",
+                    "review-packet",
+                    "propose",
+                    "--input",
+                    "packet.json",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("proposal must be revision 1"));
+        assert!(
+            !root
+                .path()
+                .join(arch_app::review_packet::DEFAULT_REVIEW_PACKET_STORE)
+                .exists()
+        );
+    }
+
+    #[test]
     fn canonical_collection_bounds_are_enforced_by_clap() {
         assert!(
             PrimaryCli::try_parse_from(["elements-rust", "search", "literal", "--limit", "0"])
