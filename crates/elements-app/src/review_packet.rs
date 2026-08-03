@@ -798,6 +798,27 @@ mod tests {
     }
 
     #[test]
+    fn service_concise_projection_is_stable_and_does_not_expand_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let first = ReviewPacketService::propose(
+            root.path(),
+            proposal(),
+            ReviewPacketProjectionRole::Reviewer,
+        )
+        .unwrap();
+        let second = ReviewPacketService::propose(
+            root.path(),
+            proposal(),
+            ReviewPacketProjectionRole::Reviewer,
+        )
+        .unwrap();
+        let encoded = serde_json::to_vec(&first).unwrap();
+        assert_eq!(first, second);
+        assert!(!String::from_utf8_lossy(&encoded).contains("append_jsonl"));
+        assert!(encoded.len() <= elements_schema::REVIEW_PACKET_PROJECTION_MAX_BYTES);
+    }
+
+    #[test]
     fn service_rejects_stale_decisions_before_retaining_a_revision() {
         let root = tempfile::tempdir().unwrap();
         ReviewPacketService::propose(

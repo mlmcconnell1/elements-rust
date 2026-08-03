@@ -201,6 +201,11 @@ Elements; the Elements CLI is already JSON by default. The hidden
 `--contract-version 1.0|6.0` options remain only for transition reads of the
 legacy provider manifests.
 
+Review packets use the primary `review-packet` command. Propose and show return
+bounded concise projections; use an exact `--revision-handle` for `explain`,
+`impact`, `diff`, `accept`, `reject`, `defer`, or `apply`. Canonical packet
+evidence is expanded only by an explicit `explain --detail` selector.
+
 Task-prose interpretation and cross-provider orientation belong to the agent or Rosetta; Elements answers deterministic structural questions about explicit anchors.
 Rosetta reads Goals, Elements, and Beads without becoming their authority.
 Treat `.elements/elements.scaffold.jsonl` as generated facts and `.elements/elements.registry.jsonl` as persistent identity; never hand-edit either file.

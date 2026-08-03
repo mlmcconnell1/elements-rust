@@ -9,6 +9,10 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 
+use arch_app::review_packet::{
+    ReviewPacketApplyInput, ReviewPacketDecisionInput, ReviewPacketProposal, ReviewPacketSelector,
+    ReviewPacketService,
+};
 use arch_app::robot_graph::{GraphFilter, GraphResponse, cycles_response, graph_response};
 use arch_app::robot_impact::{ChangeMode, ImpactService};
 use arch_app::robot_layers::{LayersOptions, layers as layers_response};
@@ -829,6 +833,8 @@ enum PrimaryCommand {
     Impact(PrimaryImpactCli),
     /// Discover and author reviewed planned-to-observed correspondence.
     Correspondence(PrimaryCorrespondenceCli),
+    /// Propose, inspect, decide, and apply retained architecture review packets.
+    ReviewPacket(PrimaryReviewPacketCli),
     /// Preview and retain one exact digest-addressable architecture mutation.
     Plan(PrimaryPlanCli),
     /// Preview and retain one bounded atomic proposed-assertion acceptance batch.
@@ -873,6 +879,174 @@ struct PrimaryCapabilitiesCli {
         hide = true
     )]
     project_metadata: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketCli {
+    #[command(subcommand)]
+    command: PrimaryReviewPacketCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimaryReviewPacketCommand {
+    /// Retain one exact packet proposal and return its concise projection.
+    Propose(PrimaryReviewPacketProposalCli),
+    /// Return one concise packet projection.
+    Show(PrimaryReviewPacketShowCli),
+    /// Expand one explicitly selected packet evidence detail.
+    Explain(PrimaryReviewPacketExplainCli),
+    /// Report exact packet member impact.
+    Impact(PrimaryReviewPacketSelectorCli),
+    /// Compare two exact revisions from one packet lineage.
+    Diff(PrimaryReviewPacketDiffCli),
+    /// Retain a substantive replacement revision.
+    Revise(PrimaryReviewPacketReviseCli),
+    /// Record a rejected packet decision.
+    Reject(PrimaryReviewPacketDecisionCli),
+    /// Record a deferred packet decision.
+    Defer(PrimaryReviewPacketDecisionCli),
+    /// Record an accepted packet decision.
+    Accept(PrimaryReviewPacketDecisionCli),
+    /// Materialize one exact accepted packet.
+    Apply(PrimaryReviewPacketApplyCli),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ReviewPacketRoleCli {
+    Proposer,
+    Reviewer,
+    Executor,
+}
+
+impl From<ReviewPacketRoleCli> for arch_schema::ReviewPacketProjectionRole {
+    fn from(value: ReviewPacketRoleCli) -> Self {
+        match value {
+            ReviewPacketRoleCli::Proposer => Self::Proposer,
+            ReviewPacketRoleCli::Reviewer => Self::Reviewer,
+            ReviewPacketRoleCli::Executor => Self::Executor,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ReviewPacketPrincipalKindCli {
+    Human,
+    Agent,
+    Service,
+}
+
+impl From<ReviewPacketPrincipalKindCli> for arch_schema::ReviewPacketPrincipalKind {
+    fn from(value: ReviewPacketPrincipalKindCli) -> Self {
+        match value {
+            ReviewPacketPrincipalKindCli::Human => Self::Human,
+            ReviewPacketPrincipalKindCli::Agent => Self::Agent,
+            ReviewPacketPrincipalKindCli::Service => Self::Service,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketSelectorCli {
+    packet_handle: String,
+    #[arg(long)]
+    revision_handle: Option<String>,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketProposalCli {
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long, value_enum, default_value_t = ReviewPacketRoleCli::Reviewer)]
+    role: ReviewPacketRoleCli,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketShowCli {
+    #[command(flatten)]
+    selector: PrimaryReviewPacketSelectorCli,
+    #[arg(long, value_enum, default_value_t = ReviewPacketRoleCli::Reviewer)]
+    role: ReviewPacketRoleCli,
+    #[arg(long)]
+    current_source_content_witness: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ReviewPacketDetailCli {
+    Expert,
+    Membership,
+    Member,
+    Lineage,
+    Attribution,
+    SourceWitness,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketExplainCli {
+    #[command(flatten)]
+    selector: PrimaryReviewPacketSelectorCli,
+    #[arg(long, value_enum)]
+    detail: ReviewPacketDetailCli,
+    #[arg(long, requires = "detail")]
+    assertion_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketDiffCli {
+    packet_handle: String,
+    #[arg(long)]
+    from_revision_handle: String,
+    #[arg(long)]
+    to_revision_handle: String,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketReviseCli {
+    #[command(flatten)]
+    selector: PrimaryReviewPacketSelectorCli,
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long, value_enum, default_value_t = ReviewPacketRoleCli::Reviewer)]
+    role: ReviewPacketRoleCli,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketDecisionCli {
+    #[command(flatten)]
+    selector: PrimaryReviewPacketSelectorCli,
+    #[arg(long)]
+    actor: String,
+    #[arg(long, value_enum, default_value_t = ReviewPacketPrincipalKindCli::Human)]
+    actor_kind: ReviewPacketPrincipalKindCli,
+    #[arg(long)]
+    decided_at: Option<String>,
+    #[arg(long)]
+    current_source_content_witness: String,
+    #[arg(long)]
+    rationale: String,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReviewPacketApplyCli {
+    #[command(flatten)]
+    selector: PrimaryReviewPacketSelectorCli,
+    #[arg(long)]
+    actor: String,
+    #[arg(long, value_enum, default_value_t = ReviewPacketPrincipalKindCli::Agent)]
+    actor_kind: ReviewPacketPrincipalKindCli,
+    #[arg(long)]
+    applied_at: Option<String>,
+    #[arg(long)]
+    current_source_content_witness: String,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -3333,6 +3507,238 @@ fn run_primary_correspondence(
     }
 }
 
+fn packet_selector(
+    selector: &PrimaryReviewPacketSelectorCli,
+    working_directory: &Path,
+) -> Result<(PathBuf, ReviewPacketSelector), MachineError> {
+    let packet_handle = arch_schema::ReviewPacketHandle::new(selector.packet_handle.clone())
+        .map_err(|error| invalid(&format!("invalid packet handle: {error}")))?;
+    let revision_handle = selector
+        .revision_handle
+        .as_ref()
+        .map(|value| {
+            arch_schema::ReviewPacketRevisionHandle::new(value.clone())
+                .map_err(|error| invalid(&format!("invalid packet revision handle: {error}")))
+        })
+        .transpose()?;
+    Ok((
+        resolve_cli_path(&selector.repo, working_directory),
+        ReviewPacketSelector {
+            packet_handle,
+            revision_handle,
+        },
+    ))
+}
+
+fn packet_principal(
+    kind: ReviewPacketPrincipalKindCli,
+    actor: &str,
+) -> Result<arch_schema::ReviewPacketPrincipal, MachineError> {
+    Ok(arch_schema::ReviewPacketPrincipal {
+        kind: kind.into(),
+        id: arch_schema::V6Identity::new(actor)
+            .map_err(|error| invalid(&format!("invalid packet actor: {error}")))?,
+    })
+}
+
+fn packet_timestamp(
+    value: Option<&str>,
+    label: &str,
+) -> Result<arch_schema::V6Identity, MachineError> {
+    let value = value.map_or_else(
+        || Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        str::to_owned,
+    );
+    arch_schema::V6Identity::new(value)
+        .map_err(|error| invalid(&format!("invalid packet {label}: {error}")))
+}
+
+fn packet_witness(value: &str, label: &str) -> Result<arch_schema::ContentWitness, MachineError> {
+    arch_schema::ContentWitness::new(value)
+        .map_err(|error| invalid(&format!("invalid packet {label}: {error}")))
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_primary_review_packet(
+    options: &PrimaryReviewPacketCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    match &options.command {
+        PrimaryReviewPacketCommand::Propose(options) => {
+            let root = resolve_cli_path(&options.repo, working_directory);
+            let packet: arch_schema::ReviewPacket = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            let projection = ReviewPacketService::propose(
+                &root,
+                ReviewPacketProposal { packet },
+                options.role.into(),
+            )?;
+            write_primary_json(&projection, stdout)
+        }
+        PrimaryReviewPacketCommand::Show(options) => {
+            let (root, selector) = packet_selector(&options.selector, working_directory)?;
+            let witness = options
+                .current_source_content_witness
+                .as_deref()
+                .map(|value| packet_witness(value, "source content witness"))
+                .transpose()?;
+            let projection = ReviewPacketService::summarize(
+                &root,
+                &selector,
+                options.role.into(),
+                witness.as_ref(),
+            )?;
+            write_primary_json(&projection, stdout)
+        }
+        PrimaryReviewPacketCommand::Explain(options) => {
+            let (root, packet_selector) = packet_selector(&options.selector, working_directory)?;
+            match options.detail {
+                ReviewPacketDetailCli::Expert => {
+                    if options.assertion_id.is_some() {
+                        return Err(invalid("--assertion-id is only valid with --detail member"));
+                    }
+                    let detail = ReviewPacketService::expert(&root, &packet_selector)?;
+                    write_primary_json(&detail, stdout)
+                }
+                ReviewPacketDetailCli::Member => {
+                    let assertion_id = options.assertion_id.as_deref().ok_or_else(|| {
+                        invalid("--assertion-id is required with --detail member")
+                    })?;
+                    let detail_selector = arch_schema::ReviewPacketDetailSelector::Member {
+                        assertion_id: arch_schema::V6Identity::new(assertion_id)
+                            .map_err(|error| invalid(&format!("invalid assertion ID: {error}")))?,
+                    };
+                    let detail =
+                        ReviewPacketService::inspect(&root, &packet_selector, &detail_selector)?;
+                    write_primary_json(&detail, stdout)
+                }
+                detail => {
+                    if options.assertion_id.is_some() {
+                        return Err(invalid("--assertion-id is only valid with --detail member"));
+                    }
+                    let detail = match detail {
+                        ReviewPacketDetailCli::Membership => {
+                            arch_schema::ReviewPacketDetailSelector::Membership
+                        }
+                        ReviewPacketDetailCli::Lineage => {
+                            arch_schema::ReviewPacketDetailSelector::Lineage
+                        }
+                        ReviewPacketDetailCli::Attribution => {
+                            arch_schema::ReviewPacketDetailSelector::Attribution
+                        }
+                        ReviewPacketDetailCli::SourceWitness => {
+                            arch_schema::ReviewPacketDetailSelector::SourceWitness
+                        }
+                        ReviewPacketDetailCli::Expert | ReviewPacketDetailCli::Member => {
+                            unreachable!("handled packet detail variants above")
+                        }
+                    };
+                    let detail = ReviewPacketService::inspect(&root, &packet_selector, &detail)?;
+                    write_primary_json(&detail, stdout)
+                }
+            }
+        }
+        PrimaryReviewPacketCommand::Impact(options) => {
+            let (root, selector) = packet_selector(options, working_directory)?;
+            let impact = ReviewPacketService::impact(&root, &selector)?;
+            write_primary_json(&impact, stdout)
+        }
+        PrimaryReviewPacketCommand::Diff(options) => {
+            let from = PrimaryReviewPacketSelectorCli {
+                packet_handle: options.packet_handle.clone(),
+                revision_handle: Some(options.from_revision_handle.clone()),
+                repo: options.repo.clone(),
+            };
+            let to = PrimaryReviewPacketSelectorCli {
+                packet_handle: options.packet_handle.clone(),
+                revision_handle: Some(options.to_revision_handle.clone()),
+                repo: options.repo.clone(),
+            };
+            let (root, from) = packet_selector(&from, working_directory)?;
+            let (_, to) = packet_selector(&to, working_directory)?;
+            let comparison = ReviewPacketService::compare(&root, &from, &to)?;
+            write_primary_json(&comparison, stdout)
+        }
+        PrimaryReviewPacketCommand::Revise(options) => {
+            let (root, selector) = packet_selector(&options.selector, working_directory)?;
+            let replacement: arch_schema::ReviewPacket = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            let receipt =
+                ReviewPacketService::revise(&root, &selector, replacement, options.role.into())?;
+            write_primary_json(&receipt, stdout)
+        }
+        PrimaryReviewPacketCommand::Reject(options) => run_primary_review_packet_decision(
+            options,
+            arch_schema::ReviewPacketDisposition::Rejected,
+            working_directory,
+            stdout,
+        ),
+        PrimaryReviewPacketCommand::Defer(options) => run_primary_review_packet_decision(
+            options,
+            arch_schema::ReviewPacketDisposition::Deferred,
+            working_directory,
+            stdout,
+        ),
+        PrimaryReviewPacketCommand::Accept(options) => run_primary_review_packet_decision(
+            options,
+            arch_schema::ReviewPacketDisposition::Accepted,
+            working_directory,
+            stdout,
+        ),
+        PrimaryReviewPacketCommand::Apply(options) => {
+            let (root, selector) = packet_selector(&options.selector, working_directory)?;
+            let receipt = ReviewPacketService::apply(
+                &root,
+                &selector,
+                ReviewPacketApplyInput {
+                    actor: packet_principal(options.actor_kind, &options.actor)?,
+                    applied_at: packet_timestamp(
+                        options.applied_at.as_deref(),
+                        "application timestamp",
+                    )?,
+                    current_source_content_witness: packet_witness(
+                        &options.current_source_content_witness,
+                        "source content witness",
+                    )?,
+                },
+            )?;
+            write_primary_json(&receipt, stdout)
+        }
+    }
+}
+
+fn run_primary_review_packet_decision(
+    options: &PrimaryReviewPacketDecisionCli,
+    disposition: arch_schema::ReviewPacketDisposition,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let (root, selector) = packet_selector(&options.selector, working_directory)?;
+    let receipt = ReviewPacketService::decide(
+        &root,
+        &selector,
+        disposition,
+        ReviewPacketDecisionInput {
+            actor: packet_principal(options.actor_kind, &options.actor)?,
+            decided_at: packet_timestamp(options.decided_at.as_deref(), "decision timestamp")?,
+            current_source_content_witness: packet_witness(
+                &options.current_source_content_witness,
+                "source content witness",
+            )?,
+            rationale: arch_schema::V6Identity::new(&options.rationale)
+                .map_err(|error| invalid(&format!("invalid packet rationale: {error}")))?,
+        },
+    )?;
+    write_primary_json(&receipt, stdout)
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_primary(
     arguments: Vec<OsString>,
@@ -3353,6 +3759,12 @@ fn run_primary(
         }
         PrimaryCommand::Capabilities(options) => {
             return match run_primary_capabilities(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::ReviewPacket(options) => {
+            return match run_primary_review_packet(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
                 Err(error) => machine_failure(stderr, error),
             };
@@ -3448,7 +3860,9 @@ fn run_primary(
         command => command,
     };
     let initialized = match command {
-        PrimaryCommand::Enrich(_) | PrimaryCommand::Capabilities(_) => {
+        PrimaryCommand::Enrich(_)
+        | PrimaryCommand::Capabilities(_)
+        | PrimaryCommand::ReviewPacket(_) => {
             unreachable!("capabilities and enrich handled before structural dispatch")
         }
         PrimaryCommand::Init(_) => unreachable!("init handled before structural dispatch"),
@@ -6195,6 +6609,50 @@ mod tests {
         assert!(
             PrimaryCli::try_parse_from(["elements-rust", "summary", "data.jsonl"]).is_err(),
             "canonical commands must not accept a positional scaffold"
+        );
+    }
+
+    #[test]
+    fn review_packet_cli_exposes_bounded_lifecycle_subcommands() {
+        assert!(matches!(
+            PrimaryCli::try_parse_from(["elements-rust", "review-packet", "propose", "--stdin"])
+                .unwrap()
+                .command,
+            PrimaryCommand::ReviewPacket(PrimaryReviewPacketCli {
+                command: PrimaryReviewPacketCommand::Propose(_)
+            })
+        ));
+        assert!(matches!(
+            PrimaryCli::try_parse_from([
+                "elements-rust",
+                "review-packet",
+                "accept",
+                "packet:demo",
+                "--revision-handle",
+                "packet:demo:1",
+                "--actor",
+                "user:reviewer",
+                "--current-source-content-witness",
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--rationale",
+                "reviewed"
+            ])
+            .unwrap()
+            .command,
+            PrimaryCommand::ReviewPacket(PrimaryReviewPacketCli {
+                command: PrimaryReviewPacketCommand::Accept(_)
+            })
+        ));
+        assert!(
+            PrimaryCli::try_parse_from([
+                "elements-rust",
+                "review-packet",
+                "show",
+                "packet:demo",
+                "--role",
+                "reviewer"
+            ])
+            .is_ok()
         );
     }
 
