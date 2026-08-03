@@ -471,21 +471,6 @@ struct ChangeResolveCli {
     freshness: ChangeFreshnessCli,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust capabilities")]
-struct CapabilitiesCli {
-    #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
-    change_ledger: PathBuf,
-    #[arg(
-        long = "project-metadata",
-        default_value = arch_app::change_provider::DEFAULT_PROJECT_METADATA
-    )]
-    project_metadata: PathBuf,
-    /// Provider discovery contract. The default remains the retained v1 wire shape.
-    #[arg(long = "contract-version", default_value = "1.0")]
-    contract_version: String,
-}
-
 #[derive(Clone, Debug, clap::Args)]
 struct MigrationV6InputsCli {
     #[arg(long = "intent-source", required = true)]
@@ -733,6 +718,24 @@ enum OutputFormat {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum CapabilityDetailCli {
+    #[default]
+    Concise,
+    Targeted,
+    Expert,
+}
+
+impl From<CapabilityDetailCli> for arch_app::operation_registry::CapabilityDetailMode {
+    fn from(value: CapabilityDetailCli) -> Self {
+        match value {
+            CapabilityDetailCli::Concise => Self::Concise,
+            CapabilityDetailCli::Targeted => Self::Targeted,
+            CapabilityDetailCli::Expert => Self::Expert,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum PrimaryExplainDetailCli {
     Concise,
     #[default]
@@ -806,6 +809,8 @@ struct PrimaryInitCli {
 enum PrimaryCommand {
     /// Safely bootstrap the minimum canonical Elements project storage.
     Init(PrimaryInitCli),
+    /// Discover the registry-derived Elements operation and contract surface.
+    Capabilities(PrimaryCapabilitiesCli),
     /// Author, inspect, and validate semantic annotations for observed Elements.
     Enrich(EnrichCli),
     /// Summarize structure, dependency components, and statically declared packaging entry points.
@@ -850,6 +855,24 @@ enum PrimaryCommand {
     Apply(PrimaryApplyCli),
     /// Atomically apply one exact accepted batch.
     BatchApply(PrimaryApplyCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCapabilitiesCli {
+    /// Progressive detail mode advertised by the bounded discovery response.
+    #[arg(long, value_enum, default_value_t)]
+    detail: CapabilityDetailCli,
+    /// Compatibility-only provider contract version; omit for the primary registry document.
+    #[arg(long, hide = true)]
+    contract_version: Option<String>,
+    #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER, hide = true)]
+    change_ledger: PathBuf,
+    #[arg(
+        long = "project-metadata",
+        default_value = arch_app::change_provider::DEFAULT_PROJECT_METADATA,
+        hide = true
+    )]
+    project_metadata: PathBuf,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -3328,6 +3351,12 @@ fn run_primary(
             };
             return run_enrich(options, working_directory, stdout, stderr);
         }
+        PrimaryCommand::Capabilities(options) => {
+            return match run_primary_capabilities(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Init(options) => {
             return match run_primary_init(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -3419,7 +3448,9 @@ fn run_primary(
         command => command,
     };
     let initialized = match command {
-        PrimaryCommand::Enrich(_) => unreachable!("enrich handled before structural dispatch"),
+        PrimaryCommand::Enrich(_) | PrimaryCommand::Capabilities(_) => {
+            unreachable!("capabilities and enrich handled before structural dispatch")
+        }
         PrimaryCommand::Init(_) => unreachable!("init handled before structural dispatch"),
         PrimaryCommand::Summary(read) => primary_invocation(
             StructuralCommand::Summary,
@@ -3596,7 +3627,6 @@ where
     match first {
         Some("merge") => run_merge(arguments, working_directory, stdout, stderr),
         Some("change") => run_change(arguments, working_directory, stdout, stderr),
-        Some("capabilities") => run_capabilities(arguments, working_directory, stdout, stderr),
         Some("intent") => run_intent(arguments, working_directory, stdout, stderr),
         Some(_) | None => run_primary(arguments, working_directory, stdout, stderr),
     }
@@ -3715,33 +3745,34 @@ fn run_change(
     }
 }
 
-fn run_capabilities(
-    mut arguments: Vec<OsString>,
+fn run_primary_capabilities(
+    options: &PrimaryCapabilitiesCli,
     cwd: &std::path::Path,
     stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> ExitStatus {
-    arguments.remove(1);
-    let cli = match CapabilitiesCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => return clap_status(&error, stdout, stderr),
-    };
-    let metadata = intent_path(&cli.project_metadata, cwd);
-    let ledger = intent_path(&cli.change_ledger, cwd);
-    match cli.contract_version.as_str() {
-        "1.0" => match arch_app::change_provider::capabilities(&metadata, &ledger) {
-            Ok(response) => write_json_stdout(stdout, stderr, &response),
-            Err(error) => mutation_error(stderr, &error.message),
-        },
-        "6.0" => match arch_app::change_provider::native_v6_capabilities(&metadata, &ledger) {
-            Ok(response) => write_json_stdout(stdout, stderr, &response),
-            Err(error) => mutation_error(stderr, &error.message),
-        },
-        version => mutation_error(
-            stderr,
-            &format!("unsupported Elements capabilities contract version {version:?}"),
-        ),
+) -> Result<(), MachineError> {
+    if let Some(version) = options.contract_version.as_deref() {
+        let metadata = intent_path(&options.project_metadata, cwd);
+        let ledger = intent_path(&options.change_ledger, cwd);
+        return match version {
+            "1.0" => {
+                let response = arch_app::change_provider::capabilities(&metadata, &ledger)?;
+                write_primary_json(&response, stdout)
+            }
+            "6.0" => {
+                let response =
+                    arch_app::change_provider::native_v6_capabilities(&metadata, &ledger)?;
+                write_primary_json(&response, stdout)
+            }
+            version => Err(invalid(&format!(
+                "unsupported Elements capabilities contract version {version:?}"
+            ))),
+        };
     }
+    let document = arch_app::operation_registry::capability_document(options.detail.into());
+    document.encoded_size().map_err(|error| {
+        arch_app::MachineError::new(arch_app::ErrorKind::Internal, error, false)
+    })?;
+    write_primary_json(&document, stdout)
 }
 
 fn run_change_resolve(
@@ -5387,25 +5418,55 @@ mod tests {
             ExitStatus::Success
         );
         let capabilities: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(capabilities["schema_version"], "elements.capabilities/3.0");
+        assert_eq!(
+            capabilities["registry_schema_version"],
+            arch_app::operation_registry::REGISTRY_SCHEMA_VERSION
+        );
         assert_eq!(capabilities["provider"], "elements");
+        assert_eq!(capabilities["requested_detail"], "concise");
         assert_eq!(
-            capabilities["reference_versions"],
-            serde_json::json!(["4.0"])
+            capabilities["supported_detail_modes"],
+            serde_json::json!(["concise", "targeted", "expert"])
         );
+        let operations = capabilities["operations"].as_array().unwrap();
         assert_eq!(
-            capabilities["capabilities"][0]["command"],
-            serde_json::json!(["change", "resolve"])
+            operations.len(),
+            arch_app::operation_registry::operations().len()
         );
-        assert_eq!(capabilities["capabilities"][0]["read_only"], true);
-        assert_eq!(capabilities["capabilities"].as_array().unwrap().len(), 1);
-        let schema = "elements.change/2.0";
+        assert!(operations.iter().any(|operation| {
+            operation["operation_id"] == "structural.summary"
+                && operation["input_schema"]
+                    .as_str()
+                    .is_some_and(|schema| schema.starts_with("elements."))
+                && operation["bounds"]["maximum_output_bytes"].as_u64() == Some(8 * 1024 * 1024)
+        }));
         assert!(
-            capabilities["record_schema_versions"]
-                .as_array()
+            capabilities["bounds"]["maximum_output_bytes"]
+                .as_u64()
                 .unwrap()
-                .iter()
-                .any(|value| value == schema),
-            "missing live schema {schema}"
+                <= 256 * 1024
+        );
+
+        let primary_bytes = stdout.clone();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "capabilities", "--contract-version", "1.0"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let legacy: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(legacy["schema_version"], "elements.capabilities/1.0");
+        assert_eq!(legacy["reference_versions"], serde_json::json!(["4.0"]));
+        assert_eq!(legacy["capabilities"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fs::read(&ledger_path).unwrap(),
+            original,
+            "capability discovery must remain read-only"
         );
 
         stdout.clear();
@@ -5445,6 +5506,8 @@ mod tests {
                 && !operation.starts_with("migration.")
                 && !operation.starts_with("legacy.")
         }));
+
+        assert_ne!(primary_bytes, stdout);
         let structural_operations = native["structural_operations"].as_array().unwrap();
         for (operation, route) in [
             ("architecture.reconcile", "reconcile"),
@@ -5460,6 +5523,16 @@ mod tests {
                 )
             );
         }
+
+        stdout.clear();
+        assert_eq!(
+            run_from(["x", "capabilities"], root.path(), &mut stdout, &mut stderr,),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            primary_bytes, stdout,
+            "registry discovery must be byte-stable"
+        );
 
         stdout.clear();
         assert_eq!(
@@ -6888,6 +6961,7 @@ mod tests {
         );
         let help = String::from_utf8(stdout).unwrap();
         for command in [
+            "capabilities",
             "summary",
             "node",
             "search",

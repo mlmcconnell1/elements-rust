@@ -9,6 +9,7 @@ mod intent;
 mod reconciliation_bundle;
 mod reference;
 mod retained_reconciliation_checkpoint;
+mod review_packet;
 mod specification_v6;
 
 pub use annotation::*;
@@ -20,6 +21,7 @@ pub use intent::*;
 pub use reconciliation_bundle::*;
 pub use reference::*;
 pub use retained_reconciliation_checkpoint::*;
+pub use review_packet::*;
 pub use specification_v6::*;
 
 /// Stable crate identity used by initial workspace dependency checks.

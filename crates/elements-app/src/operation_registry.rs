@@ -16,6 +16,10 @@ pub const MAX_PAGE_ITEMS: usize = 128;
 /// Transport-neutral request and response ceilings.
 pub const MAX_OPERATION_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_OPERATION_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Version of the primary CLI capability-discovery projection.
+pub const CAPABILITY_DISCOVERY_SCHEMA_VERSION: &str = "elements.capabilities/3.0";
+/// Hard encoded response ceiling for registry discovery.
+pub const MAX_CAPABILITY_DISCOVERY_BYTES: usize = 256 * 1024;
 
 /// A stable application-operation identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -371,6 +375,70 @@ pub struct OperationDescriptor {
     pub evidence: EvidenceCapability,
     pub transports: &'static [TransportBinding],
     pub compatibility_aliases: &'static [CompatibilityAlias],
+}
+
+/// Progressive detail level requested from capability discovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityDetailMode {
+    Concise,
+    Targeted,
+    Expert,
+}
+
+/// Bounded collection limits for the complete capability document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct CapabilityDiscoveryBounds {
+    pub maximum_operations: usize,
+    pub maximum_output_bytes: usize,
+}
+
+/// One registry-derived operation entry in primary capability discovery.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CapabilityDiscoveryOperation {
+    pub operation_id: &'static str,
+    pub application_service: &'static str,
+    pub input_schema: &'static str,
+    pub output_schema: &'static str,
+    pub mutability: MutabilityClass,
+    pub bounds: OperationBounds,
+    pub freshness: FreshnessPolicy,
+    pub evidence: EvidenceCapability,
+    pub detail_modes: Vec<CapabilityDetailMode>,
+    pub routes: Vec<TransportBinding>,
+    pub compatibility_aliases: Vec<CompatibilityAlias>,
+}
+
+/// Versioned, bounded registry discovery returned by the primary CLI.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CapabilityDiscoveryDocument {
+    pub schema_version: &'static str,
+    pub registry_schema_version: &'static str,
+    pub provider: &'static str,
+    pub requested_detail: CapabilityDetailMode,
+    pub supported_detail_modes: Vec<CapabilityDetailMode>,
+    pub bounds: CapabilityDiscoveryBounds,
+    pub operations: Vec<CapabilityDiscoveryOperation>,
+}
+
+impl CapabilityDiscoveryDocument {
+    /// Returns the encoded document size when it satisfies the public bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when serialization fails or the registry projection is
+    /// larger than its hard response ceiling.
+    pub fn encoded_size(&self) -> Result<usize, String> {
+        let size = serde_json::to_vec(self)
+            .map_err(|error| error.to_string())?
+            .len();
+        if size > MAX_CAPABILITY_DISCOVERY_BYTES {
+            return Err(format!(
+                "capability discovery exceeds {MAX_CAPABILITY_DISCOVERY_BYTES} bytes"
+            ));
+        }
+        Ok(size)
+    }
 }
 
 const fn binding(
@@ -999,6 +1067,44 @@ pub const fn operations() -> &'static [OperationDescriptor] {
     OPERATIONS
 }
 
+/// Build the primary CLI's registry-derived capability document.
+#[must_use]
+pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryDocument {
+    let supported_detail_modes = vec![
+        CapabilityDetailMode::Concise,
+        CapabilityDetailMode::Targeted,
+        CapabilityDetailMode::Expert,
+    ];
+    let operations = OPERATIONS
+        .iter()
+        .map(|descriptor| CapabilityDiscoveryOperation {
+            operation_id: descriptor.id.as_str(),
+            application_service: descriptor.application_service.as_str(),
+            input_schema: descriptor.input_contract.as_str(),
+            output_schema: descriptor.output_contract.as_str(),
+            mutability: descriptor.mutability,
+            bounds: descriptor.bounds,
+            freshness: descriptor.freshness,
+            evidence: descriptor.evidence,
+            detail_modes: supported_detail_modes.clone(),
+            routes: descriptor.transports.to_vec(),
+            compatibility_aliases: descriptor.compatibility_aliases.to_vec(),
+        })
+        .collect();
+    CapabilityDiscoveryDocument {
+        schema_version: CAPABILITY_DISCOVERY_SCHEMA_VERSION,
+        registry_schema_version: REGISTRY_SCHEMA_VERSION,
+        provider: "elements",
+        requested_detail: detail,
+        supported_detail_modes,
+        bounds: CapabilityDiscoveryBounds {
+            maximum_operations: OPERATIONS.len(),
+            maximum_output_bytes: MAX_CAPABILITY_DISCOVERY_BYTES,
+        },
+        operations,
+    }
+}
+
 /// Resolve a canonical operation identity.
 #[must_use]
 pub fn operation(id: &str) -> Option<&'static OperationDescriptor> {
@@ -1269,5 +1375,46 @@ mod tests {
         ] {
             assert!(operation(required.as_str()).is_some(), "{required}");
         }
+    }
+
+    #[test]
+    fn primary_capability_document_is_registry_derived_and_bounded() {
+        let document = capability_document(CapabilityDetailMode::Concise);
+        assert_eq!(document.schema_version, CAPABILITY_DISCOVERY_SCHEMA_VERSION);
+        assert_eq!(document.registry_schema_version, REGISTRY_SCHEMA_VERSION);
+        assert_eq!(document.operations.len(), operations().len());
+        assert_eq!(
+            document
+                .operations
+                .iter()
+                .map(|operation| operation.operation_id)
+                .collect::<Vec<_>>(),
+            operations()
+                .iter()
+                .map(|operation| operation.id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(document.operations.iter().all(|operation| {
+            operation.detail_modes
+                == [
+                    CapabilityDetailMode::Concise,
+                    CapabilityDetailMode::Targeted,
+                    CapabilityDetailMode::Expert,
+                ]
+        }));
+        assert!(document.encoded_size().unwrap() <= MAX_CAPABILITY_DISCOVERY_BYTES);
+        let wire = serde_json::to_value(document).unwrap();
+        assert!(
+            wire["operations"][0]["input_schema"]
+                .as_str()
+                .unwrap()
+                .starts_with("elements.")
+        );
+        assert!(
+            wire["operations"][0]["bounds"]["maximum_output_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
     }
 }

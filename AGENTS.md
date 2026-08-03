@@ -187,10 +187,19 @@ Goals owns desired functionality, Elements owns reviewed architecture and struct
 Use `rg` or repository-native search to select an exact ID, path, or symbol before asking Elements for structure or impact:
 
 ```bash
+elements-rust capabilities
 elements-rust node <ID_OR_PATH>
 elements-rust impact
 elements-rust scaffold --repo .
 ```
+
+`elements-rust capabilities` is the primary registry-derived discovery
+surface. It emits bounded versioned JSON by default and advertises operation
+IDs, input/output schemas, bounds, detail modes, and hidden deprecated
+compatibility aliases. Do not pass Goals CLI flags such as `--output json` to
+Elements; the Elements CLI is already JSON by default. The hidden
+`--contract-version 1.0|6.0` options remain only for transition reads of the
+legacy provider manifests.
 
 Task-prose interpretation and cross-provider orientation belong to the agent or Rosetta; Elements answers deterministic structural questions about explicit anchors.
 Rosetta reads Goals, Elements, and Beads without becoming their authority.
