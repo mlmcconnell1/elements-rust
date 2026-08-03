@@ -76,6 +76,93 @@ fn malformed_transport_never_writes_diagnostics_to_stdout() {
 }
 
 #[test]
+fn opt_in_session_profile_is_jsonl_on_stderr_and_stdout_remains_framed() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
+    let fixture = tempfile::tempdir().unwrap();
+    fs::copy(source, fixture.path().join("elements.scaffold.jsonl")).unwrap();
+    let messages = [
+        request(
+            1,
+            method::INITIALIZE,
+            json!({"protocol_name":protocol::PROTOCOL_NAME,"supported_versions":protocol::SUPPORTED_VERSIONS,"client":PeerInfo{name:"profile-test".into(),version:"1".into()},"capabilities":{"progressive_hierarchy":true}}),
+        ),
+        request(2, method::OPEN, json!({"input":"elements.scaffold.jsonl"})),
+        request(
+            3,
+            method::HIERARCHY,
+            json!({"session_id":"session-1","revision":1,"parent_id":"repo","page_size":20}),
+        ),
+        request(
+            4,
+            method::NODE,
+            json!({"session_id":"session-1","revision":1,"id":"file:pkg/loader/ccsm.go","page_size":20}),
+        ),
+        request(5, method::SHUTDOWN, json!({})),
+        Message {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: Some(method::EXIT.into()),
+            params: None,
+            result: None,
+            error: None,
+        },
+    ];
+    let mut input = Vec::new();
+    for message in &messages {
+        write_frame(&mut input, message).unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elements-session"))
+        .current_dir(fixture.path())
+        .env("ELEMENTS_SESSION_PROFILE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut framed = BufReader::new(output.stdout.as_slice());
+    let mut frame_count = 0;
+    while read_frame(&mut framed).unwrap().is_some() {
+        frame_count += 1;
+    }
+    assert!(frame_count >= 5);
+    let records = String::from_utf8(output.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert_eq!(record["schema_version"], "elements.session-performance/1.0");
+        assert!(record["total_us"].as_u64().is_some());
+        for stage in ["parse_validate", "context", "projection", "response_write"] {
+            assert!(record["stages_us"][stage].as_u64().is_some());
+        }
+        assert!(record["counts"]["model_nodes"].as_u64().is_some());
+        assert!(
+            record["counts"]["returned_items"].as_u64().is_some()
+                || record["method"] == "structural.node"
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .any(|record| record["method"] == method::HIERARCHY)
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record["method"] == "structural.node")
+    );
+}
+
+#[test]
 fn lifecycle_and_structural_session_conformance_is_exact_bounded_and_typed() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
     let fixture = tempfile::tempdir().unwrap();

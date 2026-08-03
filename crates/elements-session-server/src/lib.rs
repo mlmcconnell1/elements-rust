@@ -6,6 +6,7 @@ use std::{
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
+    time::Instant,
 };
 
 use elements_app::{
@@ -292,9 +293,26 @@ fn freshness_label(report: &elements_app::freshness::FreshnessReport) -> &'stati
         })
 }
 
+const SESSION_PERFORMANCE_SCHEMA_VERSION: &str = "elements.session-performance/1.0";
+
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[derive(serde::Serialize)]
+struct SessionPerformanceRecord<'a> {
+    schema_version: &'static str,
+    method: &'a str,
+    request_id: Option<RequestId>,
+    stages_us: BTreeMap<&'a str, u64>,
+    counts: BTreeMap<&'a str, usize>,
+    total_us: u64,
+}
+
 #[allow(clippy::struct_excessive_bools)] // Independent lifecycle and negotiated capability flags.
-pub struct Server<W> {
+pub struct Server<W, P = io::Sink> {
     writer: W,
+    performance_writer: Option<P>,
     working_directory: PathBuf,
     initialized: bool,
     negotiated_version: Option<Version>,
@@ -310,10 +328,30 @@ pub struct Server<W> {
     progressive_hierarchy_enabled: bool,
 }
 
-impl<W: Write> Server<W> {
+impl<W: Write> Server<W, io::Sink> {
     pub fn new(writer: W, working_directory: PathBuf) -> Self {
+        Self::with_optional_performance_writer(writer, working_directory, None)
+    }
+}
+
+impl<W: Write, P: Write> Server<W, P> {
+    /// Creates a server with opt-in machine-readable JSONL performance output.
+    pub fn with_performance_writer(
+        writer: W,
+        working_directory: PathBuf,
+        performance_writer: P,
+    ) -> Self {
+        Self::with_optional_performance_writer(writer, working_directory, Some(performance_writer))
+    }
+
+    fn with_optional_performance_writer(
+        writer: W,
+        working_directory: PathBuf,
+        performance_writer: Option<P>,
+    ) -> Self {
         Self {
             writer,
+            performance_writer,
             working_directory,
             initialized: false,
             negotiated_version: None,
@@ -328,6 +366,15 @@ impl<W: Write> Server<W> {
             invalidation_enabled: false,
             progressive_hierarchy_enabled: false,
         }
+    }
+
+    fn emit_performance(&mut self, record: &SessionPerformanceRecord<'_>) -> io::Result<()> {
+        let Some(writer) = self.performance_writer.as_mut() else {
+            return Ok(());
+        };
+        serde_json::to_writer(&mut *writer, record).map_err(io::Error::other)?;
+        writer.write_all(b"\n")?;
+        writer.flush()
     }
 
     /// Serves frames until `exit` or clean EOF.
@@ -611,12 +658,21 @@ impl<W: Write> Server<W> {
                 self.v6_workflow(message, &method_name)?;
             }
             method::HIERARCHY => {
+                let profile_started = Instant::now();
+                let stage_started = Instant::now();
                 let p: HierarchyParams = parse(message.params)?;
                 self.require_session(&p.view.session_id)?;
                 self.require_revision(p.view.revision)?;
+                let parse_validate_us = elapsed_us(stage_started);
+                let stage_started = Instant::now();
+                let context = self.context()?;
+                let model_nodes = context.model.elements().count();
+                let model_dependencies = context.model.dependencies().count();
+                let context_us = elapsed_us(stage_started);
+                let stage_started = Instant::now();
                 let value = if self.progressive_hierarchy_enabled {
                     hierarchy(
-                        self.context()?,
+                        context,
                         &filter(&p.view),
                         p.parent_id.as_deref(),
                         self.revision,
@@ -625,22 +681,54 @@ impl<W: Write> Server<W> {
                     )
                 } else {
                     legacy_hierarchy(
-                        self.context()?,
+                        context,
                         &filter(&p.view),
                         p.view.page.page_token.as_deref(),
                         p.view.page.page_size.map(|v| v as usize),
                     )
                 }
                 .map_err(machine_io)?;
+                let projection_us = elapsed_us(stage_started);
+                let returned_items = value.items.len();
+                let truncated = value.truncated;
                 self.cancel_checkpoint(request_id.as_ref())?;
+                let stage_started = Instant::now();
                 self.result(message.id, json!({"revision": self.revision, "items": value.items, "next_page_token": value.next_page_token, "truncated": value.truncated}))?;
+                let response_write_us = elapsed_us(stage_started);
+                self.emit_performance(&SessionPerformanceRecord {
+                    schema_version: SESSION_PERFORMANCE_SCHEMA_VERSION,
+                    method: method::HIERARCHY,
+                    request_id: request_id.clone(),
+                    stages_us: BTreeMap::from([
+                        ("parse_validate", parse_validate_us),
+                        ("context", context_us),
+                        ("projection", projection_us),
+                        ("response_write", response_write_us),
+                    ]),
+                    counts: BTreeMap::from([
+                        ("model_nodes", model_nodes),
+                        ("model_dependencies", model_dependencies),
+                        ("returned_items", returned_items),
+                        ("truncated", usize::from(truncated)),
+                    ]),
+                    total_us: elapsed_us(profile_started),
+                })?;
             }
             method::NODE => {
+                let profile_started = Instant::now();
+                let stage_started = Instant::now();
                 let p: NodeParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
+                let parse_validate_us = elapsed_us(stage_started);
+                let stage_started = Instant::now();
+                let context = self.context()?;
+                let model_nodes = context.model.elements().count();
+                let model_dependencies = context.model.dependencies().count();
+                let context_us = elapsed_us(stage_started);
+                let stage_started = Instant::now();
                 let value = node(
-                    self.context()?,
+                    context,
                     &p.id,
                     &RobotFilter {
                         limit: Some(p.page.page_size.unwrap_or(200).clamp(1, 1000) as usize),
@@ -648,11 +736,36 @@ impl<W: Write> Server<W> {
                     },
                 )
                 .map_err(machine_io)?;
+                let projection_us = elapsed_us(stage_started);
+                let dependency_items = value.dependencies.len();
+                let reverse_dependency_items = value.reverse_dependencies.len();
+                let child_items = value.children.len();
                 self.cancel_checkpoint(request_id.as_ref())?;
+                let stage_started = Instant::now();
                 self.result(
                     message.id,
                     json!({"revision": self.revision, "data": value}),
                 )?;
+                let response_write_us = elapsed_us(stage_started);
+                self.emit_performance(&SessionPerformanceRecord {
+                    schema_version: SESSION_PERFORMANCE_SCHEMA_VERSION,
+                    method: canonical_method::STRUCTURAL_NODE,
+                    request_id: request_id.clone(),
+                    stages_us: BTreeMap::from([
+                        ("parse_validate", parse_validate_us),
+                        ("context", context_us),
+                        ("projection", projection_us),
+                        ("response_write", response_write_us),
+                    ]),
+                    counts: BTreeMap::from([
+                        ("model_nodes", model_nodes),
+                        ("model_dependencies", model_dependencies),
+                        ("dependencies", dependency_items),
+                        ("reverse_dependencies", reverse_dependency_items),
+                        ("children", child_items),
+                    ]),
+                    total_us: elapsed_us(profile_started),
+                })?;
             }
             method::PLAN_HIERARCHY => {
                 let v11 = self.supports_v11();
@@ -1650,13 +1763,23 @@ impl<W: Write> Server<W> {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn native_architecture_assertion_list(&mut self, message: Message) -> io::Result<()> {
+        let profile_started = Instant::now();
+        let request_id = message.id.clone();
+        let stage_started = Instant::now();
         let params: ArchitectureAssertionListParams = parse(message.params)?;
         self.require_session(&params.session_id)?;
         self.require_revision(params.revision)?;
+        let parse_validate_us = elapsed_us(stage_started);
+        let stage_started = Instant::now();
         let dataset = self
             .native_assertion_dataset(params.authority.as_ref())
             .map_err(machine_io)?;
+        let v6_records = dataset.v6_records.len();
+        let change_records = dataset.change_records.len();
+        let authority_us = elapsed_us(stage_started);
+        let stage_started = Instant::now();
         let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
             v6_records: &dataset.v6_records,
             change_records: &dataset.change_records,
@@ -1665,6 +1788,8 @@ impl<W: Write> Server<W> {
         let source_content_witness = evaluator.source_content_witness().to_owned();
         let raw_assertions = native_raw_assertions(&evaluator);
         let raw_observed = native_raw_observed(&dataset.v6_records);
+        let raw_assertion_count = raw_assertions.len();
+        let raw_observed_count = raw_observed.len();
         let mut items = native_projection_items(
             &evaluator,
             &params.assertion_ids,
@@ -1699,6 +1824,9 @@ impl<W: Write> Server<W> {
                         .evidence_state
                         .contains(&item.projection.aggregate_conformance.evidence_state))
         });
+        let matched_items = items.len();
+        let projection_us = elapsed_us(stage_started);
+        let stage_started = Instant::now();
         let offset = decode_offset_token(
             "architecture-assertion-list-v1:",
             params.page.page_token.as_deref(),
@@ -1712,7 +1840,10 @@ impl<W: Write> Server<W> {
             "architecture-assertion-list-v1:",
             params.page.page_token.as_deref(),
         )?;
+        let returned_items = items.len();
+        let paging_us = elapsed_us(stage_started);
         self.cancel_checkpoint(message.id.as_ref())?;
+        let stage_started = Instant::now();
         self.result(
             message.id,
             serde_json::to_value(ArchitectureAssertionQueryResult {
@@ -1728,10 +1859,38 @@ impl<W: Write> Server<W> {
                 truncated,
             })
             .map_err(io::Error::other)?,
-        )
+        )?;
+        let response_write_us = elapsed_us(stage_started);
+        self.emit_performance(&SessionPerformanceRecord {
+            schema_version: SESSION_PERFORMANCE_SCHEMA_VERSION,
+            method: canonical_method::ARCHITECTURE_ASSERTION_LIST,
+            request_id,
+            stages_us: BTreeMap::from([
+                ("parse_validate", parse_validate_us),
+                ("authority", authority_us),
+                ("projection", projection_us),
+                ("paging", paging_us),
+                ("response_write", response_write_us),
+            ]),
+            counts: BTreeMap::from([
+                ("v6_records", v6_records),
+                ("change_records", change_records),
+                ("raw_assertions", raw_assertion_count),
+                ("raw_observed", raw_observed_count),
+                ("matched_items", matched_items),
+                ("returned_items", returned_items),
+                ("page_size", page_size),
+                ("truncated", usize::from(truncated)),
+            ]),
+            total_us: elapsed_us(profile_started),
+        })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn native_architecture_assertion_show(&mut self, message: Message) -> io::Result<()> {
+        let profile_started = Instant::now();
+        let request_id = message.id.clone();
+        let stage_started = Instant::now();
         let params: ArchitectureAssertionShowParams = parse(message.params)?;
         self.require_session(&params.session_id)?;
         self.require_revision(params.revision)?;
@@ -1742,9 +1901,15 @@ impl<W: Write> Server<W> {
                 false,
             )));
         }
+        let parse_validate_us = elapsed_us(stage_started);
+        let stage_started = Instant::now();
         let dataset = self
             .native_assertion_dataset(params.authority.as_ref())
             .map_err(machine_io)?;
+        let v6_records = dataset.v6_records.len();
+        let change_records = dataset.change_records.len();
+        let authority_us = elapsed_us(stage_started);
+        let stage_started = Instant::now();
         let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
             v6_records: &dataset.v6_records,
             change_records: &dataset.change_records,
@@ -1784,6 +1949,9 @@ impl<W: Write> Server<W> {
                 .with_detail("id", &params.id),
             ));
         }
+        let matched_items = items.len();
+        let projection_us = elapsed_us(stage_started);
+        let stage_started = Instant::now();
         let offset = decode_offset_token(
             "architecture-assertion-show-v1:",
             params.page.page_token.as_deref(),
@@ -1797,7 +1965,10 @@ impl<W: Write> Server<W> {
             "architecture-assertion-show-v1:",
             params.page.page_token.as_deref(),
         )?;
+        let returned_items = paged.len();
+        let paging_us = elapsed_us(stage_started);
         self.cancel_checkpoint(message.id.as_ref())?;
+        let stage_started = Instant::now();
         self.result(
             message.id,
             serde_json::to_value(ArchitectureAssertionQueryResult {
@@ -1813,7 +1984,29 @@ impl<W: Write> Server<W> {
                 truncated,
             })
             .map_err(io::Error::other)?,
-        )
+        )?;
+        let response_write_us = elapsed_us(stage_started);
+        self.emit_performance(&SessionPerformanceRecord {
+            schema_version: SESSION_PERFORMANCE_SCHEMA_VERSION,
+            method: canonical_method::ARCHITECTURE_ASSERTION_SHOW,
+            request_id,
+            stages_us: BTreeMap::from([
+                ("parse_validate", parse_validate_us),
+                ("authority", authority_us),
+                ("projection", projection_us),
+                ("paging", paging_us),
+                ("response_write", response_write_us),
+            ]),
+            counts: BTreeMap::from([
+                ("v6_records", v6_records),
+                ("change_records", change_records),
+                ("matched_items", matched_items),
+                ("returned_items", returned_items),
+                ("page_size", page_size),
+                ("truncated", usize::from(truncated)),
+            ]),
+            total_us: elapsed_us(profile_started),
+        })
     }
 
     fn native_architecture_reconciliation_list(&mut self, message: Message) -> io::Result<()> {
@@ -2945,6 +3138,28 @@ mod tests {
         replies
     }
 
+    fn replies_profiled_in(
+        messages: &[Message],
+        working_directory: PathBuf,
+    ) -> (Vec<Message>, Vec<Value>) {
+        let mut output = Vec::new();
+        let mut profile = Vec::new();
+        Server::with_performance_writer(&mut output, working_directory, &mut profile)
+            .run(&mut BufReader::new(Cursor::new(input(messages))))
+            .unwrap();
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        let profile = String::from_utf8(profile)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (replies, profile)
+    }
+
     fn assert_session_machine_error(response: &Message, expected: &MachineError) {
         let error = response.error.as_ref().unwrap();
         assert_eq!(error.code, expected.code);
@@ -3829,7 +4044,18 @@ mod tests {
                 json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:system"},"page_size":2,"page_token":"architecture-assertion-list-v1:2"}),
             ),
         ];
-        let output = replies_in(&messages, root.path().to_path_buf());
+        let (output, profile) = replies_profiled_in(&messages, root.path().to_path_buf());
+        assert_eq!(profile.len(), 4);
+        assert!(profile.iter().all(|record| {
+            record["schema_version"] == SESSION_PERFORMANCE_SCHEMA_VERSION
+                && record["method"] == canonical_method::ARCHITECTURE_ASSERTION_LIST
+                && record["stages_us"]["authority"].as_u64().is_some()
+                && record["stages_us"]["projection"].as_u64().is_some()
+                && record["stages_us"]["paging"].as_u64().is_some()
+                && record["stages_us"]["response_write"].as_u64().is_some()
+                && record["counts"]["v6_records"].as_u64().is_some()
+                && record["counts"]["returned_items"].as_u64().is_some()
+        }));
         let result = |id| {
             output
                 .iter()

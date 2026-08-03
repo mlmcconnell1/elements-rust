@@ -5122,8 +5122,19 @@ fn main() -> ExitCode {
         };
         let stdin = io::stdin();
         let stdout = io::stdout();
-        let mut server = arch_session_server::Server::new(stdout.lock(), working_directory);
-        return match server.run(&mut io::BufReader::new(stdin)) {
+        let result = if std::env::var_os("ELEMENTS_SESSION_PROFILE").is_some() {
+            let stderr = io::stderr();
+            arch_session_server::Server::with_performance_writer(
+                stdout.lock(),
+                working_directory,
+                stderr.lock(),
+            )
+            .run(&mut io::BufReader::new(stdin))
+        } else {
+            arch_session_server::Server::new(stdout.lock(), working_directory)
+                .run(&mut io::BufReader::new(stdin))
+        };
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("elements-rust session: {error}");

@@ -13,8 +13,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut server = elements_session_server::Server::new(stdout.lock(), working_directory);
-    match server.run(&mut BufReader::new(stdin)) {
+    let result = if std::env::var_os("ELEMENTS_SESSION_PROFILE").is_some() {
+        let stderr = io::stderr();
+        elements_session_server::Server::with_performance_writer(
+            stdout.lock(),
+            working_directory,
+            stderr.lock(),
+        )
+        .run(&mut BufReader::new(stdin))
+    } else {
+        elements_session_server::Server::new(stdout.lock(), working_directory)
+            .run(&mut BufReader::new(stdin))
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("session: {error}");

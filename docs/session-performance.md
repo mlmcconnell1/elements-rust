@@ -6,6 +6,45 @@ memory, and memory growth across repeated requests. It runs three deterministic
 workloads: the checked-in minimal CCSM fixture, a freshly scaffolded copy of
 this repository, and a generated 5,000-node/10,000-edge graph.
 
+## Diagnose an interactive viewer session
+
+Set `ELEMENTS_SESSION_PROFILE=1` in the environment inherited by the
+`elements-rust session` sidecar. The default remains completely quiet. When
+enabled, the sidecar writes one `elements.session-performance/1.0` JSON object
+per measured request to stderr; framed JSON-RPC stdout is unchanged.
+
+For an HHP-Lab viewer run, launch the viewer from that repository with the
+environment variable enabled and capture the sidecar's stderr using the
+viewer's normal sidecar-log capture. For a direct protocol harness:
+
+```bash
+cd ../HHP-Lab
+ELEMENTS_SESSION_PROFILE=1 \
+  /home/mlm/Source/elements-rust/target/release/elements-rust session \
+  2> /tmp/hhplab-elements-session-profile.jsonl
+jq -s 'sort_by(.total_us) | reverse | .[:20]' \
+  /tmp/hhplab-elements-session-profile.jsonl
+```
+
+The direct command expects framed requests on stdin; it is shown to make the
+profiling boundary and capture path explicit. Profiling currently covers
+`structural.node`, `view/hierarchy`, `architecture.assertion.list`, and
+`architecture.assertion.show`. Records separate:
+
+- `parse_validate`: request decoding and session/revision validation;
+- `context` or `authority`: structural context access or composed v6 authority loading;
+- `projection`: model query and Rust-owned presentation construction;
+- `paging`: architecture filtering and page slicing;
+- `response_write`: JSON conversion, framing, and pipe write; and
+- `total_us`: the complete measured handler interval.
+
+Counts report model nodes/dependencies or v6/change records, matched and
+returned items, paging/truncation, and bounded node relation counts. They do
+not contain source text, assertion prose, paths, or repository contents. A
+large `authority` value points toward repeated artifact acquisition; a large
+`projection` value points toward Rust query/projection work; a large
+`response_write` value can indicate response size or sidecar pipe backpressure.
+
 ## Reproduce and enforce
 
 Run on an otherwise idle Linux machine from the repository root:
