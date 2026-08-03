@@ -304,6 +304,11 @@ pub fn filter_facets(ctx: &DatasetContext) -> FilterFacets {
 }
 
 #[allow(clippy::too_many_lines)]
+/// # Panics
+///
+/// Panics if a filtered model element is absent from the graph built from that
+/// same model, which would indicate an internal graph-construction invariant
+/// violation.
 pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
     let elements = filtered(ctx, f);
     let ids: BTreeSet<_> = elements.iter().map(|e| e.common.id.as_str()).collect();
@@ -1628,16 +1633,16 @@ fn add_package_path_files<'a>(
     files.extend(ctx.model.elements().filter(|candidate| {
         candidate.kind == ElementKind::File
             && candidate.semantic_locator.as_ref().is_some_and(|locator| {
-                if !locator.package_path.is_empty() {
-                    locator.package_path == package_path
-                        || recursive && locator.package_path.starts_with(&nested_prefix)
-                } else {
+                if locator.package_path.is_empty() {
                     let file_directory = locator
                         .repo_relative_path
                         .rsplit_once('/')
                         .map_or("", |(directory, _)| directory);
                     file_directory == package_path
                         || recursive && file_directory.starts_with(&nested_prefix)
+                } else {
+                    locator.package_path == package_path
+                        || recursive && locator.package_path.starts_with(&nested_prefix)
                 }
             })
     }));

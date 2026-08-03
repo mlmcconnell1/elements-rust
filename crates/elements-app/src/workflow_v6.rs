@@ -2560,6 +2560,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn accepted_semantic_members_project_as_planned_hierarchy() {
         let fixture = records();
         let node_template = fixture
