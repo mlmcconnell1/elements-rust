@@ -208,6 +208,9 @@ pub fn preview_batch_acceptance(
         }
     }
     let loaded = LoadedIntent::read(path)?;
+    if let Some(preview) = reconstruct_retained_batch(&loaded, &selections)? {
+        return Ok(preview);
+    }
     let histories = loaded.histories()?;
     let mut items = Vec::with_capacity(selections.len());
     for selection in selections {
@@ -258,6 +261,73 @@ pub fn preview_batch_acceptance(
         proposal_digest,
         items,
     })
+}
+
+fn reconstruct_retained_batch(
+    loaded: &LoadedIntent,
+    selections: &[BatchAcceptanceSelection],
+) -> Result<Option<BatchAcceptancePreview>, MachineError> {
+    let retained = selections
+        .iter()
+        .map(|selection| {
+            loaded
+                .assertions
+                .iter()
+                .position(|record| record.id == selection.attribution.revision_id)
+        })
+        .collect::<Vec<_>>();
+    if retained.iter().all(Option::is_some) {
+        let first_index = retained
+            .first()
+            .and_then(|index| *index)
+            .ok_or_else(|| MachineError::new(ErrorKind::Internal, "empty retained batch", false))?;
+        let source = loaded.source_before_revision(&loaded.assertions[first_index].id)?;
+        let source_content_witness = content_witness(source);
+        let mut items = Vec::with_capacity(selections.len());
+        for (selection, index) in selections.iter().zip(retained) {
+            let index = index.expect("all retained indexes are present");
+            let histories =
+                RetainedAssertions::try_from_records(loaded.assertions[..index].iter().cloned())?;
+            let current = histories
+                .current(selection.assertion_id.as_str())
+                .ok_or_else(|| retained_preview_collision(&selection.attribution.revision_id))?;
+            if current.id != selection.revision_id
+                || current.content_witness != selection.content_witness
+            {
+                return Err(retained_preview_collision(
+                    &selection.attribution.revision_id,
+                ));
+            }
+            let expected = histories.preview_transition(
+                selection.assertion_id.as_str(),
+                selection.attribution.clone(),
+                AssertionTransition::Accept(selection.review.clone()),
+            )?;
+            if expected != loaded.assertions[index] {
+                return Err(retained_preview_collision(&expected.id));
+            }
+            items.push(build_preview(
+                "accept",
+                source,
+                Some((current.id.to_string(), current.content_witness.to_string())),
+                expected,
+            )?);
+        }
+        let proposal_digest = batch_preview_digest(&source_content_witness, &items)?;
+        return Ok(Some(BatchAcceptancePreview {
+            source_content_witness,
+            proposal_digest,
+            items,
+        }));
+    }
+    if retained.iter().any(Option::is_some) {
+        return Err(MachineError::new(
+            ErrorKind::Conflict,
+            "partial batch application is retained",
+            false,
+        ));
+    }
+    Ok(None)
 }
 
 /// Applies all selected acceptance revisions under one file lock and replacement.
