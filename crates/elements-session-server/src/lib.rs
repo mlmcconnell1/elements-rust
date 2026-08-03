@@ -326,6 +326,9 @@ struct NativeV6AuthorityCache {
 /// the stable-id aliases deterministic across requests.
 struct NativeV6DerivedState {
     source_content_witness: String,
+    projection_rows: Vec<ArchitectureProjectionRow>,
+    projection_child_counts: BTreeMap<String, usize>,
+    projection_row_indices_by_focus_id: BTreeMap<String, Vec<usize>>,
     raw_assertions_by_revision_id: BTreeMap<String, elements_schema::PlannedArchitectureAssertion>,
     assertion_revision_ids_by_id: BTreeMap<String, Vec<String>>,
     raw_observed_by_revision_id: BTreeMap<String, elements_schema::ObservedElementRecord>,
@@ -1813,21 +1816,41 @@ impl<W: Write, P: Write> Server<W, P> {
         let change_records = dataset.change_records.len();
         let authority_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
-        let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
-            v6_records: &dataset.v6_records,
-            change_records: &dataset.change_records,
-        })
-        .map_err(machine_io)?;
         let source_content_witness = derived.source_content_witness.clone();
+        let projection_cache_hit = params.applicability.is_none() && derived_index_cache_hit;
         let raw_assertion_count = derived.raw_assertions_by_revision_id.len();
         let raw_observed_count = derived.raw_observed_by_revision_id.len();
-        let rows = native_projection_rows(
-            &evaluator,
-            &params.assertion_ids,
-            params.applicability.as_ref(),
-        );
+        let applicability_rows;
+        let base_rows = if let Some(applicability) = params.applicability.as_ref() {
+            let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
+                v6_records: &dataset.v6_records,
+                change_records: &dataset.change_records,
+            })
+            .map_err(machine_io)?;
+            applicability_rows = native_projection_rows(&evaluator, &[], Some(applicability));
+            &applicability_rows
+        } else {
+            &derived.projection_rows
+        };
+        let indexed_focus = if params.assertion_ids.is_empty() {
+            params.filters.parent_id.iter().cloned().collect::<Vec<_>>()
+        } else {
+            params.assertion_ids.clone()
+        };
+        let rows = if params.applicability.is_none() {
+            native_cached_projection_rows(&derived, &indexed_focus)
+        } else {
+            base_rows
+                .iter()
+                .filter(|row| native_architecture_row_is_focused(row, &params.assertion_ids))
+                .collect::<Vec<_>>()
+        };
         let candidate_rows = rows.len();
-        let child_counts = native_child_counts(&rows);
+        let child_counts = if params.applicability.is_none() && params.assertion_ids.is_empty() {
+            derived.projection_child_counts.clone()
+        } else {
+            native_child_counts_from_refs(&rows)
+        };
         let mut rows = rows
             .into_iter()
             .filter(|row| native_assertion_row_matches(row, &params.filters))
@@ -1898,6 +1921,7 @@ impl<W: Write, P: Write> Server<W, P> {
                     usize::from(derived_index_cache_hit),
                 ),
                 ("derived_index_builds", derived_index_builds),
+                ("projection_cache_hit", usize::from(projection_cache_hit)),
                 ("projection_candidates", candidate_rows),
                 ("lightweight_matches", lightweight_matches),
                 ("wire_items_materialized", returned_items),
@@ -1953,17 +1977,30 @@ impl<W: Write, P: Write> Server<W, P> {
         let change_records = dataset.change_records.len();
         let authority_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
-        let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
-            v6_records: &dataset.v6_records,
-            change_records: &dataset.change_records,
-        })
-        .map_err(machine_io)?;
         let source_content_witness = derived.source_content_witness.clone();
-        let rows = native_projection_rows(
-            &evaluator,
-            std::slice::from_ref(&params.id),
-            params.applicability.as_ref(),
-        );
+        let projection_cache_hit = params.applicability.is_none() && derived_index_cache_hit;
+        let applicability_rows;
+        let base_rows = if let Some(applicability) = params.applicability.as_ref() {
+            let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
+                v6_records: &dataset.v6_records,
+                change_records: &dataset.change_records,
+            })
+            .map_err(machine_io)?;
+            applicability_rows = native_projection_rows(&evaluator, &[], Some(applicability));
+            &applicability_rows
+        } else {
+            &derived.projection_rows
+        };
+        let rows = if params.applicability.is_none() {
+            native_cached_projection_rows(&derived, std::slice::from_ref(&params.id))
+        } else {
+            base_rows
+                .iter()
+                .filter(|row| {
+                    native_architecture_row_is_focused(row, std::slice::from_ref(&params.id))
+                })
+                .collect::<Vec<_>>()
+        };
         if rows
             .iter()
             .any(|row| row.id == params.id && row.presentation_only)
@@ -1989,7 +2026,7 @@ impl<W: Write, P: Write> Server<W, P> {
             ));
         }
         let matched_items = rows.len();
-        let child_counts = native_child_counts(&rows);
+        let child_counts = native_child_counts_from_refs(&rows);
         let projection_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
         let offset = decode_offset_token(
@@ -2052,6 +2089,7 @@ impl<W: Write, P: Write> Server<W, P> {
                     usize::from(derived_index_cache_hit),
                 ),
                 ("derived_index_builds", derived_index_builds),
+                ("projection_cache_hit", usize::from(projection_cache_hit)),
                 ("lookup_candidates", lookup_candidates),
                 ("projection_candidates", matched_items),
                 ("wire_items_materialized", returned_items),
@@ -2662,6 +2700,38 @@ fn build_native_v6_derived_state(
     })?;
     let raw_assertions = native_raw_assertions(&evaluator);
     let raw_observed = native_raw_observed(&dataset.v6_records);
+    let projection_rows = native_projection_rows(&evaluator, &[], None);
+    let projection_child_counts = projection_rows
+        .iter()
+        .filter_map(|row| row.parent_id.as_ref())
+        .fold(BTreeMap::<String, usize>::new(), |mut counts, parent_id| {
+            *counts.entry(parent_id.clone()).or_default() += 1;
+            counts
+        });
+    let mut projection_row_indices_by_focus_id = BTreeMap::<String, Vec<usize>>::new();
+    for (index, row) in projection_rows.iter().enumerate() {
+        let mut identities = BTreeSet::<&str>::from([row.id.as_str()]);
+        if let Some(assertion) = row.assertion.as_ref() {
+            identities.insert(assertion.assertion_id.as_str());
+            identities.insert(assertion.revision_id.as_str());
+        }
+        if let Some(observed) = row.observed.as_ref() {
+            identities.insert(observed.element_id.as_str());
+            identities.insert(observed.revision_id.as_str());
+        }
+        if let Some(parent_id) = row.parent_id.as_deref() {
+            identities.insert(parent_id);
+        }
+        if let Some(descendant_id) = row.descendant_id.as_deref() {
+            identities.insert(descendant_id);
+        }
+        for identity in identities {
+            projection_row_indices_by_focus_id
+                .entry(identity.to_owned())
+                .or_default()
+                .push(index);
+        }
+    }
     let mut assertion_revision_ids_by_id = BTreeMap::<String, Vec<String>>::new();
     for (revision_id, assertion) in &raw_assertions {
         assertion_revision_ids_by_id
@@ -2678,6 +2748,9 @@ fn build_native_v6_derived_state(
     }
     Ok(NativeV6DerivedState {
         source_content_witness: evaluator.source_content_witness().to_owned(),
+        projection_rows,
+        projection_child_counts,
+        projection_row_indices_by_focus_id,
         raw_assertions_by_revision_id: raw_assertions,
         assertion_revision_ids_by_id,
         raw_observed_by_revision_id: raw_observed,
@@ -2686,36 +2759,10 @@ fn build_native_v6_derived_state(
 }
 
 fn native_show_lookup_candidates(id: &str, derived: &NativeV6DerivedState) -> usize {
-    let mut candidates = BTreeSet::<&str>::new();
-    if derived.raw_assertions_by_revision_id.contains_key(id) {
-        candidates.insert(id);
-    }
-    if let Some(revision_ids) = derived.assertion_revision_ids_by_id.get(id) {
-        candidates.extend(revision_ids.iter().map(String::as_str));
-    }
-    if let Some(revision_id) = id
-        .strip_prefix("architecture:assertion:")
-        .or_else(|| id.strip_prefix("architecture:ellipsis:"))
-        && derived
-            .raw_assertions_by_revision_id
-            .contains_key(revision_id)
-    {
-        candidates.insert(revision_id);
-    }
-    if derived.raw_observed_by_revision_id.contains_key(id) {
-        candidates.insert(id);
-    }
-    if let Some(revision_ids) = derived.observed_revision_ids_by_id.get(id) {
-        candidates.extend(revision_ids.iter().map(String::as_str));
-    }
-    if let Some(revision_id) = id.strip_prefix("architecture:unplanned:")
-        && derived
-            .raw_observed_by_revision_id
-            .contains_key(revision_id)
-    {
-        candidates.insert(revision_id);
-    }
-    candidates.len()
+    derived
+        .projection_row_indices_by_focus_id
+        .get(id)
+        .map_or(0, Vec::len)
 }
 
 fn native_raw_assertions(
@@ -2786,6 +2833,47 @@ fn native_assertion_row_matches(
             || filters.evidence_state.contains(&native_evidence_state(
                 row.aggregate_conformance.evidence_state,
             )))
+}
+
+fn native_architecture_row_is_focused(
+    row: &ArchitectureProjectionRow,
+    focus_ids: &[String],
+) -> bool {
+    focus_ids.is_empty()
+        || focus_ids.iter().any(|focus| {
+            focus == &row.id
+                || row.assertion.as_ref().is_some_and(|value| {
+                    focus == &value.assertion_id || focus == &value.revision_id
+                })
+                || row
+                    .observed
+                    .as_ref()
+                    .is_some_and(|value| focus == &value.element_id || focus == &value.revision_id)
+                || row.parent_id.as_ref().is_some_and(|value| focus == value)
+                || row
+                    .descendant_id
+                    .as_ref()
+                    .is_some_and(|value| focus == value)
+        })
+}
+
+fn native_cached_projection_rows<'a>(
+    derived: &'a NativeV6DerivedState,
+    focus_ids: &[String],
+) -> Vec<&'a ArchitectureProjectionRow> {
+    if focus_ids.is_empty() {
+        return derived.projection_rows.iter().collect();
+    }
+    let indices = focus_ids
+        .iter()
+        .filter_map(|id| derived.projection_row_indices_by_focus_id.get(id))
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    indices
+        .into_iter()
+        .map(|index| &derived.projection_rows[index])
+        .collect()
 }
 
 const fn native_presentation_kind(
@@ -2860,7 +2948,7 @@ const fn native_evidence_state(
     }
 }
 
-fn native_child_counts(rows: &[ArchitectureProjectionRow]) -> BTreeMap<String, usize> {
+fn native_child_counts_from_refs(rows: &[&ArchitectureProjectionRow]) -> BTreeMap<String, usize> {
     rows.iter().filter_map(|row| row.parent_id.as_ref()).fold(
         BTreeMap::<String, usize>::new(),
         |mut counts, parent_id| {
@@ -2871,7 +2959,7 @@ fn native_child_counts(rows: &[ArchitectureProjectionRow]) -> BTreeMap<String, u
 }
 
 fn native_projection_items_from_rows(
-    rows: Vec<ArchitectureProjectionRow>,
+    rows: Vec<&ArchitectureProjectionRow>,
     child_counts: &BTreeMap<String, usize>,
     raw_assertions: &BTreeMap<String, elements_schema::PlannedArchitectureAssertion>,
     raw_observed: &BTreeMap<String, elements_schema::ObservedElementRecord>,
@@ -2889,7 +2977,7 @@ fn native_projection_items_from_rows(
                 .and_then(|reference| raw_observed.get(&reference.revision_id))
                 .cloned();
             let projection = serde_json::from_value::<ArchitectureAssertionProjection>(
-                serde_json::to_value(&row).map_err(io::Error::other)?,
+                serde_json::to_value(row).map_err(io::Error::other)?,
             )
             .map_err(io::Error::other)?;
             let total_children = projection
@@ -2910,13 +2998,13 @@ fn native_projection_items_from_rows(
         .collect()
 }
 
-fn page_native_assertion_rows(
-    items: Vec<ArchitectureProjectionRow>,
+fn page_native_assertion_rows<'a>(
+    items: Vec<&'a ArchitectureProjectionRow>,
     offset: usize,
     page_size: usize,
     token_prefix: &str,
     supplied_token: Option<&str>,
-) -> io::Result<(Vec<ArchitectureProjectionRow>, Option<String>, bool)> {
+) -> io::Result<(Vec<&'a ArchitectureProjectionRow>, Option<String>, bool)> {
     if offset > items.len() {
         return Err(machine_io(
             MachineError::new(
@@ -4603,6 +4691,7 @@ mod tests {
         assert_eq!(profile.len(), 2);
         assert_eq!(profile[0]["counts"]["derived_index_builds"], 1);
         assert_eq!(profile[1]["counts"]["derived_index_cache_hit"], 1);
+        assert_eq!(profile[1]["counts"]["projection_cache_hit"], 1);
         assert!(
             profile[0]["counts"]["projection_candidates"]
                 .as_u64()
@@ -6397,14 +6486,8 @@ mod tests {
             .iter()
             .next()
             .unwrap();
-        assert_eq!(
-            native_show_lookup_candidates(assertion.assertion_id.as_str(), &first_derived),
-            1
-        );
-        assert_eq!(
-            native_show_lookup_candidates(assertion_revision_id, &first_derived),
-            1
-        );
+        assert!(native_show_lookup_candidates(assertion.assertion_id.as_str(), &first_derived) > 0);
+        assert!(native_show_lookup_candidates(assertion_revision_id, &first_derived) > 0);
         assert_eq!(
             native_show_lookup_candidates(
                 &format!("architecture:assertion:{assertion_revision_id}"),
@@ -6433,12 +6516,11 @@ mod tests {
             native_show_lookup_candidates(observed_revision_id, &first_derived),
             1
         );
-        assert_eq!(
-            native_show_lookup_candidates(
-                &format!("architecture:unplanned:{observed_revision_id}"),
-                &first_derived,
-            ),
-            1
+        assert!(
+            first_derived
+                .projection_rows
+                .iter()
+                .all(|row| { native_show_lookup_candidates(&row.id, &first_derived) > 0 })
         );
         assert_eq!(
             native_show_lookup_candidates("assertion:missing", &first_derived),

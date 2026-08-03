@@ -45,10 +45,14 @@ large `authority` value points toward repeated artifact acquisition; a large
 `projection` value points toward Rust query/projection work; a large
 `response_write` value can indicate response size or sidecar pipe backpressure.
 Native assertion list/show records also expose `authority_cache_hit`,
-`derived_index_cache_hit`, and `derived_index_builds`. The latter should be one
+`derived_index_cache_hit`, `derived_index_builds`, and `projection_cache_hit`.
+The build count should be one
 for the first repository-backed assertion query in a session revision and zero
-for subsequent queries; inline authorities are intentionally counted as
-request-local builds. `assertion_id_aliases` and `observed_id_aliases` report
+for subsequent queries. A projection-cache hit means the query selected from
+the validated, sorted projection retained for that revision without rebuilding
+the evaluator projection; inline authorities are intentionally counted as
+request-local builds. Applicability-specific projections currently remain
+request-local. `assertion_id_aliases` and `observed_id_aliases` report
 the deterministic stable-identity lookup coverage used by those queries.
 Assertion-list records additionally report `projection_candidates`,
 `lightweight_matches`, and `wire_items_materialized`; the final count is
