@@ -1011,10 +1011,7 @@ fn assertion_projection_rows(
         },
         presentation_only: false,
         display_name: assertion_display_name(assertion),
-        parent_id: context
-            .placement_parents
-            .get(assertion.assertion_id.as_str())
-            .cloned(),
+        parent_id: assertion_presentation_parent(assertion, &context.placement_parents),
         descendant_id: None,
         assertion: Some(assertion_reference(assertion)),
         observed: observed_reference,
@@ -1039,6 +1036,28 @@ fn assertion_projection_rows(
         rows.push(WorkflowItem::ArchitectureProjection(ellipsis));
     }
     rows
+}
+
+fn assertion_presentation_parent(
+    assertion: &PlannedArchitectureAssertion,
+    placement_parents: &BTreeMap<String, String>,
+) -> Option<String> {
+    // Constraint rows live with the constituent whose local architecture they
+    // constrain; canonical assertion identity remains independent of this view.
+    match &assertion.target {
+        PlannedAssertionTarget::Node { .. } => placement_parents
+            .get(assertion.assertion_id.as_str())
+            .cloned(),
+        PlannedAssertionTarget::Relationship { source, .. } => {
+            endpoint_planned_id(source).map(ToOwned::to_owned)
+        }
+        PlannedAssertionTarget::Placement { descendant, .. } => {
+            endpoint_planned_id(descendant).map(ToOwned::to_owned)
+        }
+        PlannedAssertionTarget::Cardinality { subject, .. } => {
+            endpoint_planned_id(subject).map(ToOwned::to_owned)
+        }
+    }
 }
 
 fn level_skip_ellipsis(
@@ -2542,8 +2561,8 @@ mod tests {
 
     #[test]
     fn accepted_semantic_members_project_as_planned_hierarchy() {
-        let mut values = records();
-        let node_template = values
+        let fixture = records();
+        let node_template = fixture
             .iter()
             .find_map(|record| match record {
                 V6Record::PlannedAssertion(value)
@@ -2554,7 +2573,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let relationship_template = values
+        let relationship_template = fixture
             .iter()
             .find_map(|record| match record {
                 V6Record::PlannedAssertion(value)
@@ -2565,6 +2584,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        let mut values = vec![V6Record::PlannedAssertion(node_template.clone())];
         for index in 1..=3 {
             let child_id = format!("plan:application-child-{index}");
             let mut child = node_template.clone();
@@ -2611,6 +2631,22 @@ mod tests {
             ]);
         }
 
+        let mut cardinality = relationship_template.clone();
+        cardinality.assertion_id = V6Identity::new("assertion:system-members-exhaustive").unwrap();
+        cardinality.id = V6Identity::new("assertion-revision:system-members-exhaustive:1").unwrap();
+        cardinality.rationale = "System membership is exhaustive".into();
+        cardinality.target = serde_json::from_value(serde_json::json!({
+            "kind": "cardinality",
+            "subject": {"planned_element_id": "plan:system"},
+            "relationship_type_id": "elements.core/semantic_member_of",
+            "direction": "incoming",
+            "minimum": 3,
+            "maximum": 3,
+            "membership": "exhaustive"
+        }))
+        .unwrap();
+        values.push(V6Record::PlannedAssertion(finalize_assertion(cardinality)));
+
         let evaluator =
             V6ArchitectureEvaluator::new(WorkflowDataset::records_only(&values)).unwrap();
         let rows = evaluator
@@ -2632,13 +2668,106 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(child.parent_id.as_deref(), Some("plan:system"));
+
+            let owned_constraints = rows
+                .iter()
+                .filter(|row| {
+                    row.parent_id.as_deref() == Some(id.as_str())
+                        && row.presentation_kind == ArchitecturePresentationKind::PlannedConstraint
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(owned_constraints.len(), 1);
+            assert_eq!(
+                owned_constraints[0]
+                    .assertion
+                    .as_ref()
+                    .unwrap()
+                    .assertion_id,
+                format!("assertion:application-child-{index}-member")
+            );
         }
+        let parent_constraints = rows
+            .iter()
+            .filter(|row| {
+                row.parent_id.as_deref() == Some("plan:system")
+                    && row.presentation_kind == ArchitecturePresentationKind::PlannedConstraint
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(parent_constraints.len(), 1);
+        assert_eq!(
+            parent_constraints[0]
+                .assertion
+                .as_ref()
+                .unwrap()
+                .assertion_id,
+            "assertion:system-members-exhaustive"
+        );
         assert!(
             rows.iter()
-                .filter(|row| row.parent_id.as_deref() == Some("plan:system"))
-                .count()
-                >= 3
+                .filter(|row| {
+                    row.presentation_kind == ArchitecturePresentationKind::PlannedConstraint
+                        && row.lifecycle == Some(AssertionLifecycle::Accepted)
+                })
+                .all(|row| row.parent_id.is_some())
         );
+    }
+
+    #[test]
+    fn every_constraint_target_has_explicit_presentation_ownership() {
+        let template = records()
+            .into_iter()
+            .find_map(|record| match record {
+                V6Record::PlannedAssertion(value)
+                    if matches!(value.target, PlannedAssertionTarget::Relationship { .. }) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let parents = BTreeMap::new();
+        let cases = [
+            (
+                serde_json::json!({
+                    "kind": "relationship",
+                    "source": {"planned_element_id": "plan:source"},
+                    "target": {"planned_element_id": "plan:target"},
+                    "relationship_type_id": "elements.core/semantic_member_of",
+                    "strength": "required",
+                    "match": {"kind": "direct"}
+                }),
+                "plan:source",
+            ),
+            (
+                serde_json::json!({
+                    "kind": "placement",
+                    "ancestor": {"planned_element_id": "plan:ancestor"},
+                    "descendant": {"planned_element_id": "plan:descendant"},
+                    "match": "direct"
+                }),
+                "plan:descendant",
+            ),
+            (
+                serde_json::json!({
+                    "kind": "cardinality",
+                    "subject": {"planned_element_id": "plan:subject"},
+                    "relationship_type_id": "elements.core/semantic_member_of",
+                    "direction": "outgoing",
+                    "minimum": 0,
+                    "maximum": "unbounded",
+                    "membership": "open"
+                }),
+                "plan:subject",
+            ),
+        ];
+        for (target, expected_owner) in cases {
+            let mut assertion = template.clone();
+            assertion.target = serde_json::from_value(target).unwrap();
+            assert_eq!(
+                assertion_presentation_parent(&assertion, &parents).as_deref(),
+                Some(expected_owner)
+            );
+        }
     }
 
     fn all_workflow_requests() -> Vec<WorkflowRequest> {

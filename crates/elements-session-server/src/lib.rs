@@ -3696,7 +3696,7 @@ mod tests {
             request(
                 3,
                 canonical_method::ARCHITECTURE_ASSERTION_LIST,
-                json!({"session_id":"session-1","revision":1,"page_size":3}),
+                json!({"session_id":"session-1","revision":1,"page_size":1}),
             ),
             request(
                 4,
@@ -3704,8 +3704,8 @@ mod tests {
                 json!({
                     "session_id":"session-1",
                     "revision":1,
-                    "page_size":3,
-                    "page_token":"architecture-assertion-list-v1:3"
+                    "page_size":1,
+                    "page_token":"architecture-assertion-list-v1:1"
                 }),
             ),
             request(
@@ -3771,6 +3771,7 @@ mod tests {
                     "session_id":"session-1",
                     "revision":1,
                     "filters":{
+                        "parent_id":"plan:api",
                         "relationship_constraint":["prohibited"],
                         "evidence_state":["indeterminate"]
                     }
@@ -3795,9 +3796,9 @@ mod tests {
         );
         assert_eq!(first["data"]["authority"], "native_v6");
         assert!(first["data"]["source_content_witness"].as_str().is_some());
-        assert_eq!(first["data"]["items"].as_array().unwrap().len(), 3);
+        assert_eq!(first["data"]["items"].as_array().unwrap().len(), 1);
         assert_eq!(first["truncated"], true);
-        assert_eq!(first["next_page_token"], "architecture-assertion-list-v1:3");
+        assert_eq!(first["next_page_token"], "architecture-assertion-list-v1:1");
         assert!(
             first["data"]["items"]
                 .as_array()
@@ -3822,7 +3823,7 @@ mod tests {
             .iter()
             .find(|item| item["projection"]["assertion"]["assertion_id"] == "plan:system")
             .unwrap();
-        assert_eq!(system["projection"]["total_children"], 1);
+        assert_eq!(system["projection"]["total_children"], 2);
         assert_eq!(system["projection"]["children_truncated"], true);
         let unplanned = root_items
             .iter()
@@ -3844,13 +3845,21 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(children.len(), 1);
+        assert_eq!(children.len(), 2);
+        let ellipsis = children
+            .iter()
+            .find(|item| item["projection"]["presentation_kind"] == "level_skip_ellipsis")
+            .unwrap();
+        assert_eq!(ellipsis["projection"]["presentation_only"], true);
+        assert_eq!(ellipsis["projection"]["descendant_id"], "plan:function");
+        let constraint = children
+            .iter()
+            .find(|item| item["projection"]["presentation_kind"] == "planned_constraint")
+            .unwrap();
         assert_eq!(
-            children[0]["projection"]["presentation_kind"],
-            "level_skip_ellipsis"
+            constraint["projection"]["assertion"]["assertion_id"],
+            "assertion:members"
         );
-        assert_eq!(children[0]["projection"]["presentation_only"], true);
-        assert_eq!(children[0]["projection"]["descendant_id"], "plan:function");
 
         let shown = &reply(6).result.as_ref().unwrap()["data"]["items"][0];
         assert_eq!(
@@ -4008,6 +4017,30 @@ mod tests {
             .unwrap();
             planned.extend([child, membership]);
         }
+        let mut cardinality = relationship_template.clone();
+        cardinality.assertion_id =
+            elements_schema::V6Identity::new("assertion:system-members-exhaustive").unwrap();
+        cardinality.id =
+            elements_schema::V6Identity::new("assertion-revision:system-members-exhaustive:1")
+                .unwrap();
+        cardinality.rationale = "System membership is exhaustive".into();
+        cardinality.target = serde_json::from_value(json!({
+            "kind": "cardinality",
+            "subject": {"planned_element_id": "plan:system"},
+            "relationship_type_id": "elements.core/semantic_member_of",
+            "direction": "incoming",
+            "minimum": 3,
+            "maximum": 3,
+            "membership": "exhaustive"
+        }))
+        .unwrap();
+        cardinality.content_witness =
+            elements_schema::ContentWitness::new(format!("sha256:{}", "0".repeat(64))).unwrap();
+        cardinality.content_witness = elements_schema::compute_v6_content_witness(
+            &elements_schema::V6Record::PlannedAssertion(cardinality.clone()),
+        )
+        .unwrap();
+        planned.push(cardinality);
         let mut authority = String::new();
         for assertion in planned {
             authority.push_str(&serde_json::to_string(&assertion).unwrap());
@@ -4029,23 +4062,38 @@ mod tests {
                 json!({"session_id":"session-1","revision":1,"page_size":2}),
             ),
             request(
-                4,
-                canonical_method::ARCHITECTURE_ASSERTION_LIST,
-                json!({"session_id":"session-1","revision":1,"page_size":2,"page_token":"architecture-assertion-list-v1:2"}),
-            ),
-            request(
                 5,
                 canonical_method::ARCHITECTURE_ASSERTION_LIST,
-                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:system"},"page_size":2}),
+                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:system","presentation_kind":["planned_constituent"]},"page_size":2}),
             ),
             request(
                 6,
                 canonical_method::ARCHITECTURE_ASSERTION_LIST,
-                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:system"},"page_size":2,"page_token":"architecture-assertion-list-v1:2"}),
+                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:system","presentation_kind":["planned_constituent"]},"page_size":2,"page_token":"architecture-assertion-list-v1:2"}),
+            ),
+            request(
+                7,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:system","presentation_kind":["planned_constraint"]}}),
+            ),
+            request(
+                8,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:application-child-1","presentation_kind":["planned_constraint"]}}),
+            ),
+            request(
+                9,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:application-child-2","presentation_kind":["planned_constraint"]}}),
+            ),
+            request(
+                10,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"filters":{"parent_id":"plan:application-child-3","presentation_kind":["planned_constraint"]}}),
             ),
         ];
         let (output, profile) = replies_profiled_in(&messages, root.path().to_path_buf());
-        assert_eq!(profile.len(), 4);
+        assert_eq!(profile.len(), 7);
         assert!(profile.iter().all(|record| {
             record["schema_version"] == SESSION_PERFORMANCE_SCHEMA_VERSION
                 && record["method"] == canonical_method::ARCHITECTURE_ASSERTION_LIST
@@ -4069,13 +4117,12 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .chain(result(4)["data"]["items"].as_array().unwrap())
             .collect::<Vec<_>>();
         let parent = roots
             .iter()
             .find(|item| item["projection"]["assertion"]["assertion_id"] == "plan:system")
             .unwrap();
-        assert_eq!(parent["projection"]["total_children"], 3);
+        assert_eq!(parent["projection"]["total_children"], 4);
         assert_eq!(parent["projection"]["children_truncated"], true);
         let children = result(5)["data"]["items"]
             .as_array()
@@ -4095,6 +4142,25 @@ mod tests {
             "architecture-assertion-list-v1:2"
         );
         assert_eq!(result(6)["truncated"], false);
+        let expected_constraints = [
+            (7, "assertion:system-members-exhaustive"),
+            (8, "assertion:application-child-1-member"),
+            (9, "assertion:application-child-2-member"),
+            (10, "assertion:application-child-3-member"),
+        ];
+        for (request_id, expected_assertion_id) in expected_constraints {
+            let constraints = result(request_id)["data"]["items"].as_array().unwrap();
+            assert_eq!(constraints.len(), 1);
+            assert_eq!(
+                constraints[0]["projection"]["assertion"]["assertion_id"],
+                expected_assertion_id
+            );
+            assert_eq!(
+                constraints[0]["raw_assertion"]["assertion_id"],
+                expected_assertion_id
+            );
+            assert_ne!(constraints[0]["projection"]["parent_id"], Value::Null);
+        }
     }
 
     #[test]
