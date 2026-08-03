@@ -4485,6 +4485,138 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn generated_native_assertion_corpus_reports_proportional_query_work() {
+        const OBSERVED_COUNT: usize = 6_500;
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir_all(&elements).unwrap();
+        let dataset = elements.join("elements.scaffold.jsonl");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        let mut records = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<elements_schema::V6Record>(line).unwrap())
+            .collect::<Vec<_>>();
+        let observed_template = records
+            .iter()
+            .find_map(|record| match record {
+                elements_schema::V6Record::ObservedElement(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let relationship_template = records
+            .iter()
+            .find_map(|record| match record {
+                elements_schema::V6Record::ObservedRelationship(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        for index in 0..OBSERVED_COUNT {
+            let mut observed = observed_template.clone();
+            observed.id =
+                elements_schema::V6Identity::new(format!("el:generated-{index}")).unwrap();
+            observed.revision_id =
+                elements_schema::V6Identity::new(format!("observed:generated-{index}:1")).unwrap();
+            observed.name = Some(format!("Generated {index}"));
+            observed.applicability.scope_element_ids = vec![observed.id.clone()];
+            observed.content_witness = elements_schema::compute_v6_content_witness(
+                &elements_schema::V6Record::ObservedElement(observed.clone()),
+            )
+            .unwrap();
+            records.push(elements_schema::V6Record::ObservedElement(observed));
+
+            let mut relationship = relationship_template.clone();
+            relationship.id =
+                elements_schema::V6Identity::new(format!("rel:generated-{index}")).unwrap();
+            relationship.revision_id = elements_schema::V6Identity::new(format!(
+                "observed-relationship:generated-{index}:1"
+            ))
+            .unwrap();
+            relationship.content_witness = elements_schema::compute_v6_content_witness(
+                &elements_schema::V6Record::ObservedRelationship(relationship.clone()),
+            )
+            .unwrap();
+            records.push(elements_schema::V6Record::ObservedRelationship(
+                relationship,
+            ));
+        }
+        let mut authority = records
+            .iter()
+            .map(|record| serde_json::to_string(record).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        authority.push('\n');
+        fs::write(elements.join("elements.v6.jsonl"), authority).unwrap();
+        fs::write(elements.join("elements.changes.jsonl"), "").unwrap();
+
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": {"min":{"major":1,"minor":2},"max":{"major":1,"minor":2}},
+                    "client": {"name":"generated-corpus","version":"1"},
+                    "capabilities": {}
+                }),
+            ),
+            request(2, method::OPEN, json!({"input": dataset})),
+            request(
+                3,
+                canonical_method::ARCHITECTURE_ASSERTION_LIST,
+                json!({"session_id":"session-1","revision":1,"page_size":128}),
+            ),
+            request(
+                4,
+                canonical_method::ARCHITECTURE_ASSERTION_SHOW,
+                json!({"session_id":"session-1","revision":1,"id":"el:generated-6499"}),
+            ),
+        ];
+        let (output, profile) = replies_profiled_in(&messages, root.path().to_path_buf());
+        let list = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        let show = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(4)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        assert_eq!(list["data"]["items"].as_array().unwrap().len(), 128);
+        assert_eq!(show["data"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            list["data"]["source_content_witness"],
+            show["data"]["source_content_witness"]
+        );
+        assert_eq!(
+            list["next_page_token"],
+            "architecture-assertion-list-v1:128"
+        );
+        assert_eq!(profile.len(), 2);
+        assert_eq!(profile[0]["counts"]["derived_index_builds"], 1);
+        assert_eq!(profile[1]["counts"]["derived_index_cache_hit"], 1);
+        assert!(
+            profile[0]["counts"]["projection_candidates"]
+                .as_u64()
+                .unwrap()
+                >= OBSERVED_COUNT as u64
+        );
+        assert_eq!(profile[0]["counts"]["wire_items_materialized"], 128);
+        assert_eq!(profile[1]["counts"]["lookup_candidates"], 1);
+        assert_eq!(profile[1]["counts"]["projection_candidates"], 1);
+        assert_eq!(profile[1]["counts"]["wire_items_materialized"], 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn native_v3_change_reconciliation_and_explanation_preserve_exact_history() {
         let root = tempfile::tempdir().unwrap();
         let elements = root.path().join(".elements");

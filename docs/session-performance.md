@@ -74,6 +74,17 @@ is exceeded. `--large-nodes` and `--repeat` may reduce exploratory runs;
 release evidence uses their defaults of 5,000 nodes and 200 repeated searches.
 `--no-enforce` records diagnostic measurements without accepting them.
 
+The native assertion query regression test generates a deterministic roughly
+13k-record v6 authority in a temporary directory (about 6.5k observed
+elements plus relationships), then profiles a 128-row list and exact show:
+
+```bash
+cargo test -p elements-session-server generated_native_assertion_corpus_reports_proportional_query_work -- --nocapture
+```
+
+It asserts cache/index reuse and candidate-to-wire work counts without any
+wall-clock threshold.
+
 These budgets are deliberately broad release guards, not microbenchmark
 claims:
 
