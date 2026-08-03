@@ -44,6 +44,12 @@ not contain source text, assertion prose, paths, or repository contents. A
 large `authority` value points toward repeated artifact acquisition; a large
 `projection` value points toward Rust query/projection work; a large
 `response_write` value can indicate response size or sidecar pipe backpressure.
+Native assertion list/show records also expose `authority_cache_hit`,
+`derived_index_cache_hit`, and `derived_index_builds`. The latter should be one
+for the first repository-backed assertion query in a session revision and zero
+for subsequent queries; inline authorities are intentionally counted as
+request-local builds. `assertion_id_aliases` and `observed_id_aliases` report
+the deterministic stable-identity lookup coverage used by those queries.
 
 ## Reproduce and enforce
 

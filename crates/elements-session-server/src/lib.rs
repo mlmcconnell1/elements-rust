@@ -312,7 +312,30 @@ struct SessionPerformanceRecord<'a> {
 struct NativeV6AuthorityCache {
     revision: u64,
     dataset: Arc<elements_app::change_provider::LoadedV6WorkflowDataset>,
+    derived: Option<Arc<NativeV6DerivedState>>,
 }
+
+/// Owned lookup state for one immutable native-v6 authority revision.
+///
+/// The evaluator borrows the cached dataset and cannot itself be retained in
+/// the session because that would make a self-referential cache. These maps
+/// own the records needed by assertion list/show response attachment and keep
+/// the stable-id aliases deterministic across requests.
+struct NativeV6DerivedState {
+    source_content_witness: String,
+    raw_assertions_by_revision_id: BTreeMap<String, elements_schema::PlannedArchitectureAssertion>,
+    assertion_revision_ids_by_id: BTreeMap<String, Vec<String>>,
+    raw_observed_by_revision_id: BTreeMap<String, elements_schema::ObservedElementRecord>,
+    observed_revision_ids_by_id: BTreeMap<String, Vec<String>>,
+}
+
+type NativeV6QueryState = (
+    Arc<elements_app::change_provider::LoadedV6WorkflowDataset>,
+    Arc<NativeV6DerivedState>,
+    bool,
+    bool,
+    usize,
+);
 
 #[allow(clippy::struct_excessive_bools)] // Independent lifecycle and negotiated capability flags.
 pub struct Server<W, P = io::Sink> {
@@ -1780,9 +1803,9 @@ impl<W: Write, P: Write> Server<W, P> {
         self.require_revision(params.revision)?;
         let parse_validate_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
-        let (dataset, authority_cache_hit) = self
-            .native_assertion_dataset(params.authority.as_ref())
-            .map_err(machine_io)?;
+        let (dataset, derived, authority_cache_hit, derived_index_cache_hit, derived_index_builds) =
+            self.native_assertion_query_state(params.authority.as_ref())
+                .map_err(machine_io)?;
         let v6_records = dataset.v6_records.len();
         let change_records = dataset.change_records.len();
         let authority_us = elapsed_us(stage_started);
@@ -1792,17 +1815,15 @@ impl<W: Write, P: Write> Server<W, P> {
             change_records: &dataset.change_records,
         })
         .map_err(machine_io)?;
-        let source_content_witness = evaluator.source_content_witness().to_owned();
-        let raw_assertions = native_raw_assertions(&evaluator);
-        let raw_observed = native_raw_observed(&dataset.v6_records);
-        let raw_assertion_count = raw_assertions.len();
-        let raw_observed_count = raw_observed.len();
+        let source_content_witness = derived.source_content_witness.clone();
+        let raw_assertion_count = derived.raw_assertions_by_revision_id.len();
+        let raw_observed_count = derived.raw_observed_by_revision_id.len();
         let mut items = native_projection_items(
             &evaluator,
             &params.assertion_ids,
             params.applicability.as_ref(),
-            &raw_assertions,
-            &raw_observed,
+            &derived.raw_assertions_by_revision_id,
+            &derived.raw_observed_by_revision_id,
         )?;
         items.retain(|item| {
             item.projection.parent_id.as_deref() == params.filters.parent_id.as_deref()
@@ -1885,6 +1906,19 @@ impl<W: Write, P: Write> Server<W, P> {
                 ("raw_assertions", raw_assertion_count),
                 ("raw_observed", raw_observed_count),
                 ("authority_cache_hit", usize::from(authority_cache_hit)),
+                (
+                    "derived_index_cache_hit",
+                    usize::from(derived_index_cache_hit),
+                ),
+                ("derived_index_builds", derived_index_builds),
+                (
+                    "assertion_id_aliases",
+                    derived.assertion_revision_ids_by_id.len(),
+                ),
+                (
+                    "observed_id_aliases",
+                    derived.observed_revision_ids_by_id.len(),
+                ),
                 ("matched_items", matched_items),
                 ("returned_items", returned_items),
                 ("page_size", page_size),
@@ -1911,9 +1945,9 @@ impl<W: Write, P: Write> Server<W, P> {
         }
         let parse_validate_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
-        let (dataset, authority_cache_hit) = self
-            .native_assertion_dataset(params.authority.as_ref())
-            .map_err(machine_io)?;
+        let (dataset, derived, authority_cache_hit, derived_index_cache_hit, derived_index_builds) =
+            self.native_assertion_query_state(params.authority.as_ref())
+                .map_err(machine_io)?;
         let v6_records = dataset.v6_records.len();
         let change_records = dataset.change_records.len();
         let authority_us = elapsed_us(stage_started);
@@ -1923,15 +1957,13 @@ impl<W: Write, P: Write> Server<W, P> {
             change_records: &dataset.change_records,
         })
         .map_err(machine_io)?;
-        let source_content_witness = evaluator.source_content_witness().to_owned();
-        let raw_assertions = native_raw_assertions(&evaluator);
-        let raw_observed = native_raw_observed(&dataset.v6_records);
+        let source_content_witness = derived.source_content_witness.clone();
         let mut items = native_projection_items(
             &evaluator,
             std::slice::from_ref(&params.id),
             params.applicability.as_ref(),
-            &raw_assertions,
-            &raw_observed,
+            &derived.raw_assertions_by_revision_id,
+            &derived.raw_observed_by_revision_id,
         )?;
         if items
             .iter()
@@ -2009,6 +2041,19 @@ impl<W: Write, P: Write> Server<W, P> {
                 ("v6_records", v6_records),
                 ("change_records", change_records),
                 ("authority_cache_hit", usize::from(authority_cache_hit)),
+                (
+                    "derived_index_cache_hit",
+                    usize::from(derived_index_cache_hit),
+                ),
+                ("derived_index_builds", derived_index_builds),
+                (
+                    "assertion_id_aliases",
+                    derived.assertion_revision_ids_by_id.len(),
+                ),
+                (
+                    "observed_id_aliases",
+                    derived.observed_revision_ids_by_id.len(),
+                ),
                 ("matched_items", matched_items),
                 ("returned_items", returned_items),
                 ("page_size", page_size),
@@ -2268,8 +2313,39 @@ impl<W: Write, P: Write> Server<W, P> {
         self.native_v6_cache = Some(NativeV6AuthorityCache {
             revision: self.revision,
             dataset: Arc::clone(&dataset),
+            derived: None,
         });
         Ok((dataset, false))
+    }
+
+    fn native_assertion_query_state(
+        &mut self,
+        inline: Option<&ArchitectureAssertionAuthority>,
+    ) -> Result<NativeV6QueryState, MachineError> {
+        let (dataset, authority_cache_hit) = self.native_assertion_dataset(inline)?;
+        if inline.is_some() {
+            return Ok((
+                Arc::clone(&dataset),
+                Arc::new(build_native_v6_derived_state(&dataset)?),
+                false,
+                false,
+                1,
+            ));
+        }
+
+        let cache = self.native_v6_cache.as_mut().ok_or_else(|| {
+            MachineError::new(
+                elements_app::ErrorKind::Internal,
+                "session repository authority cache is unavailable",
+                true,
+            )
+        })?;
+        if let Some(derived) = cache.derived.as_ref() {
+            return Ok((dataset, Arc::clone(derived), authority_cache_hit, true, 0));
+        }
+        let derived = Arc::new(build_native_v6_derived_state(&dataset)?);
+        cache.derived = Some(Arc::clone(&derived));
+        Ok((dataset, derived, authority_cache_hit, false, 1))
     }
 
     fn open(&mut self, message: Message) -> io::Result<()> {
@@ -2566,6 +2642,38 @@ fn append_truncated_section(value: &mut Value, section: &str) {
     if !sections.iter().any(|candidate| candidate == section) {
         sections.push(Value::String(section.to_owned()));
     }
+}
+
+fn build_native_v6_derived_state(
+    dataset: &elements_app::change_provider::LoadedV6WorkflowDataset,
+) -> Result<NativeV6DerivedState, MachineError> {
+    let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
+        v6_records: &dataset.v6_records,
+        change_records: &dataset.change_records,
+    })?;
+    let raw_assertions = native_raw_assertions(&evaluator);
+    let raw_observed = native_raw_observed(&dataset.v6_records);
+    let mut assertion_revision_ids_by_id = BTreeMap::<String, Vec<String>>::new();
+    for (revision_id, assertion) in &raw_assertions {
+        assertion_revision_ids_by_id
+            .entry(assertion.assertion_id.to_string())
+            .or_default()
+            .push(revision_id.clone());
+    }
+    let mut observed_revision_ids_by_id = BTreeMap::<String, Vec<String>>::new();
+    for (revision_id, observed) in &raw_observed {
+        observed_revision_ids_by_id
+            .entry(observed.id.to_string())
+            .or_default()
+            .push(revision_id.clone());
+    }
+    Ok(NativeV6DerivedState {
+        source_content_witness: evaluator.source_content_witness().to_owned(),
+        raw_assertions_by_revision_id: raw_assertions,
+        assertion_revision_ids_by_id,
+        raw_observed_by_revision_id: raw_observed,
+        observed_revision_ids_by_id,
+    })
 }
 
 fn native_raw_assertions(
@@ -4138,12 +4246,18 @@ mod tests {
                 && record["counts"]["authority_cache_hit"].as_u64().is_some()
         }));
         assert_eq!(profile[0]["counts"]["authority_cache_hit"], 0);
+        assert_eq!(profile[0]["counts"]["derived_index_cache_hit"], 0);
+        assert_eq!(profile[0]["counts"]["derived_index_builds"], 1);
         assert!(
             profile
                 .iter()
                 .skip(1)
                 .all(|record| record["counts"]["authority_cache_hit"] == 1)
         );
+        assert!(profile.iter().skip(1).all(|record| {
+            record["counts"]["derived_index_cache_hit"] == 1
+                && record["counts"]["derived_index_builds"] == 0
+        }));
         let result = |id| {
             output
                 .iter()
@@ -5920,6 +6034,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn native_v6_authority_cache_is_revision_scoped_and_inline_isolated() {
         let root = tempfile::tempdir().unwrap();
         let elements = root.path().join(".elements");
@@ -5973,6 +6088,51 @@ mod tests {
             first_pointer
         );
 
+        let (_, first_derived, _, first_index_hit, first_index_builds) =
+            server.native_assertion_query_state(None).unwrap();
+        assert!(!first_index_hit);
+        assert_eq!(first_index_builds, 1);
+        assert!(!first_derived.raw_assertions_by_revision_id.is_empty());
+        assert!(!first_derived.raw_observed_by_revision_id.is_empty());
+        assert!(
+            first_derived
+                .assertion_revision_ids_by_id
+                .values()
+                .all(|ids| ids.windows(2).all(|pair| pair[0] < pair[1]))
+        );
+        assert!(
+            first_derived
+                .observed_revision_ids_by_id
+                .values()
+                .all(|ids| ids.windows(2).all(|pair| pair[0] < pair[1]))
+        );
+
+        let (_, second_derived, _, second_index_hit, second_index_builds) =
+            server.native_assertion_query_state(None).unwrap();
+        assert!(second_index_hit);
+        assert_eq!(second_index_builds, 0);
+        assert_eq!(Arc::as_ptr(&first_derived), Arc::as_ptr(&second_derived));
+
+        let (_, inline_derived, _, inline_index_hit, inline_index_builds) = server
+            .native_assertion_query_state(Some(&ArchitectureAssertionAuthority::default()))
+            .unwrap();
+        assert!(!inline_index_hit);
+        assert_eq!(inline_index_builds, 1);
+        assert!(inline_derived.raw_assertions_by_revision_id.is_empty());
+        assert!(inline_derived.raw_observed_by_revision_id.is_empty());
+        assert_eq!(
+            Arc::as_ptr(
+                server
+                    .native_v6_cache
+                    .as_ref()
+                    .unwrap()
+                    .derived
+                    .as_ref()
+                    .unwrap(),
+            ),
+            Arc::as_ptr(&first_derived)
+        );
+
         server
             .handle(request(3, method::OPEN, json!({"input": dataset})))
             .unwrap();
@@ -5986,6 +6146,7 @@ mod tests {
         server.native_v6_cache = Some(NativeV6AuthorityCache {
             revision: server.revision,
             dataset: Arc::clone(&replacement),
+            derived: None,
         });
         server
             .handle(request(
