@@ -54,6 +54,9 @@ Assertion-list records additionally report `projection_candidates`,
 `lightweight_matches`, and `wire_items_materialized`; the final count is
 bounded by the requested page while the first two describe candidate and
 filter work before raw-record attachment and JSON wire conversion.
+Assertion-show records report `lookup_candidates`,
+`projection_candidates`, and `wire_items_materialized` for indexed identity
+resolution and exact-page materialization.
 
 ## Reproduce and enforce
 

@@ -1938,6 +1938,17 @@ impl<W: Write, P: Write> Server<W, P> {
         let (dataset, derived, authority_cache_hit, derived_index_cache_hit, derived_index_builds) =
             self.native_assertion_query_state(params.authority.as_ref())
                 .map_err(machine_io)?;
+        let lookup_candidates = native_show_lookup_candidates(&params.id, &derived);
+        if lookup_candidates == 0 {
+            return Err(machine_io(
+                MachineError::new(
+                    elements_app::ErrorKind::NotFound,
+                    "native architecture assertion or observed row was not found",
+                    false,
+                )
+                .with_detail("id", &params.id),
+            ));
+        }
         let v6_records = dataset.v6_records.len();
         let change_records = dataset.change_records.len();
         let authority_us = elapsed_us(stage_started);
@@ -1948,16 +1959,14 @@ impl<W: Write, P: Write> Server<W, P> {
         })
         .map_err(machine_io)?;
         let source_content_witness = derived.source_content_witness.clone();
-        let mut items = native_projection_items(
+        let rows = native_projection_rows(
             &evaluator,
             std::slice::from_ref(&params.id),
             params.applicability.as_ref(),
-            &derived.raw_assertions_by_revision_id,
-            &derived.raw_observed_by_revision_id,
-        )?;
-        if items
+        );
+        if rows
             .iter()
-            .any(|item| item.projection.id == params.id && item.projection.presentation_only)
+            .any(|row| row.id == params.id && row.presentation_only)
         {
             return Err(machine_io(
                 MachineError::new(
@@ -1969,7 +1978,7 @@ impl<W: Write, P: Write> Server<W, P> {
                 .with_detail("presentation_kind", "level_skip_ellipsis"),
             ));
         }
-        if items.is_empty() {
+        if rows.is_empty() {
             return Err(machine_io(
                 MachineError::new(
                     elements_app::ErrorKind::NotFound,
@@ -1979,7 +1988,8 @@ impl<W: Write, P: Write> Server<W, P> {
                 .with_detail("id", &params.id),
             ));
         }
-        let matched_items = items.len();
+        let matched_items = rows.len();
+        let child_counts = native_child_counts(&rows);
         let projection_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
         let offset = decode_offset_token(
@@ -1988,12 +1998,18 @@ impl<W: Write, P: Write> Server<W, P> {
         )
         .map_err(machine_io)?;
         let page_size = native_assertion_page_size(params.page.page_size);
-        let (paged, next_page_token, truncated) = page_native_assertion_items(
-            std::mem::take(&mut items),
+        let (paged_rows, next_page_token, truncated) = page_native_assertion_rows(
+            rows,
             offset,
             page_size,
             "architecture-assertion-show-v1:",
             params.page.page_token.as_deref(),
+        )?;
+        let paged = native_projection_items_from_rows(
+            paged_rows,
+            &child_counts,
+            &derived.raw_assertions_by_revision_id,
+            &derived.raw_observed_by_revision_id,
         )?;
         let returned_items = paged.len();
         let paging_us = elapsed_us(stage_started);
@@ -2036,6 +2052,9 @@ impl<W: Write, P: Write> Server<W, P> {
                     usize::from(derived_index_cache_hit),
                 ),
                 ("derived_index_builds", derived_index_builds),
+                ("lookup_candidates", lookup_candidates),
+                ("projection_candidates", matched_items),
+                ("wire_items_materialized", returned_items),
                 (
                     "assertion_id_aliases",
                     derived.assertion_revision_ids_by_id.len(),
@@ -2666,6 +2685,39 @@ fn build_native_v6_derived_state(
     })
 }
 
+fn native_show_lookup_candidates(id: &str, derived: &NativeV6DerivedState) -> usize {
+    let mut candidates = BTreeSet::<&str>::new();
+    if derived.raw_assertions_by_revision_id.contains_key(id) {
+        candidates.insert(id);
+    }
+    if let Some(revision_ids) = derived.assertion_revision_ids_by_id.get(id) {
+        candidates.extend(revision_ids.iter().map(String::as_str));
+    }
+    if let Some(revision_id) = id
+        .strip_prefix("architecture:assertion:")
+        .or_else(|| id.strip_prefix("architecture:ellipsis:"))
+        && derived
+            .raw_assertions_by_revision_id
+            .contains_key(revision_id)
+    {
+        candidates.insert(revision_id);
+    }
+    if derived.raw_observed_by_revision_id.contains_key(id) {
+        candidates.insert(id);
+    }
+    if let Some(revision_ids) = derived.observed_revision_ids_by_id.get(id) {
+        candidates.extend(revision_ids.iter().map(String::as_str));
+    }
+    if let Some(revision_id) = id.strip_prefix("architecture:unplanned:")
+        && derived
+            .raw_observed_by_revision_id
+            .contains_key(revision_id)
+    {
+        candidates.insert(revision_id);
+    }
+    candidates.len()
+}
+
 fn native_raw_assertions(
     evaluator: &V6ArchitectureEvaluator<'_>,
 ) -> std::collections::BTreeMap<String, elements_schema::PlannedArchitectureAssertion> {
@@ -2693,21 +2745,6 @@ fn native_raw_observed(
             _ => None,
         })
         .collect()
-}
-
-fn native_projection_items(
-    evaluator: &V6ArchitectureEvaluator<'_>,
-    focus_ids: &[String],
-    applicability: Option<&elements_schema::ApplicabilityContext>,
-    raw_assertions: &std::collections::BTreeMap<
-        String,
-        elements_schema::PlannedArchitectureAssertion,
-    >,
-    raw_observed: &BTreeMap<String, elements_schema::ObservedElementRecord>,
-) -> io::Result<Vec<ArchitectureAssertionItem>> {
-    let rows = native_projection_rows(evaluator, focus_ids, applicability);
-    let child_counts = native_child_counts(&rows);
-    native_projection_items_from_rows(rows, &child_counts, raw_assertions, raw_observed)
 }
 
 fn native_projection_rows(
@@ -2880,33 +2917,6 @@ fn page_native_assertion_rows(
     token_prefix: &str,
     supplied_token: Option<&str>,
 ) -> io::Result<(Vec<ArchitectureProjectionRow>, Option<String>, bool)> {
-    if offset > items.len() {
-        return Err(machine_io(
-            MachineError::new(
-                elements_app::ErrorKind::InvalidInput,
-                "architecture assertion page token is beyond the available rows",
-                true,
-            )
-            .with_detail("page_token", supplied_token.unwrap_or_default()),
-        ));
-    }
-    let end = offset.saturating_add(page_size).min(items.len());
-    let truncated = end < items.len();
-    let page = items.into_iter().skip(offset).take(page_size).collect();
-    Ok((
-        page,
-        truncated.then(|| format!("{token_prefix}{end}")),
-        truncated,
-    ))
-}
-
-fn page_native_assertion_items(
-    items: Vec<ArchitectureAssertionItem>,
-    offset: usize,
-    page_size: usize,
-    token_prefix: &str,
-    supplied_token: Option<&str>,
-) -> io::Result<(Vec<ArchitectureAssertionItem>, Option<String>, bool)> {
     if offset > items.len() {
         return Err(machine_io(
             MachineError::new(
@@ -6250,6 +6260,58 @@ mod tests {
         assert_eq!(first_index_builds, 1);
         assert!(!first_derived.raw_assertions_by_revision_id.is_empty());
         assert!(!first_derived.raw_observed_by_revision_id.is_empty());
+        let (assertion_revision_id, assertion) = first_derived
+            .raw_assertions_by_revision_id
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            native_show_lookup_candidates(assertion.assertion_id.as_str(), &first_derived),
+            1
+        );
+        assert_eq!(
+            native_show_lookup_candidates(assertion_revision_id, &first_derived),
+            1
+        );
+        assert_eq!(
+            native_show_lookup_candidates(
+                &format!("architecture:assertion:{assertion_revision_id}"),
+                &first_derived,
+            ),
+            1
+        );
+        assert_eq!(
+            native_show_lookup_candidates(
+                &format!("architecture:ellipsis:{assertion_revision_id}"),
+                &first_derived,
+            ),
+            1
+        );
+        let (observed_revision_id, observed) = first_derived
+            .raw_observed_by_revision_id
+            .iter()
+            .find(|(_, observed)| observed.id.as_str() == "el:extra")
+            .or_else(|| first_derived.raw_observed_by_revision_id.iter().next())
+            .unwrap();
+        assert_eq!(
+            native_show_lookup_candidates(observed.id.as_str(), &first_derived),
+            1
+        );
+        assert_eq!(
+            native_show_lookup_candidates(observed_revision_id, &first_derived),
+            1
+        );
+        assert_eq!(
+            native_show_lookup_candidates(
+                &format!("architecture:unplanned:{observed_revision_id}"),
+                &first_derived,
+            ),
+            1
+        );
+        assert_eq!(
+            native_show_lookup_candidates("assertion:missing", &first_derived),
+            0
+        );
         assert!(
             first_derived
                 .assertion_revision_ids_by_id
