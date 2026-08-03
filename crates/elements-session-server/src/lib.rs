@@ -27,7 +27,10 @@ use elements_app::{
     },
     robot_reconcile::{IntentEvaluationOptions, reconciliation},
     scaffold::{self, ScaffoldOptions},
-    workflow_v6::{self, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem, WorkflowRequest},
+    workflow_v6::{
+        self, ArchitectureProjectionRow, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem,
+        WorkflowRequest,
+    },
 };
 use elements_schema::{
     ELEMENT_CHANGE_V2_SCHEMA_VERSION, ELEMENT_CHANGE_V3_SCHEMA_VERSION, ElementChangeId,
@@ -1818,41 +1821,19 @@ impl<W: Write, P: Write> Server<W, P> {
         let source_content_witness = derived.source_content_witness.clone();
         let raw_assertion_count = derived.raw_assertions_by_revision_id.len();
         let raw_observed_count = derived.raw_observed_by_revision_id.len();
-        let mut items = native_projection_items(
+        let rows = native_projection_rows(
             &evaluator,
             &params.assertion_ids,
             params.applicability.as_ref(),
-            &derived.raw_assertions_by_revision_id,
-            &derived.raw_observed_by_revision_id,
-        )?;
-        items.retain(|item| {
-            item.projection.parent_id.as_deref() == params.filters.parent_id.as_deref()
-                && (params.filters.lifecycle.is_empty()
-                    || item
-                        .projection
-                        .lifecycle
-                        .is_some_and(|value| params.filters.lifecycle.contains(&value)))
-                && (params.filters.presentation_kind.is_empty()
-                    || params
-                        .filters
-                        .presentation_kind
-                        .contains(&item.projection.presentation_kind))
-                && (params.filters.relationship_constraint.is_empty()
-                    || params
-                        .filters
-                        .relationship_constraint
-                        .contains(&item.projection.relationship_constraint))
-                && (params.filters.evidence_state.is_empty()
-                    || params
-                        .filters
-                        .evidence_state
-                        .contains(&item.projection.direct_conformance.evidence_state)
-                    || params
-                        .filters
-                        .evidence_state
-                        .contains(&item.projection.aggregate_conformance.evidence_state))
-        });
-        let matched_items = items.len();
+        );
+        let candidate_rows = rows.len();
+        let child_counts = native_child_counts(&rows);
+        let mut rows = rows
+            .into_iter()
+            .filter(|row| native_assertion_row_matches(row, &params.filters))
+            .collect::<Vec<_>>();
+        let matched_items = rows.len();
+        let lightweight_matches = matched_items;
         let projection_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
         let offset = decode_offset_token(
@@ -1861,12 +1842,18 @@ impl<W: Write, P: Write> Server<W, P> {
         )
         .map_err(machine_io)?;
         let page_size = native_assertion_page_size(params.page.page_size);
-        let (items, next_page_token, truncated) = page_native_assertion_items(
-            items,
+        let (paged_rows, next_page_token, truncated) = page_native_assertion_rows(
+            std::mem::take(&mut rows),
             offset,
             page_size,
             "architecture-assertion-list-v1:",
             params.page.page_token.as_deref(),
+        )?;
+        let items = native_projection_items_from_rows(
+            paged_rows,
+            &child_counts,
+            &derived.raw_assertions_by_revision_id,
+            &derived.raw_observed_by_revision_id,
         )?;
         let returned_items = items.len();
         let paging_us = elapsed_us(stage_started);
@@ -1911,6 +1898,9 @@ impl<W: Write, P: Write> Server<W, P> {
                     usize::from(derived_index_cache_hit),
                 ),
                 ("derived_index_builds", derived_index_builds),
+                ("projection_candidates", candidate_rows),
+                ("lightweight_matches", lightweight_matches),
+                ("wire_items_materialized", returned_items),
                 (
                     "assertion_id_aliases",
                     derived.assertion_revision_ids_by_id.len(),
@@ -2715,13 +2705,141 @@ fn native_projection_items(
     >,
     raw_observed: &BTreeMap<String, elements_schema::ObservedElementRecord>,
 ) -> io::Result<Vec<ArchitectureAssertionItem>> {
-    let mut items = evaluator
+    let rows = native_projection_rows(evaluator, focus_ids, applicability);
+    let child_counts = native_child_counts(&rows);
+    native_projection_items_from_rows(rows, &child_counts, raw_assertions, raw_observed)
+}
+
+fn native_projection_rows(
+    evaluator: &V6ArchitectureEvaluator<'_>,
+    focus_ids: &[String],
+    applicability: Option<&elements_schema::ApplicabilityContext>,
+) -> Vec<ArchitectureProjectionRow> {
+    evaluator
         .node(focus_ids, applicability)
         .into_iter()
         .filter_map(|item| match item {
             WorkflowItem::ArchitectureProjection(row) => Some(row),
             _ => None,
         })
+        .collect()
+}
+
+fn native_assertion_row_matches(
+    row: &ArchitectureProjectionRow,
+    filters: &elements_session_protocol::ArchitectureAssertionFilters,
+) -> bool {
+    row.parent_id.as_deref() == filters.parent_id.as_deref()
+        && (filters.lifecycle.is_empty()
+            || row
+                .lifecycle
+                .is_some_and(|value| filters.lifecycle.contains(&value)))
+        && (filters.presentation_kind.is_empty()
+            || filters
+                .presentation_kind
+                .contains(&native_presentation_kind(row.presentation_kind)))
+        && (filters.relationship_constraint.is_empty()
+            || filters
+                .relationship_constraint
+                .contains(&native_relationship_constraint(row.relationship_constraint)))
+        && (filters.evidence_state.is_empty()
+            || filters.evidence_state.contains(&native_evidence_state(
+                row.direct_conformance.evidence_state,
+            ))
+            || filters.evidence_state.contains(&native_evidence_state(
+                row.aggregate_conformance.evidence_state,
+            )))
+}
+
+const fn native_presentation_kind(
+    value: elements_app::workflow_v6::ArchitecturePresentationKind,
+) -> elements_session_protocol::ArchitecturePresentationKind {
+    match value {
+        elements_app::workflow_v6::ArchitecturePresentationKind::PlannedConstituent => {
+            elements_session_protocol::ArchitecturePresentationKind::PlannedConstituent
+        }
+        elements_app::workflow_v6::ArchitecturePresentationKind::PlannedConstraint => {
+            elements_session_protocol::ArchitecturePresentationKind::PlannedConstraint
+        }
+        elements_app::workflow_v6::ArchitecturePresentationKind::UnplannedConstituent => {
+            elements_session_protocol::ArchitecturePresentationKind::UnplannedConstituent
+        }
+        elements_app::workflow_v6::ArchitecturePresentationKind::LevelSkipEllipsis => {
+            elements_session_protocol::ArchitecturePresentationKind::LevelSkipEllipsis
+        }
+    }
+}
+
+const fn native_relationship_constraint(
+    value: elements_app::workflow_v6::ArchitectureRelationshipConstraint,
+) -> elements_session_protocol::ArchitectureRelationshipConstraint {
+    match value {
+        elements_app::workflow_v6::ArchitectureRelationshipConstraint::Required => {
+            elements_session_protocol::ArchitectureRelationshipConstraint::Required
+        }
+        elements_app::workflow_v6::ArchitectureRelationshipConstraint::Prohibited => {
+            elements_session_protocol::ArchitectureRelationshipConstraint::Prohibited
+        }
+        elements_app::workflow_v6::ArchitectureRelationshipConstraint::Unconstrained => {
+            elements_session_protocol::ArchitectureRelationshipConstraint::Unconstrained
+        }
+        elements_app::workflow_v6::ArchitectureRelationshipConstraint::NotApplicable => {
+            elements_session_protocol::ArchitectureRelationshipConstraint::NotApplicable
+        }
+    }
+}
+
+const fn native_evidence_state(
+    value: elements_app::workflow_v6::ArchitectureEvidenceState,
+) -> elements_session_protocol::ArchitectureEvidenceState {
+    match value {
+        elements_app::workflow_v6::ArchitectureEvidenceState::ConfirmedPresent => {
+            elements_session_protocol::ArchitectureEvidenceState::ConfirmedPresent
+        }
+        elements_app::workflow_v6::ArchitectureEvidenceState::ConfirmedAbsence => {
+            elements_session_protocol::ArchitectureEvidenceState::ConfirmedAbsence
+        }
+        elements_app::workflow_v6::ArchitectureEvidenceState::Missing => {
+            elements_session_protocol::ArchitectureEvidenceState::Missing
+        }
+        elements_app::workflow_v6::ArchitectureEvidenceState::Indeterminate => {
+            elements_session_protocol::ArchitectureEvidenceState::Indeterminate
+        }
+        elements_app::workflow_v6::ArchitectureEvidenceState::Ambiguous => {
+            elements_session_protocol::ArchitectureEvidenceState::Ambiguous
+        }
+        elements_app::workflow_v6::ArchitectureEvidenceState::Stale => {
+            elements_session_protocol::ArchitectureEvidenceState::Stale
+        }
+        elements_app::workflow_v6::ArchitectureEvidenceState::NotApplicable => {
+            elements_session_protocol::ArchitectureEvidenceState::NotApplicable
+        }
+        elements_app::workflow_v6::ArchitectureEvidenceState::NotEvaluated => {
+            elements_session_protocol::ArchitectureEvidenceState::NotEvaluated
+        }
+        elements_app::workflow_v6::ArchitectureEvidenceState::Superseded => {
+            elements_session_protocol::ArchitectureEvidenceState::Superseded
+        }
+    }
+}
+
+fn native_child_counts(rows: &[ArchitectureProjectionRow]) -> BTreeMap<String, usize> {
+    rows.iter().filter_map(|row| row.parent_id.as_ref()).fold(
+        BTreeMap::<String, usize>::new(),
+        |mut counts, parent_id| {
+            *counts.entry(parent_id.clone()).or_default() += 1;
+            counts
+        },
+    )
+}
+
+fn native_projection_items_from_rows(
+    rows: Vec<ArchitectureProjectionRow>,
+    child_counts: &BTreeMap<String, usize>,
+    raw_assertions: &BTreeMap<String, elements_schema::PlannedArchitectureAssertion>,
+    raw_observed: &BTreeMap<String, elements_schema::ObservedElementRecord>,
+) -> io::Result<Vec<ArchitectureAssertionItem>> {
+    rows.into_iter()
         .map(|row| {
             let raw_assertion = row
                 .assertion
@@ -2734,35 +2852,52 @@ fn native_projection_items(
                 .and_then(|reference| raw_observed.get(&reference.revision_id))
                 .cloned();
             let projection = serde_json::from_value::<ArchitectureAssertionProjection>(
-                serde_json::to_value(row).map_err(io::Error::other)?,
+                serde_json::to_value(&row).map_err(io::Error::other)?,
             )
             .map_err(io::Error::other)?;
+            let total_children = projection
+                .assertion
+                .as_ref()
+                .and_then(|assertion| child_counts.get(&assertion.assertion_id))
+                .copied()
+                .unwrap_or_default();
+            let mut projection = projection;
+            projection.total_children = total_children;
+            projection.children_truncated = total_children > 0;
             Ok(ArchitectureAssertionItem {
                 raw_assertion,
                 raw_observed,
                 projection,
             })
         })
-        .collect::<io::Result<Vec<_>>>()?;
-    let child_counts = items
-        .iter()
-        .filter_map(|item| item.projection.parent_id.as_ref())
-        .fold(BTreeMap::<String, usize>::new(), |mut counts, parent_id| {
-            *counts.entry(parent_id.clone()).or_default() += 1;
-            counts
-        });
-    for item in &mut items {
-        let total_children = item
-            .projection
-            .assertion
-            .as_ref()
-            .and_then(|assertion| child_counts.get(&assertion.assertion_id))
-            .copied()
-            .unwrap_or_default();
-        item.projection.total_children = total_children;
-        item.projection.children_truncated = total_children > 0;
+        .collect()
+}
+
+fn page_native_assertion_rows(
+    items: Vec<ArchitectureProjectionRow>,
+    offset: usize,
+    page_size: usize,
+    token_prefix: &str,
+    supplied_token: Option<&str>,
+) -> io::Result<(Vec<ArchitectureProjectionRow>, Option<String>, bool)> {
+    if offset > items.len() {
+        return Err(machine_io(
+            MachineError::new(
+                elements_app::ErrorKind::InvalidInput,
+                "architecture assertion page token is beyond the available rows",
+                true,
+            )
+            .with_detail("page_token", supplied_token.unwrap_or_default()),
+        ));
     }
-    Ok(items)
+    let end = offset.saturating_add(page_size).min(items.len());
+    let truncated = end < items.len();
+    let page = items.into_iter().skip(offset).take(page_size).collect();
+    Ok((
+        page,
+        truncated.then(|| format!("{token_prefix}{end}")),
+        truncated,
+    ))
 }
 
 fn page_native_assertion_items(
@@ -4243,6 +4378,11 @@ mod tests {
                 && record["stages_us"]["response_write"].as_u64().is_some()
                 && record["counts"]["v6_records"].as_u64().is_some()
                 && record["counts"]["returned_items"].as_u64().is_some()
+                && record["counts"]["projection_candidates"].as_u64().is_some()
+                && record["counts"]["lightweight_matches"].as_u64().is_some()
+                && record["counts"]["wire_items_materialized"]
+                    .as_u64()
+                    .is_some()
                 && record["counts"]["authority_cache_hit"].as_u64().is_some()
         }));
         assert_eq!(profile[0]["counts"]["authority_cache_hit"], 0);
@@ -4257,6 +4397,22 @@ mod tests {
         assert!(profile.iter().skip(1).all(|record| {
             record["counts"]["derived_index_cache_hit"] == 1
                 && record["counts"]["derived_index_builds"] == 0
+        }));
+        assert!(profile.iter().all(|record| {
+            let candidates = record["counts"]["projection_candidates"].as_u64();
+            let matches = record["counts"]["lightweight_matches"].as_u64();
+            let materialized = record["counts"]["wire_items_materialized"].as_u64();
+            candidates.zip(matches).zip(materialized).is_some_and(
+                |((candidates, matches), materialized)| {
+                    candidates >= matches && matches >= materialized
+                },
+            )
+        }));
+        assert!(profile.iter().any(|record| {
+            record["counts"]["lightweight_matches"]
+                .as_u64()
+                .zip(record["counts"]["wire_items_materialized"].as_u64())
+                .is_some_and(|(matches, materialized)| matches > materialized)
         }));
         let result = |id| {
             output

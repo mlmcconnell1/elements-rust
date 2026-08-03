@@ -50,6 +50,10 @@ for the first repository-backed assertion query in a session revision and zero
 for subsequent queries; inline authorities are intentionally counted as
 request-local builds. `assertion_id_aliases` and `observed_id_aliases` report
 the deterministic stable-identity lookup coverage used by those queries.
+Assertion-list records additionally report `projection_candidates`,
+`lightweight_matches`, and `wire_items_materialized`; the final count is
+bounded by the requested page while the first two describe candidate and
+filter work before raw-record attachment and JSON wire conversion.
 
 ## Reproduce and enforce
 
