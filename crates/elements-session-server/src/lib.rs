@@ -309,6 +309,11 @@ struct SessionPerformanceRecord<'a> {
     total_us: u64,
 }
 
+struct NativeV6AuthorityCache {
+    revision: u64,
+    dataset: Arc<elements_app::change_provider::LoadedV6WorkflowDataset>,
+}
+
 #[allow(clippy::struct_excessive_bools)] // Independent lifecycle and negotiated capability flags.
 pub struct Server<W, P = io::Sink> {
     writer: W,
@@ -320,6 +325,7 @@ pub struct Server<W, P = io::Sink> {
     session_id: Option<String>,
     revision: u64,
     context: Option<DatasetContext>,
+    native_v6_cache: Option<NativeV6AuthorityCache>,
     conventional_session: bool,
     cancelled: Arc<Mutex<BTreeSet<RequestId>>>,
     pending: Arc<Mutex<BTreeSet<RequestId>>>,
@@ -359,6 +365,7 @@ impl<W: Write, P: Write> Server<W, P> {
             session_id: None,
             revision: 0,
             context: None,
+            native_v6_cache: None,
             conventional_session: false,
             cancelled: Arc::new(Mutex::new(BTreeSet::new())),
             pending: Arc::new(Mutex::new(BTreeSet::new())),
@@ -1727,15 +1734,15 @@ impl<W: Write, P: Write> Server<W, P> {
         }
         let request = decode_v6_workflow_request(params.request).map_err(machine_io)?;
         let dataset = match (params.v6_records, params.change_records) {
-            (Some(architecture_values), Some(change_values)) => {
+            (Some(architecture_values), Some(change_values)) => Arc::new(
                 elements_app::change_provider::decode_v6_workflow_dataset(
                     &architecture_values,
                     &change_values,
                 )
-                .map_err(machine_io)?
-            }
+                .map_err(machine_io)?,
+            ),
             (None, None) if method_name == method::V6_EXPLAIN_VIOLATION => {
-                self.native_assertion_dataset(None).map_err(machine_io)?
+                self.native_assertion_dataset(None).map_err(machine_io)?.0
             }
             (None, None | Some(_)) => {
                 return Err(machine_io(missing_v6_workflow_authority("v6_records")));
@@ -1773,7 +1780,7 @@ impl<W: Write, P: Write> Server<W, P> {
         self.require_revision(params.revision)?;
         let parse_validate_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
-        let dataset = self
+        let (dataset, authority_cache_hit) = self
             .native_assertion_dataset(params.authority.as_ref())
             .map_err(machine_io)?;
         let v6_records = dataset.v6_records.len();
@@ -1877,6 +1884,7 @@ impl<W: Write, P: Write> Server<W, P> {
                 ("change_records", change_records),
                 ("raw_assertions", raw_assertion_count),
                 ("raw_observed", raw_observed_count),
+                ("authority_cache_hit", usize::from(authority_cache_hit)),
                 ("matched_items", matched_items),
                 ("returned_items", returned_items),
                 ("page_size", page_size),
@@ -1903,7 +1911,7 @@ impl<W: Write, P: Write> Server<W, P> {
         }
         let parse_validate_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
-        let dataset = self
+        let (dataset, authority_cache_hit) = self
             .native_assertion_dataset(params.authority.as_ref())
             .map_err(machine_io)?;
         let v6_records = dataset.v6_records.len();
@@ -2000,6 +2008,7 @@ impl<W: Write, P: Write> Server<W, P> {
             counts: BTreeMap::from([
                 ("v6_records", v6_records),
                 ("change_records", change_records),
+                ("authority_cache_hit", usize::from(authority_cache_hit)),
                 ("matched_items", matched_items),
                 ("returned_items", returned_items),
                 ("page_size", page_size),
@@ -2013,7 +2022,7 @@ impl<W: Write, P: Write> Server<W, P> {
         let params: ArchitectureReconciliationListParams = parse(message.params)?;
         self.require_session(&params.session_id)?;
         self.require_revision(params.revision)?;
-        let dataset = self
+        let (dataset, _) = self
             .native_assertion_dataset(params.authority.as_ref())
             .map_err(machine_io)?;
         let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
@@ -2208,14 +2217,29 @@ impl<W: Write, P: Write> Server<W, P> {
     }
 
     fn native_assertion_dataset(
-        &self,
+        &mut self,
         inline: Option<&ArchitectureAssertionAuthority>,
-    ) -> Result<elements_app::change_provider::LoadedV6WorkflowDataset, MachineError> {
+    ) -> Result<
+        (
+            Arc<elements_app::change_provider::LoadedV6WorkflowDataset>,
+            bool,
+        ),
+        MachineError,
+    > {
         if let Some(authority) = inline {
             return elements_app::change_provider::decode_v6_workflow_dataset(
                 &authority.v6_records,
                 &authority.change_records,
-            );
+            )
+            .map(Arc::new)
+            .map(|dataset| (dataset, false));
+        }
+        if let Some(cache) = self
+            .native_v6_cache
+            .as_ref()
+            .filter(|cache| cache.revision == self.revision)
+        {
+            return Ok((Arc::clone(&cache.dataset), true));
         }
         let context = self.context.as_ref().ok_or_else(|| {
             MachineError::new(
@@ -2235,11 +2259,17 @@ impl<W: Write, P: Write> Server<W, P> {
             elements_app::change_provider::DEFAULT_V6_OBSERVATIONS,
         );
         let change_path = authoritative_path(context, None, DEFAULT_CHANGE_LEDGER);
-        elements_app::change_provider::load_composed_v6_workflow_dataset(
+        let dataset = elements_app::change_provider::load_composed_v6_workflow_dataset(
             &records_path,
             &observations_path,
             &change_path,
-        )
+        )?;
+        let dataset = Arc::new(dataset);
+        self.native_v6_cache = Some(NativeV6AuthorityCache {
+            revision: self.revision,
+            dataset: Arc::clone(&dataset),
+        });
+        Ok((dataset, false))
     }
 
     fn open(&mut self, message: Message) -> io::Result<()> {
@@ -2252,6 +2282,7 @@ impl<W: Write, P: Write> Server<W, P> {
         }
         .map_err(machine_io)?;
         self.context = Some(context);
+        self.native_v6_cache = None;
         self.conventional_session = conventional;
         self.revision += 1;
         let id = format!("session-{}", self.revision);
@@ -2376,6 +2407,7 @@ impl<W: Write, P: Write> Server<W, P> {
         )
         .map_err(machine_io)?;
         self.context = Some(refreshed);
+        self.native_v6_cache = None;
         self.revision += 1;
         let id = self.session_id.clone().unwrap_or_default();
         let report = assess(self.context()?, &FreshnessOptions::default());
@@ -4103,7 +4135,15 @@ mod tests {
                 && record["stages_us"]["response_write"].as_u64().is_some()
                 && record["counts"]["v6_records"].as_u64().is_some()
                 && record["counts"]["returned_items"].as_u64().is_some()
+                && record["counts"]["authority_cache_hit"].as_u64().is_some()
         }));
+        assert_eq!(profile[0]["counts"]["authority_cache_hit"], 0);
+        assert!(
+            profile
+                .iter()
+                .skip(1)
+                .all(|record| record["counts"]["authority_cache_hit"] == 1)
+        );
         let result = |id| {
             output
                 .iter()
@@ -5876,6 +5916,88 @@ mod tests {
             no_legacy
                 .message
                 .contains("requires at least one legacy planned element")
+        );
+    }
+
+    #[test]
+    fn native_v6_authority_cache_is_revision_scoped_and_inline_isolated() {
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir_all(&elements).unwrap();
+        let dataset = elements.join("elements.scaffold.jsonl");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl"),
+            &dataset,
+        )
+        .unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/specification-v6/wire-contracts.jsonl"),
+            elements.join("elements.v6.jsonl"),
+        )
+        .unwrap();
+        fs::write(elements.join("elements.changes.jsonl"), "").unwrap();
+
+        let mut output = Vec::new();
+        let mut server = Server::new(&mut output, root.path().to_path_buf());
+        server
+            .handle(request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": protocol::SUPPORTED_VERSIONS,
+                    "client": {"name": "cache-test", "version": "1"},
+                    "capabilities": {}
+                }),
+            ))
+            .unwrap();
+        server
+            .handle(request(2, method::OPEN, json!({"input": dataset})))
+            .unwrap();
+
+        let (first, first_hit) = server.native_assertion_dataset(None).unwrap();
+        assert!(!first_hit);
+        assert_eq!(server.native_v6_cache.as_ref().unwrap().revision, 1);
+        let first_pointer = Arc::as_ptr(&first);
+        let (second, second_hit) = server.native_assertion_dataset(None).unwrap();
+        assert!(second_hit);
+        assert_eq!(Arc::as_ptr(&second), first_pointer);
+
+        let (_, inline_hit) = server
+            .native_assertion_dataset(Some(&ArchitectureAssertionAuthority::default()))
+            .unwrap();
+        assert!(!inline_hit);
+        assert_eq!(
+            Arc::as_ptr(&server.native_v6_cache.as_ref().unwrap().dataset),
+            first_pointer
+        );
+
+        server
+            .handle(request(3, method::OPEN, json!({"input": dataset})))
+            .unwrap();
+        assert_eq!(server.revision, 2);
+        assert!(server.native_v6_cache.is_none());
+
+        let replacement = Arc::new(elements_app::change_provider::LoadedV6WorkflowDataset {
+            v6_records: Vec::new(),
+            change_records: Vec::new(),
+        });
+        server.native_v6_cache = Some(NativeV6AuthorityCache {
+            revision: server.revision,
+            dataset: Arc::clone(&replacement),
+        });
+        server
+            .handle(request(
+                4,
+                method::REFRESH,
+                json!({"session_id":"session-2"}),
+            ))
+            .unwrap();
+        assert_eq!(server.revision, 2);
+        assert_eq!(
+            Arc::as_ptr(&server.native_v6_cache.as_ref().unwrap().dataset),
+            Arc::as_ptr(&replacement)
         );
     }
 
