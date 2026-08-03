@@ -34,6 +34,7 @@ pub mod reconciliation_bundle;
 pub mod reconciliation_bundle_store;
 pub mod retained_reconciliation_checkpoint_query;
 pub mod retained_reconciliation_checkpoint_store;
+pub mod review_packet;
 pub mod robot_analysis;
 pub mod robot_graph;
 pub mod robot_impact;
