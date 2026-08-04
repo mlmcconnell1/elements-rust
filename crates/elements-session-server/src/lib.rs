@@ -327,7 +327,6 @@ struct NativeV6AuthorityCache {
 struct NativeV6DerivedState {
     source_content_witness: String,
     projection_rows: Vec<ArchitectureProjectionRow>,
-    projection_child_counts: BTreeMap<String, usize>,
     projection_row_indices_by_focus_id: BTreeMap<String, Vec<usize>>,
     raw_assertions_by_revision_id: BTreeMap<String, elements_schema::PlannedArchitectureAssertion>,
     assertion_revision_ids_by_id: BTreeMap<String, Vec<String>>,
@@ -1846,11 +1845,18 @@ impl<W: Write, P: Write> Server<W, P> {
                 .collect::<Vec<_>>()
         };
         let candidate_rows = rows.len();
-        let child_counts = if params.applicability.is_none() && params.assertion_ids.is_empty() {
-            derived.projection_child_counts.clone()
+        let count_rows = if params.assertion_ids.is_empty() {
+            base_rows.iter().collect::<Vec<_>>()
         } else {
-            native_child_counts_from_refs(&rows)
+            rows.clone()
         };
+        let child_counts = native_child_counts_from_refs(
+            &count_rows
+                .iter()
+                .copied()
+                .filter(|row| native_assertion_row_matches_non_parent_filters(row, &params.filters))
+                .collect::<Vec<_>>(),
+        );
         let mut rows = rows
             .into_iter()
             .filter(|row| native_assertion_row_matches(row, &params.filters))
@@ -2701,13 +2707,6 @@ fn build_native_v6_derived_state(
     let raw_assertions = native_raw_assertions(&evaluator);
     let raw_observed = native_raw_observed(&dataset.v6_records);
     let projection_rows = native_projection_rows(&evaluator, &[], None);
-    let projection_child_counts = projection_rows
-        .iter()
-        .filter_map(|row| row.parent_id.as_ref())
-        .fold(BTreeMap::<String, usize>::new(), |mut counts, parent_id| {
-            *counts.entry(parent_id.clone()).or_default() += 1;
-            counts
-        });
     let mut projection_row_indices_by_focus_id = BTreeMap::<String, Vec<usize>>::new();
     for (index, row) in projection_rows.iter().enumerate() {
         let mut identities = BTreeSet::<&str>::from([row.id.as_str()]);
@@ -2749,7 +2748,6 @@ fn build_native_v6_derived_state(
     Ok(NativeV6DerivedState {
         source_content_witness: evaluator.source_content_witness().to_owned(),
         projection_rows,
-        projection_child_counts,
         projection_row_indices_by_focus_id,
         raw_assertions_by_revision_id: raw_assertions,
         assertion_revision_ids_by_id,
@@ -2814,10 +2812,17 @@ fn native_assertion_row_matches(
     filters: &elements_session_protocol::ArchitectureAssertionFilters,
 ) -> bool {
     row.parent_id.as_deref() == filters.parent_id.as_deref()
-        && (filters.lifecycle.is_empty()
-            || row
-                .lifecycle
-                .is_some_and(|value| filters.lifecycle.contains(&value)))
+        && native_assertion_row_matches_non_parent_filters(row, filters)
+}
+
+fn native_assertion_row_matches_non_parent_filters(
+    row: &ArchitectureProjectionRow,
+    filters: &elements_session_protocol::ArchitectureAssertionFilters,
+) -> bool {
+    (filters.lifecycle.is_empty()
+        || row
+            .lifecycle
+            .is_some_and(|value| filters.lifecycle.contains(&value)))
         && (filters.presentation_kind.is_empty()
             || filters
                 .presentation_kind
@@ -2948,19 +2953,41 @@ const fn native_evidence_state(
     }
 }
 
-fn native_child_counts_from_refs(rows: &[&ArchitectureProjectionRow]) -> BTreeMap<String, usize> {
-    rows.iter().filter_map(|row| row.parent_id.as_ref()).fold(
-        BTreeMap::<String, usize>::new(),
-        |mut counts, parent_id| {
-            *counts.entry(parent_id.clone()).or_default() += 1;
-            counts
-        },
-    )
+#[derive(Clone, Copy, Default)]
+struct NativeChildCounts {
+    total: usize,
+    constituent: usize,
+    constraint: usize,
+}
+
+fn native_child_counts_from_refs(
+    rows: &[&ArchitectureProjectionRow],
+) -> BTreeMap<String, NativeChildCounts> {
+    rows.iter()
+        .filter_map(|row| row.parent_id.as_ref().map(|parent_id| (parent_id, *row)))
+        .fold(
+            BTreeMap::<String, NativeChildCounts>::new(),
+            |mut counts, (parent_id, row)| {
+                let count = counts.entry(parent_id.clone()).or_default();
+                count.total += 1;
+                match row.presentation_kind {
+                    elements_app::workflow_v6::ArchitecturePresentationKind::PlannedConstraint => {
+                        count.constraint += 1;
+                    }
+                    elements_app::workflow_v6::ArchitecturePresentationKind::PlannedConstituent
+                    | elements_app::workflow_v6::ArchitecturePresentationKind::UnplannedConstituent
+                    | elements_app::workflow_v6::ArchitecturePresentationKind::LevelSkipEllipsis => {
+                        count.constituent += 1;
+                    }
+                };
+                counts
+            },
+        )
 }
 
 fn native_projection_items_from_rows(
     rows: Vec<&ArchitectureProjectionRow>,
-    child_counts: &BTreeMap<String, usize>,
+    child_counts: &BTreeMap<String, NativeChildCounts>,
     raw_assertions: &BTreeMap<String, elements_schema::PlannedArchitectureAssertion>,
     raw_observed: &BTreeMap<String, elements_schema::ObservedElementRecord>,
 ) -> io::Result<Vec<ArchitectureAssertionItem>> {
@@ -2980,15 +3007,17 @@ fn native_projection_items_from_rows(
                 serde_json::to_value(row).map_err(io::Error::other)?,
             )
             .map_err(io::Error::other)?;
-            let total_children = projection
+            let child_counts = projection
                 .assertion
                 .as_ref()
                 .and_then(|assertion| child_counts.get(&assertion.assertion_id))
                 .copied()
                 .unwrap_or_default();
             let mut projection = projection;
-            projection.total_children = total_children;
-            projection.children_truncated = total_children > 0;
+            projection.total_children = child_counts.total;
+            projection.constituent_children = child_counts.constituent;
+            projection.constraint_children = child_counts.constraint;
+            projection.children_truncated = child_counts.total > 0;
             Ok(ArchitectureAssertionItem {
                 raw_assertion,
                 raw_observed,
@@ -4197,6 +4226,8 @@ mod tests {
             .find(|item| item["projection"]["assertion"]["assertion_id"] == "plan:system")
             .unwrap();
         assert_eq!(system["projection"]["total_children"], 2);
+        assert_eq!(system["projection"]["constituent_children"], 1);
+        assert_eq!(system["projection"]["constraint_children"], 1);
         assert_eq!(system["projection"]["children_truncated"], true);
         let unplanned = root_items
             .iter()
@@ -4240,6 +4271,9 @@ mod tests {
             "assertion-revision:no-bypass:1"
         );
         assert_eq!(shown["projection"]["relationship_constraint"], "prohibited");
+        assert_eq!(shown["projection"]["total_children"], 0);
+        assert_eq!(shown["projection"]["constituent_children"], 0);
+        assert_eq!(shown["projection"]["constraint_children"], 0);
         assert_eq!(shown["projection"]["direct_conformance"]["aspect"], "local");
         assert_eq!(
             shown["projection"]["aggregate_conformance"]["aspect"],
@@ -4531,6 +4565,8 @@ mod tests {
             .find(|item| item["projection"]["assertion"]["assertion_id"] == "plan:system")
             .unwrap();
         assert_eq!(parent["projection"]["total_children"], 4);
+        assert_eq!(parent["projection"]["constituent_children"], 3);
+        assert_eq!(parent["projection"]["constraint_children"], 1);
         assert_eq!(parent["projection"]["children_truncated"], true);
         let children = result(5)["data"]["items"]
             .as_array()

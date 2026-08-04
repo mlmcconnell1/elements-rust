@@ -105,7 +105,18 @@ and not-applicable relationships; local and aggregate reconciliation; all
 coverage-aware evidence states; open-world unplanned constituents; and
 presentation-only level-skip ellipses without prose parsing. Root and child
 queries expose exact child counts, use the registry's 128-item bound, and
-reject ellipsis identities as focus targets.
+reject ellipsis identities as focus targets. Each projection preserves
+`total_children` and also reports `constituent_children` and
+`constraint_children`. Constituent counts include planned constituents,
+open-world unplanned constituents, and level-skip ellipses because all three
+are rows the constituent hierarchy can reveal; constraint counts include only
+`planned_constraint` rows. Counts are computed after the request's authority,
+applicability, lifecycle, presentation-kind, relationship, evidence, and focus
+filters, but before response pagination. The request's `parent_id` selects the
+rows returned and is replaced by each projected row's identity when counting
+its children. Consequently, zero means a child request for that category with
+the same effective filters cannot reveal a row, regardless of page size or
+page token.
 
 `architecture.reconciliation.list` exposes the exact retained Specification 6
 reconciliation records through the same repository or optional inline

@@ -508,6 +508,15 @@ pub struct ArchitectureAssertionProjection {
     /// whose `filters.parent_id` is this row's stable assertion identity.
     #[serde(default)]
     pub total_children: usize,
+    /// Number of pre-pagination children in the constituent presentation
+    /// category after applying the query's authority, applicability, lifecycle,
+    /// presentation-kind, relationship, evidence, and focus filters.
+    #[serde(default)]
+    pub constituent_children: usize,
+    /// Number of pre-pagination `planned_constraint` children after applying
+    /// the same active query filters as `constituent_children`.
+    #[serde(default)]
+    pub constraint_children: usize,
     /// True when children exist but are intentionally omitted from this
     /// progressively disclosed row.
     #[serde(default)]
@@ -1749,6 +1758,18 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&Value::String("total_children".into()))
+        );
+        assert!(
+            contract["schemas"]["ArchitectureAssertionProjection"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::String("constituent_children".into()))
+        );
+        assert!(
+            contract["schemas"]["ArchitectureAssertionProjection"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::String("constraint_children".into()))
         );
     }
 
