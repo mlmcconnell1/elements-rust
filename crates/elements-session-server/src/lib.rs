@@ -4397,6 +4397,10 @@ mod tests {
             ))
             .unwrap();
             membership.rationale = format!("Application child {index} is a semantic member");
+            if index == 1 {
+                membership.lifecycle = elements_schema::AssertionLifecycle::Proposed;
+                membership.lifecycle_decision = None;
+            }
             let elements_schema::PlannedAssertionTarget::Relationship {
                 source,
                 target,
@@ -4604,6 +4608,10 @@ mod tests {
                 expected_assertion_id
             );
             assert_ne!(constraints[0]["projection"]["parent_id"], Value::Null);
+            if request_id == 8 {
+                assert_eq!(constraints[0]["projection"]["lifecycle"], "proposed");
+                assert_eq!(constraints[0]["projection"]["normative"], false);
+            }
         }
     }
 

@@ -935,10 +935,12 @@ fn projection_parent_ids(assertions: &[&PlannedArchitectureAssertion]) -> BTreeM
         else {
             continue;
         };
-        if assertion.lifecycle != AssertionLifecycle::Accepted
-            || relationship_type_id
-                .as_ref()
-                .is_none_or(|value| value.as_str() != "elements.core/semantic_member_of")
+        if !matches!(
+            assertion.lifecycle,
+            AssertionLifecycle::Proposed | AssertionLifecycle::Accepted
+        ) || relationship_type_id
+            .as_ref()
+            .is_none_or(|value| value.as_str() != "elements.core/semantic_member_of")
         {
             continue;
         }
@@ -947,8 +949,10 @@ fn projection_parent_ids(assertions: &[&PlannedArchitectureAssertion]) -> BTreeM
         else {
             continue;
         };
-        // An explicit placement assertion is the more specific hierarchy
-        // declaration when both accepted forms describe the same child.
+        // Presentation parentage includes proposed structure; lifecycle and
+        // normative markers communicate whether that structure is accepted.
+        // An explicit placement assertion remains the more specific hierarchy
+        // declaration when both forms describe the same child.
         parents
             .entry(child.to_owned())
             .or_insert_with(|| parent.to_owned());
@@ -2769,6 +2773,104 @@ mod tests {
                 Some(expected_owner)
             );
         }
+    }
+
+    #[test]
+    fn proposed_semantic_membership_establishes_presentation_parentage() {
+        let source_records = records();
+        let mut child = source_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::PlannedAssertion(value)
+                    if matches!(value.target, PlannedAssertionTarget::Node { .. }) =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        child.assertion_id = V6Identity::new("plan:proposed-child").unwrap();
+        child.id = V6Identity::new("assertion-revision:proposed-child:1").unwrap();
+        child.rationale = "Proposed child constituent".into();
+        child = finalize_assertion(child);
+
+        let mut membership = source_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::PlannedAssertion(value)
+                    if matches!(value.target, PlannedAssertionTarget::Relationship { .. }) =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        membership.assertion_id = V6Identity::new("assertion:proposed-child-member").unwrap();
+        membership.id = V6Identity::new("assertion-revision:proposed-child-member:1").unwrap();
+        membership.lifecycle = AssertionLifecycle::Proposed;
+        membership.lifecycle_decision = None;
+        membership.rationale = "Proposed child is a semantic member".into();
+        let PlannedAssertionTarget::Relationship {
+            source,
+            target,
+            relationship_type_id,
+            strength,
+            match_semantics,
+            ..
+        } = &mut membership.target
+        else {
+            unreachable!()
+        };
+        *source = serde_json::from_value(
+            serde_json::json!({"planned_element_id": "plan:proposed-child"}),
+        )
+        .unwrap();
+        *target = serde_json::from_value(serde_json::json!({"planned_element_id": "plan:system"}))
+            .unwrap();
+        *relationship_type_id = Some(
+            elements_schema::RelationshipTypeId::new("elements.core/semantic_member_of").unwrap(),
+        );
+        *strength = AssertionStrength::Required;
+        *match_semantics = RelationshipMatch::Direct;
+        membership = finalize_assertion(membership);
+
+        let mut values = source_records;
+        values.extend([
+            V6Record::PlannedAssertion(child),
+            V6Record::PlannedAssertion(membership),
+        ]);
+        let evaluator =
+            V6ArchitectureEvaluator::new(WorkflowDataset::records_only(&values)).unwrap();
+        let rows = evaluator
+            .node(&[], Some(&context()))
+            .into_iter()
+            .filter_map(|item| match item {
+                WorkflowItem::ArchitectureProjection(row) => Some(row),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        let child = rows
+            .iter()
+            .find(|row| {
+                row.assertion
+                    .as_ref()
+                    .is_some_and(|value| value.assertion_id == "plan:proposed-child")
+            })
+            .unwrap();
+        assert_eq!(child.parent_id.as_deref(), Some("plan:system"));
+
+        let membership = rows
+            .iter()
+            .find(|row| {
+                row.assertion
+                    .as_ref()
+                    .is_some_and(|value| value.assertion_id == "assertion:proposed-child-member")
+            })
+            .unwrap();
+        assert_eq!(membership.lifecycle, Some(AssertionLifecycle::Proposed));
+        assert!(!membership.normative);
+        assert_eq!(membership.parent_id.as_deref(), Some("plan:proposed-child"));
     }
 
     fn all_workflow_requests() -> Vec<WorkflowRequest> {
