@@ -39,7 +39,7 @@ pub const ATOMIC_INTENT_WITHDRAWAL_PLAN_SCHEMA_VERSION: &str =
     "elements.atomic-intent-withdrawal-plan/1.0";
 pub const ATOMIC_INTENT_WITHDRAWAL_RECEIPT_SCHEMA_VERSION: &str =
     "elements.atomic-intent-withdrawal-receipt/1.0";
-pub const ATOMIC_INTENT_WITHDRAWAL_MAX_ITEMS: usize = 32;
+pub const ATOMIC_INTENT_WITHDRAWAL_MAX_ITEMS: usize = 256;
 pub const ATOMIC_INTENT_WITHDRAWAL_MAX_DERIVED_RECORDS: usize = 64;
 pub const ATOMIC_INTENT_WITHDRAWAL_MAX_BYTES: usize = 256 * 1024;
 
@@ -73,6 +73,7 @@ pub struct AtomicIntentWithdrawalContractBounds {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct AtomicIntentWithdrawalSemantics {
     pub exact_current_revision_witnesses_required: bool,
+    pub proposed_and_deferred_are_rejected_into_withdrawn: bool,
     pub expansion_is_explicit_and_bounded: bool,
     pub clears_selected_primary_correspondence: bool,
     pub preserves_history: bool,
@@ -117,6 +118,7 @@ pub fn contract(include_examples: bool) -> AtomicIntentWithdrawalContract {
         },
         semantics: AtomicIntentWithdrawalSemantics {
             exact_current_revision_witnesses_required: true,
+            proposed_and_deferred_are_rejected_into_withdrawn: true,
             expansion_is_explicit_and_bounded: true,
             clears_selected_primary_correspondence: true,
             preserves_history: true,
@@ -272,6 +274,25 @@ pub fn plan_withdrawal(
                 selection.assertion_id.as_str()
             )));
         }
+        let transition = match current.lifecycle {
+            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred => {
+                AssertionTransition::Reject(ReviewAttribution {
+                    actor: selection.actor,
+                    authority_witness: selection.authority_witness,
+                    rationale: selection.rationale,
+                })
+            }
+            AssertionLifecycle::Accepted => AssertionTransition::Withdraw(ReviewAttribution {
+                actor: selection.actor,
+                authority_witness: selection.authority_witness,
+                rationale: selection.rationale,
+            }),
+            lifecycle => {
+                return Err(invalid(format!(
+                    "atomic intent withdrawal is invalid from terminal lifecycle {lifecycle:?}"
+                )));
+            }
+        };
         let withdrawn = local_histories
             .preview_transition(
                 selection.assertion_id.as_str(),
@@ -280,11 +301,7 @@ pub fn plan_withdrawal(
                     recorded_at: selection.recorded_at,
                     provenance: selection.provenance,
                 },
-                AssertionTransition::Withdraw(ReviewAttribution {
-                    actor: selection.actor,
-                    authority_witness: selection.authority_witness,
-                    rationale: selection.rationale,
-                }),
+                transition,
             )
             .map_err(|error| invalid(error.to_string()))?;
         prospective_assertions.push(withdrawn.clone());
@@ -993,7 +1010,7 @@ mod tests {
     #[test]
     fn expert_contract_example_is_a_complete_production_plan_request() {
         let contract = contract(true);
-        assert_eq!(contract.bounds.maximum_items, 32);
+        assert_eq!(contract.bounds.maximum_items, 256);
         assert_eq!(contract.examples.len(), 1);
         assert!(
             contract.request_schema["properties"]["withdrawals"]["items"]
@@ -1025,6 +1042,137 @@ mod tests {
             !contract
                 .authorization
                 .separate_elements_approval_record_required
+        );
+    }
+
+    #[test]
+    fn taxonomy_reset_plans_52_mixed_lifecycle_assertions_and_clears_24_correspondences() {
+        let fixture = fixture_records();
+        let base_assertion = fixture
+            .iter()
+            .find_map(|record| match record {
+                V6Record::PlannedAssertion(value)
+                    if value.assertion_id.as_str() == "plan:system" =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let base_correspondence = fixture
+            .iter()
+            .find_map(|record| match record {
+                V6Record::Correspondence(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mut authority_records = fixture
+            .into_iter()
+            .filter(|record| {
+                !matches!(
+                    record,
+                    V6Record::PlannedAssertion(_)
+                        | V6Record::Correspondence(_)
+                        | V6Record::Reconciliation(_)
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut assertions = Vec::new();
+        for index in 0..52 {
+            let mut assertion = base_assertion.clone();
+            assertion.assertion_id = V6Identity::new(format!("plan:reset-{index}")).unwrap();
+            assertion.id = V6Identity::new(format!("assertion-revision:reset-{index}:1")).unwrap();
+            assertion.lifecycle = if index == 0 {
+                AssertionLifecycle::Deferred
+            } else if index < 38 {
+                AssertionLifecycle::Proposed
+            } else {
+                AssertionLifecycle::Accepted
+            };
+            if assertion.lifecycle != AssertionLifecycle::Accepted {
+                assertion.lifecycle_decision = None;
+            }
+            assertion.content_witness = zero_witness();
+            assertion.content_witness =
+                compute_v6_content_witness(&V6Record::PlannedAssertion(assertion.clone())).unwrap();
+            assertions.push(assertion);
+        }
+        for (index, assertion) in assertions.iter().take(24).enumerate() {
+            let mut correspondence = base_correspondence.clone();
+            correspondence.correspondence_id =
+                V6Identity::new(format!("correspondence:reset-{index}")).unwrap();
+            correspondence.revision_id =
+                V6Identity::new(format!("correspondence-revision:reset-{index}:1")).unwrap();
+            correspondence.planned_assertion_id = assertion.assertion_id.clone();
+            correspondence.planned_assertion_revision_id = assertion.id.clone();
+            let old_witness = correspondence.planned_assertion_witness.clone();
+            correspondence.planned_assertion_witness = assertion.content_witness.clone();
+            for witness in &mut correspondence.input_witnesses {
+                if *witness == old_witness {
+                    *witness = assertion.content_witness.clone();
+                }
+            }
+            correspondence.content_witness = zero_witness();
+            correspondence.content_witness =
+                compute_v6_content_witness(&V6Record::Correspondence(correspondence.clone()))
+                    .unwrap();
+            authority_records.push(V6Record::Correspondence(correspondence));
+        }
+        authority_records.extend(assertions.iter().cloned().map(V6Record::PlannedAssertion));
+        let root = tempdir().unwrap();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        let mut authority_bytes = Vec::new();
+        for record in &authority_records {
+            serde_json::to_writer(&mut authority_bytes, record).unwrap();
+            authority_bytes.push(b'\n');
+        }
+        fs::write(&authority, authority_bytes).unwrap();
+        let selections = assertions
+            .iter()
+            .enumerate()
+            .map(|(index, assertion)| AtomicIntentWithdrawalSelection {
+                assertion_id: assertion.assertion_id.clone(),
+                expected_revision_id: assertion.id.clone(),
+                expected_content_witness: assertion.content_witness.clone(),
+                revision_id: V6Identity::new(format!("assertion-revision:reset-{index}:2"))
+                    .unwrap(),
+                recorded_at: V6Identity::new("2026-08-05T16:00:00Z").unwrap(),
+                provenance: V6Provenance {
+                    kind: V6ProvenanceKind::Declared,
+                    actor: V6Identity::new("user:reviewer").unwrap(),
+                    authority_witness: None,
+                },
+                actor: V6Identity::new("user:reviewer").unwrap(),
+                authority_witness: ContentWitness::new(format!("sha256:{}", "9".repeat(64)))
+                    .unwrap(),
+                rationale: V6Identity::new("withdrawal:taxonomy-reset").unwrap(),
+            })
+            .collect();
+        let plan = plan_withdrawal(
+            root.path(),
+            AtomicIntentWithdrawalRequest {
+                schema_version: ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION.into(),
+                withdrawals: selections,
+                expansion: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.requested_assertions.len(), 52);
+        assert_eq!(plan.derived_correspondences.len(), 24);
+        assert!(
+            plan.requested_assertions
+                .iter()
+                .all(|record| record.lifecycle == AssertionLifecycle::Withdrawn)
+        );
+        assert!(
+            plan.derived_correspondences
+                .iter()
+                .all(|record| record.selected_primary_element_id.is_none())
+        );
+        assert_eq!(
+            apply_withdrawal(root.path(), &plan).unwrap().status,
+            "applied"
         );
     }
 

@@ -300,10 +300,20 @@ impl OperationBounds {
         }
     }
 
-    const fn atomic_intent() -> Self {
+    const fn atomic_intent_addition() -> Self {
         Self {
             default_items: 1,
             maximum_items: 32,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: false,
+        }
+    }
+
+    const fn atomic_intent_withdrawal() -> Self {
+        Self {
+            default_items: 1,
+            maximum_items: 256,
             maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
             maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
             supports_continuation: false,
@@ -690,7 +700,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.atomic-intent-addition.apply.request/1.0",
         "elements.atomic-intent-addition.apply.response/1.0",
         MutabilityClass::GuardedMutation,
-        OperationBounds::atomic_intent(),
+        OperationBounds::atomic_intent_addition(),
         FreshnessPolicy::RequireCurrent,
         EvidenceCapability::Intrinsic,
         &[
@@ -708,7 +718,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.atomic-intent-addition.plan.request/1.0",
         "elements.atomic-intent-addition.plan.response/1.0",
         MutabilityClass::Preview,
-        OperationBounds::atomic_intent(),
+        OperationBounds::atomic_intent_addition(),
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Intrinsic,
         &[
@@ -726,7 +736,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.atomic-intent-withdrawal.apply.request/1.0",
         "elements.atomic-intent-withdrawal.apply.response/1.0",
         MutabilityClass::GuardedMutation,
-        OperationBounds::atomic_intent(),
+        OperationBounds::atomic_intent_withdrawal(),
         FreshnessPolicy::RequireCurrent,
         EvidenceCapability::Intrinsic,
         &[
@@ -744,7 +754,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.atomic-intent-withdrawal.plan.request/1.0",
         "elements.atomic-intent-withdrawal.plan.response/1.0",
         MutabilityClass::Preview,
-        OperationBounds::atomic_intent(),
+        OperationBounds::atomic_intent_withdrawal(),
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Intrinsic,
         &[
@@ -1832,7 +1842,12 @@ mod tests {
                 .iter()
                 .find(|operation| operation["operation_id"] == operation_id)
                 .unwrap();
-            assert_eq!(operation["bounds"]["maximum_items"], 32);
+            let expected_items = if operation_id.contains("withdrawal") {
+                256
+            } else {
+                32
+            };
+            assert_eq!(operation["bounds"]["maximum_items"], expected_items);
             assert_eq!(operation["bounds"]["supports_continuation"], false);
             assert_eq!(
                 operation["contract"]["examples"].as_array().unwrap().len(),
