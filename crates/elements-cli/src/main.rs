@@ -850,13 +850,25 @@ enum PrimaryCommand {
     /// selects one isolated ephemeral bundle; authorities are never merged.
     Explain(PrimaryExplainCli),
     /// Preview a bounded atomic proposed-intent addition.
+    ///
+    /// Planning is write-free and is not authorization. This workflow has no
+    /// Elements approval record; obtain required external authorization before apply.
     IntentAdditionPlan(PrimaryPlanCli),
     /// Apply one exact atomic proposed-intent addition plan.
-    IntentAdditionApply(PrimaryApplyCli),
+    ///
+    /// Applies only the exact digest-bound plan. Assertions remain proposed;
+    /// lifecycle acceptance is a separate decision.
+    IntentAdditionApply(PrimaryAtomicApplyCli),
     /// Preview a bounded atomic intent withdrawal and correspondence clearing.
-    IntentWithdrawalPlan(PrimaryPlanCli),
+    ///
+    /// Planning is write-free and is not authorization. This workflow has no
+    /// Elements approval record; obtain required external authorization before apply.
+    IntentWithdrawalPlan(PrimaryWithdrawalPlanCli),
     /// Apply one exact atomic intent withdrawal plan.
-    IntentWithdrawalApply(PrimaryApplyCli),
+    ///
+    /// Applies only the exact digest-bound plan, including mandatory derived
+    /// clearing of selected primary correspondences.
+    IntentWithdrawalApply(PrimaryAtomicApplyCli),
     /// Discover retained reconciliation checkpoint history.
     Checkpoint(PrimaryCheckpointCli),
     /// Extract deterministic architecture facts from a repository.
@@ -1592,6 +1604,48 @@ struct PrimaryPlanCli {
     emit_request: bool,
 }
 
+#[derive(Clone, Debug, Args)]
+struct PrimaryWithdrawalPlanCli {
+    /// Canonical JSON withdrawal request containing exact current revision witnesses.
+    #[arg(long, value_name = "PATH", required_unless_present_any = ["stdin", "assertion_id"])]
+    input: Option<PathBuf>,
+    /// Read the canonical JSON withdrawal request from standard input.
+    #[arg(long, required_unless_present_any = ["input", "assertion_id"], conflicts_with_all = ["input", "assertion_id"])]
+    stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Emit a write-free preview.
+    #[arg(long)]
+    ephemeral: bool,
+    /// Exact current stable assertion identity to withdraw.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["input", "stdin"])]
+    assertion_id: Option<String>,
+    /// Exact current assertion revision identity.
+    #[arg(long, requires = "assertion_id")]
+    expected_revision_id: Option<String>,
+    /// Exact SHA-256 witness of the current assertion revision.
+    #[arg(long, requires = "assertion_id")]
+    expected_content_witness: Option<String>,
+    /// Identity for the new withdrawn assertion revision.
+    #[arg(long, requires = "assertion_id")]
+    revision_id: Option<String>,
+    /// Accountable actor for the withdrawal.
+    #[arg(long, default_value = "user:local", requires = "assertion_id")]
+    actor: String,
+    /// Canonical whole-second UTC timestamp; defaults to the current UTC second.
+    #[arg(long, requires = "assertion_id")]
+    recorded_at: Option<String>,
+    /// Exact reviewed authority witness.
+    #[arg(long, requires = "assertion_id")]
+    authority_witness: Option<String>,
+    /// Stable rationale identity for the withdrawal.
+    #[arg(long, requires = "assertion_id")]
+    rationale: Option<String>,
+    /// Emit the constructed canonical request without planning.
+    #[arg(long, requires = "assertion_id")]
+    emit_request: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum PrimaryDirectRealizationCli {
     Unasserted,
@@ -1698,6 +1752,23 @@ struct PrimaryApplyCli {
     /// Canonical whole-second UTC application time for digest shorthand.
     #[arg(long, value_name = "TIMESTAMP", requires = "plan_digest")]
     applied_at: Option<String>,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryAtomicApplyCli {
+    /// Exact plan JSON emitted by the matching atomic intent planning command.
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present = "stdin",
+        conflicts_with = "stdin"
+    )]
+    input: Option<PathBuf>,
+    /// Read the exact atomic intent plan JSON from standard input.
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
 }
@@ -3256,15 +3327,21 @@ fn run_primary_intent_addition_plan(
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
-    let request: arch_app::atomic_intent_addition::AtomicIntentAdditionRequest =
-        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let request = if options.node_id.is_some() {
+        build_primary_atomic_addition_request(options)?
+    } else {
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
+    };
+    if options.emit_request {
+        return write_primary_json(&request, stdout);
+    }
     let root = primary_gate_root(&options.repo, working_directory);
     let plan = arch_app::atomic_intent_addition::plan_addition(&root, request)?;
     write_primary_json(&plan, stdout)
 }
 
 fn run_primary_intent_addition_apply(
-    options: &PrimaryApplyCli,
+    options: &PrimaryAtomicApplyCli,
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
@@ -3276,19 +3353,90 @@ fn run_primary_intent_addition_apply(
 }
 
 fn run_primary_intent_withdrawal_plan(
-    options: &PrimaryPlanCli,
+    options: &PrimaryWithdrawalPlanCli,
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
-    let request: arch_app::atomic_intent_withdrawal::AtomicIntentWithdrawalRequest =
-        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let request = if options.assertion_id.is_some() {
+        build_primary_atomic_withdrawal_request(options)?
+    } else {
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
+    };
+    if options.emit_request {
+        return write_primary_json(&request, stdout);
+    }
     let root = primary_gate_root(&options.repo, working_directory);
     let plan = arch_app::atomic_intent_withdrawal::plan_withdrawal(&root, request)?;
     write_primary_json(&plan, stdout)
 }
 
+fn build_primary_atomic_addition_request(
+    options: &PrimaryPlanCli,
+) -> Result<arch_app::atomic_intent_addition::AtomicIntentAdditionRequest, MachineError> {
+    let node_id = options
+        .node_id
+        .as_deref()
+        .ok_or_else(|| invalid("addition builder requires --node-id"))?;
+    let recorded_at = options
+        .recorded_at
+        .clone()
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+    let node_name = options
+        .node_name
+        .clone()
+        .unwrap_or_else(|| node_id.to_owned());
+    serde_json::from_value(serde_json::json!({
+        "schema_version": arch_app::atomic_intent_addition::ATOMIC_INTENT_ADDITION_SCHEMA_VERSION,
+        "proposals": [{
+            "assertion_id": node_id,
+            "revision_id": format!("assertion-revision:{node_id}:1"),
+            "recorded_at": recorded_at,
+            "project_id": options.project_id,
+            "applicability": {"project_id": options.project_id, "semantic_plane": "semantic"},
+            "provenance": {"kind": "declared", "actor": options.actor},
+            "rationale": options.rationale.clone().unwrap_or_else(|| format!("Propose node {node_name}")),
+            "target": {"kind": "node", "name": node_name, "element_kind": options.element_kind, "direct_realization": options.direct_realization.as_str()},
+            "realization_work_refs": []
+        }],
+        "correspondences": []
+    })).map_err(|error| invalid(&format!("invalid atomic addition builder request: {error}")))
+}
+
+fn build_primary_atomic_withdrawal_request(
+    options: &PrimaryWithdrawalPlanCli,
+) -> Result<arch_app::atomic_intent_withdrawal::AtomicIntentWithdrawalRequest, MachineError> {
+    let assertion_id = options
+        .assertion_id
+        .as_deref()
+        .ok_or_else(|| invalid("withdrawal builder requires --assertion-id"))?;
+    let required = |value: &Option<String>, flag: &str| {
+        value
+            .clone()
+            .ok_or_else(|| invalid(&format!("withdrawal builder requires {flag}")))
+    };
+    let recorded_at = options
+        .recorded_at
+        .clone()
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+    serde_json::from_value(serde_json::json!({
+        "schema_version": arch_app::atomic_intent_withdrawal::ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION,
+        "withdrawals": [{
+            "assertion_id": assertion_id,
+            "expected_revision_id": required(&options.expected_revision_id, "--expected-revision-id")?,
+            "expected_content_witness": required(&options.expected_content_witness, "--expected-content-witness")?,
+            "revision_id": required(&options.revision_id, "--revision-id")?,
+            "recorded_at": recorded_at,
+            "provenance": {"kind": "declared", "actor": options.actor},
+            "actor": options.actor,
+            "authority_witness": required(&options.authority_witness, "--authority-witness")?,
+            "rationale": options.rationale.clone().unwrap_or_else(|| format!("withdrawal:{assertion_id}"))
+        }],
+        "expansion": []
+    })).map_err(|error| invalid(&format!("invalid atomic withdrawal builder request: {error}")))
+}
+
 fn run_primary_intent_withdrawal_apply(
-    options: &PrimaryApplyCli,
+    options: &PrimaryAtomicApplyCli,
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
@@ -5800,6 +5948,68 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
             "applied"
         );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn atomic_intent_builders_emit_their_strict_workflow_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent-addition-plan",
+                    "--node-id",
+                    "plan:new",
+                    "--recorded-at",
+                    "2026-08-05T12:00:00Z",
+                    "--emit-request",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let addition: arch_app::atomic_intent_addition::AtomicIntentAdditionRequest =
+            serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(addition.proposals[0].assertion_id.as_str(), "plan:new");
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent-withdrawal-plan",
+                    "--assertion-id",
+                    "plan:system",
+                    "--expected-revision-id",
+                    "assertion-revision:system:1",
+                    "--expected-content-witness",
+                    "sha256:acae41cc4d20efe1fddcee6ce4c980eba327c5d73da9920e8dc16c2de98b3f22",
+                    "--revision-id",
+                    "assertion-revision:system:2",
+                    "--authority-witness",
+                    "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+                    "--recorded-at",
+                    "2026-08-05T12:00:00Z",
+                    "--emit-request",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let withdrawal: arch_app::atomic_intent_withdrawal::AtomicIntentWithdrawalRequest =
+            serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            withdrawal.withdrawals[0].assertion_id.as_str(),
+            "plan:system"
+        );
+        assert!(withdrawal.expansion.is_empty());
         assert!(stderr.is_empty());
     }
 

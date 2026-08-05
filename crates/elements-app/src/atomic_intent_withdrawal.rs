@@ -50,7 +50,17 @@ pub struct AtomicIntentWithdrawalContract {
     pub description: &'static str,
     pub bounds: AtomicIntentWithdrawalContractBounds,
     pub request_schema: Value,
+    pub examples: Vec<Value>,
     pub semantics: AtomicIntentWithdrawalSemantics,
+    pub authorization: AtomicIntentWithdrawalAuthorization,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct AtomicIntentWithdrawalAuthorization {
+    pub planning_is_write_free_and_not_authorization: bool,
+    pub apply_requires_the_exact_digest_bound_plan: bool,
+    pub separate_elements_approval_record_required: bool,
+    pub caller_is_responsible_for_external_authorization: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -70,7 +80,7 @@ pub struct AtomicIntentWithdrawalSemantics {
 }
 
 #[must_use]
-pub fn contract() -> AtomicIntentWithdrawalContract {
+pub fn contract(include_examples: bool) -> AtomicIntentWithdrawalContract {
     AtomicIntentWithdrawalContract {
         schema_version: ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION,
         plan_schema_version: ATOMIC_INTENT_WITHDRAWAL_PLAN_SCHEMA_VERSION,
@@ -86,10 +96,25 @@ pub fn contract() -> AtomicIntentWithdrawalContract {
             "required": ["schema_version", "withdrawals"],
             "properties": {
                 "schema_version": {"const": ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION},
-                "withdrawals": {"type": "array", "minItems": 1, "maxItems": ATOMIC_INTENT_WITHDRAWAL_MAX_ITEMS},
-                "expansion": {"type": "array", "maxItems": ATOMIC_INTENT_WITHDRAWAL_MAX_ITEMS}
+                "withdrawals": {"type": "array", "minItems": 1, "maxItems": ATOMIC_INTENT_WITHDRAWAL_MAX_ITEMS, "items": {"$ref": "#/$defs/selection"}},
+                "expansion": {"description": "Additional assertions selected explicitly by the caller; no descendants or relationships are traversed implicitly.", "type": "array", "maxItems": ATOMIC_INTENT_WITHDRAWAL_MAX_ITEMS, "items": {"$ref": "#/$defs/selection"}}
+            },
+            "$defs": {
+                "identity": {"type": "string", "minLength": 1},
+                "witness": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "provenance": {"type": "object", "additionalProperties": false, "required": ["kind", "actor"], "properties": {"kind": {"enum": ["declared", "observed", "derived", "imported"]}, "actor": {"$ref": "#/$defs/identity"}, "authority_witness": {"$ref": "#/$defs/witness"}}},
+                "selection": {"type": "object", "additionalProperties": false, "required": ["assertion_id", "expected_revision_id", "expected_content_witness", "revision_id", "recorded_at", "provenance", "actor", "authority_witness", "rationale"], "properties": {"assertion_id": {"$ref": "#/$defs/identity"}, "expected_revision_id": {"description": "Exact currently selected assertion revision; stale heads reject the whole transaction.", "$ref": "#/$defs/identity"}, "expected_content_witness": {"$ref": "#/$defs/witness"}, "revision_id": {"description": "Identity for the new withdrawn revision.", "$ref": "#/$defs/identity"}, "recorded_at": {"$ref": "#/$defs/identity"}, "provenance": {"$ref": "#/$defs/provenance"}, "actor": {"$ref": "#/$defs/identity"}, "authority_witness": {"$ref": "#/$defs/witness"}, "rationale": {"$ref": "#/$defs/identity"}}}
             }
         }),
+        examples: include_examples
+            .then(|| vec![withdrawal_example()])
+            .unwrap_or_default(),
+        authorization: AtomicIntentWithdrawalAuthorization {
+            planning_is_write_free_and_not_authorization: true,
+            apply_requires_the_exact_digest_bound_plan: true,
+            separate_elements_approval_record_required: false,
+            caller_is_responsible_for_external_authorization: true,
+        },
         semantics: AtomicIntentWithdrawalSemantics {
             exact_current_revision_witnesses_required: true,
             expansion_is_explicit_and_bounded: true,
@@ -98,6 +123,14 @@ pub fn contract() -> AtomicIntentWithdrawalContract {
             apply_is_one_compare_and_set_append: true,
         },
     }
+}
+
+fn withdrawal_example() -> Value {
+    json!({
+        "schema_version": ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION,
+        "withdrawals": [{"assertion_id": "plan:system", "expected_revision_id": "assertion-revision:system:1", "expected_content_witness": "sha256:acae41cc4d20efe1fddcee6ce4c980eba327c5d73da9920e8dc16c2de98b3f22", "revision_id": "assertion-revision:system:2", "recorded_at": "2026-08-05T12:00:00Z", "provenance": {"kind": "declared", "actor": "user:architect"}, "actor": "user:architect", "authority_witness": "sha256:9999999999999999999999999999999999999999999999999999999999999999", "rationale": "withdrawal:reviewed"}],
+        "expansion": []
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -955,6 +988,44 @@ mod tests {
             authority_witness: ContentWitness::new(format!("sha256:{}", "9".repeat(64))).unwrap(),
             rationale: V6Identity::new("withdrawal:reviewed").unwrap(),
         }
+    }
+
+    #[test]
+    fn expert_contract_example_is_a_complete_production_plan_request() {
+        let contract = contract(true);
+        assert_eq!(contract.bounds.maximum_items, 32);
+        assert_eq!(contract.examples.len(), 1);
+        assert!(
+            contract.request_schema["properties"]["withdrawals"]["items"]
+                .get("$ref")
+                .is_some()
+        );
+        assert!(
+            contract.request_schema["$defs"]["selection"]["properties"]["expected_content_witness"]
+                .is_object()
+        );
+        let root = tempdir().unwrap();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        fs::write(&authority, FIXTURE).unwrap();
+        let request: AtomicIntentWithdrawalRequest =
+            serde_json::from_value(contract.examples[0].clone()).unwrap();
+        let plan = plan_withdrawal(root.path(), request).unwrap();
+        assert_eq!(
+            plan.withdrawn_assertion_ids,
+            vec![V6Identity::new("plan:system").unwrap()]
+        );
+        assert_eq!(plan.derived_correspondences.len(), 1);
+        assert!(
+            contract
+                .authorization
+                .planning_is_write_free_and_not_authorization
+        );
+        assert!(
+            !contract
+                .authorization
+                .separate_elements_approval_record_required
+        );
     }
 
     #[test]

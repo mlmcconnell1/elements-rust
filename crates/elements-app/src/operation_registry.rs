@@ -299,6 +299,16 @@ impl OperationBounds {
             supports_continuation: true,
         }
     }
+
+    const fn atomic_intent() -> Self {
+        Self {
+            default_items: 1,
+            maximum_items: 32,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: false,
+        }
+    }
 }
 
 /// How current repository state affects the operation.
@@ -680,7 +690,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.atomic-intent-addition.apply.request/1.0",
         "elements.atomic-intent-addition.apply.response/1.0",
         MutabilityClass::GuardedMutation,
-        OperationBounds::collection(),
+        OperationBounds::atomic_intent(),
         FreshnessPolicy::RequireCurrent,
         EvidenceCapability::Intrinsic,
         &[
@@ -698,7 +708,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.atomic-intent-addition.plan.request/1.0",
         "elements.atomic-intent-addition.plan.response/1.0",
         MutabilityClass::Preview,
-        OperationBounds::collection(),
+        OperationBounds::atomic_intent(),
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Intrinsic,
         &[
@@ -716,7 +726,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.atomic-intent-withdrawal.apply.request/1.0",
         "elements.atomic-intent-withdrawal.apply.response/1.0",
         MutabilityClass::GuardedMutation,
-        OperationBounds::collection(),
+        OperationBounds::atomic_intent(),
         FreshnessPolicy::RequireCurrent,
         EvidenceCapability::Intrinsic,
         &[
@@ -734,7 +744,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         "elements.atomic-intent-withdrawal.plan.request/1.0",
         "elements.atomic-intent-withdrawal.plan.response/1.0",
         MutabilityClass::Preview,
-        OperationBounds::collection(),
+        OperationBounds::atomic_intent(),
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Intrinsic,
         &[
@@ -1287,13 +1297,17 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
                     OperationId::ArchitectureIntentAdditionPlan
                     | OperationId::ArchitectureIntentAdditionApply => {
                         Some(CapabilityContract::AtomicIntentAddition(
-                            crate::atomic_intent_addition::contract(),
+                            crate::atomic_intent_addition::contract(
+                                detail == CapabilityDetailMode::Expert,
+                            ),
                         ))
                     }
                     OperationId::ArchitectureIntentWithdrawalPlan
                     | OperationId::ArchitectureIntentWithdrawalApply => {
                         Some(CapabilityContract::AtomicIntentWithdrawal(
-                            crate::atomic_intent_withdrawal::contract(),
+                            crate::atomic_intent_withdrawal::contract(
+                                detail == CapabilityDetailMode::Expert,
+                            ),
                         ))
                     }
                     OperationId::ArchitectureCorrespondencePlan => {
@@ -1319,66 +1333,118 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
             maximum_output_bytes: MAX_CAPABILITY_DISCOVERY_BYTES,
         },
         operations,
-        recipes: vec![CapabilityRecipe {
-            recipe_id: "brownfield.intent-correspondence-review",
-            description: "Review observed counterparts as non-normative evidence for a proposed or accepted intent assertion.",
-            steps: vec![
-                CapabilityRecipeStep {
-                    sequence: 1,
-                    operation_id: "architecture.mutation.plan",
-                    purpose: "Propose the exact intent assertion revision.",
-                    required_before: vec![],
-                },
-                CapabilityRecipeStep {
-                    sequence: 2,
-                    operation_id: "architecture.correspondence.candidates",
-                    purpose: "Inspect bounded observed candidates without selecting one.",
-                    required_before: vec!["architecture.mutation.plan"],
-                },
-                CapabilityRecipeStep {
-                    sequence: 3,
-                    operation_id: "architecture.correspondence.plan",
-                    purpose: "Prepare exact elements.correspondence/2.0 evidence pinned to the assertion revision.",
-                    required_before: vec![
-                        "architecture.mutation.plan",
-                        "architecture.correspondence.candidates",
-                    ],
-                },
-                CapabilityRecipeStep {
-                    sequence: 4,
-                    operation_id: "architecture.mutation.approve",
-                    purpose: "Accept, defer, or reject the intent assertion separately.",
-                    required_before: vec!["architecture.mutation.plan"],
-                },
-                CapabilityRecipeStep {
-                    sequence: 5,
-                    operation_id: "architecture.correspondence.approve",
-                    purpose: "Decide correspondence evidence separately from intent acceptance.",
-                    required_before: vec!["architecture.correspondence.plan"],
-                },
-                CapabilityRecipeStep {
-                    sequence: 6,
-                    operation_id: "architecture.correspondence.apply",
-                    purpose: "Apply accepted correspondence evidence and then reconcile.",
-                    required_before: vec!["architecture.correspondence.approve"],
-                },
-                CapabilityRecipeStep {
-                    sequence: 7,
-                    operation_id: "architecture.reconcile",
-                    purpose: "Evaluate the accepted intent against current witnessed observations.",
-                    required_before: vec![
-                        "architecture.mutation.approve",
-                        "architecture.correspondence.apply",
-                    ],
-                },
-            ],
-            decision_boundaries: vec![
-                "correspondence remains evidence rather than normative architecture while the referenced intent is unaccepted",
-                "accepting intent does not implicitly apply correspondence",
-                "applying correspondence does not implicitly accept intent",
-                "a later intent revision makes evidence pinned to the prior revision stale",
-            ],
-        }],
+        recipes: vec![
+            CapabilityRecipe {
+                recipe_id: "brownfield.intent-correspondence-review",
+                description: "Review observed counterparts as non-normative evidence for a proposed or accepted intent assertion.",
+                steps: vec![
+                    CapabilityRecipeStep {
+                        sequence: 1,
+                        operation_id: "architecture.mutation.plan",
+                        purpose: "Propose the exact intent assertion revision.",
+                        required_before: vec![],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 2,
+                        operation_id: "architecture.correspondence.candidates",
+                        purpose: "Inspect bounded observed candidates without selecting one.",
+                        required_before: vec!["architecture.mutation.plan"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 3,
+                        operation_id: "architecture.correspondence.plan",
+                        purpose: "Prepare exact elements.correspondence/2.0 evidence pinned to the assertion revision.",
+                        required_before: vec![
+                            "architecture.mutation.plan",
+                            "architecture.correspondence.candidates",
+                        ],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 4,
+                        operation_id: "architecture.mutation.approve",
+                        purpose: "Accept, defer, or reject the intent assertion separately.",
+                        required_before: vec!["architecture.mutation.plan"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 5,
+                        operation_id: "architecture.correspondence.approve",
+                        purpose: "Decide correspondence evidence separately from intent acceptance.",
+                        required_before: vec!["architecture.correspondence.plan"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 6,
+                        operation_id: "architecture.correspondence.apply",
+                        purpose: "Apply accepted correspondence evidence and then reconcile.",
+                        required_before: vec!["architecture.correspondence.approve"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 7,
+                        operation_id: "architecture.reconcile",
+                        purpose: "Evaluate the accepted intent against current witnessed observations.",
+                        required_before: vec![
+                            "architecture.mutation.approve",
+                            "architecture.correspondence.apply",
+                        ],
+                    },
+                ],
+                decision_boundaries: vec![
+                    "correspondence remains evidence rather than normative architecture while the referenced intent is unaccepted",
+                    "accepting intent does not implicitly apply correspondence",
+                    "applying correspondence does not implicitly accept intent",
+                    "a later intent revision makes evidence pinned to the prior revision stale",
+                ],
+            },
+            CapabilityRecipe {
+                recipe_id: "atomic.proposed-intent-addition",
+                description: "Preview and atomically append a bounded graph of proposed intent with optional exact correspondence evidence.",
+                steps: vec![
+                    CapabilityRecipeStep {
+                        sequence: 1,
+                        operation_id: "architecture.intent.addition.plan",
+                        purpose: "Construct and review the complete prospective graph; this write-free plan is not authorization.",
+                        required_before: vec![],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 2,
+                        operation_id: "architecture.intent.addition.apply",
+                        purpose: "Apply the exact digest-bound plan after the caller obtains any required external authorization.",
+                        required_before: vec!["architecture.intent.addition.plan"],
+                    },
+                ],
+                decision_boundaries: vec![
+                    "planning is write-free and does not authorize application",
+                    "Elements requires the exact digest-bound plan but does not retain a separate approval record for this workflow",
+                    "the caller is responsible for any external authorization before apply",
+                    "applied assertions remain proposed and require a separate lifecycle acceptance decision",
+                    "correspondence application in the batch does not accept intent",
+                ],
+            },
+            CapabilityRecipe {
+                recipe_id: "atomic.intent-withdrawal",
+                description: "Preview and atomically withdraw explicitly selected current assertions while deriving mandatory correspondence clearing.",
+                steps: vec![
+                    CapabilityRecipeStep {
+                        sequence: 1,
+                        operation_id: "architecture.intent.withdrawal.plan",
+                        purpose: "Select exact current assertion heads and review all requested and derived revisions; this write-free plan is not authorization.",
+                        required_before: vec![],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 2,
+                        operation_id: "architecture.intent.withdrawal.apply",
+                        purpose: "Apply the exact digest-bound plan after the caller obtains any required external authorization.",
+                        required_before: vec!["architecture.intent.withdrawal.plan"],
+                    },
+                ],
+                decision_boundaries: vec![
+                    "planning is write-free and does not authorize withdrawal",
+                    "Elements requires the exact digest-bound plan but does not retain a separate approval record for this workflow",
+                    "the caller is responsible for any external authorization before apply",
+                    "only withdrawals and explicit expansion selections are traversed",
+                    "selected primary correspondence clearing is mandatory and atomic with withdrawal",
+                ],
+            },
+        ],
     }
 }
 
@@ -1754,5 +1820,36 @@ mod tests {
                     == "accepting intent does not implicitly apply correspondence")
         );
         assert!(document.encoded_size().unwrap() <= MAX_CAPABILITY_DISCOVERY_BYTES);
+        for operation_id in [
+            "architecture.intent.addition.plan",
+            "architecture.intent.addition.apply",
+            "architecture.intent.withdrawal.plan",
+            "architecture.intent.withdrawal.apply",
+        ] {
+            let operation = wire["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|operation| operation["operation_id"] == operation_id)
+                .unwrap();
+            assert_eq!(operation["bounds"]["maximum_items"], 32);
+            assert_eq!(operation["bounds"]["supports_continuation"], false);
+            assert_eq!(
+                operation["contract"]["examples"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(
+                operation["contract"]["authorization"]["planning_is_write_free_and_not_authorization"],
+                true
+            );
+        }
+        let recipe_ids = wire["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|recipe| recipe["recipe_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(recipe_ids.contains(&"atomic.proposed-intent-addition"));
+        assert!(recipe_ids.contains(&"atomic.intent-withdrawal"));
     }
 }

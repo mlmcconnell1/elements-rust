@@ -72,7 +72,7 @@ pub fn contract(include_examples: bool) -> CorrespondenceContract {
 }
 
 #[allow(clippy::too_many_lines)] // Kept together as one auditable production construction contract.
-fn request_schema() -> Value {
+pub(crate) fn request_schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",

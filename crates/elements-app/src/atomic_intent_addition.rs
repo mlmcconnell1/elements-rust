@@ -47,7 +47,17 @@ pub struct AtomicIntentAdditionContract {
     pub description: &'static str,
     pub bounds: AtomicIntentAdditionContractBounds,
     pub request_schema: Value,
+    pub examples: Vec<Value>,
     pub semantics: AtomicIntentAdditionSemantics,
+    pub authorization: AtomicIntentAdditionAuthorization,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct AtomicIntentAdditionAuthorization {
+    pub planning_is_write_free_and_not_authorization: bool,
+    pub apply_requires_the_exact_digest_bound_plan: bool,
+    pub separate_elements_approval_record_required: bool,
+    pub lifecycle_acceptance_remains_separate: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -67,7 +77,7 @@ pub struct AtomicIntentAdditionSemantics {
 }
 
 #[must_use]
-pub fn contract() -> AtomicIntentAdditionContract {
+pub fn contract(include_examples: bool) -> AtomicIntentAdditionContract {
     AtomicIntentAdditionContract {
         schema_version: ATOMIC_INTENT_ADDITION_SCHEMA_VERSION,
         plan_schema_version: ATOMIC_INTENT_ADDITION_PLAN_SCHEMA_VERSION,
@@ -77,16 +87,16 @@ pub fn contract() -> AtomicIntentAdditionContract {
             maximum_derived_records: ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS,
             maximum_encoded_bytes: ATOMIC_INTENT_ADDITION_MAX_BYTES,
         },
-        request_schema: json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["schema_version", "proposals"],
-            "properties": {
-                "schema_version": {"const": ATOMIC_INTENT_ADDITION_SCHEMA_VERSION},
-                "proposals": {"type": "array", "minItems": 1, "maxItems": ATOMIC_INTENT_ADDITION_MAX_ITEMS},
-                "correspondences": {"type": "array", "maxItems": ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS}
-            }
-        }),
+        request_schema: addition_request_schema(),
+        examples: include_examples
+            .then(|| vec![addition_example()])
+            .unwrap_or_default(),
+        authorization: AtomicIntentAdditionAuthorization {
+            planning_is_write_free_and_not_authorization: true,
+            apply_requires_the_exact_digest_bound_plan: true,
+            separate_elements_approval_record_required: false,
+            lifecycle_acceptance_remains_separate: true,
+        },
         semantics: AtomicIntentAdditionSemantics {
             resolves_batch_local_references: true,
             preserves_proposed_lifecycle: true,
@@ -95,6 +105,65 @@ pub fn contract() -> AtomicIntentAdditionContract {
             apply_is_one_compare_and_set_append: true,
         },
     }
+}
+
+fn addition_request_schema() -> Value {
+    let mut correspondence = crate::correspondence_request::request_schema();
+    prefix_local_schema_refs(&mut correspondence, "#/$defs/correspondence/$defs/");
+    json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["schema_version", "proposals"],
+            "properties": {
+                "schema_version": {"const": ATOMIC_INTENT_ADDITION_SCHEMA_VERSION},
+                "proposals": {"type": "array", "minItems": 1, "maxItems": ATOMIC_INTENT_ADDITION_MAX_ITEMS, "items": {"$ref": "#/$defs/proposal"}},
+                "correspondences": {"type": "array", "maxItems": ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS, "items": {"type": "object", "additionalProperties": false, "required": ["record"], "properties": {"record": {"$ref": "#/$defs/correspondence"}}}}
+            },
+            "$defs": {
+                "identity": {"type": "string", "minLength": 1},
+                "witness": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "provenance": {"type": "object", "additionalProperties": false, "required": ["kind", "actor"], "properties": {"kind": {"enum": ["declared", "observed", "derived", "imported"]}, "actor": {"$ref": "#/$defs/identity"}, "authority_witness": {"$ref": "#/$defs/witness"}}},
+                "applicability": {"type": "object", "required": ["project_id"], "properties": {"project_id": {"$ref": "#/$defs/identity"}, "semantic_plane": {"$ref": "#/$defs/identity"}, "repository": {"$ref": "#/$defs/identity"}, "revision": {"$ref": "#/$defs/identity"}, "branch": {"$ref": "#/$defs/identity"}, "scope_element_ids": {"type": "array", "items": {"$ref": "#/$defs/identity"}}, "scope_path_patterns": {"type": "array", "items": {"$ref": "#/$defs/identity"}}}, "additionalProperties": true},
+                "endpoint": {"oneOf": [{"type": "object", "additionalProperties": false, "required": ["planned_element_id"], "properties": {"planned_element_id": {"$ref": "#/$defs/identity"}}}, {"type": "object", "additionalProperties": false, "required": ["selector"], "properties": {"selector": {"type": "object"}}}]},
+                "target": {"oneOf": [
+                    {"type": "object", "required": ["kind", "name", "element_kind", "direct_realization"], "properties": {"kind": {"const": "node"}, "name": {"type": "string"}, "element_kind": {"$ref": "#/$defs/identity"}, "direct_realization": {"enum": ["unasserted", "permitted", "required"]}}, "additionalProperties": true},
+                    {"type": "object", "required": ["kind", "source", "target", "relationship_type_id", "strength", "match"], "properties": {"kind": {"const": "relationship"}, "source": {"$ref": "#/$defs/endpoint"}, "target": {"$ref": "#/$defs/endpoint"}, "relationship_type_id": {"type": "string"}, "strength": {"enum": ["required", "prohibited"]}, "match": {"type": "object"}}, "additionalProperties": true},
+                    {"type": "object", "required": ["kind", "ancestor", "descendant", "match"], "properties": {"kind": {"const": "placement"}, "ancestor": {"$ref": "#/$defs/endpoint"}, "descendant": {"$ref": "#/$defs/endpoint"}, "match": {"enum": ["direct", "descendant_path"]}}, "additionalProperties": true},
+                    {"type": "object", "required": ["kind", "subject", "relationship_type_id", "direction", "minimum", "maximum", "membership"], "properties": {"kind": {"const": "cardinality"}, "subject": {"$ref": "#/$defs/endpoint"}, "relationship_type_id": {"type": "string"}, "direction": {"enum": ["incoming", "outgoing"]}, "minimum": {"type": "integer", "minimum": 0}, "maximum": {"oneOf": [{"type": "integer", "minimum": 0}, {"const": "unbounded"}]}, "membership": {"enum": ["open", "closed"]}}, "additionalProperties": true}
+                ]},
+                "proposal": {"type": "object", "additionalProperties": false, "required": ["assertion_id", "revision_id", "recorded_at", "project_id", "applicability", "provenance", "rationale", "target"], "properties": {"assertion_id": {"$ref": "#/$defs/identity"}, "revision_id": {"$ref": "#/$defs/identity"}, "recorded_at": {"$ref": "#/$defs/identity"}, "project_id": {"$ref": "#/$defs/identity"}, "applicability": {"$ref": "#/$defs/applicability"}, "provenance": {"$ref": "#/$defs/provenance"}, "rationale": {"type": "string", "minLength": 1}, "target": {"$ref": "#/$defs/target"}, "realization_work_refs": {"type": "array"}}},
+                "correspondence": correspondence
+            }
+    })
+}
+
+fn prefix_local_schema_refs(value: &mut Value, prefix: &str) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(reference)) = map.get_mut("$ref") {
+                if let Some(name) = reference.strip_prefix("#/$defs/") {
+                    *reference = format!("{prefix}{name}");
+                }
+            }
+            for child in map.values_mut() {
+                prefix_local_schema_refs(child, prefix);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                prefix_local_schema_refs(item, prefix);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn addition_example() -> Value {
+    json!({
+        "schema_version": ATOMIC_INTENT_ADDITION_SCHEMA_VERSION,
+        "proposals": [{"assertion_id": "plan:new-service", "revision_id": "assertion-revision:new-service:1", "recorded_at": "2026-08-05T12:00:00Z", "project_id": "project:test", "applicability": {"project_id": "project:test", "semantic_plane": "semantic"}, "provenance": {"kind": "declared", "actor": "user:architect"}, "rationale": "Propose a service boundary", "target": {"kind": "node", "name": "New service", "element_kind": "semantic/package", "direct_realization": "required"}, "realization_work_refs": []}],
+        "correspondences": []
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -953,6 +1022,41 @@ mod tests {
             proposals,
             correspondences: Vec::new(),
         }
+    }
+
+    #[test]
+    fn expert_contract_example_is_a_complete_production_plan_request() {
+        let contract = contract(true);
+        assert_eq!(contract.bounds.maximum_items, 32);
+        assert_eq!(contract.examples.len(), 1);
+        assert!(
+            contract.request_schema["properties"]["proposals"]["items"]
+                .get("$ref")
+                .is_some()
+        );
+        assert!(
+            contract.request_schema["$defs"]["correspondence"]["properties"]["snapshot"]
+                .is_object()
+        );
+        let request: AtomicIntentAdditionRequest =
+            serde_json::from_value(contract.examples[0].clone()).unwrap();
+        let root = tempdir().unwrap();
+        let plan = plan_addition(root.path(), request).unwrap();
+        assert_eq!(plan.requested_assertions.len(), 1);
+        assert_eq!(
+            plan.unmatched_required_assertion_ids,
+            vec![identity("plan:new-service")]
+        );
+        assert!(
+            contract
+                .authorization
+                .planning_is_write_free_and_not_authorization
+        );
+        assert!(
+            !contract
+                .authorization
+                .separate_elements_approval_record_required
+        );
     }
 
     #[test]
