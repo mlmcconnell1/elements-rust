@@ -68,6 +68,10 @@ fn correspondence_can_be_planned_and_applied_through_the_cli() {
         String::from_utf8_lossy(&first_plan.stderr)
     );
     let first_plan: Value = serde_json::from_slice(&first_plan.stdout).unwrap();
+    assert_eq!(
+        first_plan["unmatched_required_assertion_ids"],
+        json!(["plan:new-system"])
+    );
     let assertion = &first_plan["requested_assertions"][0];
 
     let mut with_correspondence = request;
@@ -116,6 +120,42 @@ fn correspondence_can_be_planned_and_applied_through_the_cli() {
             "recorded_at": "2026-08-05T06:00:00Z"
         }
     }]);
+
+    let mut stale_evidence = with_correspondence.clone();
+    stale_evidence["correspondences"][0]["record"]["candidates"][0]["observed_state_witness"] =
+        json!("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    write_json(&request_path, &stale_evidence);
+    let rejected_stale = run(
+        root.path(),
+        &[
+            "intent-addition-plan",
+            "--input",
+            request_path.to_str().unwrap(),
+            "--repo",
+            root.path().to_str().unwrap(),
+        ],
+    );
+    assert!(!rejected_stale.status.success());
+    assert_eq!(
+        fs::read(elements.join("elements.v6.jsonl")).unwrap(),
+        include_bytes!("../../../testdata/specification-v6/wire-contracts.jsonl")
+    );
+
+    let mut forbidden_unasserted = with_correspondence.clone();
+    forbidden_unasserted["proposals"][0]["target"]["direct_realization"] = json!("unasserted");
+    write_json(&request_path, &forbidden_unasserted);
+    let rejected_policy = run(
+        root.path(),
+        &[
+            "intent-addition-plan",
+            "--input",
+            request_path.to_str().unwrap(),
+            "--repo",
+            root.path().to_str().unwrap(),
+        ],
+    );
+    assert!(!rejected_policy.status.success());
+
     write_json(&request_path, &with_correspondence);
 
     let plan = run(

@@ -390,31 +390,25 @@ pub fn apply_addition(
         receipt.plan_digest == plan.plan_digest
             && receipt.source_content_witness_before == plan.source_content_witness
     }) {
-        if actual_source != receipt.source_content_witness_after {
+        let committed = expected_authority_after(plan, &source)?;
+        if committed.is_empty()
+            || bytes_witness(&committed)? != receipt.source_content_witness_after
+        {
             return Err(conflict(
-                "atomic addition receipt does not match the current authority",
+                "atomic addition receipt does not match retained authority",
             ));
         }
         return Ok(response_from_receipt("already_applied", receipt));
     }
-    if source.ends_with(plan.append_jsonl.as_bytes())
-        && actual_source != plan.source_content_witness
-    {
-        let append_start = source.len().saturating_sub(plan.append_jsonl.len());
-        let exact_prefix = &source[..append_start];
-        let prefix_matches = bytes_witness(exact_prefix)? == plan.source_content_witness
-            || (exact_prefix.last() == Some(&b'\n')
-                && bytes_witness(&exact_prefix[..exact_prefix.len() - 1])?
-                    == plan.source_content_witness);
-        if prefix_matches {
-            let receipt = application_receipt(
-                plan,
-                &source,
-                AtomicIntentAdditionApplicationOutcome::RecoveredReceipt,
-            )?;
-            append_receipt(&receipt_path, &receipt)?;
-            return Ok(response_from_receipt("recovered_receipt", &receipt));
-        }
+    let committed = expected_authority_after(plan, &source)?;
+    if actual_source != plan.source_content_witness && !committed.is_empty() {
+        let receipt = application_receipt(
+            plan,
+            &committed,
+            AtomicIntentAdditionApplicationOutcome::RecoveredReceipt,
+        )?;
+        append_receipt(&receipt_path, &receipt)?;
+        return Ok(response_from_receipt("recovered_receipt", &receipt));
     }
     if actual_source != plan.source_content_witness {
         let retained = decode_records(&source, &authority_path)?;
@@ -617,6 +611,26 @@ fn plan_revision_ids(plan: &AtomicIntentAdditionPlan) -> BTreeSet<&str> {
                 .map(|record| record.revision_id.as_str()),
         )
         .collect()
+}
+
+fn expected_authority_after(
+    plan: &AtomicIntentAdditionPlan,
+    current: &[u8],
+) -> Result<Vec<u8>, MachineError> {
+    let append = plan.append_jsonl.as_bytes();
+    for (start, candidate) in current.windows(append.len()).enumerate() {
+        if candidate != append {
+            continue;
+        }
+        let prefix = &current[..start];
+        let exact = bytes_witness(prefix)? == plan.source_content_witness;
+        let inserted_newline = prefix.last() == Some(&b'\n')
+            && bytes_witness(&prefix[..prefix.len() - 1])? == plan.source_content_witness;
+        if exact || inserted_newline {
+            return Ok(current[..start + append.len()].to_vec());
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn application_receipt(
@@ -962,6 +976,7 @@ mod tests {
         let right = plan_addition(root.path(), second).unwrap();
         assert_eq!(left.plan_digest, right.plan_digest);
         assert_eq!(left.requested_assertions.len(), 3);
+        assert!(left.unmatched_required_assertion_ids.is_empty());
         assert_eq!(
             left.hierarchy[2].referenced_assertion_ids,
             vec!["plan:a", "plan:b"]
@@ -1051,6 +1066,102 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn durable_receipt_supports_exact_retry_after_later_valid_append() {
+        let root = tempdir().unwrap();
+        let first = plan_addition(
+            root.path(),
+            request(vec![proposal(
+                "plan:a",
+                "assertion-revision:a:1",
+                node("A"),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(
+            apply_addition(root.path(), &first).unwrap().status,
+            "applied"
+        );
+        let second = plan_addition(
+            root.path(),
+            request(vec![proposal(
+                "plan:b",
+                "assertion-revision:b:1",
+                node("B"),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(
+            apply_addition(root.path(), &second).unwrap().status,
+            "applied"
+        );
+        assert_eq!(
+            apply_addition(root.path(), &first).unwrap().status,
+            "already_applied"
+        );
+        assert_eq!(
+            load_receipts(&root.path().join(DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn item_bound_stale_apply_and_partial_history_preserve_atomicity() {
+        let root = tempdir().unwrap();
+        let oversized = (0..=ATOMIC_INTENT_ADDITION_MAX_ITEMS)
+            .map(|index| {
+                proposal(
+                    &format!("plan:{index}"),
+                    &format!("assertion-revision:{index}:1"),
+                    node(&format!("Node {index}")),
+                )
+            })
+            .collect();
+        assert_eq!(
+            plan_addition(root.path(), request(oversized))
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidInput
+        );
+        assert!(!root.path().join(DEFAULT_V6_AUTHORITY).exists());
+        let mut oversized_bytes = proposal(
+            "plan:oversized",
+            "assertion-revision:oversized:1",
+            node("Oversized"),
+        );
+        oversized_bytes.rationale = "x".repeat(ATOMIC_INTENT_ADDITION_MAX_BYTES);
+        assert_eq!(
+            plan_addition(root.path(), request(vec![oversized_bytes]))
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidInput
+        );
+        assert!(!root.path().join(DEFAULT_V6_AUTHORITY).exists());
+
+        let plan = plan_addition(
+            root.path(),
+            request(vec![
+                proposal("plan:a", "assertion-revision:a:1", node("A")),
+                proposal("plan:b", "assertion-revision:b:1", node("B")),
+            ]),
+        )
+        .unwrap();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        fs::write(&authority, b"\n").unwrap();
+        assert_eq!(
+            apply_addition(root.path(), &plan).unwrap_err().kind,
+            ErrorKind::StaleState
+        );
+
+        let first_line_end = plan.append_jsonl.find('\n').unwrap() + 1;
+        fs::write(&authority, &plan.append_jsonl.as_bytes()[..first_line_end]).unwrap();
+        let error = apply_addition(root.path(), &plan).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
     }
 
     #[test]
