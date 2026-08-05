@@ -853,6 +853,10 @@ enum PrimaryCommand {
     IntentAdditionPlan(PrimaryPlanCli),
     /// Apply one exact atomic proposed-intent addition plan.
     IntentAdditionApply(PrimaryApplyCli),
+    /// Preview a bounded atomic intent withdrawal and correspondence clearing.
+    IntentWithdrawalPlan(PrimaryPlanCli),
+    /// Apply one exact atomic intent withdrawal plan.
+    IntentWithdrawalApply(PrimaryApplyCli),
     /// Discover retained reconciliation checkpoint history.
     Checkpoint(PrimaryCheckpointCli),
     /// Extract deterministic architecture facts from a repository.
@@ -3271,6 +3275,30 @@ fn run_primary_intent_addition_apply(
     write_primary_json(&response, stdout)
 }
 
+fn run_primary_intent_withdrawal_plan(
+    options: &PrimaryPlanCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request: arch_app::atomic_intent_withdrawal::AtomicIntentWithdrawalRequest =
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let plan = arch_app::atomic_intent_withdrawal::plan_withdrawal(&root, request)?;
+    write_primary_json(&plan, stdout)
+}
+
+fn run_primary_intent_withdrawal_apply(
+    options: &PrimaryApplyCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let plan: arch_app::atomic_intent_withdrawal::AtomicIntentWithdrawalPlan =
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let response = arch_app::atomic_intent_withdrawal::apply_withdrawal(&root, &plan)?;
+    write_primary_json(&response, stdout)
+}
+
 fn run_primary_approve(
     options: &PrimaryApproveCli,
     working_directory: &Path,
@@ -3804,6 +3832,18 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::IntentWithdrawalPlan(options) => {
+            return match run_primary_intent_withdrawal_plan(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::IntentWithdrawalApply(options) => {
+            return match run_primary_intent_withdrawal_apply(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Correspondence(options) => {
             return match run_primary_correspondence(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -3942,6 +3982,8 @@ fn run_primary(
         | PrimaryCommand::BatchApply(_)
         | PrimaryCommand::IntentAdditionPlan(_)
         | PrimaryCommand::IntentAdditionApply(_)
+        | PrimaryCommand::IntentWithdrawalPlan(_)
+        | PrimaryCommand::IntentWithdrawalApply(_)
         | PrimaryCommand::Reconcile(_)
         | PrimaryCommand::Explain(_)
         | PrimaryCommand::Checkpoint(_) => {

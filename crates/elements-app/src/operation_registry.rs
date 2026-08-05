@@ -34,6 +34,8 @@ pub enum OperationId {
     ArchitectureExplain,
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
+    ArchitectureIntentWithdrawalApply,
+    ArchitectureIntentWithdrawalPlan,
     ArchitectureLensList,
     ArchitectureMutationApply,
     ArchitectureMutationApprove,
@@ -81,6 +83,8 @@ impl OperationId {
             Self::ArchitectureExplain => "architecture.explain",
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
+            Self::ArchitectureIntentWithdrawalApply => "architecture.intent.withdrawal.apply",
+            Self::ArchitectureIntentWithdrawalPlan => "architecture.intent.withdrawal.plan",
             Self::ArchitectureLensList => "architecture.lens.list",
             Self::ArchitectureMutationApply => "architecture.mutation.apply",
             Self::ArchitectureMutationApprove => "architecture.mutation.approve",
@@ -141,6 +145,9 @@ impl OperationId {
             | Self::ArchitectureMutationBatchApprove
             | Self::ArchitectureMutationBatchPlan => ApplicationService::ArchitectureDecisionGate,
             Self::ArchitectureIntentAdditionApply | Self::ArchitectureIntentAdditionPlan => {
+                ApplicationService::ArchitectureDecisionGate
+            }
+            Self::ArchitectureIntentWithdrawalApply | Self::ArchitectureIntentWithdrawalPlan => {
                 ApplicationService::ArchitectureDecisionGate
             }
             Self::ChangeAnchorList | Self::ChangeResolve => ApplicationService::ChangeProvider,
@@ -435,6 +442,7 @@ pub struct CapabilityDiscoveryOperation {
 pub enum CapabilityContract {
     Architecture(crate::architecture_request::MutationPlanContract),
     AtomicIntentAddition(crate::atomic_intent_addition::AtomicIntentAdditionContract),
+    AtomicIntentWithdrawal(crate::atomic_intent_withdrawal::AtomicIntentWithdrawalContract),
     Correspondence(crate::correspondence_request::CorrespondenceContract),
 }
 
@@ -698,6 +706,42 @@ static OPERATIONS: &[OperationDescriptor] = &[
             binding(
                 Transport::Session,
                 "architecture.intent.addition.plan",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentWithdrawalApply,
+        "elements.atomic-intent-withdrawal.apply.request/1.0",
+        "elements.atomic-intent-withdrawal.apply.response/1.0",
+        MutabilityClass::GuardedMutation,
+        OperationBounds::collection(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-withdrawal-apply", None),
+            binding(
+                Transport::Session,
+                "architecture.intent.withdrawal.apply",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentWithdrawalPlan,
+        "elements.atomic-intent-withdrawal.plan.request/1.0",
+        "elements.atomic-intent-withdrawal.plan.response/1.0",
+        MutabilityClass::Preview,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-withdrawal-plan", None),
+            binding(
+                Transport::Session,
+                "architecture.intent.withdrawal.plan",
                 None,
             ),
         ],
@@ -1246,6 +1290,12 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
                             crate::atomic_intent_addition::contract(),
                         ))
                     }
+                    OperationId::ArchitectureIntentWithdrawalPlan
+                    | OperationId::ArchitectureIntentWithdrawalApply => {
+                        Some(CapabilityContract::AtomicIntentWithdrawal(
+                            crate::atomic_intent_withdrawal::contract(),
+                        ))
+                    }
                     OperationId::ArchitectureCorrespondencePlan => {
                         Some(CapabilityContract::Correspondence(
                             crate::correspondence_request::contract(
@@ -1373,6 +1423,8 @@ mod tests {
         "architecture.explain",
         "architecture.intent.addition.apply",
         "architecture.intent.addition.plan",
+        "architecture.intent.withdrawal.apply",
+        "architecture.intent.withdrawal.plan",
         "architecture.lens.list",
         "architecture.mutation.apply",
         "architecture.mutation.approve",

@@ -123,6 +123,7 @@ impl RetainedCorrespondences {
             history.sort_by_key(|record| record.revision);
             validate_history(history)?;
         }
+        validate_terminal_primary_selections(&histories, &current_assertions)?;
         Ok(Self {
             histories,
             current_plan_revisions,
@@ -366,6 +367,38 @@ impl RetainedCorrespondences {
             candidate_count: record.candidates.len(),
         }
     }
+}
+
+/// Rejects a selected primary counterpart when the referenced assertion is a
+/// terminal current node. Historical correspondence revisions remain valid;
+/// only the current head is subject to this invariant.
+fn validate_terminal_primary_selections(
+    histories: &BTreeMap<String, Vec<CorrespondenceRevision>>,
+    current_assertions: &[&PlannedArchitectureAssertion],
+) -> Result<(), DomainError> {
+    for record in histories.values().filter_map(|history| history.last()) {
+        let Some(assertion) = current_assertions
+            .iter()
+            .find(|candidate| candidate.assertion_id == record.planned_assertion_id)
+        else {
+            continue;
+        };
+        if matches!(
+            assertion.lifecycle,
+            AssertionLifecycle::Withdrawn
+                | AssertionLifecycle::NotApplicable
+                | AssertionLifecycle::Superseded
+        ) && matches!(assertion.target, PlannedAssertionTarget::Node { .. })
+            && record.selected_primary_element_id.is_some()
+        {
+            return Err(conflict(format!(
+                "current terminal node assertion {:?} cannot retain selected correspondence {:?}",
+                assertion.assertion_id.as_str(),
+                record.correspondence_id.as_str()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn current_assertion_revisions<'a>(
