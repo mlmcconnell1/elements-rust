@@ -1,0 +1,821 @@
+//! Bounded, digest-addressed addition of a prospective v6 intent graph.
+//!
+//! This service deliberately keeps additions proposed.  It validates the
+//! complete prospective graph and any explicitly supplied correspondence
+//! evidence, then appends the resulting records as one compare-and-set write.
+
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
+
+use elements_core::correspondence::RetainedCorrespondences;
+use elements_core::planned_assertions::{
+    AssertionProposal, RetainedAssertions, RevisionAttribution,
+};
+use elements_schema::{
+    ApplicabilityContext, AssertionEndpoint, ContentWitness, CorrespondenceRevision,
+    DirectRealization, PlannedArchitectureAssertion, PlannedAssertionTarget, ProjectId, V6Identity,
+    V6Provenance, V6Record, compute_v6_content_witness, decode_v6_record, validate_v6_records,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{ErrorKind, MachineError};
+
+pub const DEFAULT_V6_AUTHORITY: &str = ".elements/elements.v6.jsonl";
+pub const DEFAULT_V6_OBSERVATIONS: &str = ".elements/elements.observations.jsonl";
+pub const ATOMIC_INTENT_ADDITION_SCHEMA_VERSION: &str = "elements.atomic_intent_addition/1.0";
+pub const ATOMIC_INTENT_ADDITION_PLAN_SCHEMA_VERSION: &str =
+    "elements.atomic_intent_addition_plan/1.0";
+pub const ATOMIC_INTENT_ADDITION_MAX_ITEMS: usize = 32;
+pub const ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS: usize = 64;
+pub const ATOMIC_INTENT_ADDITION_MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AtomicIntentAdditionContract {
+    pub schema_version: &'static str,
+    pub plan_schema_version: &'static str,
+    pub description: &'static str,
+    pub bounds: AtomicIntentAdditionContractBounds,
+    pub request_schema: Value,
+    pub semantics: AtomicIntentAdditionSemantics,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct AtomicIntentAdditionContractBounds {
+    pub maximum_items: usize,
+    pub maximum_derived_records: usize,
+    pub maximum_encoded_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct AtomicIntentAdditionSemantics {
+    pub resolves_batch_local_references: bool,
+    pub preserves_proposed_lifecycle: bool,
+    pub correspondence_is_optional: bool,
+    pub exact_observed_witnesses_required: bool,
+    pub apply_is_one_compare_and_set_append: bool,
+}
+
+#[must_use]
+pub fn contract() -> AtomicIntentAdditionContract {
+    AtomicIntentAdditionContract {
+        schema_version: ATOMIC_INTENT_ADDITION_SCHEMA_VERSION,
+        plan_schema_version: ATOMIC_INTENT_ADDITION_PLAN_SCHEMA_VERSION,
+        description: "Bounded prospective addition of proposed node and relationship assertions with optional exact correspondence evidence.",
+        bounds: AtomicIntentAdditionContractBounds {
+            maximum_items: ATOMIC_INTENT_ADDITION_MAX_ITEMS,
+            maximum_derived_records: ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS,
+            maximum_encoded_bytes: ATOMIC_INTENT_ADDITION_MAX_BYTES,
+        },
+        request_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["schema_version", "proposals"],
+            "properties": {
+                "schema_version": {"const": ATOMIC_INTENT_ADDITION_SCHEMA_VERSION},
+                "proposals": {"type": "array", "minItems": 1, "maxItems": ATOMIC_INTENT_ADDITION_MAX_ITEMS},
+                "correspondences": {"type": "array", "maxItems": ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS}
+            }
+        }),
+        semantics: AtomicIntentAdditionSemantics {
+            resolves_batch_local_references: true,
+            preserves_proposed_lifecycle: true,
+            correspondence_is_optional: true,
+            exact_observed_witnesses_required: true,
+            apply_is_one_compare_and_set_append: true,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtomicIntentAdditionProposal {
+    pub assertion_id: V6Identity,
+    pub revision_id: V6Identity,
+    pub recorded_at: V6Identity,
+    pub project_id: ProjectId,
+    pub applicability: ApplicabilityContext,
+    pub provenance: V6Provenance,
+    pub rationale: String,
+    pub target: PlannedAssertionTarget,
+    #[serde(default)]
+    pub realization_work_refs: Vec<elements_schema::V6RealizationWorkReference>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtomicIntentCorrespondenceDeclaration {
+    pub record: CorrespondenceRevision,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtomicIntentAdditionRequest {
+    pub schema_version: String,
+    pub proposals: Vec<AtomicIntentAdditionProposal>,
+    #[serde(default)]
+    pub correspondences: Vec<AtomicIntentCorrespondenceDeclaration>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AtomicIntentHierarchyItem {
+    pub assertion_id: String,
+    pub target_kind: String,
+    pub referenced_assertion_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AtomicIntentAdditionPlan {
+    pub schema_version: String,
+    pub source_content_witness: ContentWitness,
+    pub plan_digest: ContentWitness,
+    pub requested_assertions: Vec<PlannedArchitectureAssertion>,
+    pub derived_correspondences: Vec<CorrespondenceRevision>,
+    pub unmatched_required_assertion_ids: Vec<V6Identity>,
+    pub hierarchy: Vec<AtomicIntentHierarchyItem>,
+    pub append_jsonl: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AtomicIntentAdditionApplyResponse {
+    pub status: &'static str,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness_before: ContentWitness,
+    pub source_content_witness_after: ContentWitness,
+    pub requested_assertion_ids: Vec<V6Identity>,
+    pub correspondence_revision_ids: Vec<V6Identity>,
+    pub byte_count: usize,
+}
+
+/// Builds a deterministic plan from a complete bounded addition request.
+pub fn plan_addition(
+    repository_root: &Path,
+    request: AtomicIntentAdditionRequest,
+) -> Result<AtomicIntentAdditionPlan, MachineError> {
+    validate_request(&request)?;
+    let authority_path = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let source = read_optional(&authority_path)?;
+    let mut records = decode_records(&source, &authority_path)?;
+    let observations_path = repository_root.join(DEFAULT_V6_OBSERVATIONS);
+    let mut observation_records = Vec::new();
+    if observations_path.is_file() {
+        observation_records = decode_records(
+            &fs::read(&observations_path)
+                .map_err(|error| io_error("read v6 observations", &observations_path, &error))?,
+            &observations_path,
+        )?;
+    }
+    let histories = RetainedAssertions::try_from_records(
+        records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::PlannedAssertion(value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+
+    let mut proposals = request.proposals;
+    proposals.sort_by(|left, right| left.assertion_id.cmp(&right.assertion_id));
+    let mut seen = BTreeSet::new();
+    let mut requested = Vec::with_capacity(proposals.len());
+    let mut prospective_histories = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::PlannedAssertion(value) => Some(value.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut local_histories = histories;
+    for proposal in proposals {
+        if !seen.insert(proposal.assertion_id.to_string()) {
+            return Err(invalid(
+                "atomic addition contains a duplicate assertion identity",
+            ));
+        }
+        if local_histories
+            .current(proposal.assertion_id.as_str())
+            .is_some()
+        {
+            return Err(conflict(format!(
+                "planned assertion {:?} already exists",
+                proposal.assertion_id.as_str()
+            )));
+        }
+        let record = local_histories
+            .preview_proposal(
+                RevisionAttribution {
+                    revision_id: proposal.revision_id,
+                    recorded_at: proposal.recorded_at,
+                    provenance: proposal.provenance,
+                },
+                AssertionProposal {
+                    assertion_id: proposal.assertion_id,
+                    project_id: proposal.project_id,
+                    applicability: proposal.applicability,
+                    rationale: proposal.rationale,
+                    target: proposal.target,
+                    realization_work_refs: proposal.realization_work_refs,
+                },
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+        prospective_histories.push(record.clone());
+        local_histories = RetainedAssertions::try_from_records(prospective_histories.clone())
+            .map_err(|error| invalid(error.to_string()))?;
+        requested.push(record);
+    }
+    if requested.is_empty() {
+        return Err(invalid("atomic addition requires at least one proposal"));
+    }
+    let known_assertions = prospective_histories
+        .iter()
+        .map(|record| record.assertion_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let hierarchy = requested
+        .iter()
+        .map(|record| hierarchy_item(record, &known_assertions))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let requested_ids = requested
+        .iter()
+        .map(|record| record.assertion_id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut declarations = request.correspondences;
+    declarations.sort_by(|left, right| {
+        left.record
+            .correspondence_id
+            .cmp(&right.record.correspondence_id)
+    });
+    let mut correspondence_for = BTreeSet::new();
+    let mut correspondences = Vec::with_capacity(declarations.len());
+    for declaration in declarations {
+        let mut record = declaration.record;
+        if !requested_ids.contains(&record.planned_assertion_id) {
+            return Err(invalid(
+                "correspondence must reference an assertion proposed in this addition",
+            ));
+        }
+        if !correspondence_for.insert(record.planned_assertion_id.to_string()) {
+            return Err(invalid(
+                "atomic addition contains multiple correspondences for one assertion",
+            ));
+        }
+        let assertion = requested
+            .iter()
+            .find(|candidate| candidate.assertion_id == record.planned_assertion_id)
+            .expect("requested correspondence assertion is present");
+        if node_direct_realization(&assertion.target)? == DirectRealization::Unasserted {
+            return Err(invalid(
+                "correspondence is forbidden for a node with unasserted direct realization",
+            ));
+        }
+        if record.planned_assertion_revision_id != assertion.id
+            || record.planned_assertion_witness != assertion.content_witness
+        {
+            return Err(invalid(
+                "correspondence is not pinned to the proposed revision",
+            ));
+        }
+        let whole = V6Record::Correspondence(record.clone());
+        record.content_witness =
+            compute_v6_content_witness(&whole).map_err(|error| internal(error.to_string()))?;
+        correspondences.push(record);
+    }
+    let unmatched_required_assertion_ids = requested
+        .iter()
+        .filter(|record| {
+            matches!(
+                node_direct_realization(&record.target),
+                Ok(DirectRealization::Required)
+            ) && !correspondence_for.contains(record.assertion_id.as_str())
+        })
+        .map(|record| record.assertion_id.clone())
+        .collect::<Vec<_>>();
+
+    records.extend(requested.iter().cloned().map(V6Record::PlannedAssertion));
+    records.extend(
+        correspondences
+            .iter()
+            .cloned()
+            .map(V6Record::Correspondence),
+    );
+    let validation = validate_v6_records(&records_with_observations(
+        records.clone(),
+        &observation_records,
+    ));
+    if let Some(issue) = validation.issues.first() {
+        return Err(invalid(format!("{}: {}", issue.field, issue.message)));
+    }
+    RetainedCorrespondences::try_from_records(records_with_observations(
+        records.clone(),
+        &observation_records,
+    ))
+    .map_err(|error| invalid(error.to_string()))?;
+    let append_jsonl = canonical_append(&requested, &correspondences)?;
+    let source_content_witness = bytes_witness(&source)?;
+    let mut plan = AtomicIntentAdditionPlan {
+        schema_version: ATOMIC_INTENT_ADDITION_PLAN_SCHEMA_VERSION.into(),
+        source_content_witness,
+        plan_digest: zero_witness(),
+        requested_assertions: requested,
+        derived_correspondences: correspondences,
+        unmatched_required_assertion_ids,
+        hierarchy,
+        append_jsonl,
+    };
+    plan.plan_digest = plan_digest(&plan)?;
+    validate_plan_bound(&plan)?;
+    Ok(plan)
+}
+
+/// Applies an exact plan as one append, or returns an unchanged success on retry.
+pub fn apply_addition(
+    repository_root: &Path,
+    plan: &AtomicIntentAdditionPlan,
+) -> Result<AtomicIntentAdditionApplyResponse, MachineError> {
+    validate_plan_bound(plan)?;
+    if plan.plan_digest != plan_digest(plan)? {
+        return Err(invalid(
+            "atomic addition plan digest does not match its content",
+        ));
+    }
+    let authority_path = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let _lock = acquire_lock(&authority_path)?;
+    let source = read_optional(&authority_path)?;
+    let actual_source = bytes_witness(&source)?;
+    let all_ids = plan_revision_ids(plan);
+    let expected_append =
+        canonical_append(&plan.requested_assertions, &plan.derived_correspondences)?;
+    if expected_append != plan.append_jsonl {
+        return Err(invalid("atomic addition append bytes are not canonical"));
+    }
+    if source.ends_with(plan.append_jsonl.as_bytes())
+        && actual_source != plan.source_content_witness
+    {
+        let append_start = source.len().saturating_sub(plan.append_jsonl.len());
+        let exact_prefix = &source[..append_start];
+        let prefix_matches = bytes_witness(exact_prefix)? == plan.source_content_witness
+            || (exact_prefix.last() == Some(&b'\n')
+                && bytes_witness(&exact_prefix[..exact_prefix.len() - 1])?
+                    == plan.source_content_witness);
+        if prefix_matches {
+            return Ok(apply_response("already_applied", plan, &source));
+        }
+    }
+    if actual_source != plan.source_content_witness {
+        let retained = decode_records(&source, &authority_path)?;
+        if retained.iter().any(|record| {
+            record
+                .revision_id()
+                .is_some_and(|revision| all_ids.contains(revision))
+        }) {
+            return Err(conflict("atomic addition has a partial retained history"));
+        }
+        return Err(stale("atomic addition source changed after planning"));
+    }
+    let mut after = source;
+    if !after.is_empty() && !after.ends_with(b"\n") {
+        after.push(b'\n');
+    }
+    after.extend_from_slice(plan.append_jsonl.as_bytes());
+    let mut validation_records = decode_records(&after, &authority_path)?;
+    let observations_path = repository_root.join(DEFAULT_V6_OBSERVATIONS);
+    if observations_path.is_file() {
+        validation_records.extend(decode_records(
+            &fs::read(&observations_path)
+                .map_err(|error| io_error("read v6 observations", &observations_path, &error))?,
+            &observations_path,
+        )?);
+    }
+    let validation = validate_v6_records(&validation_records);
+    if let Some(issue) = validation.issues.first() {
+        return Err(invalid(format!("{}: {}", issue.field, issue.message)));
+    }
+    crate::merge::write_file(&authority_path, &after)?;
+    Ok(apply_response("applied", plan, &after))
+}
+
+fn validate_request(request: &AtomicIntentAdditionRequest) -> Result<(), MachineError> {
+    if request.schema_version != ATOMIC_INTENT_ADDITION_SCHEMA_VERSION {
+        return Err(invalid("unsupported atomic intent addition schema"));
+    }
+    if request.proposals.is_empty() || request.proposals.len() > ATOMIC_INTENT_ADDITION_MAX_ITEMS {
+        return Err(invalid(format!(
+            "atomic intent addition must contain 1..={ATOMIC_INTENT_ADDITION_MAX_ITEMS} proposals"
+        )));
+    }
+    let encoded = serde_json::to_vec(request).map_err(|error| internal(error.to_string()))?;
+    if encoded.len() > ATOMIC_INTENT_ADDITION_MAX_BYTES {
+        return Err(invalid(
+            "atomic intent addition request exceeds encoded-byte bound",
+        ));
+    }
+    if request.correspondences.len() > ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS {
+        return Err(invalid(
+            "atomic intent addition correspondence bound exceeded",
+        ));
+    }
+    Ok(())
+}
+
+fn hierarchy_item(
+    record: &PlannedArchitectureAssertion,
+    known: &BTreeSet<&str>,
+) -> Result<AtomicIntentHierarchyItem, MachineError> {
+    let (target_kind, endpoints) = match &record.target {
+        PlannedAssertionTarget::Node { .. } => ("node", Vec::new()),
+        PlannedAssertionTarget::Relationship { source, target, .. }
+        | PlannedAssertionTarget::Placement {
+            ancestor: source,
+            descendant: target,
+            ..
+        } => ("relationship", vec![source, target]),
+        PlannedAssertionTarget::Cardinality { subject, .. } => ("cardinality", vec![subject]),
+    };
+    let referenced_assertion_ids = endpoints
+        .into_iter()
+        .filter_map(endpoint_id)
+        .map(|id| {
+            if !known.contains(id.as_str()) {
+                Err(invalid(format!(
+                    "unresolved planned assertion reference {:?}",
+                    id.as_str()
+                )))
+            } else {
+                Ok(id.to_string())
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AtomicIntentHierarchyItem {
+        assertion_id: record.assertion_id.to_string(),
+        target_kind: target_kind.to_owned(),
+        referenced_assertion_ids,
+    })
+}
+
+fn endpoint_id(endpoint: &AssertionEndpoint) -> Option<V6Identity> {
+    match endpoint {
+        AssertionEndpoint::PlannedElement(value) => Some(value.planned_element_id.clone()),
+        AssertionEndpoint::Selector(_) => None,
+    }
+}
+
+fn node_direct_realization(
+    target: &PlannedAssertionTarget,
+) -> Result<DirectRealization, MachineError> {
+    match target {
+        PlannedAssertionTarget::Node {
+            direct_realization, ..
+        } => Ok(*direct_realization),
+        _ => Err(invalid(
+            "correspondence is only allowed for node assertions",
+        )),
+    }
+}
+
+fn records_with_observations(mut records: Vec<V6Record>, existing: &[V6Record]) -> Vec<V6Record> {
+    records.extend(existing.iter().filter_map(|record| match record {
+        V6Record::ObservedElement(_)
+        | V6Record::ObservedRelationship(_)
+        | V6Record::RelationshipType(_)
+        | V6Record::LensDefinition(_)
+        | V6Record::ObservationCoverage(_) => Some(record.clone()),
+        _ => None,
+    }));
+    records
+}
+
+fn canonical_append(
+    assertions: &[PlannedArchitectureAssertion],
+    correspondences: &[CorrespondenceRevision],
+) -> Result<String, MachineError> {
+    let mut bytes = Vec::new();
+    for record in assertions {
+        serde_json::to_writer(&mut bytes, record).map_err(|error| internal(error.to_string()))?;
+        bytes.push(b'\n');
+    }
+    for record in correspondences {
+        serde_json::to_writer(&mut bytes, record).map_err(|error| internal(error.to_string()))?;
+        bytes.push(b'\n');
+    }
+    String::from_utf8(bytes).map_err(|error| internal(error.to_string()))
+}
+
+fn plan_digest(plan: &AtomicIntentAdditionPlan) -> Result<ContentWitness, MachineError> {
+    #[derive(Serialize)]
+    struct DigestInput<'a> {
+        source_content_witness: &'a ContentWitness,
+        requested_assertions: &'a [PlannedArchitectureAssertion],
+        derived_correspondences: &'a [CorrespondenceRevision],
+        unmatched_required_assertion_ids: &'a [V6Identity],
+        hierarchy: &'a [AtomicIntentHierarchyItem],
+        append_jsonl: &'a str,
+    }
+    let bytes = serde_json::to_vec(&DigestInput {
+        source_content_witness: &plan.source_content_witness,
+        requested_assertions: &plan.requested_assertions,
+        derived_correspondences: &plan.derived_correspondences,
+        unmatched_required_assertion_ids: &plan.unmatched_required_assertion_ids,
+        hierarchy: &plan.hierarchy,
+        append_jsonl: &plan.append_jsonl,
+    })
+    .map_err(|error| internal(error.to_string()))?;
+    let mut digest = Sha256::new();
+    digest.update(b"elements.atomic-intent-addition-plan/1\0");
+    digest.update(bytes);
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+        .map_err(|error| internal(error.to_string()))
+}
+
+fn validate_plan_bound(plan: &AtomicIntentAdditionPlan) -> Result<(), MachineError> {
+    if plan.schema_version != ATOMIC_INTENT_ADDITION_PLAN_SCHEMA_VERSION
+        || plan.requested_assertions.is_empty()
+        || plan.requested_assertions.len() > ATOMIC_INTENT_ADDITION_MAX_ITEMS
+        || plan.derived_correspondences.len() > ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS
+    {
+        return Err(invalid("invalid atomic intent addition plan bounds"));
+    }
+    if serde_json::to_vec(plan)
+        .map_err(|error| internal(error.to_string()))?
+        .len()
+        > ATOMIC_INTENT_ADDITION_MAX_BYTES
+    {
+        return Err(invalid(
+            "atomic intent addition plan exceeds encoded-byte bound",
+        ));
+    }
+    Ok(())
+}
+
+fn plan_revision_ids(plan: &AtomicIntentAdditionPlan) -> BTreeSet<&str> {
+    plan.requested_assertions
+        .iter()
+        .map(|record| record.id.as_str())
+        .chain(
+            plan.derived_correspondences
+                .iter()
+                .map(|record| record.revision_id.as_str()),
+        )
+        .collect()
+}
+
+fn apply_response(
+    status: &'static str,
+    plan: &AtomicIntentAdditionPlan,
+    after: &[u8],
+) -> AtomicIntentAdditionApplyResponse {
+    AtomicIntentAdditionApplyResponse {
+        status,
+        plan_digest: plan.plan_digest.clone(),
+        source_content_witness_before: plan.source_content_witness.clone(),
+        source_content_witness_after: bytes_witness(after).expect("SHA-256 witness is valid"),
+        requested_assertion_ids: plan
+            .requested_assertions
+            .iter()
+            .map(|record| record.assertion_id.clone())
+            .collect(),
+        correspondence_revision_ids: plan
+            .derived_correspondences
+            .iter()
+            .map(|record| record.revision_id.clone())
+            .collect(),
+        byte_count: after.len(),
+    }
+}
+
+fn read_optional(path: &Path) -> Result<Vec<u8>, MachineError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(io_error("read v6 authority", path, &error)),
+    }
+}
+
+fn decode_records(bytes: &[u8], path: &Path) -> Result<Vec<V6Record>, MachineError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            decode_v6_record(line).map_err(|error| invalid(format!("{}: {error}", path.display())))
+        })
+        .collect()
+}
+
+fn acquire_lock(path: &Path) -> Result<File, MachineError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| io_error("create v6 authority directory", parent, &error))?;
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| io_error("open v6 authority lock", &lock_path, &error))?;
+    file.lock()
+        .map_err(|error| io_error("lock v6 authority", &lock_path, &error))?;
+    Ok(file)
+}
+
+fn bytes_witness(bytes: &[u8]) -> Result<ContentWitness, MachineError> {
+    ContentWitness::new(format!("sha256:{:x}", Sha256::digest(bytes)))
+        .map_err(|error| internal(error.to_string()))
+}
+
+fn zero_witness() -> ContentWitness {
+    ContentWitness::new(format!("sha256:{}", "0".repeat(64))).expect("fixed witness is valid")
+}
+
+fn invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message, false)
+}
+
+fn conflict(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::Conflict, message, false)
+}
+
+fn stale(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::StaleState, message, true)
+}
+
+fn internal(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::Internal, message, true)
+}
+
+fn io_error(operation: &str, path: &Path, error: &io::Error) -> MachineError {
+    MachineError::new(
+        if error.kind() == io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::Internal
+        },
+        format!("{operation} {}: {error}", path.display()),
+        true,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elements_schema::{AssertionLifecycle, ProjectId, V6ProvenanceKind};
+    use tempfile::tempdir;
+
+    fn identity(value: &str) -> V6Identity {
+        V6Identity::new(value).unwrap()
+    }
+
+    fn proposal(
+        id: &str,
+        revision: &str,
+        target: PlannedAssertionTarget,
+    ) -> AtomicIntentAdditionProposal {
+        AtomicIntentAdditionProposal {
+            assertion_id: identity(id),
+            revision_id: identity(revision),
+            recorded_at: identity("2026-08-05T02:00:00Z"),
+            project_id: ProjectId::new("project:test").unwrap(),
+            applicability: serde_json::from_value(serde_json::json!({
+                "project_id": "project:test",
+                "semantic_plane": "semantic"
+            }))
+            .unwrap(),
+            provenance: V6Provenance {
+                kind: V6ProvenanceKind::Declared,
+                actor: identity("user:test"),
+                authority_witness: None,
+            },
+            rationale: "test proposal".into(),
+            target,
+            realization_work_refs: Vec::new(),
+        }
+    }
+
+    fn node(name: &str) -> PlannedAssertionTarget {
+        serde_json::from_value(serde_json::json!({
+            "kind": "node",
+            "name": name,
+            "element_kind": "semantic/package",
+            "direct_realization": "permitted"
+        }))
+        .unwrap()
+    }
+
+    fn relationship(source: &str, target: &str) -> PlannedAssertionTarget {
+        serde_json::from_value(serde_json::json!({
+            "kind": "relationship",
+            "source": {"planned_element_id": source},
+            "target": {"planned_element_id": target},
+            "relationship_type_id": "elements.core/depends_on",
+            "strength": "required",
+            "match": {"kind": "direct"}
+        }))
+        .unwrap()
+    }
+
+    fn request(proposals: Vec<AtomicIntentAdditionProposal>) -> AtomicIntentAdditionRequest {
+        AtomicIntentAdditionRequest {
+            schema_version: ATOMIC_INTENT_ADDITION_SCHEMA_VERSION.into(),
+            proposals,
+            correspondences: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn forward_references_are_order_independent_and_previewed() {
+        let root = tempdir().unwrap();
+        let first = request(vec![
+            proposal(
+                "plan:z",
+                "assertion-revision:z:1",
+                relationship("plan:a", "plan:b"),
+            ),
+            proposal("plan:b", "assertion-revision:b:1", node("B")),
+            proposal("plan:a", "assertion-revision:a:1", node("A")),
+        ]);
+        let second = request(vec![
+            first.proposals[2].clone(),
+            first.proposals[0].clone(),
+            first.proposals[1].clone(),
+        ]);
+        let left = plan_addition(root.path(), first).unwrap();
+        let right = plan_addition(root.path(), second).unwrap();
+        assert_eq!(left.plan_digest, right.plan_digest);
+        assert_eq!(left.requested_assertions.len(), 3);
+        assert_eq!(
+            left.hierarchy[2].referenced_assertion_ids,
+            vec!["plan:a", "plan:b"]
+        );
+    }
+
+    #[test]
+    fn unresolved_reference_changes_nothing() {
+        let root = tempdir().unwrap();
+        let result = plan_addition(
+            root.path(),
+            request(vec![proposal(
+                "plan:z",
+                "assertion-revision:z:1",
+                relationship("plan:missing", "plan:z"),
+            )]),
+        );
+        assert!(result.is_err());
+        assert!(!root.path().join(DEFAULT_V6_AUTHORITY).exists());
+    }
+
+    #[test]
+    fn apply_and_exact_retry_do_not_duplicate_records() {
+        let root = tempdir().unwrap();
+        let plan = plan_addition(
+            root.path(),
+            request(vec![proposal(
+                "plan:a",
+                "assertion-revision:a:1",
+                node("A"),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(
+            apply_addition(root.path(), &plan).unwrap().status,
+            "applied"
+        );
+        assert_eq!(
+            apply_addition(root.path(), &plan).unwrap().status,
+            "already_applied"
+        );
+        let bytes = fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap();
+        assert_eq!(
+            bytes
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn required_nodes_are_reported_unmatched_without_being_silently_satisfied() {
+        let root = tempdir().unwrap();
+        let mut item = proposal("plan:a", "assertion-revision:a:1", node("A"));
+        item.target = serde_json::from_value(serde_json::json!({
+            "kind": "node", "name": "A", "element_kind": "semantic/package",
+            "direct_realization": "required"
+        }))
+        .unwrap();
+        let plan = plan_addition(root.path(), request(vec![item])).unwrap();
+        assert_eq!(
+            plan.unmatched_required_assertion_ids,
+            vec![identity("plan:a")]
+        );
+        assert_eq!(
+            plan.requested_assertions[0].lifecycle,
+            AssertionLifecycle::Proposed
+        );
+    }
+}

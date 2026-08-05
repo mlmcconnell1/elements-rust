@@ -32,6 +32,8 @@ pub enum OperationId {
     ArchitectureCorrespondenceList,
     ArchitectureCorrespondencePlan,
     ArchitectureExplain,
+    ArchitectureIntentAdditionApply,
+    ArchitectureIntentAdditionPlan,
     ArchitectureLensList,
     ArchitectureMutationApply,
     ArchitectureMutationApprove,
@@ -77,6 +79,8 @@ impl OperationId {
             Self::ArchitectureCorrespondenceList => "architecture.correspondence.list",
             Self::ArchitectureCorrespondencePlan => "architecture.correspondence.plan",
             Self::ArchitectureExplain => "architecture.explain",
+            Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
+            Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
             Self::ArchitectureLensList => "architecture.lens.list",
             Self::ArchitectureMutationApply => "architecture.mutation.apply",
             Self::ArchitectureMutationApprove => "architecture.mutation.approve",
@@ -136,6 +140,9 @@ impl OperationId {
             | Self::ArchitectureMutationBatchApply
             | Self::ArchitectureMutationBatchApprove
             | Self::ArchitectureMutationBatchPlan => ApplicationService::ArchitectureDecisionGate,
+            Self::ArchitectureIntentAdditionApply | Self::ArchitectureIntentAdditionPlan => {
+                ApplicationService::ArchitectureDecisionGate
+            }
             Self::ChangeAnchorList | Self::ChangeResolve => ApplicationService::ChangeProvider,
             Self::ChangeAppend
             | Self::ChangeCorrect
@@ -427,6 +434,7 @@ pub struct CapabilityDiscoveryOperation {
 #[serde(untagged)]
 pub enum CapabilityContract {
     Architecture(crate::architecture_request::MutationPlanContract),
+    AtomicIntentAddition(crate::atomic_intent_addition::AtomicIntentAdditionContract),
     Correspondence(crate::correspondence_request::CorrespondenceContract),
 }
 
@@ -658,6 +666,42 @@ static OPERATIONS: &[OperationDescriptor] = &[
             binding(Transport::Provider, "architecture.explain", None),
         ],
         &[alias(Transport::Session, "workflow/explainViolation", None)],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentAdditionApply,
+        "elements.atomic-intent-addition.apply.request/1.0",
+        "elements.atomic-intent-addition.apply.response/1.0",
+        MutabilityClass::GuardedMutation,
+        OperationBounds::collection(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-addition-apply", None),
+            binding(
+                Transport::Session,
+                "architecture.intent.addition.apply",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentAdditionPlan,
+        "elements.atomic-intent-addition.plan.request/1.0",
+        "elements.atomic-intent-addition.plan.response/1.0",
+        MutabilityClass::Preview,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-addition-plan", None),
+            binding(
+                Transport::Session,
+                "architecture.intent.addition.plan",
+                None,
+            ),
+        ],
+        &[],
     ),
     descriptor(
         OperationId::ArchitectureLensList,
@@ -1196,6 +1240,12 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
                             detail == CapabilityDetailMode::Expert,
                         )),
                     ),
+                    OperationId::ArchitectureIntentAdditionPlan
+                    | OperationId::ArchitectureIntentAdditionApply => {
+                        Some(CapabilityContract::AtomicIntentAddition(
+                            crate::atomic_intent_addition::contract(),
+                        ))
+                    }
                     OperationId::ArchitectureCorrespondencePlan => {
                         Some(CapabilityContract::Correspondence(
                             crate::correspondence_request::contract(
@@ -1321,6 +1371,8 @@ mod tests {
         "architecture.correspondence.list",
         "architecture.correspondence.plan",
         "architecture.explain",
+        "architecture.intent.addition.apply",
+        "architecture.intent.addition.plan",
         "architecture.lens.list",
         "architecture.mutation.apply",
         "architecture.mutation.approve",

@@ -849,6 +849,10 @@ enum PrimaryCommand {
     /// The default authority is canonical retained checkpoint history. --from
     /// selects one isolated ephemeral bundle; authorities are never merged.
     Explain(PrimaryExplainCli),
+    /// Preview a bounded atomic proposed-intent addition.
+    IntentAdditionPlan(PrimaryPlanCli),
+    /// Apply one exact atomic proposed-intent addition plan.
+    IntentAdditionApply(PrimaryApplyCli),
     /// Discover retained reconciliation checkpoint history.
     Checkpoint(PrimaryCheckpointCli),
     /// Extract deterministic architecture facts from a repository.
@@ -3243,6 +3247,30 @@ fn run_primary_batch_apply(
     write_primary_json(&response, stdout)
 }
 
+fn run_primary_intent_addition_plan(
+    options: &PrimaryPlanCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request: arch_app::atomic_intent_addition::AtomicIntentAdditionRequest =
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let plan = arch_app::atomic_intent_addition::plan_addition(&root, request)?;
+    write_primary_json(&plan, stdout)
+}
+
+fn run_primary_intent_addition_apply(
+    options: &PrimaryApplyCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let plan: arch_app::atomic_intent_addition::AtomicIntentAdditionPlan =
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let response = arch_app::atomic_intent_addition::apply_addition(&root, &plan)?;
+    write_primary_json(&response, stdout)
+}
+
 fn run_primary_approve(
     options: &PrimaryApproveCli,
     working_directory: &Path,
@@ -3764,6 +3792,18 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::IntentAdditionPlan(options) => {
+            return match run_primary_intent_addition_plan(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::IntentAdditionApply(options) => {
+            return match run_primary_intent_addition_apply(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Correspondence(options) => {
             return match run_primary_correspondence(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -3900,6 +3940,8 @@ fn run_primary(
         | PrimaryCommand::BatchApprove(_)
         | PrimaryCommand::Apply(_)
         | PrimaryCommand::BatchApply(_)
+        | PrimaryCommand::IntentAdditionPlan(_)
+        | PrimaryCommand::IntentAdditionApply(_)
         | PrimaryCommand::Reconcile(_)
         | PrimaryCommand::Explain(_)
         | PrimaryCommand::Checkpoint(_) => {
