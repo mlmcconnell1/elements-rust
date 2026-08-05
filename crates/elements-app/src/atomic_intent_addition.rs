@@ -9,6 +9,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use elements_core::correspondence::RetainedCorrespondences;
@@ -28,9 +29,13 @@ use crate::{ErrorKind, MachineError};
 
 pub const DEFAULT_V6_AUTHORITY: &str = ".elements/elements.v6.jsonl";
 pub const DEFAULT_V6_OBSERVATIONS: &str = ".elements/elements.observations.jsonl";
+pub const DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS: &str =
+    ".elements/elements.atomic-intent-addition-receipts.jsonl";
 pub const ATOMIC_INTENT_ADDITION_SCHEMA_VERSION: &str = "elements.atomic_intent_addition/1.0";
 pub const ATOMIC_INTENT_ADDITION_PLAN_SCHEMA_VERSION: &str =
     "elements.atomic_intent_addition_plan/1.0";
+pub const ATOMIC_INTENT_ADDITION_RECEIPT_SCHEMA_VERSION: &str =
+    "elements.atomic_intent_addition_receipt/1.0";
 pub const ATOMIC_INTENT_ADDITION_MAX_ITEMS: usize = 32;
 pub const ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS: usize = 64;
 pub const ATOMIC_INTENT_ADDITION_MAX_BYTES: usize = 256 * 1024;
@@ -144,12 +149,35 @@ pub struct AtomicIntentAdditionPlan {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AtomicIntentAdditionApplyResponse {
     pub status: &'static str,
+    pub receipt: AtomicIntentAdditionApplicationReceipt,
     pub plan_digest: ContentWitness,
     pub source_content_witness_before: ContentWitness,
     pub source_content_witness_after: ContentWitness,
     pub requested_assertion_ids: Vec<V6Identity>,
     pub correspondence_revision_ids: Vec<V6Identity>,
     pub byte_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtomicIntentAdditionApplicationOutcome {
+    Applied,
+    RecoveredReceipt,
+}
+
+/// Immutable evidence that one exact addition plan was committed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtomicIntentAdditionApplicationReceipt {
+    pub schema_version: String,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness_before: ContentWitness,
+    pub source_content_witness_after: ContentWitness,
+    pub requested_assertion_ids: Vec<V6Identity>,
+    pub correspondence_revision_ids: Vec<V6Identity>,
+    pub byte_count: usize,
+    pub outcome: AtomicIntentAdditionApplicationOutcome,
+    pub record_witness: ContentWitness,
 }
 
 /// Builds a deterministic plan from a complete bounded addition request.
@@ -347,6 +375,9 @@ pub fn apply_addition(
     }
     let authority_path = repository_root.join(DEFAULT_V6_AUTHORITY);
     let _lock = acquire_lock(&authority_path)?;
+    let receipt_path = repository_root.join(DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS);
+    let _receipt_lock = acquire_receipt_lock(&receipt_path)?;
+    let receipts = load_receipts(&receipt_path)?;
     let source = read_optional(&authority_path)?;
     let actual_source = bytes_witness(&source)?;
     let all_ids = plan_revision_ids(plan);
@@ -354,6 +385,17 @@ pub fn apply_addition(
         canonical_append(&plan.requested_assertions, &plan.derived_correspondences)?;
     if expected_append != plan.append_jsonl {
         return Err(invalid("atomic addition append bytes are not canonical"));
+    }
+    if let Some(receipt) = receipts.iter().find(|receipt| {
+        receipt.plan_digest == plan.plan_digest
+            && receipt.source_content_witness_before == plan.source_content_witness
+    }) {
+        if actual_source != receipt.source_content_witness_after {
+            return Err(conflict(
+                "atomic addition receipt does not match the current authority",
+            ));
+        }
+        return Ok(response_from_receipt("already_applied", receipt));
     }
     if source.ends_with(plan.append_jsonl.as_bytes())
         && actual_source != plan.source_content_witness
@@ -365,7 +407,13 @@ pub fn apply_addition(
                 && bytes_witness(&exact_prefix[..exact_prefix.len() - 1])?
                     == plan.source_content_witness);
         if prefix_matches {
-            return Ok(apply_response("already_applied", plan, &source));
+            let receipt = application_receipt(
+                plan,
+                &source,
+                AtomicIntentAdditionApplicationOutcome::RecoveredReceipt,
+            )?;
+            append_receipt(&receipt_path, &receipt)?;
+            return Ok(response_from_receipt("recovered_receipt", &receipt));
         }
     }
     if actual_source != plan.source_content_witness {
@@ -398,7 +446,13 @@ pub fn apply_addition(
         return Err(invalid(format!("{}: {}", issue.field, issue.message)));
     }
     crate::merge::write_file(&authority_path, &after)?;
-    Ok(apply_response("applied", plan, &after))
+    let receipt = application_receipt(
+        plan,
+        &after,
+        AtomicIntentAdditionApplicationOutcome::Applied,
+    )?;
+    append_receipt(&receipt_path, &receipt)?;
+    Ok(response_from_receipt("applied", &receipt))
 }
 
 fn validate_request(request: &AtomicIntentAdditionRequest) -> Result<(), MachineError> {
@@ -565,16 +619,16 @@ fn plan_revision_ids(plan: &AtomicIntentAdditionPlan) -> BTreeSet<&str> {
         .collect()
 }
 
-fn apply_response(
-    status: &'static str,
+fn application_receipt(
     plan: &AtomicIntentAdditionPlan,
     after: &[u8],
-) -> AtomicIntentAdditionApplyResponse {
-    AtomicIntentAdditionApplyResponse {
-        status,
+    outcome: AtomicIntentAdditionApplicationOutcome,
+) -> Result<AtomicIntentAdditionApplicationReceipt, MachineError> {
+    let mut receipt = AtomicIntentAdditionApplicationReceipt {
+        schema_version: ATOMIC_INTENT_ADDITION_RECEIPT_SCHEMA_VERSION.into(),
         plan_digest: plan.plan_digest.clone(),
         source_content_witness_before: plan.source_content_witness.clone(),
-        source_content_witness_after: bytes_witness(after).expect("SHA-256 witness is valid"),
+        source_content_witness_after: bytes_witness(after)?,
         requested_assertion_ids: plan
             .requested_assertions
             .iter()
@@ -586,6 +640,166 @@ fn apply_response(
             .map(|record| record.revision_id.clone())
             .collect(),
         byte_count: after.len(),
+        outcome,
+        record_witness: zero_witness(),
+    };
+    receipt.record_witness = receipt_witness(&receipt)?;
+    validate_receipt(&receipt)?;
+    Ok(receipt)
+}
+
+fn response_from_receipt(
+    status: &'static str,
+    receipt: &AtomicIntentAdditionApplicationReceipt,
+) -> AtomicIntentAdditionApplyResponse {
+    AtomicIntentAdditionApplyResponse {
+        status,
+        receipt: receipt.clone(),
+        plan_digest: receipt.plan_digest.clone(),
+        source_content_witness_before: receipt.source_content_witness_before.clone(),
+        source_content_witness_after: receipt.source_content_witness_after.clone(),
+        requested_assertion_ids: receipt.requested_assertion_ids.clone(),
+        correspondence_revision_ids: receipt.correspondence_revision_ids.clone(),
+        byte_count: receipt.byte_count,
+    }
+}
+
+fn receipt_witness(
+    receipt: &AtomicIntentAdditionApplicationReceipt,
+) -> Result<ContentWitness, MachineError> {
+    let mut value = serde_json::to_value(receipt).map_err(|error| internal(error.to_string()))?;
+    value
+        .as_object_mut()
+        .expect("addition receipt serializes as an object")
+        .remove("record_witness");
+    let bytes = serde_json::to_vec(&value).map_err(|error| internal(error.to_string()))?;
+    let mut digest = Sha256::new();
+    digest.update(b"elements.atomic-intent-addition-receipt/1\0");
+    digest.update(bytes);
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+        .map_err(|error| internal(error.to_string()))
+}
+
+fn validate_receipt(receipt: &AtomicIntentAdditionApplicationReceipt) -> Result<(), MachineError> {
+    if receipt.schema_version != ATOMIC_INTENT_ADDITION_RECEIPT_SCHEMA_VERSION
+        || receipt.requested_assertion_ids.is_empty()
+        || receipt.byte_count == 0
+        || receipt_witness(receipt)? != receipt.record_witness
+    {
+        return Err(invalid(
+            "invalid atomic intent addition application receipt",
+        ));
+    }
+    let bytes = serde_json::to_vec(receipt).map_err(|error| internal(error.to_string()))?;
+    if bytes.len() > ATOMIC_INTENT_ADDITION_MAX_BYTES {
+        return Err(invalid(
+            "atomic intent addition application receipt exceeds encoded-byte bound",
+        ));
+    }
+    Ok(())
+}
+
+fn load_receipts(path: &Path) -> Result<Vec<AtomicIntentAdditionApplicationReceipt>, MachineError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(io_error(
+                "read atomic intent addition receipts",
+                path,
+                &error,
+            ));
+        }
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|error| {
+        invalid(format!(
+            "atomic intent addition receipts are not UTF-8: {error}"
+        ))
+    })?;
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
+            if line.len() > ATOMIC_INTENT_ADDITION_MAX_BYTES {
+                return Err(invalid(format!(
+                    "{}:{}: atomic intent addition receipt exceeds byte bound",
+                    path.display(),
+                    index + 1
+                )));
+            }
+            let receipt = serde_json::from_str(line).map_err(|error| {
+                invalid(format!(
+                    "{}:{}: invalid atomic intent addition receipt: {error}",
+                    path.display(),
+                    index + 1
+                ))
+            })?;
+            validate_receipt(&receipt)?;
+            Ok(receipt)
+        })
+        .collect()
+}
+
+fn append_receipt(
+    path: &Path,
+    receipt: &AtomicIntentAdditionApplicationReceipt,
+) -> Result<(), MachineError> {
+    if should_simulate_receipt_failure() {
+        return Err(internal("simulated atomic intent addition receipt failure"));
+    }
+    let mut bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(io_error(
+                "read atomic intent addition receipts",
+                path,
+                &error,
+            ));
+        }
+    };
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    serde_json::to_writer(&mut bytes, receipt).map_err(|error| internal(error.to_string()))?;
+    bytes.push(b'\n');
+    crate::merge::write_file(path, &bytes)
+}
+
+fn acquire_receipt_lock(path: &Path) -> Result<File, MachineError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| {
+        io_error(
+            "create atomic intent addition receipt directory",
+            parent,
+            &error,
+        )
+    })?;
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            io_error(
+                "open atomic intent addition receipt lock",
+                &lock_path,
+                &error,
+            )
+        })?;
+    file.lock()
+        .map_err(|error| io_error("lock atomic intent addition receipts", &lock_path, &error))?;
+    Ok(file)
+}
+
+fn should_simulate_receipt_failure() -> bool {
+    static FAILED_ONCE: AtomicBool = AtomicBool::new(false);
+    match std::env::var("ELEMENTS_ATOMIC_INTENT_ADDITION_RECEIPT_FAILURE").as_deref() {
+        Ok("always") => true,
+        Ok("once") => !FAILED_ONCE.swap(true, Ordering::AcqRel),
+        _ => false,
     }
 }
 
@@ -795,6 +1009,46 @@ mod tests {
                 .split(|byte| *byte == b'\n')
                 .filter(|line| !line.is_empty())
                 .count(),
+            1
+        );
+        let receipts =
+            load_receipts(&root.path().join(DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS)).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            receipts[0].outcome,
+            AtomicIntentAdditionApplicationOutcome::Applied
+        );
+    }
+
+    #[test]
+    fn exact_authority_append_recovers_a_missing_receipt() {
+        let root = tempdir().unwrap();
+        let plan = plan_addition(
+            root.path(),
+            request(vec![proposal(
+                "plan:a",
+                "assertion-revision:a:1",
+                node("A"),
+            )]),
+        )
+        .unwrap();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        crate::merge::write_file(&authority, plan.append_jsonl.as_bytes()).unwrap();
+
+        let recovered = apply_addition(root.path(), &plan).unwrap();
+        assert_eq!(recovered.status, "recovered_receipt");
+        assert_eq!(
+            recovered.receipt.outcome,
+            AtomicIntentAdditionApplicationOutcome::RecoveredReceipt
+        );
+        assert_eq!(
+            apply_addition(root.path(), &plan).unwrap().status,
+            "already_applied"
+        );
+        assert_eq!(
+            load_receipts(&root.path().join(DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS))
+                .unwrap()
+                .len(),
             1
         );
     }

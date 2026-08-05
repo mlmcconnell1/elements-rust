@@ -335,6 +335,16 @@ pub fn storage_manifest() -> StorageManifest {
             "exact local architecture plans, approvals, and application receipts",
         ),
         artifact(
+            "atomic_intent_addition_receipts",
+            crate::atomic_intent_addition::DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS,
+            StorageRole::AppendOnlyHistory,
+            StorageFormat::Jsonl,
+            true,
+            false,
+            false,
+            "exact atomic intent addition application receipts and recovery witnesses",
+        ),
+        artifact(
             "v6_migration_links",
             ".elements/elements.v6.migration-links.jsonl",
             StorageRole::AppendOnlyHistory,
