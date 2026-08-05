@@ -9,6 +9,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use elements_core::{
@@ -31,9 +32,13 @@ use crate::{ErrorKind, MachineError};
 
 pub const DEFAULT_V6_AUTHORITY: &str = ".elements/elements.v6.jsonl";
 pub const DEFAULT_V6_OBSERVATIONS: &str = ".elements/elements.observations.jsonl";
+pub const DEFAULT_ATOMIC_INTENT_WITHDRAWAL_RECEIPTS: &str =
+    ".elements/elements.atomic-intent-withdrawal-receipts.jsonl";
 pub const ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION: &str = "elements.atomic-intent-withdrawal/1.0";
 pub const ATOMIC_INTENT_WITHDRAWAL_PLAN_SCHEMA_VERSION: &str =
     "elements.atomic-intent-withdrawal-plan/1.0";
+pub const ATOMIC_INTENT_WITHDRAWAL_RECEIPT_SCHEMA_VERSION: &str =
+    "elements.atomic-intent-withdrawal-receipt/1.0";
 pub const ATOMIC_INTENT_WITHDRAWAL_MAX_ITEMS: usize = 32;
 pub const ATOMIC_INTENT_WITHDRAWAL_MAX_DERIVED_RECORDS: usize = 64;
 pub const ATOMIC_INTENT_WITHDRAWAL_MAX_BYTES: usize = 256 * 1024;
@@ -145,6 +150,7 @@ pub struct AtomicIntentWithdrawalPlan {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AtomicIntentWithdrawalApplyResponse {
     pub status: &'static str,
+    pub receipt: AtomicIntentWithdrawalApplicationReceipt,
     pub plan_digest: ContentWitness,
     pub source_content_witness_before: ContentWitness,
     pub source_content_witness_after: ContentWitness,
@@ -152,6 +158,29 @@ pub struct AtomicIntentWithdrawalApplyResponse {
     pub correspondence_revision_ids: Vec<V6Identity>,
     pub released_observed_element_ids: Vec<V6Identity>,
     pub byte_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtomicIntentWithdrawalApplicationOutcome {
+    Applied,
+    RecoveredReceipt,
+}
+
+/// Immutable evidence that one exact withdrawal plan was committed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtomicIntentWithdrawalApplicationReceipt {
+    pub schema_version: String,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness_before: ContentWitness,
+    pub source_content_witness_after: ContentWitness,
+    pub withdrawn_assertion_ids: Vec<V6Identity>,
+    pub correspondence_revision_ids: Vec<V6Identity>,
+    pub released_observed_element_ids: Vec<V6Identity>,
+    pub byte_count: usize,
+    pub outcome: AtomicIntentWithdrawalApplicationOutcome,
+    pub record_witness: ContentWitness,
 }
 
 pub fn plan_withdrawal(
@@ -347,6 +376,9 @@ pub fn apply_withdrawal(
     }
     let authority_path = repository_root.join(DEFAULT_V6_AUTHORITY);
     let _lock = acquire_lock(&authority_path)?;
+    let receipt_path = repository_root.join(DEFAULT_ATOMIC_INTENT_WITHDRAWAL_RECEIPTS);
+    let _receipt_lock = acquire_receipt_lock(&receipt_path)?;
+    let receipts = load_receipts(&receipt_path)?;
     let source = read_optional(&authority_path)?;
     let actual_source = bytes_witness(&source)?;
     let all_ids = plan_revision_ids(plan);
@@ -357,17 +389,26 @@ pub fn apply_withdrawal(
             "atomic intent withdrawal append bytes are not canonical",
         ));
     }
-    if source.ends_with(plan.append_jsonl.as_bytes())
-        && actual_source != plan.source_content_witness
-    {
-        let prefix_len = source.len().saturating_sub(plan.append_jsonl.len());
-        let prefix = &source[..prefix_len];
-        if bytes_witness(prefix)? == plan.source_content_witness
-            || (prefix.last() == Some(&b'\n')
-                && bytes_witness(&prefix[..prefix.len() - 1])? == plan.source_content_witness)
-        {
-            return Ok(apply_response("already_applied", plan, &source));
+    let expected_after = expected_authority_after(plan, &source)?;
+    if let Some(receipt) = receipts.iter().find(|receipt| {
+        receipt.plan_digest == plan.plan_digest
+            && receipt.source_content_witness_before == plan.source_content_witness
+    }) {
+        if bytes_witness(&expected_after)? != receipt.source_content_witness_after {
+            return Err(conflict(
+                "atomic intent withdrawal receipt does not match retained authority",
+            ));
         }
+        return Ok(response_from_receipt("already_applied", receipt));
+    }
+    if actual_source != plan.source_content_witness && !expected_after.is_empty() {
+        let receipt = application_receipt(
+            plan,
+            &expected_after,
+            AtomicIntentWithdrawalApplicationOutcome::RecoveredReceipt,
+        )?;
+        append_receipt(&receipt_path, &receipt)?;
+        return Ok(response_from_receipt("recovered_receipt", &receipt));
     }
     if actual_source != plan.source_content_witness {
         let retained = decode_records(&source, &authority_path)?;
@@ -397,7 +438,13 @@ pub fn apply_withdrawal(
     RetainedCorrespondences::try_from_records(validation_records)
         .map_err(|error| invalid(error.to_string()))?;
     crate::merge::write_file(&authority_path, &after)?;
-    Ok(apply_response("applied", plan, &after))
+    let receipt = application_receipt(
+        plan,
+        &after,
+        AtomicIntentWithdrawalApplicationOutcome::Applied,
+    )?;
+    append_receipt(&receipt_path, &receipt)?;
+    Ok(response_from_receipt("applied", &receipt))
 }
 
 fn current_correspondences(records: &[V6Record]) -> BTreeMap<String, CorrespondenceRevision> {
@@ -573,16 +620,36 @@ fn plan_revision_ids(plan: &AtomicIntentWithdrawalPlan) -> BTreeSet<&str> {
         .collect()
 }
 
-fn apply_response(
-    status: &'static str,
+fn expected_authority_after(
+    plan: &AtomicIntentWithdrawalPlan,
+    current: &[u8],
+) -> Result<Vec<u8>, MachineError> {
+    let append = plan.append_jsonl.as_bytes();
+    for (start, candidate) in current.windows(append.len()).enumerate() {
+        if candidate != append {
+            continue;
+        }
+        let prefix = &current[..start];
+        let exact = bytes_witness(prefix)? == plan.source_content_witness;
+        let inserted_newline = prefix.last() == Some(&b'\n')
+            && bytes_witness(&prefix[..prefix.len() - 1])? == plan.source_content_witness;
+        if exact || inserted_newline {
+            return Ok(current[..start + append.len()].to_vec());
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn application_receipt(
     plan: &AtomicIntentWithdrawalPlan,
     after: &[u8],
-) -> AtomicIntentWithdrawalApplyResponse {
-    AtomicIntentWithdrawalApplyResponse {
-        status,
+    outcome: AtomicIntentWithdrawalApplicationOutcome,
+) -> Result<AtomicIntentWithdrawalApplicationReceipt, MachineError> {
+    let mut receipt = AtomicIntentWithdrawalApplicationReceipt {
+        schema_version: ATOMIC_INTENT_WITHDRAWAL_RECEIPT_SCHEMA_VERSION.into(),
         plan_digest: plan.plan_digest.clone(),
         source_content_witness_before: plan.source_content_witness.clone(),
-        source_content_witness_after: bytes_witness(after).expect("SHA-256 witness is valid"),
+        source_content_witness_after: bytes_witness(after)?,
         withdrawn_assertion_ids: plan.withdrawn_assertion_ids.clone(),
         correspondence_revision_ids: plan
             .derived_correspondences
@@ -591,6 +658,177 @@ fn apply_response(
             .collect(),
         released_observed_element_ids: plan.released_observed_element_ids.clone(),
         byte_count: after.len(),
+        outcome,
+        record_witness: zero_witness(),
+    };
+    receipt.record_witness = receipt_witness(&receipt)?;
+    validate_receipt(&receipt)?;
+    Ok(receipt)
+}
+
+fn response_from_receipt(
+    status: &'static str,
+    receipt: &AtomicIntentWithdrawalApplicationReceipt,
+) -> AtomicIntentWithdrawalApplyResponse {
+    AtomicIntentWithdrawalApplyResponse {
+        status,
+        receipt: receipt.clone(),
+        plan_digest: receipt.plan_digest.clone(),
+        source_content_witness_before: receipt.source_content_witness_before.clone(),
+        source_content_witness_after: receipt.source_content_witness_after.clone(),
+        withdrawn_assertion_ids: receipt.withdrawn_assertion_ids.clone(),
+        correspondence_revision_ids: receipt.correspondence_revision_ids.clone(),
+        released_observed_element_ids: receipt.released_observed_element_ids.clone(),
+        byte_count: receipt.byte_count,
+    }
+}
+
+fn receipt_witness(
+    receipt: &AtomicIntentWithdrawalApplicationReceipt,
+) -> Result<ContentWitness, MachineError> {
+    let mut value = serde_json::to_value(receipt).map_err(|error| internal(error.to_string()))?;
+    value
+        .as_object_mut()
+        .expect("withdrawal receipt serializes as an object")
+        .remove("record_witness");
+    let bytes = serde_json::to_vec(&value).map_err(|error| internal(error.to_string()))?;
+    let mut digest = Sha256::new();
+    digest.update(b"elements.atomic-intent-withdrawal-receipt/1\0");
+    digest.update(bytes);
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+        .map_err(|error| internal(error.to_string()))
+}
+
+fn validate_receipt(
+    receipt: &AtomicIntentWithdrawalApplicationReceipt,
+) -> Result<(), MachineError> {
+    if receipt.schema_version != ATOMIC_INTENT_WITHDRAWAL_RECEIPT_SCHEMA_VERSION
+        || receipt.withdrawn_assertion_ids.is_empty()
+        || receipt.byte_count == 0
+        || receipt_witness(receipt)? != receipt.record_witness
+    {
+        return Err(invalid(
+            "invalid atomic intent withdrawal application receipt",
+        ));
+    }
+    if serde_json::to_vec(receipt)
+        .map_err(|error| internal(error.to_string()))?
+        .len()
+        > ATOMIC_INTENT_WITHDRAWAL_MAX_BYTES
+    {
+        return Err(invalid(
+            "atomic intent withdrawal application receipt exceeds encoded-byte bound",
+        ));
+    }
+    Ok(())
+}
+
+fn load_receipts(
+    path: &Path,
+) -> Result<Vec<AtomicIntentWithdrawalApplicationReceipt>, MachineError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(io_error(
+                "read atomic intent withdrawal receipts",
+                path,
+                &error,
+            ));
+        }
+    };
+    std::str::from_utf8(&bytes)
+        .map_err(|error| {
+            invalid(format!(
+                "atomic intent withdrawal receipts are not UTF-8: {error}"
+            ))
+        })?
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
+            if line.len() > ATOMIC_INTENT_WITHDRAWAL_MAX_BYTES {
+                return Err(invalid(format!(
+                    "{}:{}: atomic intent withdrawal receipt exceeds byte bound",
+                    path.display(),
+                    index + 1
+                )));
+            }
+            let receipt = serde_json::from_str(line).map_err(|error| {
+                invalid(format!(
+                    "{}:{}: invalid atomic intent withdrawal receipt: {error}",
+                    path.display(),
+                    index + 1
+                ))
+            })?;
+            validate_receipt(&receipt)?;
+            Ok(receipt)
+        })
+        .collect()
+}
+
+fn append_receipt(
+    path: &Path,
+    receipt: &AtomicIntentWithdrawalApplicationReceipt,
+) -> Result<(), MachineError> {
+    if should_simulate_receipt_failure() {
+        return Err(internal(
+            "simulated atomic intent withdrawal receipt failure",
+        ));
+    }
+    let mut bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(io_error(
+                "read atomic intent withdrawal receipts",
+                path,
+                &error,
+            ));
+        }
+    };
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    serde_json::to_writer(&mut bytes, receipt).map_err(|error| internal(error.to_string()))?;
+    bytes.push(b'\n');
+    crate::merge::write_file(path, &bytes)
+}
+
+fn acquire_receipt_lock(path: &Path) -> Result<File, MachineError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| {
+        io_error(
+            "create atomic intent withdrawal receipt directory",
+            parent,
+            &error,
+        )
+    })?;
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            io_error(
+                "open atomic intent withdrawal receipt lock",
+                &lock_path,
+                &error,
+            )
+        })?;
+    file.lock()
+        .map_err(|error| io_error("lock atomic intent withdrawal receipts", &lock_path, &error))?;
+    Ok(file)
+}
+
+fn should_simulate_receipt_failure() -> bool {
+    static FAILED_ONCE: AtomicBool = AtomicBool::new(false);
+    match std::env::var("ELEMENTS_ATOMIC_INTENT_WITHDRAWAL_RECEIPT_FAILURE").as_deref() {
+        Ok("always") => true,
+        Ok("once") => !FAILED_ONCE.swap(true, Ordering::AcqRel),
+        _ => false,
     }
 }
 
@@ -683,11 +921,19 @@ mod tests {
     }
 
     fn selection(records: &[V6Record]) -> AtomicIntentWithdrawalSelection {
+        selection_for(records, "plan:system", "assertion-revision:system:2")
+    }
+
+    fn selection_for(
+        records: &[V6Record],
+        assertion_id: &str,
+        revision_id: &str,
+    ) -> AtomicIntentWithdrawalSelection {
         let assertion = records
             .iter()
             .find_map(|record| match record {
                 V6Record::PlannedAssertion(value)
-                    if value.assertion_id.as_str() == "plan:system" =>
+                    if value.assertion_id.as_str() == assertion_id =>
                 {
                     Some(value)
                 }
@@ -698,7 +944,7 @@ mod tests {
             assertion_id: assertion.assertion_id.clone(),
             expected_revision_id: assertion.id.clone(),
             expected_content_witness: assertion.content_witness.clone(),
-            revision_id: V6Identity::new("assertion-revision:system:2").unwrap(),
+            revision_id: V6Identity::new(revision_id).unwrap(),
             recorded_at: V6Identity::new("2026-08-05T05:00:00Z").unwrap(),
             provenance: V6Provenance {
                 kind: V6ProvenanceKind::Declared,
@@ -783,5 +1029,125 @@ mod tests {
         };
         assert!(plan_withdrawal(root.path(), request).is_err());
         assert!(!root.path().join(DEFAULT_V6_AUTHORITY).exists());
+    }
+
+    #[test]
+    fn missing_receipt_is_recovered_after_a_later_valid_authority_append() {
+        let root = tempdir().unwrap();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        fs::write(&authority, FIXTURE).unwrap();
+
+        let first = plan_withdrawal(
+            root.path(),
+            AtomicIntentWithdrawalRequest {
+                schema_version: ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION.into(),
+                withdrawals: vec![selection(&fixture_records())],
+                expansion: Vec::new(),
+            },
+        )
+        .unwrap();
+        let mut committed_without_receipt = fs::read(&authority).unwrap();
+        committed_without_receipt.extend_from_slice(first.append_jsonl.as_bytes());
+        fs::write(&authority, committed_without_receipt).unwrap();
+
+        let current = decode_records(&fs::read(&authority).unwrap(), &authority).unwrap();
+        let second = plan_withdrawal(
+            root.path(),
+            AtomicIntentWithdrawalRequest {
+                schema_version: ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION.into(),
+                withdrawals: vec![selection_for(
+                    &current,
+                    "assertion:no-bypass",
+                    "assertion-revision:no-bypass:2",
+                )],
+                expansion: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            apply_withdrawal(root.path(), &second).unwrap().status,
+            "applied"
+        );
+
+        let recovered = apply_withdrawal(root.path(), &first).unwrap();
+        assert_eq!(recovered.status, "recovered_receipt");
+        assert_eq!(
+            recovered.receipt.outcome,
+            AtomicIntentWithdrawalApplicationOutcome::RecoveredReceipt
+        );
+        assert_eq!(
+            apply_withdrawal(root.path(), &first).unwrap().status,
+            "already_applied"
+        );
+        assert_eq!(
+            load_receipts(&root.path().join(DEFAULT_ATOMIC_INTENT_WITHDRAWAL_RECEIPTS))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn bounds_non_recursive_selection_stale_apply_and_partial_history_are_rejected() {
+        let records = fixture_records();
+        let mut oversized = vec![selection(&records); ATOMIC_INTENT_WITHDRAWAL_MAX_ITEMS + 1];
+        for (index, item) in oversized.iter_mut().enumerate() {
+            item.assertion_id = V6Identity::new(format!("plan:oversized:{index}")).unwrap();
+        }
+        let root = tempdir().unwrap();
+        let error = plan_withdrawal(
+            root.path(),
+            AtomicIntentWithdrawalRequest {
+                schema_version: ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION.into(),
+                withdrawals: oversized,
+                expansion: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(!root.path().join(DEFAULT_V6_AUTHORITY).exists());
+
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        fs::write(&authority, FIXTURE).unwrap();
+        let plan = plan_withdrawal(
+            root.path(),
+            AtomicIntentWithdrawalRequest {
+                schema_version: ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION.into(),
+                withdrawals: vec![selection(&records)],
+                expansion: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.requested_assertions.len(), 1);
+        assert!(
+            plan.live_assertion_ids
+                .iter()
+                .any(|id| id.as_str() == "assertion:no-bypass")
+        );
+
+        let original = fs::read(&authority).unwrap();
+        fs::write(&authority, [original.as_slice(), b"\n"].concat()).unwrap();
+        assert_eq!(
+            apply_withdrawal(root.path(), &plan).unwrap_err().kind,
+            ErrorKind::StaleState
+        );
+
+        fs::write(&authority, &original).unwrap();
+        let first_line_end = plan.append_jsonl.find('\n').unwrap() + 1;
+        fs::write(
+            &authority,
+            [
+                original.as_slice(),
+                &plan.append_jsonl.as_bytes()[..first_line_end],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            apply_withdrawal(root.path(), &plan).unwrap_err().kind,
+            ErrorKind::Conflict
+        );
     }
 }
