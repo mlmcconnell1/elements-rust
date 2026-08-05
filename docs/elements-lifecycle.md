@@ -605,6 +605,20 @@ records may retain honest evidence, but never fabricate a primary counterpart.
 returns `native_v6_intent_loaded` and directs the caller to primary `reconcile`
 instead of claiming no intent was loaded.
 
+The complete brownfield sequence is also machine-discoverable without reading
+this guide:
+
+```bash
+elements-rust capabilities --detail expert
+```
+
+Use the `brownfield.intent-correspondence-review` recipe and its registry
+routes. Correspondence may pin a proposed intent revision, but remains
+evidence rather than normative architecture until that intent is accepted. A
+later intent revision stales evidence pinned to the older revision. Intent
+acceptance and correspondence application are independent decisions: neither
+operation implicitly performs the other.
+
 ## Historical references
 
 [`planned-intent-workflow.md`](architecture/planned-intent-workflow.md) and

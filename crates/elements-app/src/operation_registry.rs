@@ -26,7 +26,11 @@ pub const MAX_CAPABILITY_DISCOVERY_BYTES: usize = 256 * 1024;
 pub enum OperationId {
     ArchitectureAssertionList,
     ArchitectureAssertionShow,
+    ArchitectureCorrespondenceApply,
+    ArchitectureCorrespondenceApprove,
+    ArchitectureCorrespondenceCandidates,
     ArchitectureCorrespondenceList,
+    ArchitectureCorrespondencePlan,
     ArchitectureExplain,
     ArchitectureLensList,
     ArchitectureMutationApply,
@@ -67,7 +71,11 @@ impl OperationId {
         match self {
             Self::ArchitectureAssertionList => "architecture.assertion.list",
             Self::ArchitectureAssertionShow => "architecture.assertion.show",
+            Self::ArchitectureCorrespondenceApply => "architecture.correspondence.apply",
+            Self::ArchitectureCorrespondenceApprove => "architecture.correspondence.approve",
+            Self::ArchitectureCorrespondenceCandidates => "architecture.correspondence.candidates",
             Self::ArchitectureCorrespondenceList => "architecture.correspondence.list",
+            Self::ArchitectureCorrespondencePlan => "architecture.correspondence.plan",
             Self::ArchitectureExplain => "architecture.explain",
             Self::ArchitectureLensList => "architecture.lens.list",
             Self::ArchitectureMutationApply => "architecture.mutation.apply",
@@ -108,7 +116,11 @@ impl OperationId {
         match self {
             Self::ArchitectureAssertionList
             | Self::ArchitectureAssertionShow
+            | Self::ArchitectureCorrespondenceApply
+            | Self::ArchitectureCorrespondenceApprove
+            | Self::ArchitectureCorrespondenceCandidates
             | Self::ArchitectureCorrespondenceList
+            | Self::ArchitectureCorrespondencePlan
             | Self::ArchitectureLensList
             | Self::ArchitectureObservationCoverageList
             | Self::ArchitectureReconcile
@@ -408,7 +420,30 @@ pub struct CapabilityDiscoveryOperation {
     pub routes: Vec<TransportBinding>,
     pub compatibility_aliases: Vec<CompatibilityAlias>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub contract: Option<crate::architecture_request::MutationPlanContract>,
+    pub contract: Option<CapabilityContract>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum CapabilityContract {
+    Architecture(crate::architecture_request::MutationPlanContract),
+    Correspondence(crate::correspondence_request::CorrespondenceContract),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CapabilityRecipe {
+    pub recipe_id: &'static str,
+    pub description: &'static str,
+    pub steps: Vec<CapabilityRecipeStep>,
+    pub decision_boundaries: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CapabilityRecipeStep {
+    pub sequence: usize,
+    pub operation_id: &'static str,
+    pub purpose: &'static str,
+    pub required_before: Vec<&'static str>,
 }
 
 /// Versioned, bounded registry discovery returned by the primary CLI.
@@ -421,6 +456,7 @@ pub struct CapabilityDiscoveryDocument {
     pub supported_detail_modes: Vec<CapabilityDetailMode>,
     pub bounds: CapabilityDiscoveryBounds,
     pub operations: Vec<CapabilityDiscoveryOperation>,
+    pub recipes: Vec<CapabilityRecipe>,
 }
 
 impl CapabilityDiscoveryDocument {
@@ -535,6 +571,51 @@ static OPERATIONS: &[OperationDescriptor] = &[
         ],
     ),
     descriptor(
+        OperationId::ArchitectureCorrespondenceApply,
+        "elements.architecture.correspondence-apply.request/1.0",
+        "elements.architecture.correspondence-apply.response/1.0",
+        MutabilityClass::GuardedMutation,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("apply"),
+        )],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureCorrespondenceApprove,
+        "elements.architecture.correspondence-approve.request/1.0",
+        "elements.architecture.correspondence-approve.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("approve"),
+        )],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureCorrespondenceCandidates,
+        "elements.architecture.correspondence-candidates.request/1.0",
+        "elements.architecture.correspondence-candidates.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Optional,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("candidates"),
+        )],
+        &[],
+    ),
+    descriptor(
         OperationId::ArchitectureCorrespondenceList,
         "elements.architecture.correspondence-list.request/1.0",
         "elements.architecture.correspondence-list.response/1.0",
@@ -546,6 +627,21 @@ static OPERATIONS: &[OperationDescriptor] = &[
             binding(Transport::Session, "architecture.correspondence.list", None),
             binding(Transport::Provider, "correspondence.records", None),
         ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureCorrespondencePlan,
+        "elements.architecture.correspondence-plan.request/1.0",
+        "elements.architecture.correspondence-plan.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("plan"),
+        )],
         &[],
     ),
     descriptor(
@@ -1091,11 +1187,25 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
             detail_modes: supported_detail_modes.clone(),
             routes: descriptor.transports.to_vec(),
             compatibility_aliases: descriptor.compatibility_aliases.to_vec(),
-            contract: (descriptor.id == OperationId::ArchitectureMutationPlan
-                && detail != CapabilityDetailMode::Concise)
-                .then(|| {
-                    crate::architecture_request::contract(detail == CapabilityDetailMode::Expert)
-                }),
+            contract: if detail == CapabilityDetailMode::Concise {
+                None
+            } else {
+                match descriptor.id {
+                    OperationId::ArchitectureMutationPlan => Some(
+                        CapabilityContract::Architecture(crate::architecture_request::contract(
+                            detail == CapabilityDetailMode::Expert,
+                        )),
+                    ),
+                    OperationId::ArchitectureCorrespondencePlan => {
+                        Some(CapabilityContract::Correspondence(
+                            crate::correspondence_request::contract(
+                                detail == CapabilityDetailMode::Expert,
+                            ),
+                        ))
+                    }
+                    _ => None,
+                }
+            },
         })
         .collect();
     CapabilityDiscoveryDocument {
@@ -1109,6 +1219,66 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
             maximum_output_bytes: MAX_CAPABILITY_DISCOVERY_BYTES,
         },
         operations,
+        recipes: vec![CapabilityRecipe {
+            recipe_id: "brownfield.intent-correspondence-review",
+            description: "Review observed counterparts as non-normative evidence for a proposed or accepted intent assertion.",
+            steps: vec![
+                CapabilityRecipeStep {
+                    sequence: 1,
+                    operation_id: "architecture.mutation.plan",
+                    purpose: "Propose the exact intent assertion revision.",
+                    required_before: vec![],
+                },
+                CapabilityRecipeStep {
+                    sequence: 2,
+                    operation_id: "architecture.correspondence.candidates",
+                    purpose: "Inspect bounded observed candidates without selecting one.",
+                    required_before: vec!["architecture.mutation.plan"],
+                },
+                CapabilityRecipeStep {
+                    sequence: 3,
+                    operation_id: "architecture.correspondence.plan",
+                    purpose: "Prepare exact elements.correspondence/2.0 evidence pinned to the assertion revision.",
+                    required_before: vec![
+                        "architecture.mutation.plan",
+                        "architecture.correspondence.candidates",
+                    ],
+                },
+                CapabilityRecipeStep {
+                    sequence: 4,
+                    operation_id: "architecture.mutation.approve",
+                    purpose: "Accept, defer, or reject the intent assertion separately.",
+                    required_before: vec!["architecture.mutation.plan"],
+                },
+                CapabilityRecipeStep {
+                    sequence: 5,
+                    operation_id: "architecture.correspondence.approve",
+                    purpose: "Decide correspondence evidence separately from intent acceptance.",
+                    required_before: vec!["architecture.correspondence.plan"],
+                },
+                CapabilityRecipeStep {
+                    sequence: 6,
+                    operation_id: "architecture.correspondence.apply",
+                    purpose: "Apply accepted correspondence evidence and then reconcile.",
+                    required_before: vec!["architecture.correspondence.approve"],
+                },
+                CapabilityRecipeStep {
+                    sequence: 7,
+                    operation_id: "architecture.reconcile",
+                    purpose: "Evaluate the accepted intent against current witnessed observations.",
+                    required_before: vec![
+                        "architecture.mutation.approve",
+                        "architecture.correspondence.apply",
+                    ],
+                },
+            ],
+            decision_boundaries: vec![
+                "correspondence remains evidence rather than normative architecture while the referenced intent is unaccepted",
+                "accepting intent does not implicitly apply correspondence",
+                "applying correspondence does not implicitly accept intent",
+                "a later intent revision makes evidence pinned to the prior revision stale",
+            ],
+        }],
     }
 }
 
@@ -1145,7 +1315,11 @@ mod tests {
     const EXPECTED_IDS: &[&str] = &[
         "architecture.assertion.list",
         "architecture.assertion.show",
+        "architecture.correspondence.apply",
+        "architecture.correspondence.approve",
+        "architecture.correspondence.candidates",
         "architecture.correspondence.list",
+        "architecture.correspondence.plan",
         "architecture.explain",
         "architecture.lens.list",
         "architecture.mutation.apply",
@@ -1423,5 +1597,58 @@ mod tests {
                 .unwrap()
                 > 0
         );
+    }
+
+    #[test]
+    fn expert_capabilities_expose_the_brownfield_recipe_and_record_contract() {
+        let document = capability_document(CapabilityDetailMode::Expert);
+        let wire = serde_json::to_value(&document).unwrap();
+        let correspondence_plan = wire["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["operation_id"] == "architecture.correspondence.plan")
+            .expect("correspondence plan must be discoverable");
+        assert_eq!(
+            correspondence_plan["contract"]["schema_version"],
+            "elements.correspondence/2.0"
+        );
+        assert_eq!(
+            correspondence_plan["contract"]["examples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        for operation in [
+            "architecture.correspondence.candidates",
+            "architecture.correspondence.plan",
+            "architecture.correspondence.approve",
+            "architecture.correspondence.apply",
+        ] {
+            let descriptor = wire["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|candidate| candidate["operation_id"] == operation)
+                .expect("correspondence operation must be advertised");
+            assert_eq!(descriptor["routes"][0]["transport"], "direct_cli");
+            assert_eq!(descriptor["routes"][0]["route"], "correspondence");
+        }
+        let recipe = &wire["recipes"][0];
+        assert_eq!(
+            recipe["recipe_id"],
+            "brownfield.intent-correspondence-review"
+        );
+        assert_eq!(recipe["steps"].as_array().unwrap().len(), 7);
+        assert!(
+            recipe["decision_boundaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|boundary| boundary
+                    == "accepting intent does not implicitly apply correspondence")
+        );
+        assert!(document.encoded_size().unwrap() <= MAX_CAPABILITY_DISCOVERY_BYTES);
     }
 }

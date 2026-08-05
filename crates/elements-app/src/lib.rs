@@ -18,6 +18,7 @@ pub mod architecture_request;
 pub mod change_ledger;
 pub mod change_provider;
 pub mod compatibility_projection;
+pub mod correspondence_request;
 pub mod correspondence_workflow;
 pub mod enrich_audit;
 pub mod enrich_mutation;
