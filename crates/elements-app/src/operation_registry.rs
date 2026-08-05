@@ -407,6 +407,8 @@ pub struct CapabilityDiscoveryOperation {
     pub detail_modes: Vec<CapabilityDetailMode>,
     pub routes: Vec<TransportBinding>,
     pub compatibility_aliases: Vec<CompatibilityAlias>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::architecture_request::MutationPlanContract>,
 }
 
 /// Versioned, bounded registry discovery returned by the primary CLI.
@@ -1089,6 +1091,11 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
             detail_modes: supported_detail_modes.clone(),
             routes: descriptor.transports.to_vec(),
             compatibility_aliases: descriptor.compatibility_aliases.to_vec(),
+            contract: (descriptor.id == OperationId::ArchitectureMutationPlan
+                && detail != CapabilityDetailMode::Concise)
+                .then(|| {
+                    crate::architecture_request::contract(detail == CapabilityDetailMode::Expert)
+                }),
         })
         .collect();
     CapabilityDiscoveryDocument {

@@ -92,6 +92,39 @@ elements-rust apply "$PLAN_DIGEST" --actor user:architect \
   --applied-at 2026-07-30T12:05:00Z
 ```
 
+For the common node case, the CLI can construct the same canonical request:
+
+```bash
+elements-rust plan --node-id assertion:api \
+  --node-name API --project-id project:service \
+  --actor user:architect --recorded-at 2026-07-30T12:04:00Z \
+  --ephemeral
+elements-rust plan --node-id assertion:api \
+  --node-name API --project-id project:service \
+  --actor user:architect --recorded-at 2026-07-30T12:04:00Z \
+  --emit-request
+```
+
+`--emit-request` is write-free and prints the exact request accepted by the
+strict planner. Use `--recorded-at` when comparing digests; if omitted, the
+builder uses the current canonical UTC second. Complex proposals and all
+transitions continue to use `--input` or `--stdin`.
+
+Agents can discover the strict request contract and parser-validated examples
+without reading source or submitting an intentionally invalid request:
+
+```bash
+elements-rust capabilities --detail targeted # contract and bounds
+elements-rust capabilities --detail expert   # contract plus node, relationship,
+                                             # placement, cardinality, and transition examples
+```
+
+The expert capability response identifies the canonical
+`elements.architecture.mutation-plan.request/1.0` schema, its bounded examples,
+and the existing `plan --input`/`plan --stdin` route. Every example is decoded
+by the same production request type used by `plan`; capability discovery is
+read-only and does not retain a plan.
+
 Applying a proposal retains a `proposed`, non-normative assertion. Assertion
 acceptance is a second explicit transition, also reviewed through the same
 digest-bound gate. The demo fixture binds its acceptance to the exact proposed

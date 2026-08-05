@@ -14,6 +14,7 @@ use elements_core::{
 use elements_schema::Annotation;
 
 pub mod architecture_decision_gate;
+pub mod architecture_request;
 pub mod change_ledger;
 pub mod change_provider;
 pub mod compatibility_projection;

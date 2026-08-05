@@ -1533,16 +1533,73 @@ struct PrimaryExplainCli {
 #[derive(Clone, Debug, Args)]
 struct PrimaryPlanCli {
     /// Canonical JSON request containing the exact proposal and witness.
-    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present_any = ["stdin", "node_id"]
+    )]
     input: Option<PathBuf>,
     /// Read the canonical JSON request from standard input.
-    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    #[arg(
+        long,
+        required_unless_present_any = ["input", "node_id"],
+        conflicts_with_all = ["input", "node_id"]
+    )]
     stdin: bool,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Emit a write-free preview instead of retaining the plan for digest lookup.
     #[arg(long)]
     ephemeral: bool,
+    /// Stable assertion identity for the basic node-proposal builder.
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["input", "stdin"]
+    )]
+    node_id: Option<String>,
+    /// Human-facing node name; defaults to the assertion ID.
+    #[arg(long, requires = "node_id")]
+    node_name: Option<String>,
+    /// Project identity for the constructed proposal.
+    #[arg(long, default_value = "project:local", requires = "node_id")]
+    project_id: String,
+    /// Semantic Element kind for the constructed node.
+    #[arg(long, default_value = "semantic/package", requires = "node_id")]
+    element_kind: String,
+    /// Direct-realization policy for the constructed node.
+    #[arg(long, value_enum, default_value_t, requires = "node_id")]
+    direct_realization: PrimaryDirectRealizationCli,
+    /// Accountable actor for the constructed proposal.
+    #[arg(long, default_value = "user:local", requires = "node_id")]
+    actor: String,
+    /// Canonical whole-second UTC timestamp; defaults to the current UTC second.
+    #[arg(long, requires = "node_id")]
+    recorded_at: Option<String>,
+    /// Rationale for the constructed proposal.
+    #[arg(long, requires = "node_id")]
+    rationale: Option<String>,
+    /// Emit the constructed canonical request without planning or retaining it.
+    #[arg(long, requires = "node_id")]
+    emit_request: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum PrimaryDirectRealizationCli {
+    Unasserted,
+    Permitted,
+    #[default]
+    Required,
+}
+
+impl PrimaryDirectRealizationCli {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unasserted => "unasserted",
+            Self::Permitted => "permitted",
+            Self::Required => "required",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -1637,172 +1694,11 @@ struct PrimaryApplyCli {
     repo: PathBuf,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum PrimaryArchitecturePlanRequest {
-    Proposal {
-        attribution: PrimaryRevisionAttribution,
-        proposal: Box<PrimaryAssertionProposal>,
-    },
-    Transition {
-        assertion_id: String,
-        attribution: PrimaryRevisionAttribution,
-        transition: PrimaryAssertionTransition,
-    },
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrimaryRevisionAttribution {
-    revision_id: arch_schema::V6Identity,
-    recorded_at: arch_schema::V6Identity,
-    provenance: arch_schema::V6Provenance,
-}
-
-impl From<PrimaryRevisionAttribution> for elements_core::planned_assertions::RevisionAttribution {
-    fn from(value: PrimaryRevisionAttribution) -> Self {
-        Self {
-            revision_id: value.revision_id,
-            recorded_at: value.recorded_at,
-            provenance: value.provenance,
-        }
-    }
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrimaryAssertionProposal {
-    assertion_id: arch_schema::V6Identity,
-    project_id: arch_schema::ProjectId,
-    applicability: arch_schema::ApplicabilityContext,
-    rationale: String,
-    target: arch_schema::PlannedAssertionTarget,
-    #[serde(default)]
-    realization_work_refs: Vec<arch_schema::V6RealizationWorkReference>,
-}
-
-impl From<PrimaryAssertionProposal> for elements_core::planned_assertions::AssertionProposal {
-    fn from(value: PrimaryAssertionProposal) -> Self {
-        Self {
-            assertion_id: value.assertion_id,
-            project_id: value.project_id,
-            applicability: value.applicability,
-            rationale: value.rationale,
-            target: value.target,
-            realization_work_refs: value.realization_work_refs,
-        }
-    }
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrimaryAssertionRevision {
-    applicability: arch_schema::ApplicabilityContext,
-    rationale: String,
-    target: arch_schema::PlannedAssertionTarget,
-    #[serde(default)]
-    realization_work_refs: Vec<arch_schema::V6RealizationWorkReference>,
-}
-
-impl From<PrimaryAssertionRevision> for elements_core::planned_assertions::AssertionRevision {
-    fn from(value: PrimaryAssertionRevision) -> Self {
-        Self {
-            applicability: value.applicability,
-            rationale: value.rationale,
-            target: value.target,
-            realization_work_refs: value.realization_work_refs,
-        }
-    }
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrimaryReviewAttribution {
-    actor: arch_schema::V6Identity,
-    authority_witness: arch_schema::ContentWitness,
-    rationale: arch_schema::V6Identity,
-}
-
-impl From<PrimaryReviewAttribution> for elements_core::planned_assertions::ReviewAttribution {
-    fn from(value: PrimaryReviewAttribution) -> Self {
-        Self {
-            actor: value.actor,
-            authority_witness: value.authority_witness,
-            rationale: value.rationale,
-        }
-    }
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum PrimaryAssertionTransition {
-    Revise {
-        revision: Box<PrimaryAssertionRevision>,
-    },
-    Accept {
-        review: PrimaryReviewAttribution,
-    },
-    Defer {
-        rationale: String,
-    },
-    Reject {
-        review: PrimaryReviewAttribution,
-    },
-    Withdraw {
-        review: PrimaryReviewAttribution,
-    },
-    NotApplicable {
-        review: PrimaryReviewAttribution,
-    },
-    Replace {
-        decision: PrimaryReviewAttribution,
-        replacement_assertion_id: arch_schema::V6Identity,
-    },
-    Supersede {
-        decision: PrimaryReviewAttribution,
-        replacement_assertion_id: arch_schema::V6Identity,
-    },
-}
-
-impl From<PrimaryAssertionTransition> for elements_core::planned_assertions::AssertionTransition {
-    fn from(value: PrimaryAssertionTransition) -> Self {
-        use elements_core::planned_assertions::AssertionTransition;
-        match value {
-            PrimaryAssertionTransition::Revise { revision } => {
-                AssertionTransition::Revise(Box::new((*revision).into()))
-            }
-            PrimaryAssertionTransition::Accept { review } => {
-                AssertionTransition::Accept(review.into())
-            }
-            PrimaryAssertionTransition::Defer { rationale } => {
-                AssertionTransition::Defer { rationale }
-            }
-            PrimaryAssertionTransition::Reject { review } => {
-                AssertionTransition::Reject(review.into())
-            }
-            PrimaryAssertionTransition::Withdraw { review } => {
-                AssertionTransition::Withdraw(review.into())
-            }
-            PrimaryAssertionTransition::NotApplicable { review } => {
-                AssertionTransition::NotApplicable(review.into())
-            }
-            PrimaryAssertionTransition::Replace {
-                decision,
-                replacement_assertion_id,
-            } => AssertionTransition::Replace {
-                decision: decision.into(),
-                replacement_assertion_id,
-            },
-            PrimaryAssertionTransition::Supersede {
-                decision,
-                replacement_assertion_id,
-            } => AssertionTransition::Supersede {
-                decision: decision.into(),
-                replacement_assertion_id,
-            },
-        }
-    }
-}
+use arch_app::architecture_request::{
+    ArchitectureMutationPlanRequest as PrimaryArchitecturePlanRequest,
+    ArchitectureReviewAttribution as PrimaryReviewAttribution,
+    ArchitectureRevisionAttribution as PrimaryRevisionAttribution,
+};
 
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3144,8 +3040,14 @@ fn run_primary_plan(
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
-    let request: PrimaryArchitecturePlanRequest =
-        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let request = if options.node_id.is_some() {
+        build_primary_node_request(options)?
+    } else {
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
+    };
+    if options.emit_request {
+        return write_primary_json(&request, stdout);
+    }
     let root = primary_gate_root(&options.repo, working_directory);
     let plan = match request {
         PrimaryArchitecturePlanRequest::Proposal {
@@ -3171,6 +3073,57 @@ fn run_primary_plan(
         arch_app::architecture_decision_gate::retain_plan(&root, &plan)?;
     }
     write_primary_json(&plan, stdout)
+}
+
+fn build_primary_node_request(
+    options: &PrimaryPlanCli,
+) -> Result<PrimaryArchitecturePlanRequest, MachineError> {
+    let node_id = options
+        .node_id
+        .as_deref()
+        .ok_or_else(|| invalid("node proposal requires --node-id"))?;
+    let recorded_at = options
+        .recorded_at
+        .clone()
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+    let node_name = options
+        .node_name
+        .clone()
+        .unwrap_or_else(|| node_id.to_owned());
+    let rationale = options
+        .rationale
+        .clone()
+        .unwrap_or_else(|| format!("Propose node {node_name}"));
+    let value = serde_json::json!({
+        "operation": "proposal",
+        "attribution": {
+            "revision_id": format!("assertion-revision:{node_id}:1"),
+            "recorded_at": recorded_at,
+            "provenance": {"kind": "declared", "actor": options.actor}
+        },
+        "proposal": {
+            "assertion_id": node_id,
+            "project_id": options.project_id,
+            "applicability": {
+                "project_id": options.project_id,
+                "semantic_plane": "semantic"
+            },
+            "rationale": rationale,
+            "target": {
+                "kind": "node",
+                "name": node_name,
+                "element_kind": options.element_kind,
+                "direct_realization": options.direct_realization.as_str()
+            }
+        }
+    });
+    arch_app::architecture_request::parse_request(&value).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::InvalidInput,
+            format!("invalid canonical node proposal: {error}"),
+            false,
+        )
+    })
 }
 
 fn run_primary_batch_plan(
@@ -5861,8 +5814,70 @@ mod tests {
                 .unwrap()
                 <= 256 * 1024
         );
-
         let primary_bytes = stdout.clone();
+        let mutation_operation = operations
+            .iter()
+            .find(|operation| operation["operation_id"] == "architecture.mutation.plan")
+            .unwrap();
+        assert!(mutation_operation.get("contract").is_none());
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "capabilities", "--detail", "targeted"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let targeted: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let targeted_contract = targeted["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["operation_id"] == "architecture.mutation.plan")
+            .and_then(|operation| operation.get("contract"))
+            .unwrap();
+        assert_eq!(
+            targeted_contract["schema_version"],
+            "elements.architecture.mutation-plan.request/1.0"
+        );
+        assert!(targeted_contract["examples"].as_array().unwrap().is_empty());
+        assert_eq!(
+            targeted_contract["discovery_route"],
+            "elements-rust capabilities --detail expert"
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "capabilities", "--detail", "expert"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let expert: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let expert_contract = expert["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["operation_id"] == "architecture.mutation.plan")
+            .and_then(|operation| operation.get("contract"))
+            .unwrap();
+        assert_eq!(expert_contract["bounds"]["maximum_examples"], 12);
+        assert_eq!(expert_contract["examples"].as_array().unwrap().len(), 12);
+        for example in expert_contract["examples"].as_array().unwrap() {
+            arch_app::architecture_request::parse_request(&example["request"])
+                .expect("capability example must use the production parser");
+        }
+        assert!(
+            serde_json::to_vec(&expert).unwrap().len()
+                <= arch_app::operation_registry::MAX_CAPABILITY_DISCOVERY_BYTES
+        );
+
         stdout.clear();
         assert_eq!(
             run_from(
@@ -5972,6 +5987,100 @@ mod tests {
         );
         assert_eq!(fs::read(ledger_path).unwrap(), original);
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn node_builder_emits_canonical_request_and_preserves_plan_digest_parity() {
+        let root = tempfile::tempdir().unwrap();
+        let arguments = [
+            "x",
+            "plan",
+            "--node-id",
+            "assertion:cli-node",
+            "--node-name",
+            "CLI node",
+            "--project-id",
+            "project:cli",
+            "--element-kind",
+            "semantic/package",
+            "--direct-realization",
+            "permitted",
+            "--actor",
+            "user:architect",
+            "--recorded-at",
+            "2026-08-05T12:00:00Z",
+            "--rationale",
+            "Keep the CLI node explicit",
+            "--emit-request",
+        ];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(arguments, root.path(), &mut stdout, &mut stderr),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+        let request: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        arch_app::architecture_request::parse_request(&request).unwrap();
+        fs::write(
+            root.path().join("node-request.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "plan",
+                    "--node-id",
+                    "assertion:cli-node",
+                    "--node-name",
+                    "CLI node",
+                    "--project-id",
+                    "project:cli",
+                    "--element-kind",
+                    "semantic/package",
+                    "--direct-realization",
+                    "permitted",
+                    "--actor",
+                    "user:architect",
+                    "--recorded-at",
+                    "2026-08-05T12:00:00Z",
+                    "--rationale",
+                    "Keep the CLI node explicit",
+                    "--ephemeral",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let convenience_plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "plan", "--input", "node-request.json", "--ephemeral"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let canonical_plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            convenience_plan["plan_digest"],
+            canonical_plan["plan_digest"]
+        );
+        assert!(
+            !root
+                .path()
+                .join(".elements/elements.architecture-decisions.jsonl")
+                .exists()
+        );
     }
 
     #[test]
