@@ -1,7 +1,8 @@
 //! Canonical discovery contract for native v6 correspondence authoring.
 
 use elements_schema::{
-    ContentWitness, V6_CORRESPONDENCE_SCHEMA_VERSION, V6Identity, V6Record, decode_v6_record,
+    ContentWitness, V6_CORRESPONDENCE_SCHEMA_VERSION, V6Identity, V6Record,
+    compute_v6_content_witness, decode_v6_record,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ pub struct CorrespondenceContract {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent workflow decision boundaries.
 pub struct CorrespondenceSemantics {
     pub evidence_only_until_intent_acceptance: bool,
     pub intent_acceptance_is_separate: bool,
@@ -69,8 +71,10 @@ pub fn contract(include_examples: bool) -> CorrespondenceContract {
     }
 }
 
+#[allow(clippy::too_many_lines)] // Kept together as one auditable production construction contract.
 fn request_schema() -> Value {
     json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -84,9 +88,96 @@ fn request_schema() -> Value {
         "properties": {
             "schema_version": {"const": V6_CORRESPONDENCE_SCHEMA_VERSION},
             "record_type": {"const": "correspondence_revision"},
-            "candidates": {"type": "array", "maxItems": 1000},
+            "correspondence_id": {"$ref": "#/$defs/identity"},
+            "revision_id": {"$ref": "#/$defs/identity"},
+            "revision": {"type": "integer", "minimum": 1},
+            "content_witness": {"$ref": "#/$defs/content_witness"},
+            "planned_assertion_id": {"$ref": "#/$defs/identity"},
+            "planned_assertion_revision_id": {"$ref": "#/$defs/identity"},
+            "planned_assertion_witness": {"$ref": "#/$defs/content_witness"},
+            "semantic_plane": {"$ref": "#/$defs/identity"},
+            "mechanism": {"enum": ["declared", "element_id", "semantic_locator", "selector", "migration", "analyzer"]},
+            "mechanism_evidence": {"$ref": "#/$defs/identity"},
+            "candidates": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/candidate"}},
+            "supporting_evidence": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/supporting_evidence"}},
             "ambiguous": {"type": "boolean"},
-            "selected_primary_element_id": {"type": ["string", "null"]}
+            "selected_primary_element_id": {"anyOf": [{"$ref": "#/$defs/identity"}, {"type": "null"}]},
+            "confidence": {"type": ["number", "null"], "minimum": 0.0, "maximum": 1.0},
+            "analyzer_versions": {"type": "array", "minItems": 1, "maxItems": 1000, "items": {"$ref": "#/$defs/identity"}},
+            "relationship_definition_revision_ids": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/identity"}},
+            "relationship_definition_witnesses": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/content_witness"}},
+            "input_witnesses": {"type": "array", "minItems": 1, "maxItems": 1000, "items": {"$ref": "#/$defs/content_witness"}},
+            "snapshot": {"$ref": "#/$defs/snapshot"},
+            "applicability": {"$ref": "#/$defs/applicability"},
+            "provenance": {"$ref": "#/$defs/provenance"},
+            "recorded_at": {"$ref": "#/$defs/identity"}
+        },
+        "$defs": {
+            "identity": {"type": "string", "minLength": 1, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+            "content_witness": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "relationship_type_id": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*/[a-z][a-z0-9._-]*$"},
+            "candidate": {
+                "type": "object", "additionalProperties": false,
+                "required": ["observed_element_id", "observed_state_witness", "disposition", "confidence", "rationale"],
+                "properties": {
+                    "observed_element_id": {"$ref": "#/$defs/identity"},
+                    "observed_state_witness": {"$ref": "#/$defs/content_witness"},
+                    "disposition": {"enum": ["compatible", "stale", "incompatible", "conflicting"]},
+                    "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "rationale": {"$ref": "#/$defs/identity"}
+                }
+            },
+            "supporting_evidence": {
+                "type": "object", "additionalProperties": false,
+                "required": ["observed_element_id", "observed_state_witness", "semantic_plane", "rationale"],
+                "properties": {
+                    "observed_element_id": {"$ref": "#/$defs/identity"},
+                    "observed_state_witness": {"$ref": "#/$defs/content_witness"},
+                    "semantic_plane": {"$ref": "#/$defs/identity"},
+                    "relationship_type_id": {"$ref": "#/$defs/relationship_type_id"},
+                    "rationale": {"$ref": "#/$defs/identity"}
+                }
+            },
+            "snapshot": {
+                "type": "object", "additionalProperties": false,
+                "required": ["snapshot_id", "content_witness", "observed_at", "provider_id"],
+                "properties": {
+                    "snapshot_id": {"$ref": "#/$defs/identity"},
+                    "content_witness": {"$ref": "#/$defs/content_witness"},
+                    "observed_at": {"$ref": "#/$defs/identity"},
+                    "provider_id": {"$ref": "#/$defs/identity"},
+                    "input_witnesses": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/content_witness"}}
+                }
+            },
+            "interval": {
+                "type": "object", "additionalProperties": false, "required": ["start"],
+                "properties": {"start": {"$ref": "#/$defs/identity"}, "end": {"$ref": "#/$defs/identity"}}
+            },
+            "applicability": {
+                "type": "object", "additionalProperties": false, "required": ["project_id"],
+                "properties": {
+                    "project_id": {"$ref": "#/$defs/identity"},
+                    "semantic_plane": {"$ref": "#/$defs/identity"}, "repository": {"$ref": "#/$defs/identity"},
+                    "revision": {"$ref": "#/$defs/identity"}, "branch": {"$ref": "#/$defs/identity"},
+                    "scope_element_ids": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/identity"}},
+                    "scope_path_patterns": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/identity"}},
+                    "language": {"$ref": "#/$defs/identity"}, "analyzer_id": {"$ref": "#/$defs/identity"},
+                    "analyzer_version": {"$ref": "#/$defs/identity"}, "build_profile": {"$ref": "#/$defs/identity"},
+                    "build_features": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/identity"}},
+                    "build_target": {"$ref": "#/$defs/identity"}, "dependency_resolution_witness": {"$ref": "#/$defs/content_witness"},
+                    "environment": {"$ref": "#/$defs/identity"}, "configuration_witness": {"$ref": "#/$defs/content_witness"},
+                    "deployment_target": {"$ref": "#/$defs/identity"}, "runtime_interval": {"$ref": "#/$defs/interval"},
+                    "extensions": {"type": "object"}
+                }
+            },
+            "provenance": {
+                "type": "object", "additionalProperties": false, "required": ["kind", "actor"],
+                "properties": {
+                    "kind": {"enum": ["declared", "observed", "derived", "imported"]},
+                    "actor": {"$ref": "#/$defs/identity"},
+                    "authority_witness": {"$ref": "#/$defs/content_witness"}
+                }
+            }
         }
     })
 }
@@ -100,6 +191,7 @@ fn validated_examples() -> Vec<CorrespondenceExample> {
     no_match.selected_primary_element_id = None;
     no_match.ambiguous = false;
     no_match.confidence = None;
+    refresh_content_witness(&mut no_match);
 
     let mut ambiguous = base.clone();
     ambiguous.correspondence_id = V6Identity::new("correspondence:example-ambiguous").unwrap();
@@ -118,6 +210,7 @@ fn validated_examples() -> Vec<CorrespondenceExample> {
         (&left.observed_element_id, &left.observed_state_witness)
             .cmp(&(&right.observed_element_id, &right.observed_state_witness))
     });
+    refresh_content_witness(&mut ambiguous);
 
     [
         ("resolved", base),
@@ -138,6 +231,11 @@ fn validated_examples() -> Vec<CorrespondenceExample> {
     .collect()
 }
 
+fn refresh_content_witness(record: &mut elements_schema::CorrespondenceRevision) {
+    record.content_witness = compute_v6_content_witness(&V6Record::Correspondence(record.clone()))
+        .expect("built-in correspondence example must have a canonical witness");
+}
+
 fn fixture() -> elements_schema::CorrespondenceRevision {
     include_str!("../../../testdata/specification-v6/wire-contracts.jsonl")
         .lines()
@@ -152,6 +250,10 @@ fn fixture() -> elements_schema::CorrespondenceRevision {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
     use super::*;
 
     #[test]
@@ -180,5 +282,75 @@ mod tests {
         assert!(contract.examples.is_empty());
         assert!(contract.semantics.intent_acceptance_is_separate);
         assert!(contract.semantics.correspondence_application_is_separate);
+    }
+
+    #[test]
+    fn advertised_examples_complete_the_production_ephemeral_plan() {
+        let fixture = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl");
+        let mut authority = String::new();
+        let mut observations = String::new();
+        for line in fixture.lines() {
+            match decode_v6_record(line).unwrap() {
+                V6Record::PlannedAssertion(_) => {
+                    authority.push_str(line);
+                    authority.push('\n');
+                }
+                V6Record::Correspondence(_) | V6Record::Reconciliation(_) => {}
+                _ => {
+                    observations.push_str(line);
+                    observations.push('\n');
+                }
+            }
+        }
+
+        for example in contract(true).examples {
+            let root = tempdir().unwrap();
+            fs::create_dir_all(root.path().join(".elements")).unwrap();
+            fs::write(root.path().join(".elements/elements.v6.jsonl"), &authority).unwrap();
+            fs::write(
+                root.path().join(".elements/elements.observations.jsonl"),
+                &observations,
+            )
+            .unwrap();
+            let record = serde_json::from_value(example.record).unwrap();
+            let plan = crate::correspondence_workflow::plan_correspondence(root.path(), record)
+                .unwrap_or_else(|error| panic!("{} example must plan: {error:?}", example.variant));
+            assert_eq!(
+                plan.schema_version,
+                "elements.correspondence-mutation-plan/1.0"
+            );
+            assert!(
+                !root
+                    .path()
+                    .join(".elements/elements.correspondence-decisions.jsonl")
+                    .exists()
+            );
+        }
+    }
+
+    #[test]
+    fn construction_schema_defines_every_required_field_and_nested_contract() {
+        let schema = request_schema();
+        for field in schema["required"].as_array().unwrap() {
+            let field = field.as_str().unwrap();
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "missing schema for {field}"
+            );
+        }
+        for definition in [
+            "identity",
+            "content_witness",
+            "candidate",
+            "supporting_evidence",
+            "snapshot",
+            "applicability",
+            "provenance",
+        ] {
+            assert!(
+                schema["$defs"].get(definition).is_some(),
+                "missing $defs/{definition}"
+            );
+        }
     }
 }

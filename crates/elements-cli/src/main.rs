@@ -5653,6 +5653,157 @@ mod tests {
     }
 
     #[test]
+    fn advertised_correspondence_cli_routes_execute_the_production_workflow() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        let mut authority = String::new();
+        let mut observations = String::new();
+        for line in include_str!("../../../testdata/specification-v6/wire-contracts.jsonl").lines()
+        {
+            match arch_schema::decode_v6_record(line).unwrap() {
+                arch_schema::V6Record::PlannedAssertion(_) => {
+                    authority.push_str(line);
+                    authority.push('\n');
+                }
+                arch_schema::V6Record::Correspondence(_)
+                | arch_schema::V6Record::Reconciliation(_) => {}
+                _ => {
+                    observations.push_str(line);
+                    observations.push('\n');
+                }
+            }
+        }
+        fs::write(root.path().join(".elements/elements.v6.jsonl"), authority).unwrap();
+        fs::write(
+            root.path().join(".elements/elements.observations.jsonl"),
+            observations,
+        )
+        .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "capabilities", "--detail", "expert"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let capabilities: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let operations = capabilities["operations"].as_array().unwrap();
+        for (operation_id, selector) in [
+            ("architecture.correspondence.candidates", "candidates"),
+            ("architecture.correspondence.plan", "plan"),
+            ("architecture.correspondence.approve", "approve"),
+            ("architecture.correspondence.apply", "apply"),
+        ] {
+            let route = &operations
+                .iter()
+                .find(|operation| operation["operation_id"] == operation_id)
+                .unwrap()["routes"][0];
+            assert_eq!(route["route"], "correspondence");
+            assert_eq!(route["selector"], selector);
+        }
+        let contract = &operations
+            .iter()
+            .find(|operation| operation["operation_id"] == "architecture.correspondence.plan")
+            .unwrap()["contract"];
+        let resolved = contract["examples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|example| example["variant"] == "resolved")
+            .unwrap();
+        fs::write(
+            root.path().join("correspondence.json"),
+            serde_json::to_vec(&resolved["record"]).unwrap(),
+        )
+        .unwrap();
+        let assertion_id = resolved["record"]["planned_assertion_id"].as_str().unwrap();
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "correspondence", "candidates", assertion_id],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
+            "candidates_only_no_selection"
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "correspondence",
+                    "plan",
+                    "--input",
+                    "correspondence.json",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let digest = plan["plan"]["plan_digest"].as_str().unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "correspondence",
+                    "approve",
+                    digest,
+                    "--actor",
+                    "user:reviewer",
+                    "--reason",
+                    "reviewed advertised route",
+                    "--decided-at",
+                    "2026-08-05T05:00:00Z",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "correspondence",
+                    "apply",
+                    digest,
+                    "--actor",
+                    "user:reviewer",
+                    "--applied-at",
+                    "2026-08-05T05:01:00Z",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()["status"],
+            "applied"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
     fn v5_migration_audit_cli_is_read_only_and_machine_readable() {
         let root = tempfile::tempdir().unwrap();
         fs::write(
