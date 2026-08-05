@@ -3176,7 +3176,7 @@ fn build_primary_node_request(
     let value = serde_json::json!({
         "operation": "proposal",
         "attribution": {
-            "revision_id": format!("assertion-revision:{node_id}:1"),
+            "revision_id": initial_assertion_revision_id(node_id),
             "recorded_at": recorded_at,
             "provenance": {"kind": "declared", "actor": options.actor}
         },
@@ -3389,7 +3389,7 @@ fn build_primary_atomic_addition_request(
         "schema_version": arch_app::atomic_intent_addition::ATOMIC_INTENT_ADDITION_SCHEMA_VERSION,
         "proposals": [{
             "assertion_id": node_id,
-            "revision_id": format!("assertion-revision:{node_id}:1"),
+            "revision_id": initial_assertion_revision_id(node_id),
             "recorded_at": recorded_at,
             "project_id": options.project_id,
             "applicability": {"project_id": options.project_id, "semantic_plane": "semantic"},
@@ -3400,6 +3400,11 @@ fn build_primary_atomic_addition_request(
         }],
         "correspondences": []
     })).map_err(|error| invalid(&format!("invalid atomic addition builder request: {error}")))
+}
+
+fn initial_assertion_revision_id(assertion_id: &str) -> String {
+    let identity_component = assertion_id.strip_prefix("plan:").unwrap_or(assertion_id);
+    format!("assertion-revision:{identity_component}:1")
 }
 
 fn build_primary_atomic_withdrawal_request(
@@ -5976,6 +5981,11 @@ mod tests {
         let addition: arch_app::atomic_intent_addition::AtomicIntentAdditionRequest =
             serde_json::from_slice(&stdout).unwrap();
         assert_eq!(addition.proposals[0].assertion_id.as_str(), "plan:new");
+        assert_eq!(
+            addition.proposals[0].revision_id.as_str(),
+            "assertion-revision:new:1"
+        );
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.8");
 
         stdout.clear();
         assert_eq!(
