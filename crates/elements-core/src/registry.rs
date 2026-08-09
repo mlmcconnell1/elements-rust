@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
 const MAX_LINE_SIZE: usize = 4 * 1024 * 1024;
 const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+/// Maximum number of full IDs exposed by an abbreviation ambiguity.
+pub const MAX_ABBREVIATION_CANDIDATES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +148,39 @@ pub enum RegistryError {
     Invalid(String),
     Ambiguous(Box<Ambiguity>),
 }
+
+/// A deterministic short selector could not identify one registered ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AbbreviationAmbiguity {
+    /// The selector supplied by the caller, including its `el:` namespace.
+    pub query: String,
+    /// The shortest token prefix that would identify one candidate, when one
+    /// exists. `None` means that the registry contains duplicate token values.
+    pub minimum_prefix_length: Option<usize>,
+    /// Number of characters the caller must add to the supplied prefix.
+    pub minimum_additional_characters: Option<usize>,
+    /// Stable, bounded full-ID candidates.
+    pub candidates: Vec<String>,
+    /// Number of matching candidates before the output bound was applied.
+    pub candidate_count: usize,
+}
+
+impl fmt::Display for AbbreviationAmbiguity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.minimum_additional_characters {
+            Some(additional) => write!(
+                f,
+                "element ID abbreviation {:?} is ambiguous; add at least {additional} character(s)",
+                self.query
+            ),
+            None => write!(
+                f,
+                "element ID abbreviation {:?} is ambiguous; matching IDs have no unique token prefix",
+                self.query
+            ),
+        }
+    }
+}
 impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -202,7 +237,7 @@ impl fmt::Display for Ambiguity {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Registry {
     entries: BTreeMap<String, Entry>,
     dirty: bool,
@@ -223,6 +258,87 @@ impl Registry {
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&Entry> {
         self.entries.get(id)
+    }
+    /// Return the shortest stable `el:<token-prefix>` selector for a registered ID.
+    ///
+    /// The prefix is calculated from every entry in this registry, so it remains
+    /// stable across processes and reloads. A full ID is never replaced by this
+    /// presentation value in canonical output.
+    #[must_use]
+    pub fn abbreviation_for(&self, id: &str) -> Option<String> {
+        self.entries.get(id)?;
+        let token = id_token(id)?;
+        let minimum = self.minimum_unique_prefix_length(token)?;
+        Some(format!("el:{}", &token[..minimum]))
+    }
+
+    /// Resolve a full registered ID or a deterministic short ID selector.
+    ///
+    /// `Ok(None)` means that the query is not a registered ID abbreviation;
+    /// callers can then apply their ordinary path/locator lookup. Ambiguous
+    /// prefixes return bounded, typed candidate information.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AbbreviationAmbiguity`] when more than one registered ID
+    /// matches the supplied prefix.
+    pub fn resolve_abbreviation(
+        &self,
+        query: &str,
+    ) -> Result<Option<String>, AbbreviationAmbiguity> {
+        if self.entries.contains_key(query) {
+            return Ok(Some(query.into()));
+        }
+        let Some(prefix) = abbreviation_prefix(query) else {
+            return Ok(None);
+        };
+        let matches = self
+            .entries
+            .keys()
+            .filter(|id| id_token(id).is_some_and(|token| token.starts_with(prefix)))
+            .cloned()
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [] => Ok(None),
+            [id] => Ok(Some(id.clone())),
+            _ => {
+                let common_prefix_length =
+                    matches
+                        .iter()
+                        .filter_map(|id| id_token(id))
+                        .fold(12, |length, token| {
+                            length.min(
+                                token
+                                    .chars()
+                                    .zip(
+                                        matches
+                                            .first()
+                                            .and_then(|id| id_token(id))
+                                            .unwrap_or_default()
+                                            .chars(),
+                                    )
+                                    .take_while(|(left, right)| left == right)
+                                    .count(),
+                            )
+                        });
+                let minimum_prefix_length = (common_prefix_length < 12)
+                    .then_some((common_prefix_length + 1).max(prefix.len()));
+                let minimum_additional_characters =
+                    minimum_prefix_length.map(|length| length.saturating_sub(prefix.len()));
+                let candidate_count = matches.len();
+                let candidates = matches
+                    .into_iter()
+                    .take(MAX_ABBREVIATION_CANDIDATES)
+                    .collect();
+                Err(AbbreviationAmbiguity {
+                    query: query.into(),
+                    minimum_prefix_length,
+                    minimum_additional_characters,
+                    candidates,
+                    candidate_count,
+                })
+            }
+        }
     }
     #[must_use]
     pub fn is_dirty(&self) -> bool {
@@ -613,6 +729,31 @@ fn valid_id(id: &str) -> bool {
         && token.len() == 12
         && token.bytes().all(|b| CROCKFORD.contains(&b))
 }
+
+fn id_token(id: &str) -> Option<&str> {
+    let token = id.strip_prefix("el:")?.rsplit_once('-')?.1;
+    (token.len() == 12 && token.bytes().all(|b| CROCKFORD.contains(&b))).then_some(token)
+}
+
+fn abbreviation_prefix(query: &str) -> Option<&str> {
+    let prefix = query.strip_prefix("el:")?;
+    ((1..=12).contains(&prefix.len()) && prefix.bytes().all(|b| CROCKFORD.contains(&b)))
+        .then_some(prefix)
+}
+
+impl Registry {
+    fn minimum_unique_prefix_length(&self, token: &str) -> Option<usize> {
+        (1..=token.len()).find(|length| {
+            self.entries
+                .keys()
+                .filter_map(|id| id_token(id))
+                .filter(|candidate| candidate.len() >= *length)
+                .filter(|candidate| candidate.starts_with(&token[..*length]))
+                .count()
+                == 1
+        })
+    }
+}
 fn mint_id(kind: Kind, l: &Locator) -> String {
     let hint = match kind {
         Kind::Codebase => "root",
@@ -837,5 +978,83 @@ mod tests {
                 "directory path {path:?}"
             );
         }
+    }
+
+    #[test]
+    fn abbreviations_are_shortest_stable_token_prefixes_and_reload_safe() {
+        let mut registry = Registry::new();
+        let (first, _) = registry
+            .resolve(Kind::File, file("first.go"), "sha:first")
+            .unwrap();
+        let id = first.id.clone();
+        let abbreviation = registry.abbreviation_for(&id).unwrap();
+        assert_eq!(abbreviation.len(), 4, "el: plus one token character");
+        assert_eq!(
+            registry.resolve_abbreviation(&abbreviation).unwrap(),
+            Some(id.clone())
+        );
+        assert_eq!(
+            registry.resolve_abbreviation(&id).unwrap(),
+            Some(id.clone())
+        );
+
+        let mut bytes = Vec::new();
+        registry.save(&mut bytes).unwrap();
+        let restored = Registry::load(bytes.as_slice()).unwrap();
+        assert_eq!(restored.abbreviation_for(&id), Some(abbreviation.clone()));
+        assert_eq!(
+            restored.resolve_abbreviation(&abbreviation).unwrap(),
+            Some(id)
+        );
+        assert!(
+            restored
+                .abbreviation_for("el:file-missing-000000000000")
+                .is_none()
+        );
+        assert!(
+            restored
+                .resolve_abbreviation("el:missing")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn abbreviation_collisions_report_bounded_candidates_and_disambiguation() {
+        let now = Utc::now();
+        let mut registry = Registry::new();
+        for (id, path) in [
+            ("el:file-a-abcdef000000", "a.go"),
+            ("el:file-b-abcdef111111", "b.go"),
+        ] {
+            registry.entries.insert(
+                id.into(),
+                Entry {
+                    id: id.into(),
+                    kind: Kind::File,
+                    current_locator: file(path),
+                    alias_locators: vec![file(&format!("old-{path}"))],
+                    fingerprint: String::new(),
+                    minted_at: now,
+                    updated_at: now,
+                },
+            );
+        }
+        let error = registry.resolve_abbreviation("el:abcdef").unwrap_err();
+        assert_eq!(error.minimum_prefix_length, Some(7));
+        assert_eq!(error.minimum_additional_characters, Some(1));
+        assert_eq!(error.candidate_count, 2);
+        assert_eq!(
+            error.candidates,
+            ["el:file-a-abcdef000000", "el:file-b-abcdef111111"]
+        );
+        assert_eq!(
+            registry.resolve_abbreviation("el:abcdef0").unwrap(),
+            Some("el:file-a-abcdef000000".into())
+        );
+        assert_eq!(
+            registry.abbreviation_for("el:file-a-abcdef000000"),
+            Some("el:abcdef0".into())
+        );
     }
 }

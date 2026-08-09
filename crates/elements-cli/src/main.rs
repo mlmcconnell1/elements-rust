@@ -1912,6 +1912,7 @@ fn execute_structural(
             {
                 bound_graph_units(&mut graph, limit);
             }
+            annotate_graph_abbreviations(context, &mut graph);
             serde_json::to_value(graph)
         }
         StructuralCommand::Cycles => serde_json::to_value(cycles_response(&context.model, &filter)),
@@ -1944,6 +1945,15 @@ fn execute_structural(
             false,
         )
     })
+}
+
+fn annotate_graph_abbreviations(context: &DatasetContext, graph: &mut GraphResponse) {
+    let Some(registry) = &context.identity_registry else {
+        return;
+    };
+    for node in &mut graph.nodes {
+        node.id_abbreviation = registry.abbreviation_for(&node.id);
+    }
 }
 
 fn bound_graph_units(graph: &mut GraphResponse, limit: usize) {

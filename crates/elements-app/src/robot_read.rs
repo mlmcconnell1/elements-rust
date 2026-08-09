@@ -177,6 +177,9 @@ const MAX_LEGACY_HIERARCHY_CHILDREN: usize = 50;
 #[derive(Debug, Serialize)]
 pub struct NodeResponse {
     pub id: String,
+    /// Stable read-time selector derived from the persistent identity registry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_abbreviation: Option<String>,
     pub kind: String,
     pub path: String,
     pub display_name: String,
@@ -261,6 +264,8 @@ pub struct SearchResponse {
 #[derive(Debug, Serialize)]
 pub struct SearchResult {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_abbreviation: Option<String>,
     pub kind: String,
     pub path: String,
     pub display_name: String,
@@ -721,11 +726,18 @@ fn valid_python_path(value: &str) -> bool {
 /// deterministic structured candidates for ambiguous anchors.
 #[allow(clippy::too_many_lines)]
 pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeResponse, MachineError> {
-    let e = ctx
-        .model
-        .element(q)
-        .map_or_else(|| resolve_path(ctx, q), Ok)
-        .map_err(|error| lookup_error(&error))?;
+    let resolved_id = resolve_registered_query(ctx, q)?;
+    let e = match resolved_id {
+        Some(id) => ctx.model.element(&id).ok_or(LookupError::NotFound {
+            lookup: "registered id",
+            value: id,
+        }),
+        None => ctx
+            .model
+            .element(q)
+            .map_or_else(|| resolve_path(ctx, q), Ok),
+    }
+    .map_err(|error| lookup_error(&error))?;
     if !included(ctx, e, f) {
         return Err(MachineError::new(
             ErrorKind::NotFound,
@@ -807,6 +819,10 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
     };
     Ok(NodeResponse {
         id: e.common.id.clone(),
+        id_abbreviation: ctx
+            .identity_registry
+            .as_ref()
+            .and_then(|registry| registry.abbreviation_for(&e.common.id)),
         kind: kind(e.kind),
         path: path(e),
         display_name: name(e),
@@ -915,6 +931,10 @@ pub fn search_cancellable(
             };
             Some(SearchResult {
                 id: e.common.id.clone(),
+                id_abbreviation: ctx
+                    .identity_registry
+                    .as_ref()
+                    .and_then(|registry| registry.abbreviation_for(&e.common.id)),
                 kind: kind(e.kind),
                 path: p,
                 display_name: n,
@@ -943,6 +963,37 @@ pub fn search_cancellable(
         query: q.into(),
         results,
         total_matches,
+    })
+}
+
+fn resolve_registered_query(
+    ctx: &DatasetContext,
+    query: &str,
+) -> Result<Option<String>, MachineError> {
+    let Some(registry) = &ctx.identity_registry else {
+        return Ok(None);
+    };
+    registry.resolve_abbreviation(query).map_err(|error| {
+        MachineError::new(ErrorKind::Conflict, error.to_string(), true)
+            .with_detail("lookup", "element_id_abbreviation")
+            .with_detail("value", error.query)
+            .with_detail(
+                "minimum_prefix_length",
+                error
+                    .minimum_prefix_length
+                    .map_or_else(|| "unknown".into(), |value| value.to_string()),
+            )
+            .with_detail(
+                "minimum_additional_characters",
+                error
+                    .minimum_additional_characters
+                    .map_or_else(|| "unknown".into(), |value| value.to_string()),
+            )
+            .with_detail("candidate_count", error.candidate_count.to_string())
+            .with_detail(
+                "candidates",
+                serde_json::to_string(&error.candidates).expect("candidate IDs serialize"),
+            )
     })
 }
 
@@ -1971,7 +2022,7 @@ where
 mod hierarchy_tests {
     use super::*;
     use crate::scaffold::{ScaffoldOptions, default_extractors, generate};
-    use elements_core::registry::Registry;
+    use elements_core::registry::{Kind, Locator, Registry};
     use std::{fs, path::Path};
 
     fn python_fixture_context(name: &str) -> DatasetContext {
@@ -3012,5 +3063,87 @@ mod hierarchy_tests {
         });
         assert!(result.is_none());
         assert!(checkpoints >= 2);
+    }
+
+    #[test]
+    fn registered_abbreviations_select_nodes_but_stale_and_unregistered_ids_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        let mut registry = Registry::new();
+        let current_locator = Locator {
+            kind: Some(Kind::File),
+            language: "rust".into(),
+            repo_relative_path: "src/lib.rs".into(),
+            ..Locator::default()
+        };
+        let current_id = registry
+            .resolve(Kind::File, current_locator.clone(), "sha:current")
+            .unwrap()
+            .0
+            .id
+            .clone();
+        let (moved, _) = registry
+            .resolve(
+                Kind::File,
+                Locator {
+                    repo_relative_path: "src/moved.rs".into(),
+                    ..current_locator
+                },
+                "sha:current",
+            )
+            .unwrap();
+        assert_eq!(moved.id, current_id);
+        let stale_id = registry
+            .resolve(
+                Kind::File,
+                Locator {
+                    kind: Some(Kind::File),
+                    language: "rust".into(),
+                    repo_relative_path: "src/stale.rs".into(),
+                    ..Locator::default()
+                },
+                "sha:stale",
+            )
+            .unwrap()
+            .0
+            .id
+            .clone();
+        let scaffold = format!(
+            "{{\"record_type\":\"element\",\"id\":\"{current_id}\",\"kind\":\"file\",\"language\":\"rust\",\"semantic_locator\":{{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/moved.rs\"}}}}\n"
+        );
+        fs::write(
+            root.path().join(".elements/elements.scaffold.jsonl"),
+            scaffold,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        registry.save(&mut bytes).unwrap();
+        fs::write(root.path().join(".elements/elements.registry.jsonl"), bytes).unwrap();
+
+        let context = DatasetContext::load(None, root.path()).unwrap();
+        let abbreviation = context
+            .identity_registry
+            .as_ref()
+            .unwrap()
+            .abbreviation_for(&current_id)
+            .unwrap();
+        let detail = node(&context, &abbreviation, &RobotFilter::default()).unwrap();
+        assert_eq!(detail.id, current_id);
+        assert_eq!(detail.id_abbreviation, Some(abbreviation));
+        assert!(detail.id.starts_with("el:"));
+        assert_eq!(
+            node(&context, &stale_id, &RobotFilter::default())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert!(
+            context
+                .identity_registry
+                .as_ref()
+                .unwrap()
+                .abbreviation_for("el:file-unregistered-000000000000")
+                .is_none()
+        );
     }
 }

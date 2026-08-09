@@ -55,6 +55,8 @@ pub struct NodeRef {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct GraphNode {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_abbreviation: Option<String>,
     pub kind: ElementKind,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub path: String,
@@ -461,6 +463,7 @@ fn graph_for_allowed(
         .filter_map(|id| graph.node(id))
         .map(|n| GraphNode {
             id: n.common.id.clone(),
+            id_abbreviation: None,
             kind: n.kind,
             path: element_path(n),
             language: n.language.clone(),

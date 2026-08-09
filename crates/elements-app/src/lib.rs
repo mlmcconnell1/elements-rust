@@ -9,7 +9,7 @@ use std::{
 
 use elements_core::{
     ArchitectureModel, DomainError, DomainErrorKind, OrphanMode, Overlay, adjacent_annotation_path,
-    jsonl,
+    jsonl, registry::Registry,
 };
 use elements_schema::Annotation;
 
@@ -17,6 +17,7 @@ pub mod architecture_decision_gate;
 pub mod architecture_request;
 pub mod atomic_intent_addition;
 pub mod atomic_intent_withdrawal;
+pub mod attribution;
 pub mod change_ledger;
 pub mod change_provider;
 pub mod compatibility_projection;
@@ -68,6 +69,9 @@ pub struct DatasetContext {
     pub structural_freshness: freshness::StructuralFreshness,
     pub model: ArchitectureModel,
     pub overlay: Overlay,
+    /// Persistent project identities used only for read-time abbreviation
+    /// resolution and presentation. Canonical model IDs remain authoritative.
+    pub identity_registry: Option<Registry>,
 }
 
 impl DatasetContext {
@@ -116,6 +120,7 @@ impl DatasetContext {
                     })?;
                 let structural_freshness =
                     freshness::structural_freshness(Some(&repository_root), None);
+                let identity_registry = load_identity_registry(&repository_root)?;
                 Ok(Self {
                     artifact_root: repository_root.clone(),
                     repository_root: Some(repository_root),
@@ -124,6 +129,7 @@ impl DatasetContext {
                     structural_freshness,
                     model,
                     overlay,
+                    identity_registry,
                 })
             }
             Err(error) => Err(error),
@@ -190,6 +196,7 @@ impl DatasetContext {
         })?;
         let structural_freshness =
             freshness::structural_freshness(repository_root.as_deref(), Some(&model));
+        let identity_registry = load_identity_registry(&artifact_root)?;
         Ok(Self {
             artifact_root,
             repository_root,
@@ -198,8 +205,26 @@ impl DatasetContext {
             structural_freshness,
             model,
             overlay,
+            identity_registry,
         })
     }
+}
+
+fn load_identity_registry(root: &Path) -> Result<Option<Registry>, MachineError> {
+    let path = root.join(crate::scaffold::DEFAULT_REGISTRY);
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_machine_error("read identity registry", &path, &error)),
+    };
+    Registry::load(file).map(Some).map_err(|error| {
+        MachineError::new(
+            ErrorKind::InvalidInput,
+            format!("read identity registry {}: {error}", path.display()),
+            false,
+        )
+        .with_detail("path", path.display().to_string())
+    })
 }
 
 /// Resolve an explicit dataset literally, or search ancestors for the default artifact.
