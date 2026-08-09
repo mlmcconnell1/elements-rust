@@ -17,7 +17,7 @@ pub const MAX_PAGE_ITEMS: usize = 128;
 pub const MAX_OPERATION_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_OPERATION_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Version of the primary CLI capability-discovery projection.
-pub const CAPABILITY_DISCOVERY_SCHEMA_VERSION: &str = "elements.capabilities/3.0";
+pub const CAPABILITY_DISCOVERY_SCHEMA_VERSION: &str = "elements.capabilities/4.0";
 /// Hard encoded response ceiling for registry discovery.
 pub const MAX_CAPABILITY_DISCOVERY_BYTES: usize = 256 * 1024;
 
@@ -454,7 +454,9 @@ pub struct CapabilityDiscoveryOperation {
     pub freshness: FreshnessPolicy,
     pub evidence: EvidenceCapability,
     pub detail_modes: Vec<CapabilityDetailMode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<TransportBinding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compatibility_aliases: Vec<CompatibilityAlias>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract: Option<CapabilityContract>,
@@ -1294,12 +1296,33 @@ pub const fn operations() -> &'static [OperationDescriptor] {
 /// Build the primary CLI's registry-derived capability document.
 #[must_use]
 pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryDocument {
+    capability_document_for(detail, None, None).expect("unfiltered capability document is valid")
+}
+
+/// Build a registry-derived capability document with optional exact selectors.
+///
+/// An operation selector narrows the response to one canonical operation. A
+/// recipe selector narrows the workflow guidance to one registered recipe.
+/// Selectors are deliberately exact: compatibility aliases and prose are not
+/// accepted as alternate identities.
+pub fn capability_document_for(
+    detail: CapabilityDetailMode,
+    operation_id: Option<&str>,
+    recipe_id: Option<&str>,
+) -> Result<CapabilityDiscoveryDocument, String> {
     let supported_detail_modes = vec![
         CapabilityDetailMode::Concise,
         CapabilityDetailMode::Targeted,
         CapabilityDetailMode::Expert,
     ];
-    let operations = OPERATIONS
+    let selected_operations = match operation_id {
+        Some(operation_id) => vec![operation(operation_id).ok_or_else(|| {
+            format!("unknown canonical operation {operation_id:?}; use elements-rust capabilities")
+        })?],
+        None => OPERATIONS.iter().collect::<Vec<_>>(),
+    };
+    let include_expert_transport = detail == CapabilityDetailMode::Expert;
+    let operations = selected_operations
         .iter()
         .map(|descriptor| CapabilityDiscoveryOperation {
             operation_id: descriptor.id.as_str(),
@@ -1311,8 +1334,12 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
             freshness: descriptor.freshness,
             evidence: descriptor.evidence,
             detail_modes: supported_detail_modes.clone(),
-            routes: descriptor.transports.to_vec(),
-            compatibility_aliases: descriptor.compatibility_aliases.to_vec(),
+            routes: include_expert_transport
+                .then(|| descriptor.transports.to_vec())
+                .unwrap_or_default(),
+            compatibility_aliases: include_expert_transport
+                .then(|| descriptor.compatibility_aliases.to_vec())
+                .unwrap_or_default(),
             contract: if detail == CapabilityDetailMode::Concise {
                 None
             } else {
@@ -1357,7 +1384,7 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
             },
         })
         .collect();
-    CapabilityDiscoveryDocument {
+    let mut document = CapabilityDiscoveryDocument {
         schema_version: CAPABILITY_DISCOVERY_SCHEMA_VERSION,
         registry_schema_version: REGISTRY_SCHEMA_VERSION,
         provider: "elements",
@@ -1521,7 +1548,48 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
                 ],
             },
         ],
+    };
+    validate_recipes(&document.recipes)?;
+    if let Some(recipe_id) = recipe_id {
+        document
+            .recipes
+            .retain(|recipe| recipe.recipe_id == recipe_id);
+        if document.recipes.is_empty() {
+            return Err(format!(
+                "unknown canonical recipe {recipe_id:?}; use elements-rust capabilities"
+            ));
+        }
     }
+    Ok(document)
+}
+
+fn validate_recipes(recipes: &[CapabilityRecipe]) -> Result<(), String> {
+    for recipe in recipes {
+        for (index, step) in recipe.steps.iter().enumerate() {
+            let expected_sequence = index + 1;
+            if step.sequence != expected_sequence {
+                return Err(format!(
+                    "recipe {:?} has non-contiguous step sequence {}; expected {}",
+                    recipe.recipe_id, step.sequence, expected_sequence
+                ));
+            }
+            if operation(step.operation_id).is_none() {
+                return Err(format!(
+                    "recipe {:?} references unknown operation {:?}",
+                    recipe.recipe_id, step.operation_id
+                ));
+            }
+            for required_before in &step.required_before {
+                if operation(required_before).is_none() {
+                    return Err(format!(
+                        "recipe {:?} step {} references unknown prerequisite {:?}",
+                        recipe.recipe_id, step.sequence, required_before
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a canonical operation identity.
@@ -1947,5 +2015,70 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(recipe_ids.contains(&"atomic.proposed-intent-addition"));
         assert!(recipe_ids.contains(&"atomic.intent-withdrawal"));
+    }
+
+    #[test]
+    fn progressive_capabilities_are_selectable_and_keep_plumbing_out_of_concise() {
+        let concise = capability_document(CapabilityDetailMode::Concise);
+        assert!(
+            concise
+                .operations
+                .iter()
+                .all(|operation| operation.routes.is_empty()
+                    && operation.compatibility_aliases.is_empty()
+                    && operation.contract.is_none())
+        );
+
+        let targeted = capability_document_for(
+            CapabilityDetailMode::Targeted,
+            Some("architecture.mutation.plan"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(targeted.operations.len(), 1);
+        assert_eq!(
+            targeted.operations[0].operation_id,
+            "architecture.mutation.plan"
+        );
+        assert!(targeted.operations[0].routes.is_empty());
+        assert!(targeted.operations[0].compatibility_aliases.is_empty());
+        let targeted_wire = serde_json::to_value(&targeted).unwrap();
+        assert_eq!(
+            targeted_wire["operations"][0]["contract"]["schema_version"],
+            "elements.architecture.mutation-plan.request/1.0"
+        );
+
+        let expert = capability_document_for(
+            CapabilityDetailMode::Expert,
+            Some("architecture.mutation.plan"),
+            None,
+        )
+        .unwrap();
+        assert!(!expert.operations[0].routes.is_empty());
+        assert!(!expert.operations[0].compatibility_aliases.is_empty());
+        let expert_wire = serde_json::to_value(&expert).unwrap();
+        assert_eq!(
+            expert_wire["operations"][0]["contract"]["schema_version"],
+            "elements.architecture.mutation-plan.request/1.0"
+        );
+
+        let recipe = capability_document_for(
+            CapabilityDetailMode::Concise,
+            None,
+            Some("atomic.proposed-intent-addition"),
+        )
+        .unwrap();
+        assert_eq!(recipe.recipes.len(), 1);
+        assert_eq!(
+            recipe.recipes[0].recipe_id,
+            "atomic.proposed-intent-addition"
+        );
+
+        assert!(
+            capability_document_for(CapabilityDetailMode::Concise, Some("missing"), None).is_err()
+        );
+        assert!(
+            capability_document_for(CapabilityDetailMode::Concise, None, Some("missing")).is_err()
+        );
     }
 }

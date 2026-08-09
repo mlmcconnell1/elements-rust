@@ -277,6 +277,8 @@ pub enum RosettaOperationRequest {
         max_depth: usize,
         #[serde(default = "default_limit")]
         limit: usize,
+        #[serde(default)]
+        require_current: bool,
     },
     #[serde(rename = "structural.freshness")]
     Freshness,
@@ -549,6 +551,7 @@ fn authoritative_result(
             range,
             max_depth,
             limit,
+            require_current,
         } => {
             validate_limit(*limit)?;
             if *max_depth > MAX_IMPACT_DEPTH {
@@ -562,10 +565,11 @@ fn authoritative_result(
                 )
                 .with_detail("required_capability", "git_worktree"));
             }
-            let mut result = ImpactService::default().analyze(
+            let mut result = ImpactService::default().analyze_with_options(
                 context,
                 &range.change_mode(),
                 Some(*max_depth),
+                *require_current,
             )?;
             result.bound(*limit);
             serialize(result)
@@ -801,10 +805,13 @@ fn from_machine_error(operation_id: &str, error: &MachineError) -> RosettaProvid
     degraded(
         operation_id,
         state,
-        error.kind.as_str(),
+        error
+            .details
+            .get("code")
+            .map_or(error.kind.as_str(), String::as_str),
         &error.message,
         error.recoverable,
-        None,
+        error.details.get("resolution").cloned(),
     )
 }
 

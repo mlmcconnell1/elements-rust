@@ -210,7 +210,7 @@ pub fn contract(include_examples: bool) -> MutationPlanContract {
         schema_version: REQUEST_SCHEMA_VERSION,
         response_schema_version: RESPONSE_SCHEMA_VERSION,
         description: "Strict proposal or lifecycle-transition request for the digest-addressable architecture decision gate.",
-        discovery_route: "elements-rust capabilities --detail expert",
+        discovery_route: "elements-rust capabilities --detail expert --operation architecture.mutation.plan",
         bounds: MutationPlanContractBounds {
             maximum_examples: MAX_EXAMPLES,
             maximum_input_bytes: elements_schema::ARCHITECTURE_MUTATION_PLAN_MAX_BYTES,

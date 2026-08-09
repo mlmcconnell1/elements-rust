@@ -49,8 +49,8 @@ pub struct NativeV6ProviderCapability {
     pub authority: String,
 }
 
-/// Native v6 provider discovery, intentionally separate from the retained v1
-/// capability document returned by the default `capabilities` command.
+/// Native v6 provider discovery, intentionally separate from the primary
+/// registry capability document returned by the default `capabilities` command.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct NativeV6CapabilitiesDocument {
     pub schema_version: &'static str,

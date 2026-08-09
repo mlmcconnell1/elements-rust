@@ -32,7 +32,8 @@ for one from another.
 | Observation coverage | `elements.observation_coverage/1.0` | Coverage is versioned independently from observed graph records. |
 | Planned-to-observed correspondence | `elements.correspondence/2.0` | v5 binding records remain readable as v5 records. |
 | Reconciliation findings | `elements.reconciliation/2.0` | A derived, witnessed record; not planned intent. |
-| Elements capability document | `elements.capabilities/2.0` | Advertises each supported schema and operation explicitly. |
+| Native v6 capability document (`--contract-version 6.0`) | `elements.capabilities/2.0` | Advertises each supported native record/provider schema explicitly. |
+| Primary registry discovery (`capabilities`) | `elements.capabilities/4.0` | Recipe-first concise operation summaries by default; exact operation/recipe selectors and explicit expert detail expose deeper contracts and plumbing. |
 | Viewer session protocol | `1.1` | Remains `1.1` until that protocol's fields or behavior change. |
 | External-reference envelope | `4.0` | Remains `4.0`; v6 uses its existing fields without reinterpretation. |
 

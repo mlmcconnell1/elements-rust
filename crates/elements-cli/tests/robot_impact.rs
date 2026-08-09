@@ -70,4 +70,59 @@ fn canonical_impact_uses_the_primary_structural_envelope() {
         response["schema_version"],
         "elements.structural-response/2.0"
     );
+    assert_eq!(
+        response["result"]["changed_code"]["change_detection"]["freshness"],
+        "current"
+    );
+    assert_eq!(
+        response["result"]["changed_code"]["propagation"]["freshness"],
+        "unknown"
+    );
+    assert_eq!(
+        response["result"]["changed_code"]["completeness"],
+        "unavailable"
+    );
+
+    let required = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+        .current_dir(root.path())
+        .args(["impact", "--repo", ".", "--require-current"])
+        .output()
+        .unwrap();
+    assert!(!required.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&required.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "stale_state");
+    assert_eq!(error["error"]["details"]["code"], "IMPACT_REQUIRES_CURRENT");
+
+    git(root.path(), &["add", "tracked.rs"]);
+    let staged = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+        .current_dir(root.path())
+        .args(["impact", "--repo", ".", "--staged"])
+        .output()
+        .unwrap();
+    assert!(staged.status.success());
+    let staged: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
+    assert_eq!(staged["result"]["range"]["mode"], "staged");
+    assert_eq!(
+        staged["result"]["changed_code"]["file_coverage"]["files_changed"],
+        1
+    );
+
+    git(root.path(), &["commit", "-qm", "second"]);
+    let ref_pair = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+        .current_dir(root.path())
+        .args([
+            "impact",
+            "--repo",
+            ".",
+            "--base-ref",
+            "HEAD^",
+            "--head-ref",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(ref_pair.status.success());
+    let ref_pair: serde_json::Value = serde_json::from_slice(&ref_pair.stdout).unwrap();
+    assert_eq!(ref_pair["result"]["range"]["mode"], "ref-pair");
+    assert_eq!(ref_pair["result"]["range"]["base_ref"], "HEAD^");
 }

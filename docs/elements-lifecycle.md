@@ -114,8 +114,11 @@ Agents can discover the strict request contract and parser-validated examples
 without reading source or submitting an intentionally invalid request:
 
 ```bash
-elements-rust capabilities --detail targeted # contract and bounds
-elements-rust capabilities --detail expert   # contract plus node, relationship,
+elements-rust capabilities                  # recipe-first concise summaries
+elements-rust capabilities --detail targeted --operation architecture.mutation.plan
+                                             # one exact contract and bounds
+elements-rust capabilities --detail expert --operation architecture.mutation.plan
+                                             # contract plus node, relationship,
                                              # placement, cardinality, and transition examples
 ```
 
@@ -639,7 +642,7 @@ The complete brownfield sequence is also machine-discoverable without reading
 this guide:
 
 ```bash
-elements-rust capabilities --detail expert
+elements-rust capabilities --detail expert # full registry routes and aliases
 ```
 
 Use the `brownfield.intent-correspondence-review` recipe and its registry

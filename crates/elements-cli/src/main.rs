@@ -888,6 +888,12 @@ struct PrimaryCapabilitiesCli {
     /// Progressive detail mode advertised by the bounded discovery response.
     #[arg(long, value_enum, default_value_t)]
     detail: CapabilityDetailCli,
+    /// Exact canonical operation to inspect; aliases are not accepted.
+    #[arg(long, value_name = "OPERATION")]
+    operation: Option<String>,
+    /// Exact registry-derived recipe to inspect.
+    #[arg(long, value_name = "RECIPE")]
+    recipe: Option<String>,
     /// Compatibility-only provider contract version; omit for the primary registry document.
     #[arg(long, hide = true)]
     contract_version: Option<String>,
@@ -1436,6 +1442,9 @@ struct PrimaryImpactCli {
     head_ref: Option<String>,
     #[arg(long)]
     max_depth: Option<usize>,
+    /// Fail unless Git detection and scaffold propagation are current and complete.
+    #[arg(long)]
+    require_current: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1844,6 +1853,7 @@ enum StructuralCommand {
     Impact {
         mode: ChangeMode,
         max_depth: Option<usize>,
+        require_current: bool,
     },
 }
 
@@ -1916,9 +1926,16 @@ fn execute_structural(
                 allowed_ids: Some(filtered_ids(context, &read_filter(&invocation.options))),
             },
         )),
-        StructuralCommand::Impact { mode, max_depth } => {
-            serde_json::to_value(ImpactService::default().analyze(context, mode, *max_depth)?)
-        }
+        StructuralCommand::Impact {
+            mode,
+            max_depth,
+            require_current,
+        } => serde_json::to_value(ImpactService::default().analyze_with_options(
+            context,
+            mode,
+            *max_depth,
+            *require_current,
+        )?),
     };
     value.map_err(|error| {
         MachineError::new(
@@ -4142,6 +4159,7 @@ fn run_primary(
                 StructuralCommand::Impact {
                     mode,
                     max_depth: options.max_depth,
+                    require_current: options.require_current,
                 },
                 "structural.impact",
                 &options.read,
@@ -4394,7 +4412,12 @@ fn run_primary_capabilities(
             ))),
         };
     }
-    let document = arch_app::operation_registry::capability_document(options.detail.into());
+    let document = arch_app::operation_registry::capability_document_for(
+        options.detail.into(),
+        options.operation.as_deref(),
+        options.recipe.as_deref(),
+    )
+    .map_err(|error| invalid(&error))?;
     document.encoded_size().map_err(|error| {
         arch_app::MachineError::new(arch_app::ErrorKind::Internal, error, false)
     })?;
@@ -6262,7 +6285,7 @@ mod tests {
             ExitStatus::Success
         );
         let capabilities: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(capabilities["schema_version"], "elements.capabilities/3.0");
+        assert_eq!(capabilities["schema_version"], "elements.capabilities/4.0");
         assert_eq!(
             capabilities["registry_schema_version"],
             arch_app::operation_registry::REGISTRY_SCHEMA_VERSION
@@ -6323,8 +6346,73 @@ mod tests {
         assert!(targeted_contract["examples"].as_array().unwrap().is_empty());
         assert_eq!(
             targeted_contract["discovery_route"],
-            "elements-rust capabilities --detail expert"
+            "elements-rust capabilities --detail expert --operation architecture.mutation.plan"
         );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "capabilities",
+                    "--detail",
+                    "targeted",
+                    "--operation",
+                    "structural.node",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let selected: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(selected["operations"].as_array().unwrap().len(), 1);
+        assert_eq!(selected["operations"][0]["operation_id"], "structural.node");
+        assert!(selected["operations"][0].get("routes").is_none());
+        assert!(
+            selected["operations"][0]
+                .get("compatibility_aliases")
+                .is_none()
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "capabilities",
+                    "--recipe",
+                    "atomic.proposed-intent-addition",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let selected_recipe: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(selected_recipe["recipes"].as_array().unwrap().len(), 1);
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "capabilities",
+                    "--detail",
+                    "targeted",
+                    "--operation",
+                    "not.a.real.operation",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(String::from_utf8_lossy(&stderr).contains("unknown canonical operation"));
 
         stdout.clear();
         assert_eq!(
@@ -6441,6 +6529,7 @@ mod tests {
         );
 
         stdout.clear();
+        stderr.clear();
         assert_eq!(
             run_from(
                 ["x", "change", "resolve", "--freshness", "stale"],

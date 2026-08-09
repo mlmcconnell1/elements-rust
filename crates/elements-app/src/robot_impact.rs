@@ -10,7 +10,10 @@ use elements_core::{ArchitectureGraph, cycles, hotspots_where, reverse_distances
 use elements_schema::{Element, ElementKind};
 use serde::Serialize;
 
-use crate::{DatasetContext, ErrorKind, MachineError};
+use crate::{
+    DatasetContext, ErrorKind, MachineError,
+    freshness::{StructuralFreshnessCode, StructuralFreshnessState},
+};
 
 pub const DEFAULT_IMPACT_DEPTH: usize = 3;
 
@@ -39,12 +42,77 @@ pub struct ChangedFile {
     pub node_id: Option<String>,
     pub resolved: bool,
 }
+
+/// Whether the Git change set was read from the requested range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeDetectionFreshness {
+    Current,
+}
+
+/// Completeness of changed-code propagation over the loaded scaffold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpactCompleteness {
+    Complete,
+    Partial,
+    Unavailable,
+}
+
+impl ImpactCompleteness {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ChangeDetectionStatus {
+    pub freshness: ChangeDetectionFreshness,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PropagationStatus {
+    pub basis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub propagation_snapshot: Option<String>,
+    pub freshness: StructuralFreshnessState,
+    pub freshness_code: StructuralFreshnessCode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ChangedFileCoverage {
+    pub files_changed: usize,
+    pub files_resolved: usize,
+    pub files_unresolved: usize,
+    pub additions: usize,
+    pub modifications: usize,
+    pub deletions: usize,
+    pub renames: usize,
+    pub copies: usize,
+}
+
+/// Concise contract for separating live Git detection from scaffold propagation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ChangedCodeProjection {
+    pub change_detection: ChangeDetectionStatus,
+    pub propagation: PropagationStatus,
+    pub file_coverage: ChangedFileCoverage,
+    pub completeness: ImpactCompleteness,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ImpactedNode {
     pub id: String,
     pub path: String,
     pub kind: String,
     pub distance: usize,
+    pub propagation_basis: String,
+    pub completeness: ImpactCompleteness,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub source_ids: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -65,6 +133,7 @@ pub struct ImpactSummary {
 pub struct ImpactResponse {
     pub range: ChangeRange,
     pub max_depth: usize,
+    pub changed_code: ChangedCodeProjection,
     pub changed_files: Vec<ChangedFile>,
     pub impacted_nodes: Vec<ImpactedNode>,
     pub impacted_packages: Vec<ImpactedNode>,
@@ -274,6 +343,21 @@ impl<S: ChangeSource> ImpactService<S> {
         mode: &ChangeMode,
         max_depth: Option<usize>,
     ) -> Result<ImpactResponse, MachineError> {
+        self.analyze_with_options(context, mode, max_depth, false)
+    }
+
+    /// Analyze impact and optionally require current, complete propagation.
+    ///
+    /// # Errors
+    /// Returns a typed stale-state error when `require_current` is true and
+    /// either the scaffold is not current or a changed file cannot be mapped.
+    pub fn analyze_with_options(
+        &self,
+        context: &DatasetContext,
+        mode: &ChangeMode,
+        max_depth: Option<usize>,
+        require_current: bool,
+    ) -> Result<ImpactResponse, MachineError> {
         let root = context.repository_root.as_deref().ok_or_else(|| {
             MachineError::new(
                 ErrorKind::InvalidInput,
@@ -283,13 +367,46 @@ impl<S: ChangeSource> ImpactService<S> {
             .with_detail("artifact_root", context.artifact_root.display().to_string())
         })?;
         let changes = self.source.changes(root, mode)?;
-        Ok(analyze(
+        let response = analyze(
             context,
             range(mode),
             changes,
             max_depth.unwrap_or(DEFAULT_IMPACT_DEPTH),
-        ))
+        );
+        if require_current && response.changed_code.completeness != ImpactCompleteness::Complete {
+            return Err(require_current_error(&response));
+        }
+        Ok(response)
     }
+}
+
+fn require_current_error(response: &ImpactResponse) -> MachineError {
+    MachineError::new(
+        ErrorKind::StaleState,
+        "changed-code impact is not current and complete",
+        true,
+    )
+    .with_detail("code", "IMPACT_REQUIRES_CURRENT")
+    .with_detail("result_state", response.changed_code.completeness.as_str())
+    .with_detail(
+        "propagation_freshness",
+        serde_json::to_value(response.changed_code.propagation.freshness)
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .with_detail(
+        "files_unresolved",
+        response
+            .changed_code
+            .file_coverage
+            .files_unresolved
+            .to_string(),
+    )
+    .with_detail(
+        "resolution",
+        "refresh the scaffold and resolve all changed files",
+    )
 }
 fn range(mode: &ChangeMode) -> ChangeRange {
     match mode {
@@ -340,6 +457,18 @@ fn analyze(
         }
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
+    let completeness = completeness(context, &changes);
+    let propagation = propagation_status(context);
+    let changed_code = ChangedCodeProjection {
+        change_detection: ChangeDetectionStatus {
+            freshness: ChangeDetectionFreshness::Current,
+            source: "git".into(),
+        },
+        propagation,
+        file_coverage: file_coverage(&changes),
+        completeness,
+    };
+    let propagation_basis = changed_code.propagation.basis.clone();
     let mut state: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     for source in &roots {
         for (id, distance) in reverse_distances(&graph, [source.as_str()], max_depth) {
@@ -360,6 +489,8 @@ fn analyze(
                 e,
                 distance,
                 sources.into_iter().collect(),
+                propagation_basis.clone(),
+                completeness,
             ))
         })
         .collect::<Vec<_>>();
@@ -375,7 +506,13 @@ fn analyze(
         if let Some(id) = package
             && let Some(e) = graph.node(&id)
         {
-            let candidate = ImpactNodeBuilder::build(e, node.distance, node.source_ids.clone());
+            let candidate = ImpactNodeBuilder::build(
+                e,
+                node.distance,
+                node.source_ids.clone(),
+                propagation_basis.clone(),
+                completeness,
+            );
             packages
                 .entry(id)
                 .and_modify(|old| {
@@ -420,6 +557,7 @@ fn analyze(
     ImpactResponse {
         range,
         max_depth,
+        changed_code,
         changed_files: changes,
         impacted_nodes: impacted,
         impacted_packages,
@@ -430,6 +568,53 @@ fn analyze(
         cycles_truncated: false,
         summary,
         truncated: false,
+    }
+}
+
+fn propagation_status(context: &DatasetContext) -> PropagationStatus {
+    PropagationStatus {
+        basis: if context.structural_freshness.recorded_witness.is_some() {
+            "scaffold_source_snapshot".into()
+        } else {
+            "scaffold_without_source_snapshot".into()
+        },
+        propagation_snapshot: context.structural_freshness.recorded_witness.clone(),
+        freshness: context.structural_freshness.state,
+        freshness_code: context.structural_freshness.code,
+    }
+}
+
+fn file_coverage(changes: &[ChangedFile]) -> ChangedFileCoverage {
+    let count = |status: &str| {
+        changes
+            .iter()
+            .filter(|change| change.status == status)
+            .count()
+    };
+    ChangedFileCoverage {
+        files_changed: changes.len(),
+        files_resolved: changes.iter().filter(|change| change.resolved).count(),
+        files_unresolved: changes.iter().filter(|change| !change.resolved).count(),
+        additions: count("added"),
+        modifications: count("modified"),
+        deletions: count("deleted"),
+        renames: count("renamed"),
+        copies: count("copied"),
+    }
+}
+
+fn completeness(context: &DatasetContext, changes: &[ChangedFile]) -> ImpactCompleteness {
+    if matches!(
+        context.structural_freshness.state,
+        StructuralFreshnessState::Unknown | StructuralFreshnessState::Invalid
+    ) {
+        ImpactCompleteness::Unavailable
+    } else if context.structural_freshness.state != StructuralFreshnessState::Current
+        || changes.iter().any(|change| !change.resolved)
+    {
+        ImpactCompleteness::Partial
+    } else {
+        ImpactCompleteness::Complete
     }
 }
 
@@ -452,7 +637,13 @@ const fn is_zero(value: &usize) -> bool {
 }
 struct ImpactNodeBuilder;
 impl ImpactNodeBuilder {
-    fn build(e: &Element, distance: usize, source_ids: Vec<String>) -> ImpactedNode {
+    fn build(
+        e: &Element,
+        distance: usize,
+        source_ids: Vec<String>,
+        propagation_basis: String,
+        completeness: ImpactCompleteness,
+    ) -> ImpactedNode {
         ImpactedNode {
             id: e.common.id.clone(),
             path: element_path(e).unwrap_or_default(),
@@ -462,6 +653,8 @@ impl ImpactNodeBuilder {
                 .unwrap()
                 .into(),
             distance,
+            propagation_basis,
+            completeness,
             source_ids,
             total_source_ids: 0,
             source_ids_truncated: false,
@@ -619,5 +812,105 @@ mod tests {
                 .iter()
                 .all(|node| node.kind != "directory")
         );
+    }
+
+    #[test]
+    fn changed_code_projection_separates_freshness_and_file_coverage() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        fs::write(
+            root.path().join(crate::DEFAULT_SCAFFOLD),
+            concat!(
+                "{\"record_type\":\"model\",\"id\":\"model:test\",\"name\":\"test\",\"version\":\"0.1.0\"}\n",
+                "{\"record_type\":\"element\",\"id\":\"repo\",\"kind\":\"codebase\",\"name\":\"test\",\"semantic_locator\":{\"kind\":\"codebase\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"file:lib\",\"kind\":\"file\",\"name\":\"lib.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/lib.rs\"}}\n",
+                "{\"record_type\":\"containment\",\"id\":\"repo-file\",\"parent\":\"repo\",\"child\":\"file:lib\",\"containment_type\":\"file\",\"is_primary\":true}\n"
+            ),
+        )
+        .unwrap();
+        let mut context = DatasetContext::load(
+            Some(&root.path().join(crate::DEFAULT_SCAFFOLD)),
+            root.path(),
+        )
+        .unwrap();
+        context.repository_root = Some(root.path().to_path_buf());
+        context.structural_freshness = crate::freshness::StructuralFreshness {
+            schema_version: crate::freshness::STRUCTURAL_FRESHNESS_SCHEMA_VERSION.into(),
+            state: StructuralFreshnessState::Current,
+            code: StructuralFreshnessCode::SourceSnapshotCurrent,
+            recorded_witness: Some("sha256:recorded".into()),
+            current_witness: Some("sha256:current".into()),
+        };
+
+        let complete = ImpactService::new(FixedChanges(vec![ChangedFile {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            status: "modified".into(),
+            node_id: None,
+            resolved: false,
+        }]))
+        .analyze(&context, &ChangeMode::Worktree, Some(1))
+        .unwrap();
+        assert_eq!(
+            complete.changed_code.completeness,
+            ImpactCompleteness::Complete
+        );
+        assert_eq!(
+            complete
+                .changed_code
+                .propagation
+                .propagation_snapshot
+                .as_deref(),
+            Some("sha256:recorded")
+        );
+        assert_eq!(complete.changed_code.file_coverage.files_resolved, 1);
+        assert!(
+            complete
+                .impacted_nodes
+                .iter()
+                .all(|node| node.completeness == ImpactCompleteness::Complete)
+        );
+
+        let partial = ImpactService::new(FixedChanges(vec![
+            ChangedFile {
+                path: "new.rs".into(),
+                old_path: None,
+                status: "added".into(),
+                node_id: None,
+                resolved: false,
+            },
+            ChangedFile {
+                path: "gone.rs".into(),
+                old_path: None,
+                status: "deleted".into(),
+                node_id: None,
+                resolved: false,
+            },
+            ChangedFile {
+                path: "renamed.rs".into(),
+                old_path: Some("old.rs".into()),
+                status: "renamed".into(),
+                node_id: None,
+                resolved: false,
+            },
+        ]))
+        .analyze(&context, &ChangeMode::Worktree, Some(1))
+        .unwrap();
+        assert_eq!(
+            partial.changed_code.completeness,
+            ImpactCompleteness::Partial
+        );
+        assert_eq!(partial.changed_code.file_coverage.additions, 1);
+        assert_eq!(partial.changed_code.file_coverage.deletions, 1);
+        assert_eq!(partial.changed_code.file_coverage.renames, 1);
+        assert_eq!(partial.changed_code.file_coverage.files_unresolved, 3);
+
+        context.structural_freshness.state = StructuralFreshnessState::Stale;
+        context.structural_freshness.code = StructuralFreshnessCode::SourceSnapshotChanged;
+        let stale = ImpactService::new(FixedChanges(Vec::new()))
+            .analyze(&context, &ChangeMode::Worktree, Some(1))
+            .unwrap();
+        assert_eq!(stale.changed_code.completeness, ImpactCompleteness::Partial);
+        assert_eq!(stale.changed_code.file_coverage.files_changed, 0);
     }
 }
