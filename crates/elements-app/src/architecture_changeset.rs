@@ -183,7 +183,9 @@ pub fn apply_changeset(
         receipt.plan_digest == plan.plan_digest
             && receipt.source_content_witness_before == plan.source_content_witness
     }) {
-        if actual_source_witness != receipt.source_content_witness_after {
+        if actual_source_witness != receipt.source_content_witness_after
+            && !receipt_matches_retained_history(&source, &authority_path, plan, receipt)?
+        {
             return Err(conflict(
                 "changeset receipt does not match retained authority",
             ));
@@ -546,6 +548,58 @@ fn decode_records(bytes: &[u8], path: &Path) -> Result<Vec<V6Record>, MachineErr
         .collect()
 }
 
+fn receipt_matches_retained_history(
+    authority: &[u8],
+    authority_path: &Path,
+    plan: &ArchitectureChangesetPlan,
+    receipt: &ArchitectureChangesetApplicationReceipt,
+) -> Result<bool, MachineError> {
+    let expected_member_digests = plan
+        .members
+        .iter()
+        .map(member_digest)
+        .collect::<Result<Vec<_>, _>>()?;
+    if receipt.member_digests != expected_member_digests
+        || receipt.revision_ids != revision_ids(plan)?
+    {
+        return Ok(false);
+    }
+
+    let append = plan.append_jsonl.as_bytes();
+    let Some(start) = authority
+        .windows(append.len())
+        .position(|window| window == append)
+    else {
+        return Ok(false);
+    };
+    if start != 0 && authority[start - 1] != b'\n' {
+        return Ok(false);
+    }
+
+    let prefix = &authority[..start];
+    let source_before = if bytes_witness(prefix) == plan.source_content_witness {
+        prefix
+    } else if prefix.ends_with(b"\n")
+        && bytes_witness(&prefix[..prefix.len() - 1]) == plan.source_content_witness
+    {
+        &prefix[..prefix.len() - 1]
+    } else {
+        return Ok(false);
+    };
+    let immediate_after = append_to_source(source_before, append);
+    if receipt.byte_count != immediate_after.len()
+        || receipt.source_content_witness_after != bytes_witness(&immediate_after)
+    {
+        return Ok(false);
+    }
+
+    let retained_records = decode_records(authority, authority_path)?;
+    let appended_records = decode_records(append, authority_path)?;
+    Ok(retained_records
+        .windows(appended_records.len())
+        .any(|window| window == appended_records.as_slice()))
+}
+
 fn read_optional(path: &Path) -> Result<Vec<u8>, MachineError> {
     match fs::read(path) {
         Ok(bytes) => Ok(bytes),
@@ -692,6 +746,12 @@ mod tests {
 
         let applied = apply_changeset(root.path(), &first).unwrap();
         assert_eq!(applied.status, "applied");
+
+        let later =
+            plan_changeset(root.path(), vec![member(root.path(), "plan:later", 3)]).unwrap();
+        let later_applied = apply_changeset(root.path(), &later).unwrap();
+        assert_eq!(later_applied.status, "applied");
+
         let retried = apply_changeset(root.path(), &first).unwrap();
         assert_eq!(retried.status, "already_applied");
         assert_eq!(applied.receipt, retried.receipt);
@@ -700,13 +760,13 @@ mod tests {
                 .unwrap()
                 .lines()
                 .count(),
-            2
+            3
         );
         assert_eq!(
             load_receipts(&root.path().join(DEFAULT_ARCHITECTURE_CHANGESET_RECEIPTS))
                 .unwrap()
                 .len(),
-            1
+            2
         );
     }
 

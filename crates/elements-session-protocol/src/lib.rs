@@ -74,6 +74,7 @@ pub mod canonical_method {
     pub const STRUCTURAL_CYCLES: &str = "structural.cycles";
     pub const STRUCTURAL_GRAPH: &str = "structural.graph";
     pub const STRUCTURAL_IMPACT: &str = "structural.impact";
+    pub const STRUCTURAL_CURRENT: &str = "structural.current";
     pub const STRUCTURAL_LAYERS: &str = "structural.layers";
     pub const STRUCTURAL_NODE: &str = "structural.node";
     pub const STRUCTURAL_SCAFFOLD_REFRESH: &str = "structural.scaffold.refresh";
@@ -1872,6 +1873,7 @@ mod tests {
             canonical_method::STRUCTURAL_CYCLES,
             canonical_method::STRUCTURAL_GRAPH,
             canonical_method::STRUCTURAL_IMPACT,
+            canonical_method::STRUCTURAL_CURRENT,
             canonical_method::STRUCTURAL_LAYERS,
             canonical_method::STRUCTURAL_NODE,
             canonical_method::STRUCTURAL_SCAFFOLD_REFRESH,

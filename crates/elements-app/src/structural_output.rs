@@ -39,6 +39,8 @@ const PRIMARY_COLLECTION_KEYS: &[&str] = &[
     "reverse_dependencies",
     "parents",
     "children",
+    "elements",
+    "invalidations",
 ];
 
 /// Disclosure mode over one unchanged authoritative result set.

@@ -4,6 +4,8 @@
 //! must not recreate structural selection, traversal, reconciliation, or
 //! provenance semantics. Caller task prose is accepted only as ignored metadata.
 
+use std::collections::BTreeSet;
+
 use elements_schema::{
     ApplicabilityContext, ElementChangeLedgerRecord, RetainedCheckpointQueryRequest, V6Record,
 };
@@ -16,7 +18,7 @@ use crate::{
     operation_registry::{self, MAX_PAGE_ITEMS, OperationBounds, OperationId, Transport},
     retained_reconciliation_checkpoint_query,
     robot_graph::{self, GraphFilter},
-    robot_impact::{ChangeMode, ImpactService},
+    robot_impact::{ChangeMode, ChangeSource, GitChangeSource, ImpactService},
     robot_read::{self, RobotFilter},
     structural_output::{
         StructuralProjectionRequest, StructuralResponseEnvelope, project_structural_result,
@@ -42,6 +44,7 @@ const SUPPORTED_OPERATIONS: &[OperationId] = &[
     OperationId::StructuralFreshness,
     OperationId::StructuralGraph,
     OperationId::StructuralImpact,
+    OperationId::StructuralCurrent,
     OperationId::StructuralNode,
 ];
 
@@ -280,6 +283,11 @@ pub enum RosettaOperationRequest {
         #[serde(default)]
         require_current: bool,
     },
+    #[serde(rename = "structural.current")]
+    Current {
+        #[serde(default)]
+        languages: Vec<String>,
+    },
     #[serde(rename = "structural.freshness")]
     Freshness,
     #[serde(rename = "architecture.assertion.list")]
@@ -313,6 +321,7 @@ impl RosettaOperationRequest {
             Self::ExactAnchor { .. } => OperationId::StructuralNode,
             Self::Graph { .. } => OperationId::StructuralGraph,
             Self::Impact { .. } => OperationId::StructuralImpact,
+            Self::Current { .. } => OperationId::StructuralCurrent,
             Self::Freshness => OperationId::StructuralFreshness,
             Self::AcceptedAssertions { .. } => OperationId::ArchitectureAssertionList,
             Self::ReconciliationFindings { .. } => OperationId::ArchitectureReconciliationList,
@@ -573,6 +582,40 @@ fn authoritative_result(
             )?;
             result.bound(*limit);
             serialize(result)
+        }
+        RosettaOperationRequest::Current { languages } => {
+            let root = context.repository_root.as_deref().ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::Unsupported,
+                    "current overlay requires an available Git worktree",
+                    true,
+                )
+                .with_detail("required_capability", "git_worktree")
+            })?;
+            let changes = GitChangeSource.changes(root, &ChangeMode::Worktree)?;
+            let changed_paths = changes
+                .into_iter()
+                .flat_map(|change| {
+                    std::iter::once(change.path)
+                        .chain(change.old_path)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<BTreeSet<_>>();
+            let overlay = crate::current_overlay::build_for_context(
+                context,
+                &crate::scaffold::ScaffoldOptions {
+                    languages: languages.iter().cloned().collect(),
+                },
+                &changed_paths,
+            )
+            .map_err(|error| {
+                MachineError::new(
+                    ErrorKind::InvalidInput,
+                    format!("build current overlay: {error}"),
+                    true,
+                )
+            })?;
+            serialize(overlay.document())
         }
         RosettaOperationRequest::Freshness => serialize(&context.structural_freshness),
         RosettaOperationRequest::AcceptedAssertions {
@@ -853,7 +896,7 @@ const fn default_impact_depth() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, process::Command};
 
     use crate::{
         DEFAULT_SCAFFOLD,
@@ -1180,6 +1223,60 @@ mod tests {
                 .any(|edge| edge["parent_id"] == "dir:src"
                     && edge["child_id"] == "pkg:app"
                     && edge["is_primary"] == true)
+        );
+    }
+
+    #[test]
+    fn provider_exposes_current_overlay_with_explicit_identity_degradation() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(root.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+        fs::write(
+            root.path().join(DEFAULT_SCAFFOLD),
+            concat!(
+                "{\"record_type\":\"model\",\"id\":\"model:test\",\"name\":\"test\",\"version\":\"0.1.0\"}\n",
+                "{\"record_type\":\"element\",\"id\":\"file:a\",\"kind\":\"file\",\"name\":\"a.rs\",\"language\":\"rust\",\"semantic_locator\":{\"kind\":\"file\",\"language\":\"rust\",\"repo_relative_path\":\"src/a.rs\"}}\n"
+            )
+        )
+        .unwrap();
+        let context =
+            DatasetContext::load(Some(&root.path().join(DEFAULT_SCAFFOLD)), root.path()).unwrap();
+        let request = provider_request(&serde_json::json!({
+            "operation": "structural.current"
+        }));
+        let response = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &request,
+        );
+        assert_eq!(response.operation_id, "structural.current");
+        let output = response.output.unwrap();
+        assert_eq!(output.result["completeness"], "indeterminate");
+        assert!(
+            output.result["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|element| element["identity_state"] == "unregistered")
         );
     }
 

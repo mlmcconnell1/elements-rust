@@ -293,6 +293,44 @@ pub fn build_for_repository(
     build(&current, &retained, canonical, &fingerprints, changed_paths)
 }
 
+/// Generate and evaluate a current overlay from an already loaded repository
+/// context without consulting or changing any canonical artifact.
+///
+/// # Errors
+/// Returns an error when the context has no Git repository, source extraction
+/// fails, or the transient overlay cannot be reconciled with retained identity.
+pub fn build_for_context(
+    context: &crate::DatasetContext,
+    options: &ScaffoldOptions,
+    changed_paths: &BTreeSet<String>,
+) -> Result<CurrentOverlay, CurrentOverlayError> {
+    let repo_root = context.repository_root.as_deref().ok_or_else(|| {
+        CurrentOverlayError::Scaffold(ScaffoldError::Extraction(
+            "current overlay requires an available Git worktree".into(),
+        ))
+    })?;
+    let empty_registry = registry::Registry::new();
+    let retained = context
+        .identity_registry
+        .as_ref()
+        .unwrap_or(&empty_registry);
+    let mut transient = registry::Registry::new();
+    let current = scaffold::generate(
+        repo_root,
+        options,
+        &scaffold::default_extractors(),
+        &mut transient,
+    )?;
+    let fingerprints = source_file_fingerprints(repo_root, options)?;
+    build(
+        &current,
+        retained,
+        &context.model,
+        &fingerprints,
+        changed_paths,
+    )
+}
+
 fn source_file_fingerprints(
     repo_root: &Path,
     options: &ScaffoldOptions,

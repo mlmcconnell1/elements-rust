@@ -18,7 +18,7 @@ use elements_app::{
     retained_reconciliation_checkpoint_query,
     robot_analysis::shortest_path_response,
     robot_graph::{GraphFilter, cycles_response, graph_page, hotspots_response},
-    robot_impact::{ChangeMode, ImpactService},
+    robot_impact::{ChangeMode, ChangeSource, GitChangeSource, ImpactService},
     robot_layers::{LayersOptions, layers},
     robot_plan::{PlanOptions, plan, plan_node},
     robot_read::{
@@ -102,6 +102,7 @@ fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
         OperationId::StructuralCycles => Some(method::CYCLES),
         OperationId::StructuralGraph => Some(method::GRAPH),
         OperationId::StructuralImpact => Some(method::IMPACT),
+        OperationId::StructuralCurrent => Some(canonical_method::STRUCTURAL_CURRENT),
         OperationId::StructuralLayers => Some(method::LAYERS),
         OperationId::StructuralNode => Some(method::NODE),
         OperationId::StructuralScaffoldRefresh => Some(method::REFRESH),
@@ -1479,6 +1480,52 @@ impl<W: Write, P: Write> Server<W, P> {
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(message.id, json!({"revision":self.revision,"data":value}))?;
                 self.progress("impact", "complete", 1, 1)?;
+            }
+            canonical_method::STRUCTURAL_CURRENT => {
+                let p: protocol::ViewParams = parse(message.params)?;
+                self.require_session(&p.session_id)?;
+                self.require_revision(p.revision)?;
+                let context = self.context()?;
+                let root = context.repository_root.as_deref().ok_or_else(|| {
+                    machine_io(MachineError::new(
+                        elements_app::ErrorKind::Unsupported,
+                        "current overlay requires an available Git worktree",
+                        true,
+                    ))
+                })?;
+                let changes = GitChangeSource
+                    .changes(root, &ChangeMode::Worktree)
+                    .map_err(machine_io)?;
+                let changed_paths = changes
+                    .into_iter()
+                    .flat_map(|change| {
+                        std::iter::once(change.path)
+                            .chain(change.old_path)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<BTreeSet<_>>();
+                let languages = if p.language.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([p.language])
+                };
+                let overlay = elements_app::current_overlay::build_for_context(
+                    context,
+                    &ScaffoldOptions { languages },
+                    &changed_paths,
+                )
+                .map_err(|error| {
+                    machine_io(MachineError::new(
+                        elements_app::ErrorKind::InvalidInput,
+                        format!("build current overlay: {error}"),
+                        true,
+                    ))
+                })?;
+                self.cancel_checkpoint(message.id.as_ref())?;
+                self.result(
+                    message.id,
+                    json!({"revision": self.revision, "data": overlay.document()}),
+                )?;
             }
             method::RECONCILE => {
                 let p: AnalysisParams = parse(message.params)?;
@@ -3465,7 +3512,10 @@ fn graph_filter(p: &ViewParams, context: Option<&DatasetContext>) -> GraphFilter
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufReader, Cursor};
+    use std::{
+        io::{BufReader, Cursor},
+        process::Command,
+    };
 
     fn request(id: i64, method: &str, params: Value) -> Message {
         Message {
@@ -4042,6 +4092,66 @@ mod tests {
             .unwrap();
         assert!(canonical.error.is_none());
         assert_eq!(canonical.result, alias.result);
+    }
+
+    #[test]
+    fn canonical_structural_current_dispatches_the_read_only_overlay() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        fs::write(root.path().join("tracked.rs"), "pub fn tracked() {}\n").unwrap();
+        let scaffold = root.path().join(".elements/elements.scaffold.jsonl");
+        fs::write(
+            &scaffold,
+            "{\"record_type\":\"element\",\"id\":\"file:tracked\",\"kind\":\"file\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"tracked.rs\"}}\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(root.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+
+        let output = replies_in(
+            &[
+                request(
+                    1,
+                    method::INITIALIZE,
+                    json!({
+                        "protocol_name": protocol::PROTOCOL_NAME,
+                        "supported_versions": protocol::SUPPORTED_VERSIONS,
+                        "client": {"name": "viewer", "version": "1"},
+                        "capabilities": {}
+                    }),
+                ),
+                request(2, method::OPEN, json!({"input": scaffold})),
+                request(
+                    3,
+                    protocol::canonical_method::STRUCTURAL_CURRENT,
+                    json!({"session_id": "session-1", "revision": 1}),
+                ),
+            ],
+            root.path().to_path_buf(),
+        );
+        let current = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap();
+        assert!(current.error.is_none(), "{current:?}");
+        assert_eq!(
+            current.result.as_ref().unwrap()["data"]["completeness"],
+            "indeterminate"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ use arch_app::review_packet::{
     ReviewPacketService,
 };
 use arch_app::robot_graph::{GraphFilter, GraphResponse, cycles_response, graph_response};
-use arch_app::robot_impact::{ChangeMode, ImpactService};
+use arch_app::robot_impact::{ChangeMode, ChangeSource, GitChangeSource, ImpactService};
 use arch_app::robot_layers::{LayersOptions, layers as layers_response};
 use arch_app::robot_read::{RobotFilter, filtered_ids, node, search, summary};
 use arch_app::robot_reconcile::IntentEvaluationOptions;
@@ -831,6 +831,8 @@ enum PrimaryCommand {
     Layers(PrimaryReadCli),
     /// Analyze structural impact from repository changes.
     Impact(PrimaryImpactCli),
+    /// Evaluate current source through retained identity without writing a scaffold.
+    Current(PrimaryCurrentCli),
     /// Discover and author reviewed planned-to-observed correspondence.
     Correspondence(PrimaryCorrespondenceCli),
     /// Propose, inspect, decide, and apply retained architecture review packets.
@@ -1452,6 +1454,12 @@ struct PrimaryImpactCli {
 }
 
 #[derive(Clone, Debug, Args)]
+struct PrimaryCurrentCli {
+    #[command(flatten)]
+    read: PrimaryReadCli,
+}
+
+#[derive(Clone, Debug, Args)]
 struct PrimaryWorkflowArtifactsCli {
     /// Repository root used for conventional artifact discovery.
     #[arg(long, value_name = "PATH")]
@@ -1859,6 +1867,9 @@ enum StructuralCommand {
         max_depth: Option<usize>,
         require_current: bool,
     },
+    Current {
+        languages: BTreeSet<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1941,6 +1952,30 @@ fn execute_structural(
             *max_depth,
             *require_current,
         )?),
+        StructuralCommand::Current { languages } => {
+            let root = context
+                .repository_root
+                .as_deref()
+                .ok_or_else(|| invalid("current overlay requires an available Git worktree"))?;
+            let changes = GitChangeSource.changes(root, &ChangeMode::Worktree)?;
+            let changed_paths = changes
+                .into_iter()
+                .flat_map(|change| {
+                    std::iter::once(change.path)
+                        .chain(change.old_path)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<BTreeSet<_>>();
+            let overlay = arch_app::current_overlay::build_for_context(
+                context,
+                &arch_app::scaffold::ScaffoldOptions {
+                    languages: languages.clone(),
+                },
+                &changed_paths,
+            )
+            .map_err(|error| invalid(&format!("build current overlay: {error}")))?;
+            serde_json::to_value(overlay.document())
+        }
     };
     value.map_err(|error| {
         MachineError::new(
@@ -4223,6 +4258,18 @@ fn run_primary(
                 working_directory,
             )
         }
+        PrimaryCommand::Current(options) => primary_invocation(
+            StructuralCommand::Current {
+                languages: if options.read.language.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([options.read.language.clone()])
+                },
+            },
+            "structural.current",
+            &options.read,
+            working_directory,
+        ),
         PrimaryCommand::Plan(_)
         | PrimaryCommand::Correspondence(_)
         | PrimaryCommand::BatchPlan(_)

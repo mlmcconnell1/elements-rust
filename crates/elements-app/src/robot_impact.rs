@@ -215,8 +215,9 @@ impl ChangeSource for GitChangeSource {
             ChangeMode::Worktree => {
                 let staged = git_changes(root, &["diff", "--name-status", "-z", "--cached"])?;
                 let unstaged = git_changes(root, &["diff", "--name-status", "-z"])?;
+                let untracked = git_untracked_changes(root)?;
                 let mut merged = BTreeMap::new();
-                for change in staged.into_iter().chain(unstaged) {
+                for change in staged.into_iter().chain(unstaged).chain(untracked) {
                     merged.insert(change.path.clone(), change);
                 }
                 Ok(merged.into_values().collect())
@@ -247,6 +248,46 @@ fn git_changes_owned(root: &Path, args: &[String]) -> Result<Vec<ChangedFile>, M
     }
     parse_name_status(&output.stdout)
 }
+
+fn git_untracked_changes(root: &Path) -> Result<Vec<ChangedFile>, MachineError> {
+    let args = vec![
+        "status".into(),
+        "--porcelain=v1".into(),
+        "-z".into(),
+        "--untracked-files=all".into(),
+    ];
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(&args)
+        .output()
+        .map_err(|error| git_error(root, &args, &error.to_string()))?;
+    if !output.status.success() {
+        return Err(git_error(
+            root,
+            &args,
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ));
+    }
+    Ok(parse_untracked_status(&output.stdout))
+}
+
+fn parse_untracked_status(raw: &[u8]) -> Vec<ChangedFile> {
+    let mut changes = raw
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.strip_prefix(b"?? "))
+        .map(|path| ChangedFile {
+            path: path_field(path),
+            old_path: None,
+            status: "added".into(),
+            node_id: None,
+            resolved: false,
+        })
+        .collect::<Vec<_>>();
+    changes.sort_by(|left, right| left.path.cmp(&right.path));
+    changes
+}
+
 fn git_error(root: &Path, args: &[String], detail: &str) -> MachineError {
     MachineError::new(
         ErrorKind::InvalidInput,
@@ -763,6 +804,72 @@ mod tests {
         assert_eq!(values[0].old_path.as_deref(), Some("old.go"));
         assert_eq!(values[0].path, "new.go");
         assert_eq!(values[1].path, "z.go");
+    }
+
+    #[test]
+    fn parses_untracked_status_without_shell_quoting() {
+        let values = parse_untracked_status(b"?? dir/file with spaces.rs\0?? other.rs\0");
+        assert_eq!(
+            values
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>(),
+            ["dir/file with spaces.rs", "other.rs"]
+        );
+        assert!(values.iter().all(|change| change.status == "added"));
+    }
+
+    #[test]
+    fn worktree_changes_include_untracked_only_and_mixed_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(root.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run_git(&["init", "--quiet", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Elements Tests"]);
+        fs::write(root.path().join("tracked.rs"), "fn tracked() {}\n").unwrap();
+        run_git(&["add", "tracked.rs"]);
+        run_git(&["commit", "--quiet", "-m", "initial"]);
+
+        fs::write(root.path().join("untracked-only.rs"), "fn new() {}\n").unwrap();
+        let source = GitChangeSource;
+        let only_untracked = source.changes(root.path(), &ChangeMode::Worktree).unwrap();
+        assert_eq!(only_untracked.len(), 1);
+        assert_eq!(only_untracked[0].path, "untracked-only.rs");
+        assert_eq!(only_untracked[0].status, "added");
+
+        fs::write(root.path().join("tracked.rs"), "fn tracked() { 1 }\n").unwrap();
+        fs::write(root.path().join("staged.rs"), "fn staged() {}\n").unwrap();
+        run_git(&["add", "staged.rs"]);
+        fs::create_dir(root.path().join("dir")).unwrap();
+        fs::write(
+            root.path().join("dir").join("untracked file.rs"),
+            "fn another() {}\n",
+        )
+        .unwrap();
+
+        let mixed = source.changes(root.path(), &ChangeMode::Worktree).unwrap();
+        assert_eq!(
+            mixed
+                .iter()
+                .map(|change| (change.path.as_str(), change.status.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("dir/untracked file.rs", "added"),
+                ("staged.rs", "added"),
+                ("tracked.rs", "modified"),
+                ("untracked-only.rs", "added"),
+            ]
+        );
     }
 
     #[test]
