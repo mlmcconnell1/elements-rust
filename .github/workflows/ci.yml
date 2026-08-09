@@ -34,6 +34,8 @@ jobs:
         run: cargo test --locked --release -p elements-cli --test robot_read performance_gate -- --ignored --test-threads=1
       - name: Build all features
         run: cargo build --locked --workspace --all-features
+      - name: Check complete agent workflow benchmark
+        run: python3 tools/agent-workflow-benchmark.py --binary target/debug/elements-rust --check
       - name: Verify committed architecture scaffold is fresh
         run: cargo run --locked -p elements-cli -- scaffold --repo . --out .elements/elements.scaffold.jsonl --check
 

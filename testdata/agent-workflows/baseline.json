@@ -1,0 +1,585 @@
+{
+  "schema_version": "elements.agent-workflow-benchmark/1.0",
+  "environment": {
+    "timestamp_utc": "2026-08-09T17:23:54Z",
+    "platform": "Linux-6.17.0-29-generic-x86_64-with-glibc2.42",
+    "python": "3.13.7",
+    "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+    "cpu_count": 4,
+    "repository": "/home/mlm/Source/elements-rust",
+    "repository_head": "5198163ef5067a42fa791d288bb3e860b49e9091",
+    "binary": "/home/mlm/Source/elements-rust/target/debug/elements-rust",
+    "binary_witness": "sha256:7307a59f2ee3a01ab2535998990374a49b0ace612e7d600fa4ca2b17fd672617"
+  },
+  "scenarios": [
+    {
+      "name": "orientation_exact_node",
+      "command_count": 2,
+      "input_bytes": 138,
+      "output_bytes": 57711,
+      "approximate_input_tokens": 35,
+      "approximate_output_tokens": 14428,
+      "elapsed_ms": 5537.098,
+      "retries": 0,
+      "copied_ids": 0,
+      "copied_witnesses": 0,
+      "manual_json_fields": 0,
+      "completeness": {
+        "complete": false,
+        "bounded": true,
+        "omissions": 2
+      },
+      "freshness": [
+        "source_snapshot_changed",
+        "stale"
+      ],
+      "unresolved_identity": [],
+      "input_witness": "sha256:7920fc0b9de538df25dfd88c36e8352d5efe65fed93e9b6091b5d560c30c3645",
+      "output_witness": "sha256:7e3158580d127931c549aa6b7d40495494120b698108f6533fdb8dba7696f5b7",
+      "commands": [
+        {
+          "command": [
+            "summary",
+            "--repo",
+            "/home/mlm/Source/elements-rust"
+          ],
+          "input_bytes": 46,
+          "output_bytes": 24220,
+          "approximate_input_tokens": 12,
+          "approximate_output_tokens": 6055,
+          "elapsed_ms": 3559.418,
+          "retries": 0,
+          "output_witness": "sha256:982d8d464722727b988636f69dfc78ae0ec055d09f8aed3357578b9601f15605"
+        },
+        {
+          "command": [
+            "node",
+            "crates/elements-app/src/workflow_v6.rs",
+            "--repo",
+            "/home/mlm/Source/elements-rust",
+            "--compact"
+          ],
+          "input_bytes": 92,
+          "output_bytes": 33491,
+          "approximate_input_tokens": 23,
+          "approximate_output_tokens": 8373,
+          "elapsed_ms": 1977.68,
+          "retries": 0,
+          "output_witness": "sha256:a7ac643716c14747f2e0807b26e5a79f4843a669251426f3e70acf64ba7617c0"
+        }
+      ],
+      "notes": {
+        "exact_path": "crates/elements-app/src/workflow_v6.rs",
+        "node_id": "el:file-workflow-v6-rs-36k09mzzvx4g"
+      }
+    },
+    {
+      "name": "high_fan_in_dependent_discovery",
+      "command_count": 1,
+      "input_bytes": 104,
+      "output_bytes": 33491,
+      "approximate_input_tokens": 26,
+      "approximate_output_tokens": 8373,
+      "elapsed_ms": 1915.083,
+      "retries": 0,
+      "copied_ids": 0,
+      "copied_witnesses": 0,
+      "manual_json_fields": 0,
+      "completeness": {
+        "complete": false,
+        "bounded": true,
+        "omissions": 2,
+        "dependent_total": 50,
+        "dependent_returned": 8
+      },
+      "freshness": [
+        "source_snapshot_changed",
+        "stale"
+      ],
+      "unresolved_identity": [],
+      "input_witness": "sha256:a362a22e9faf4424ca5112f0a882d6171c3ffa549c763fd91138243300a6a5ea",
+      "output_witness": "sha256:3d05cb9d324181d4013ed5672a2986a6104c22a72e95bcdd2014b9ab49284f02",
+      "commands": [
+        {
+          "command": [
+            "node",
+            "crates/elements-app/src/workflow_v6.rs",
+            "--repo",
+            "/home/mlm/Source/elements-rust",
+            "--compact",
+            "--limit",
+            "128"
+          ],
+          "input_bytes": 104,
+          "output_bytes": 33491,
+          "approximate_input_tokens": 26,
+          "approximate_output_tokens": 8373,
+          "elapsed_ms": 1915.083,
+          "retries": 0,
+          "output_witness": "sha256:a7ac643716c14747f2e0807b26e5a79f4843a669251426f3e70acf64ba7617c0"
+        }
+      ],
+      "notes": {
+        "node_id": "el:file-workflow-v6-rs-36k09mzzvx4g",
+        "fan_in": 50
+      }
+    },
+    {
+      "name": "changed_registered_file_impact",
+      "command_count": 1,
+      "input_bytes": 149,
+      "output_bytes": 22186,
+      "approximate_input_tokens": 38,
+      "approximate_output_tokens": 5547,
+      "elapsed_ms": 1769.584,
+      "retries": 0,
+      "copied_ids": 0,
+      "copied_witnesses": 0,
+      "manual_json_fields": 0,
+      "completeness": {
+        "complete": true,
+        "bounded": true,
+        "omissions": 0,
+        "changed_files": 1,
+        "resolved_changed_files": 1
+      },
+      "freshness": [
+        "source_snapshot_changed",
+        "stale"
+      ],
+      "unresolved_identity": [
+        "files_unresolved=0",
+        "resolved=True"
+      ],
+      "input_witness": "sha256:0a34767f335bc325c0a465c6f3ffde39a400c9253fcb6e3bf2d6212323f12b0c",
+      "output_witness": "sha256:e2eea4b6526fee9c6b1b8b3d298e1cd541c6643111e902b945d22388ac1c27a4",
+      "commands": [
+        {
+          "command": [
+            "impact",
+            "--repo",
+            "/home/mlm/Source/elements-rust",
+            "--base-ref",
+            "4009d80eecd5dbcd28e641cf03aa4e7db3fbeffe",
+            "--head-ref",
+            "3c11baf575f0c4c060c8c24843e3b6d35f057a8a"
+          ],
+          "input_bytes": 149,
+          "output_bytes": 22186,
+          "approximate_input_tokens": 38,
+          "approximate_output_tokens": 5547,
+          "elapsed_ms": 1769.584,
+          "retries": 0,
+          "output_witness": "sha256:cc3076df4cc4cca6aea2b4a6ba12ef0aa72173a322b0fefd522d8b8bcb704f48"
+        }
+      ],
+      "notes": {
+        "base_ref": "4009d80eecd5dbcd28e641cf03aa4e7db3fbeffe",
+        "head_ref": "3c11baf575f0c4c060c8c24843e3b6d35f057a8a",
+        "changed_path": "crates/elements-app/src/workflow_v6.rs"
+      }
+    },
+    {
+      "name": "new_unregistered_file_analysis",
+      "command_count": 1,
+      "input_bytes": 85,
+      "output_bytes": 1318,
+      "approximate_input_tokens": 22,
+      "approximate_output_tokens": 330,
+      "elapsed_ms": 15.676,
+      "retries": 0,
+      "copied_ids": 0,
+      "copied_witnesses": 0,
+      "manual_json_fields": 0,
+      "completeness": {
+        "complete": true,
+        "bounded": true,
+        "omissions": 0,
+        "unresolved_files": 1
+      },
+      "freshness": [
+        "source_snapshot_changed",
+        "stale"
+      ],
+      "unresolved_identity": [
+        "files_unresolved=1",
+        "resolved=False"
+      ],
+      "input_witness": "sha256:2de01a8244d9c7cae932574d56d469b05c63d2a604819c4ed8db69180a7ea9c8",
+      "output_witness": "sha256:0ef79befcf5e3886f368aa63fe128a197980251f9d731738733fdde9785eb80c",
+      "commands": [
+        {
+          "command": [
+            "impact",
+            "--repo",
+            "/tmp/elements-agent-workflow-aw5f44lw",
+            "--base-ref",
+            "HEAD^",
+            "--head-ref",
+            "HEAD"
+          ],
+          "input_bytes": 85,
+          "output_bytes": 1318,
+          "approximate_input_tokens": 22,
+          "approximate_output_tokens": 330,
+          "elapsed_ms": 15.676,
+          "retries": 0,
+          "output_witness": "sha256:610b3f3b36c76d1989185d6699ae9b8495672e605d8670199340912be2249277"
+        }
+      ],
+      "notes": {
+        "changed_path": "src/new.rs",
+        "fixture": "temporary-git-repository"
+      }
+    },
+    {
+      "name": "four_assertion_proposal_review",
+      "command_count": 12,
+      "input_bytes": 2352,
+      "output_bytes": 12436,
+      "approximate_input_tokens": 588,
+      "approximate_output_tokens": 3116,
+      "elapsed_ms": 167.422,
+      "retries": 0,
+      "copied_ids": 4,
+      "copied_witnesses": 8,
+      "manual_json_fields": 0,
+      "completeness": {
+        "complete": true,
+        "bounded": true,
+        "omissions": 0,
+        "assertions_reviewed": 4
+      },
+      "freshness": [],
+      "unresolved_identity": [],
+      "input_witness": "sha256:d323ed44cdbb6488527ffb0b3fa7099452711dfd4b86fdb67ea50b5f86d6cf38",
+      "output_witness": "sha256:d2da5ca0a743b2205c1a46f982194eaa58ff4f838130f7c3f811bfe99e710f7d",
+      "commands": [
+        {
+          "command": [
+            "plan",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--node-id",
+            "plan:benchmark-0",
+            "--node-name",
+            "Benchmark assertion 0",
+            "--project-id",
+            "project:benchmark",
+            "--actor",
+            "user:architect",
+            "--recorded-at",
+            "2026-08-09T00:00:00Z"
+          ],
+          "input_bytes": 200,
+          "output_bytes": 1786,
+          "approximate_input_tokens": 50,
+          "approximate_output_tokens": 447,
+          "elapsed_ms": 7.44,
+          "retries": 0,
+          "output_witness": "sha256:3c5ec1061208bb1d39873449c786f77b299e261ff32457bf2997037e92ac1276"
+        },
+        {
+          "command": [
+            "approve",
+            "sha256:83bfd96751d1c1072b96ec8bfaa5ce9fd1e3de87bd4c5e452fdcb35dd56d22ec",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--actor",
+            "user:architect",
+            "--reason",
+            "benchmark review",
+            "--decided-at",
+            "2026-08-09T01:00:00Z"
+          ],
+          "input_bytes": 208,
+          "output_bytes": 481,
+          "approximate_input_tokens": 52,
+          "approximate_output_tokens": 121,
+          "elapsed_ms": 9.029,
+          "retries": 0,
+          "output_witness": "sha256:d3f174e43dec127f3a1864cfa8c45940cf7374dded40a62bec31d10c7c956b6c"
+        },
+        {
+          "command": [
+            "apply",
+            "sha256:83bfd96751d1c1072b96ec8bfaa5ce9fd1e3de87bd4c5e452fdcb35dd56d22ec",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--actor",
+            "user:architect",
+            "--applied-at",
+            "2026-08-09T02:00:00Z"
+          ],
+          "input_bytes": 180,
+          "output_bytes": 842,
+          "approximate_input_tokens": 45,
+          "approximate_output_tokens": 211,
+          "elapsed_ms": 9.391,
+          "retries": 0,
+          "output_witness": "sha256:24f82227729843843ec048627165e9a2933a6824220f29ef19afcd70d59ebd7a"
+        },
+        {
+          "command": [
+            "plan",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--node-id",
+            "plan:benchmark-1",
+            "--node-name",
+            "Benchmark assertion 1",
+            "--project-id",
+            "project:benchmark",
+            "--actor",
+            "user:architect",
+            "--recorded-at",
+            "2026-08-09T00:01:00Z"
+          ],
+          "input_bytes": 200,
+          "output_bytes": 1786,
+          "approximate_input_tokens": 50,
+          "approximate_output_tokens": 447,
+          "elapsed_ms": 10.195,
+          "retries": 0,
+          "output_witness": "sha256:3ff54b59515bbdde24ecc15f090daaf143751b67344ecf42d14b35d173476664"
+        },
+        {
+          "command": [
+            "approve",
+            "sha256:9478cfcd26c04ac2a99e34eceb23ec2e5c0c528e3bed39c34378a0f0f0be380d",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--actor",
+            "user:architect",
+            "--reason",
+            "benchmark review",
+            "--decided-at",
+            "2026-08-09T01:01:00Z"
+          ],
+          "input_bytes": 208,
+          "output_bytes": 481,
+          "approximate_input_tokens": 52,
+          "approximate_output_tokens": 121,
+          "elapsed_ms": 11.356,
+          "retries": 0,
+          "output_witness": "sha256:3bd50de8bf479058ebc68ce11642f1e7831770c44ed74e3da2e81dcbae368874"
+        },
+        {
+          "command": [
+            "apply",
+            "sha256:9478cfcd26c04ac2a99e34eceb23ec2e5c0c528e3bed39c34378a0f0f0be380d",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--actor",
+            "user:architect",
+            "--applied-at",
+            "2026-08-09T02:01:00Z"
+          ],
+          "input_bytes": 180,
+          "output_bytes": 842,
+          "approximate_input_tokens": 45,
+          "approximate_output_tokens": 211,
+          "elapsed_ms": 12.913,
+          "retries": 0,
+          "output_witness": "sha256:f0780df3b5d5104f7a69c7a0e6d512f2a41e1dec8a3b15719bfb696994bbbe35"
+        },
+        {
+          "command": [
+            "plan",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--node-id",
+            "plan:benchmark-2",
+            "--node-name",
+            "Benchmark assertion 2",
+            "--project-id",
+            "project:benchmark",
+            "--actor",
+            "user:architect",
+            "--recorded-at",
+            "2026-08-09T00:02:00Z"
+          ],
+          "input_bytes": 200,
+          "output_bytes": 1786,
+          "approximate_input_tokens": 50,
+          "approximate_output_tokens": 447,
+          "elapsed_ms": 13.078,
+          "retries": 0,
+          "output_witness": "sha256:9b20c1397d1e1d7d9428a5d2f3372015c6594036cf5bce93deb50cb7de5d7466"
+        },
+        {
+          "command": [
+            "approve",
+            "sha256:1652d7c50ce3b36cb3657c0df584abf097bfb305acad0a950c5bd2f2dc42eaf8",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--actor",
+            "user:architect",
+            "--reason",
+            "benchmark review",
+            "--decided-at",
+            "2026-08-09T01:02:00Z"
+          ],
+          "input_bytes": 208,
+          "output_bytes": 481,
+          "approximate_input_tokens": 52,
+          "approximate_output_tokens": 121,
+          "elapsed_ms": 16.278,
+          "retries": 0,
+          "output_witness": "sha256:7624f5507f9d36d7b3bebbbf202f934a94192bd3ee9e5e3b656918ae9dc83420"
+        },
+        {
+          "command": [
+            "apply",
+            "sha256:1652d7c50ce3b36cb3657c0df584abf097bfb305acad0a950c5bd2f2dc42eaf8",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--actor",
+            "user:architect",
+            "--applied-at",
+            "2026-08-09T02:02:00Z"
+          ],
+          "input_bytes": 180,
+          "output_bytes": 842,
+          "approximate_input_tokens": 45,
+          "approximate_output_tokens": 211,
+          "elapsed_ms": 17.05,
+          "retries": 0,
+          "output_witness": "sha256:dab85b724a35a5547c8f50356c6dc753f5dc7249bc628e150f7b576892b0d41e"
+        },
+        {
+          "command": [
+            "plan",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--node-id",
+            "plan:benchmark-3",
+            "--node-name",
+            "Benchmark assertion 3",
+            "--project-id",
+            "project:benchmark",
+            "--actor",
+            "user:architect",
+            "--recorded-at",
+            "2026-08-09T00:03:00Z"
+          ],
+          "input_bytes": 200,
+          "output_bytes": 1786,
+          "approximate_input_tokens": 50,
+          "approximate_output_tokens": 447,
+          "elapsed_ms": 15.418,
+          "retries": 0,
+          "output_witness": "sha256:b102a9104aed08dde164afefe0aa7c1bf3112be505e4591fe4a00526350baa76"
+        },
+        {
+          "command": [
+            "approve",
+            "sha256:5a8f65f85169a429b1faafc8b46a91da5941bb96693770db066e7ca2e2bc4651",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--actor",
+            "user:architect",
+            "--reason",
+            "benchmark review",
+            "--decided-at",
+            "2026-08-09T01:03:00Z"
+          ],
+          "input_bytes": 208,
+          "output_bytes": 481,
+          "approximate_input_tokens": 52,
+          "approximate_output_tokens": 121,
+          "elapsed_ms": 18.622,
+          "retries": 0,
+          "output_witness": "sha256:72d64a53ce9dab3555b20f4107a1447175fbcd5261bafb4736bb5870cc586575"
+        },
+        {
+          "command": [
+            "apply",
+            "sha256:5a8f65f85169a429b1faafc8b46a91da5941bb96693770db066e7ca2e2bc4651",
+            "--repo",
+            "/tmp/elements-agent-workflow-w3xsl76q",
+            "--actor",
+            "user:architect",
+            "--applied-at",
+            "2026-08-09T02:03:00Z"
+          ],
+          "input_bytes": 180,
+          "output_bytes": 842,
+          "approximate_input_tokens": 45,
+          "approximate_output_tokens": 211,
+          "elapsed_ms": 26.651,
+          "retries": 0,
+          "output_witness": "sha256:39495bb2661e37f52cbe1e7cc885d8f692111127511b4bc12274a48d25386dba"
+        }
+      ],
+      "notes": {
+        "assertion_ids": [
+          "plan:benchmark-0",
+          "plan:benchmark-1",
+          "plan:benchmark-2",
+          "plan:benchmark-3"
+        ],
+        "review_decision": "accept"
+      }
+    },
+    {
+      "name": "refresh_plus_reconciliation",
+      "command_count": 2,
+      "input_bytes": 109,
+      "output_bytes": 2091,
+      "approximate_input_tokens": 28,
+      "approximate_output_tokens": 523,
+      "elapsed_ms": 105.109,
+      "retries": 0,
+      "copied_ids": 0,
+      "copied_witnesses": 0,
+      "manual_json_fields": 0,
+      "completeness": {
+        "complete": true,
+        "bounded": true,
+        "omissions": 0,
+        "reconcile_has_more": false
+      },
+      "freshness": [
+        "current"
+      ],
+      "unresolved_identity": [],
+      "input_witness": "sha256:2994480ae992429df3a24df33c2313f60477de6d49b8b335cb434769833a57b0",
+      "output_witness": "sha256:23982810d0af8344cdefb14d9ca395a5d871bb5942d79763594e3ae7e4f1cbe9",
+      "commands": [
+        {
+          "command": [
+            "scaffold",
+            "--repo",
+            "/tmp/elements-agent-workflow-s0mw3zs3"
+          ],
+          "input_bytes": 54,
+          "output_bytes": 72,
+          "approximate_input_tokens": 14,
+          "approximate_output_tokens": 18,
+          "elapsed_ms": 24.157,
+          "retries": 0,
+          "output_witness": "sha256:32aeb417004f0d878fd52c39f44e90d7e5ce21c40a96d7e8f021b35a3a0e96b0"
+        },
+        {
+          "command": [
+            "reconcile",
+            "--repo",
+            "/tmp/elements-agent-workflow-s0mw3zs3"
+          ],
+          "input_bytes": 55,
+          "output_bytes": 2019,
+          "approximate_input_tokens": 14,
+          "approximate_output_tokens": 505,
+          "elapsed_ms": 80.952,
+          "retries": 0,
+          "output_witness": "sha256:1b9385962cd20a3d48c21345287a0c8f42588c87af0fca5c0b5dfd79b953435b"
+        }
+      ],
+      "notes": {
+        "changed_path": "src/lib.rs",
+        "reconcile_items": 0
+      }
+    }
+  ]
+}
