@@ -2505,7 +2505,9 @@ fn default_reconcile_request(
     Ok(arch_app::workflow_v6::WorkflowRequest {
         schema_version: arch_app::workflow_v6::WORKFLOW_SCHEMA_VERSION.into(),
         role: arch_app::workflow_v6::WorkflowRole::default(),
-        detail: arch_app::workflow_v6::WorkflowDetail::default(),
+        // The canonical CLI contract exposes complete reconciliation records;
+        // callers that provide --input or --stdin still choose their own detail.
+        detail: arch_app::workflow_v6::WorkflowDetail::Expert,
         page: arch_app::workflow_v6::WorkflowPageRequest::default(),
         operation: arch_app::workflow_v6::WorkflowOperationRequest::Reconcile {
             applicability,
