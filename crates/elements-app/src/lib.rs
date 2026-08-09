@@ -13,6 +13,7 @@ use elements_core::{
 };
 use elements_schema::Annotation;
 
+pub mod architecture_changeset;
 pub mod architecture_decision_gate;
 pub mod architecture_request;
 pub mod atomic_intent_addition;

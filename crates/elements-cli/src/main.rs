@@ -881,6 +881,10 @@ enum PrimaryCommand {
     Apply(PrimaryApplyCli),
     /// Atomically apply one exact accepted batch.
     BatchApply(PrimaryApplyCli),
+    /// Compose complete bounded architecture mutation plans into one changeset.
+    ChangesetPlan(PrimaryPlanCli),
+    /// Apply one exact digest-bound architecture changeset.
+    ChangesetApply(PrimaryAtomicApplyCli),
 }
 
 #[derive(Clone, Debug, Args)]
@@ -3343,6 +3347,30 @@ fn run_primary_batch_apply(
     write_primary_json(&response, stdout)
 }
 
+fn run_primary_changeset_plan(
+    options: &PrimaryPlanCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let request: arch_app::architecture_changeset::ArchitectureChangesetRequest =
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let plan = arch_app::architecture_changeset::plan_changeset(&root, request.members)?;
+    write_primary_json(&plan, stdout)
+}
+
+fn run_primary_changeset_apply(
+    options: &PrimaryAtomicApplyCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let plan: arch_app::architecture_changeset::ArchitectureChangesetPlan =
+        read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let response = arch_app::architecture_changeset::apply_changeset(&root, &plan)?;
+    write_primary_json(&response, stdout)
+}
+
 fn run_primary_intent_addition_plan(
     options: &PrimaryPlanCli,
     working_directory: &Path,
@@ -4029,6 +4057,18 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::ChangesetPlan(options) => {
+            return match run_primary_changeset_plan(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::ChangesetApply(options) => {
+            return match run_primary_changeset_apply(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::IntentAdditionPlan(options) => {
             return match run_primary_intent_addition_plan(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -4190,6 +4230,8 @@ fn run_primary(
         | PrimaryCommand::BatchApprove(_)
         | PrimaryCommand::Apply(_)
         | PrimaryCommand::BatchApply(_)
+        | PrimaryCommand::ChangesetPlan(_)
+        | PrimaryCommand::ChangesetApply(_)
         | PrimaryCommand::IntentAdditionPlan(_)
         | PrimaryCommand::IntentAdditionApply(_)
         | PrimaryCommand::IntentWithdrawalPlan(_)

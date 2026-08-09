@@ -518,6 +518,20 @@ pub fn apply_addition(
     Ok(response_from_receipt("applied", &receipt))
 }
 
+/// Validates the exact digest, bounds, and canonical append payload of a plan.
+///
+/// # Errors
+/// Rejects an altered, oversized, or malformed addition plan.
+pub fn validate_plan(plan: &AtomicIntentAdditionPlan) -> Result<(), MachineError> {
+    validate_plan_bound(plan)?;
+    if plan.plan_digest != plan_digest(plan)? {
+        return Err(invalid(
+            "atomic addition plan digest does not match its content",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_request(request: &AtomicIntentAdditionRequest) -> Result<(), MachineError> {
     if request.schema_version != ATOMIC_INTENT_ADDITION_SCHEMA_VERSION {
         return Err(invalid("unsupported atomic intent addition schema"));

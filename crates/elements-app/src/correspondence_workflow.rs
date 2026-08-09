@@ -712,6 +712,17 @@ pub fn apply_correspondence(
     Ok(receipt)
 }
 
+/// Validates one exact correspondence plan against the current authority.
+///
+/// # Errors
+/// Rejects an altered, stale, or malformed correspondence plan.
+pub fn validate_correspondence_plan(
+    repository_root: &Path,
+    plan: &CorrespondenceMutationPlan,
+) -> Result<(), MachineError> {
+    validate_plan(repository_root, plan)
+}
+
 fn validate_plan(root: &Path, plan: &CorrespondenceMutationPlan) -> Result<(), MachineError> {
     let canonical =
         serde_json::to_string(&plan.record).map_err(|error| internal(error.to_string()))? + "\n";

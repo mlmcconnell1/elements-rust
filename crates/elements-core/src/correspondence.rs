@@ -267,6 +267,9 @@ impl RetainedCorrespondences {
     ///
     /// Superseded predecessors remain queryable and are never rewritten or
     /// omitted from the underlying immutable history.
+    ///
+    /// # Errors
+    /// Rejects zero/oversized limits and offsets beyond the retained collection.
     pub fn history_resolution_page(
         &self,
         correspondence_id: &str,

@@ -138,6 +138,22 @@ pub fn plan_batch_acceptance(
     )?)
 }
 
+/// Validates one exact mutation plan without retaining or applying it.
+///
+/// # Errors
+/// Rejects an altered or malformed mutation plan.
+pub fn validate_mutation_plan(plan: &ArchitectureMutationPlan) -> Result<(), MachineError> {
+    preview_from_plan(plan).map(|_| ())
+}
+
+/// Validates one exact batch plan without retaining or applying it.
+///
+/// # Errors
+/// Rejects an altered or malformed batch plan.
+pub fn validate_batch_plan(plan: &ArchitectureBatchAcceptancePlan) -> Result<(), MachineError> {
+    batch_preview_from_plan(plan).map(|_| ())
+}
+
 /// Retains one complete validated plan as append-only review evidence.
 ///
 /// Exact retries do not append a duplicate. A digest already associated with
