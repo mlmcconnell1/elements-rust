@@ -31,6 +31,7 @@ pub enum OperationId {
     ArchitectureCorrespondenceCandidates,
     ArchitectureCorrespondenceList,
     ArchitectureCorrespondencePlan,
+    ArchitectureCorrespondenceSupersede,
     ArchitectureExplain,
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
@@ -80,6 +81,7 @@ impl OperationId {
             Self::ArchitectureCorrespondenceCandidates => "architecture.correspondence.candidates",
             Self::ArchitectureCorrespondenceList => "architecture.correspondence.list",
             Self::ArchitectureCorrespondencePlan => "architecture.correspondence.plan",
+            Self::ArchitectureCorrespondenceSupersede => "architecture.correspondence.supersede",
             Self::ArchitectureExplain => "architecture.explain",
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
@@ -129,6 +131,7 @@ impl OperationId {
             | Self::ArchitectureCorrespondenceCandidates
             | Self::ArchitectureCorrespondenceList
             | Self::ArchitectureCorrespondencePlan
+            | Self::ArchitectureCorrespondenceSupersede
             | Self::ArchitectureLensList
             | Self::ArchitectureObservationCoverageList
             | Self::ArchitectureReconcile
@@ -677,6 +680,21 @@ static OPERATIONS: &[OperationDescriptor] = &[
             Transport::DirectCli,
             "correspondence",
             Some("plan"),
+        )],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureCorrespondenceSupersede,
+        "elements.architecture.correspondence-supersede.request/1.0",
+        "elements.architecture.correspondence-supersede.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("supersede"),
         )],
         &[],
     ),
@@ -1327,6 +1345,13 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
                             ),
                         ))
                     }
+                    OperationId::ArchitectureCorrespondenceSupersede => {
+                        Some(CapabilityContract::Correspondence(
+                            crate::correspondence_request::contract(
+                                detail == CapabilityDetailMode::Expert,
+                            ),
+                        ))
+                    }
                     _ => None,
                 }
             },
@@ -1402,6 +1427,47 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
                     "accepting intent does not implicitly apply correspondence",
                     "applying correspondence does not implicitly accept intent",
                     "a later intent revision makes evidence pinned to the prior revision stale",
+                ],
+            },
+            CapabilityRecipe {
+                recipe_id: "brownfield.correspondence-supersession",
+                description: "Replace reviewed correspondence evidence after a refreshed observation while preserving the predecessor lineage.",
+                steps: vec![
+                    CapabilityRecipeStep {
+                        sequence: 1,
+                        operation_id: "architecture.correspondence.list",
+                        purpose: "Select one exact current correspondence revision and its selected observed Element identity.",
+                        required_before: vec![],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 2,
+                        operation_id: "architecture.correspondence.supersede",
+                        purpose: "Preview and retain a replacement record with old/new snapshot and observed-state witnesses.",
+                        required_before: vec!["architecture.correspondence.list"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 3,
+                        operation_id: "architecture.correspondence.approve",
+                        purpose: "Record attributable approval for the exact replacement plan digest.",
+                        required_before: vec!["architecture.correspondence.supersede"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 4,
+                        operation_id: "architecture.correspondence.apply",
+                        purpose: "Apply through authority and observation compare-and-set validation and retain the receipt.",
+                        required_before: vec!["architecture.correspondence.approve"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 5,
+                        operation_id: "architecture.reconcile",
+                        purpose: "Confirm the replacement is current and the predecessor is retained as superseded.",
+                        required_before: vec!["architecture.correspondence.apply"],
+                    },
+                ],
+                decision_boundaries: vec![
+                    "stable observed Element identity must remain unchanged across the replacement",
+                    "the predecessor is never deleted or rewritten",
+                    "context selection alone cannot authorize a durable replacement",
                 ],
             },
             CapabilityRecipe {
@@ -1496,6 +1562,7 @@ mod tests {
         "architecture.correspondence.candidates",
         "architecture.correspondence.list",
         "architecture.correspondence.plan",
+        "architecture.correspondence.supersede",
         "architecture.explain",
         "architecture.intent.addition.apply",
         "architecture.intent.addition.plan",
@@ -1803,6 +1870,7 @@ mod tests {
         for operation in [
             "architecture.correspondence.candidates",
             "architecture.correspondence.plan",
+            "architecture.correspondence.supersede",
             "architecture.correspondence.approve",
             "architecture.correspondence.apply",
         ] {
@@ -1828,6 +1896,10 @@ mod tests {
                 .iter()
                 .any(|boundary| boundary
                     == "accepting intent does not implicitly apply correspondence")
+        );
+        assert_eq!(
+            wire["recipes"][1]["recipe_id"],
+            "brownfield.correspondence-supersession"
         );
         assert!(document.encoded_size().unwrap() <= MAX_CAPABILITY_DISCOVERY_BYTES);
         for operation_id in [

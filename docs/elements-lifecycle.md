@@ -605,6 +605,36 @@ records may retain honest evidence, but never fabricate a primary counterpart.
 returns `native_v6_intent_loaded` and directs the caller to primary `reconcile`
 instead of claiming no intent was loaded.
 
+### Supersede correspondence after an observation refresh
+
+When the same stable observed Element has a refreshed snapshot or state
+witness, retain a replacement correspondence revision through the reviewed
+supersession workflow. Select the exact current correspondence revision and
+copy its stable observed Element identity into the replacement's `supersedes`
+anchor, including the predecessor content, snapshot, and observed-state
+witnesses. The replacement must carry the refreshed snapshot and observed-state
+witnesses from the current observation stream.
+
+```bash
+elements-rust correspondence supersede --repo . \
+  --input correspondence-replacement.json >supersession-plan.json
+PLAN_DIGEST=$(jq -r '.plan.plan_digest' supersession-plan.json)
+elements-rust correspondence approve "$PLAN_DIGEST" --repo . \
+  --actor user:architect --decision accept \
+  --reason 'same stable Element; refreshed observation reviewed' \
+  --decided-at 2026-08-09T06:00:00Z
+elements-rust correspondence apply "$PLAN_DIGEST" --repo . \
+  --actor user:architect --applied-at 2026-08-09T06:01:00Z
+elements-rust reconcile --repo .
+```
+
+The plan binds the authority and observation-source digests. Approval is
+separate from application; apply rechecks both sources, stable identity,
+compatibility, and predecessor currentness, then emits a receipt containing
+the predecessor/replacement and old/new witness digests. The predecessor bytes
+remain in correspondence history and resolve as `superseded`. A context filter
+or consumer-owned JSONL rewrite is read-only analysis, not a replacement.
+
 The complete brownfield sequence is also machine-discoverable without reading
 this guide:
 

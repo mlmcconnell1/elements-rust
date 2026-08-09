@@ -28,6 +28,8 @@ pub struct CorrespondenceSemantics {
     pub intent_acceptance_is_separate: bool,
     pub correspondence_application_is_separate: bool,
     pub later_intent_revision_stales_pinned_evidence: bool,
+    pub supersession_requires_stable_element_identity: bool,
+    pub supersession_binds_observation_witness_cas: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -57,6 +59,8 @@ pub fn contract(include_examples: bool) -> CorrespondenceContract {
             intent_acceptance_is_separate: true,
             correspondence_application_is_separate: true,
             later_intent_revision_stales_pinned_evidence: true,
+            supersession_requires_stable_element_identity: true,
+            supersession_binds_observation_witness_cas: true,
         },
         bounds: CorrespondenceContractBounds {
             maximum_examples: MAX_EXAMPLES,
@@ -109,6 +113,7 @@ pub(crate) fn request_schema() -> Value {
             "input_witnesses": {"type": "array", "minItems": 1, "maxItems": 1000, "items": {"$ref": "#/$defs/content_witness"}},
             "snapshot": {"$ref": "#/$defs/snapshot"},
             "applicability": {"$ref": "#/$defs/applicability"},
+            "supersedes": {"$ref": "#/$defs/supersession_anchor"},
             "provenance": {"$ref": "#/$defs/provenance"},
             "recorded_at": {"$ref": "#/$defs/identity"}
         },
@@ -147,6 +152,18 @@ pub(crate) fn request_schema() -> Value {
                     "observed_at": {"$ref": "#/$defs/identity"},
                     "provider_id": {"$ref": "#/$defs/identity"},
                     "input_witnesses": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/content_witness"}}
+                }
+            },
+            "supersession_anchor": {
+                "type": "object", "additionalProperties": false,
+                "required": ["predecessor_correspondence_id", "predecessor_revision_id", "predecessor_content_witness", "predecessor_selected_primary_element_id", "predecessor_observed_state_witness", "predecessor_snapshot"],
+                "properties": {
+                    "predecessor_correspondence_id": {"$ref": "#/$defs/identity"},
+                    "predecessor_revision_id": {"$ref": "#/$defs/identity"},
+                    "predecessor_content_witness": {"$ref": "#/$defs/content_witness"},
+                    "predecessor_selected_primary_element_id": {"$ref": "#/$defs/identity"},
+                    "predecessor_observed_state_witness": {"$ref": "#/$defs/content_witness"},
+                    "predecessor_snapshot": {"$ref": "#/$defs/snapshot"}
                 }
             },
             "interval": {
@@ -273,6 +290,21 @@ mod tests {
                 .map(|example| example.variant)
                 .collect::<Vec<_>>(),
             vec!["resolved", "ambiguous", "no_match"]
+        );
+        assert!(
+            contract
+                .semantics
+                .supersession_requires_stable_element_identity
+        );
+        assert!(
+            contract
+                .semantics
+                .supersession_binds_observation_witness_cas
+        );
+        assert!(
+            contract.request_schema["properties"]
+                .get("supersedes")
+                .is_some()
         );
     }
 
