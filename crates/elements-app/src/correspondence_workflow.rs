@@ -456,16 +456,28 @@ pub fn plan_correspondence(
     let record = if record.supersedes.is_some() {
         let finalized =
             finalize_correspondence(record).map_err(|error| invalid(error.to_string()))?;
+        elements_core::correspondence::RetainedCorrespondences::validate_exact_correspondence_inputs(
+            composed.clone(),
+            &finalized,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
         composed.push(V6Record::Correspondence(finalized.clone()));
-        RetainedCorrespondences::try_from_records(composed)
+        RetainedCorrespondences::try_from_records_allow_stale_compatible(composed)
             .map_err(|error| invalid(error.to_string()))?;
         finalized
     } else {
-        let retained = RetainedCorrespondences::try_from_records(composed)
-            .map_err(|error| invalid(error.to_string()))?;
-        retained
+        let retained =
+            RetainedCorrespondences::try_from_records_allow_stale_compatible(composed.clone())
+                .map_err(|error| invalid(error.to_string()))?;
+        let finalized = retained
             .preview_append(record)
-            .map_err(|error| invalid(error.to_string()))?
+            .map_err(|error| invalid(error.to_string()))?;
+        elements_core::correspondence::RetainedCorrespondences::validate_exact_correspondence_inputs(
+            composed.clone(),
+            &finalized,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        finalized
     };
     let mut append_jsonl =
         serde_json::to_string(&record).map_err(|error| internal(error.to_string()))?;
@@ -745,8 +757,10 @@ fn validate_plan(root: &Path, plan: &CorrespondenceMutationPlan) -> Result<(), M
         }
     }
     let mut records = composed_records(root, &authority)?;
+    RetainedCorrespondences::validate_exact_correspondence_inputs(records.clone(), &plan.record)
+        .map_err(|error| invalid(error.to_string()))?;
     records.push(V6Record::Correspondence(plan.record.clone()));
-    RetainedCorrespondences::try_from_records(records)
+    RetainedCorrespondences::try_from_records_allow_stale_compatible(records)
         .map_err(|error| invalid(error.to_string()))?;
     Ok(())
 }

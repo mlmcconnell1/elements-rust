@@ -67,6 +67,83 @@ impl RetainedCorrespondences {
     pub fn try_from_records(
         records: impl IntoIterator<Item = V6Record>,
     ) -> Result<Self, DomainError> {
+        Self::try_from_records_with_policy(records, false)
+    }
+
+    /// Builds correspondence state for a digest-bound mutation plan.
+    ///
+    /// Existing revisions may refer to older observation snapshots, so their
+    /// compatible candidates are treated as historical evidence during plan
+    /// validation. The mutation workflow separately validates the new record
+    /// against the exact current observation context before it is retained or
+    /// applied.
+    ///
+    /// # Errors
+    /// Rejects malformed/gapped histories, unresolved relationships, or
+    /// invalid supersession lineage.
+    pub fn try_from_records_allow_stale_compatible(
+        records: impl IntoIterator<Item = V6Record>,
+    ) -> Result<Self, DomainError> {
+        Self::try_from_records_with_policy(records, true)
+    }
+
+    /// Validates one proposed correspondence against exact authoritative
+    /// assertion, observation, and relationship-definition inputs.
+    ///
+    /// This deliberately does not validate unrelated historical
+    /// correspondences; mutation callers use it to keep the requested record
+    /// strict while allowing unrelated stale history to remain append-only.
+    ///
+    /// # Errors
+    /// Rejects malformed inputs or any compatible candidate without an exact
+    /// observed witness in the supplied context.
+    pub fn validate_exact_correspondence_inputs(
+        records: impl IntoIterator<Item = V6Record>,
+        correspondence: &CorrespondenceRevision,
+    ) -> Result<(), DomainError> {
+        let records = records.into_iter().collect::<Vec<_>>();
+        let validation = elements_schema::validate_v6_records(&records);
+        if let Some(issue) = validation.issues.first() {
+            return Err(invalid(format!(
+                "{} {}: {}",
+                issue.record_id, issue.field, issue.message
+            )));
+        }
+
+        let assertions = records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::PlannedAssertion(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let observed = records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let definitions = records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::RelationshipType(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        verify_exact_inputs(
+            correspondence,
+            &assertions,
+            &observed,
+            &definitions,
+            correspondence.selected_primary_element_id.is_none(),
+        )
+    }
+
+    fn try_from_records_with_policy(
+        records: impl IntoIterator<Item = V6Record>,
+        allow_stale_compatible: bool,
+    ) -> Result<Self, DomainError> {
         let records = records.into_iter().collect::<Vec<_>>();
         let validation = elements_schema::validate_v6_records(&records);
         if let Some(issue) = validation.issues.first() {
@@ -127,12 +204,24 @@ impl RetainedCorrespondences {
             V6Record::Correspondence(value) => Some(value.clone()),
             _ => None,
         }) {
+            // A historical revision can retain the witness from the snapshot
+            // against which it was reviewed even after a later revision has
+            // made that observation stale.  Current heads, including a new
+            // record being planned, remain strict: compatible candidates must
+            // resolve to the exact observed witness in the current context.
+            let has_later_revision = records.iter().any(|record| {
+                matches!(record, V6Record::Correspondence(other)
+                    if other.correspondence_id == correspondence.correspondence_id
+                        && other.revision > correspondence.revision)
+            });
             verify_exact_inputs(
                 &correspondence,
                 &assertions,
                 &observed,
                 &definitions,
-                superseded_revision_ids.contains(correspondence.revision_id.as_str()),
+                allow_stale_compatible
+                    || has_later_revision
+                    || superseded_revision_ids.contains(correspondence.revision_id.as_str()),
             )?;
             histories
                 .entry(correspondence.correspondence_id.to_string())
@@ -1201,6 +1290,63 @@ mod tests {
             retained
                 .history_page("correspondence:a", 0, MAX_CORRESPONDENCE_QUERY_LIMIT + 1)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn historical_witness_does_not_block_current_revision_validation() {
+        let plan = planned(
+            "assertion:a",
+            "assertion-revision:a:1",
+            AssertionLifecycle::Accepted,
+        );
+        let initial_observed = observed("el:api", "semantic");
+        let initial = correspondence(
+            "correspondence:a",
+            "correspondence-revision:a:1",
+            as_planned(&plan),
+            Some(as_observed(&initial_observed)),
+            "semantic",
+            false,
+        );
+
+        let V6Record::ObservedElement(mut refreshed_observed) = initial_observed else {
+            unreachable!()
+        };
+        refreshed_observed.revision_id = id("observed:semantic:el:api:2");
+        refreshed_observed.snapshot.snapshot_id = id("snapshot:semantic:2");
+        refreshed_observed.snapshot.content_witness = witness('9');
+        refreshed_observed.content_witness =
+            compute_v6_content_witness(&V6Record::ObservedElement(refreshed_observed.clone()))
+                .unwrap();
+
+        let V6Record::Correspondence(mut replacement) = initial.clone() else {
+            unreachable!()
+        };
+        replacement.revision = 2;
+        replacement.revision_id = id("correspondence-revision:a:2");
+        replacement.snapshot = refreshed_observed.snapshot.clone();
+        replacement.candidates[0].observed_state_witness =
+            refreshed_observed.content_witness.clone();
+        replacement.input_witnesses = vec![
+            as_planned(&plan).content_witness.clone(),
+            refreshed_observed.content_witness.clone(),
+        ];
+        replacement = finalize_correspondence(replacement).unwrap();
+
+        let retained = RetainedCorrespondences::try_from_records([
+            plan,
+            V6Record::ObservedElement(refreshed_observed),
+            initial,
+            V6Record::Correspondence(replacement),
+        ])
+        .unwrap();
+
+        let current = retained.current_page(0, 10).unwrap();
+        assert_eq!(current.total, 1);
+        assert_eq!(
+            current.records[0].state,
+            CorrespondenceResolutionState::Resolved
         );
     }
 
