@@ -3,7 +3,8 @@
 use crate::{DatasetContext, ErrorKind, MachineError, robot_graph::dependency_kind};
 use elements_core::{ArchitectureGraph, LookupError, cycles, degree_metrics};
 use elements_schema::{
-    Containment, ContainmentType, Dependency, Element, ElementKind, Origin, Provenance,
+    Containment, ContainmentType, Dependency, DependencyEvidence, Element, ElementKind, Origin,
+    Provenance, RelationshipReference,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -232,6 +233,14 @@ pub struct RelatedDependency {
     pub confidence: f64,
     /// `in_scope` or `boundary` relative to the node query filter.
     pub target_scope: &'static str,
+    /// Answer-bearing relationship discriminators retained by concise groups.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<RelationshipReference>,
+    /// Number of records in this group without an answer-bearing discriminator.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub undiscriminated_count: usize,
+    /// Exact canonical dependency records, disclosed only by `--evidence`.
+    pub evidence: Vec<DependencyEvidence>,
 }
 #[derive(Debug, Serialize)]
 pub struct RelatedNode {
@@ -748,9 +757,16 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         .filter(|containment| visible.contains(&containment.child))
         .collect::<Vec<_>>();
     let cap = f.limit.unwrap_or(usize::MAX);
-    let mut truncated = [deps.len(), rev.len(), parents.len(), children.len()]
-        .into_iter()
-        .any(|length| length > cap);
+    let related_dependencies = grouped_dependencies(ctx, &deps, &visible, false);
+    let related_reverse = grouped_dependencies(ctx, &rev, &visible, true);
+    let mut truncated = [
+        related_dependencies.len(),
+        related_reverse.len(),
+        parents.len(),
+        children.len(),
+    ]
+    .into_iter()
+    .any(|length| length > cap);
     let a = ctx
         .overlay
         .projection_for(&e.common.id)
@@ -762,24 +778,6 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         .model
         .primary_parent(&e.common.id)
         .map_or_else(String::new, |c| c.parent.clone());
-    let mut related_dependencies = deps
-        .iter()
-        .map(|d| related_dependency(ctx, d, &d.target, visible.contains(&d.target)))
-        .collect::<Vec<_>>();
-    let mut related_reverse = rev
-        .iter()
-        .map(|d| related_dependency(ctx, d, &d.source, visible.contains(&d.source)))
-        .collect::<Vec<_>>();
-    related_dependencies.sort_by(|left, right| {
-        left.target_display_name
-            .cmp(&right.target_display_name)
-            .then_with(|| left.target_id.cmp(&right.target_id))
-    });
-    related_reverse.sort_by(|left, right| {
-        left.target_display_name
-            .cmp(&right.target_display_name)
-            .then_with(|| left.target_id.cmp(&right.target_id))
-    });
     let mut provenance = Map::new();
     if !a.provenance.direct_fields.is_empty() {
         provenance.insert(
@@ -866,14 +864,7 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         total_reverse_dependencies: rev.len(),
         total_parents: parents.len(),
         total_children: children.len(),
-        source_file: if f.compact && e.kind == ElementKind::File {
-            e.common
-                .source
-                .as_ref()
-                .map_or_else(String::new, |source| source.file.clone())
-        } else {
-            String::new()
-        },
+        source_file: String::new(),
         truncated,
     })
 }
@@ -1788,7 +1779,83 @@ fn related_dependency(
         } else {
             "boundary"
         },
+        references: Vec::new(),
+        undiscriminated_count: 0,
+        evidence: Vec::new(),
     }
+}
+
+fn grouped_dependencies(
+    ctx: &DatasetContext,
+    dependencies: &[&Dependency],
+    visible: &BTreeSet<String>,
+    reverse: bool,
+) -> Vec<RelatedDependency> {
+    let mut groups = BTreeMap::<(String, String), RelatedDependency>::new();
+    let mut ordered = dependencies.to_vec();
+    ordered.sort_by(|left, right| left.common.id.cmp(&right.common.id));
+    for dependency in ordered {
+        let endpoint = if reverse {
+            dependency.source.as_str()
+        } else {
+            dependency.target.as_str()
+        };
+        let kind = dependency_kind(&ctx.model, dependency);
+        let entry = groups
+            .entry((endpoint.to_owned(), kind))
+            .or_insert_with(|| {
+                related_dependency(ctx, dependency, endpoint, visible.contains(endpoint))
+            });
+        let references = dependency_references(dependency);
+        entry.references.extend(references.iter().cloned());
+        if references.is_empty() {
+            entry.undiscriminated_count += 1;
+        }
+        entry.evidence.push(dependency_evidence(dependency));
+    }
+    let mut result = groups.into_values().collect::<Vec<_>>();
+    for group in &mut result {
+        group.references.sort();
+        group
+            .evidence
+            .sort_by(|left, right| left.record_id.cmp(&right.record_id));
+    }
+    result
+}
+
+fn dependency_references(dependency: &Dependency) -> Vec<RelationshipReference> {
+    dependency
+        .extensions
+        .get("relationship_reference")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .or_else(|| {
+            dependency
+                .extensions
+                .get("imported_name")
+                .and_then(|value| value.as_str())
+                .map(|value| RelationshipReference {
+                    tag: "imported_symbol".into(),
+                    value: value.into(),
+                })
+        })
+        .into_iter()
+        .collect()
+}
+
+fn dependency_evidence(dependency: &Dependency) -> DependencyEvidence {
+    DependencyEvidence {
+        record_id: dependency.common.id.clone(),
+        source_id: dependency.source.clone(),
+        target_id: dependency.target.clone(),
+        kind: dependency.kind,
+        provenance: dependency.common.provenance,
+        confidence: dependency.common.confidence,
+        source: dependency.common.source.clone(),
+    }
+}
+
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 fn related_node(ctx: &DatasetContext, c: &Containment, id: &str) -> RelatedNode {
     let e = ctx.model.element(id);
@@ -1972,6 +2039,118 @@ mod hierarchy_tests {
                 .iter()
                 .all(|edge| edge.target_scope == "boundary")
         );
+    }
+
+    #[test]
+    fn node_groups_parallel_symbol_imports_and_retains_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"name\":\"a.rs\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/a.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"name\":\"b.rs\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"src/b.rs\"}}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"dep:a-b:Foo\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"symbol_import\",\"imported_name\":\"Foo\",\"relationship_reference\":{\"tag\":\"imported_symbol\",\"value\":\"Foo\"},\"provenance\":\"extracted\"}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"dep:a-b:Bar\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"symbol_import\",\"imported_name\":\"Bar\",\"relationship_reference\":{\"tag\":\"imported_symbol\",\"value\":\"Bar\"},\"provenance\":\"extracted\"}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+
+        let result = node(&context, "a", &RobotFilter::default()).unwrap();
+        assert_eq!(result.total_dependencies, 2);
+        assert_eq!(result.dependencies.len(), 1);
+        assert_eq!(
+            result.dependencies[0]
+                .references
+                .iter()
+                .map(|reference| reference.value.as_str())
+                .collect::<Vec<_>>(),
+            ["Bar", "Foo"]
+        );
+        assert_eq!(result.dependencies[0].undiscriminated_count, 0);
+        assert_eq!(
+            result.dependencies[0]
+                .evidence
+                .iter()
+                .map(|evidence| evidence.record_id.as_str())
+                .collect::<Vec<_>>(),
+            ["dep:a-b:Bar", "dep:a-b:Foo"]
+        );
+
+        let bounded = node(
+            &context,
+            "a",
+            &RobotFilter {
+                limit: Some(1),
+                ..RobotFilter::default()
+            },
+        )
+        .unwrap();
+        assert!(!bounded.truncated);
+
+        let concise = serde_json::to_value(&result).unwrap();
+        let concise_projection = crate::structural_output::project_structural_result(
+            "structural.node",
+            &concise,
+            &context.structural_freshness,
+            &crate::structural_output::StructuralProjectionRequest::default(),
+        )
+        .unwrap();
+        assert!(
+            concise_projection.result["dependencies"][0]
+                .get("evidence")
+                .is_none()
+        );
+        let evidence_projection = crate::structural_output::project_structural_result(
+            "structural.node",
+            &concise,
+            &context.structural_freshness,
+            &crate::structural_output::StructuralProjectionRequest {
+                detail: crate::structural_output::StructuralDetail::Evidence,
+                ..crate::structural_output::StructuralProjectionRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            evidence_projection.result["dependencies"][0]["evidence"][0]["record_id"],
+            "dep:a-b:Bar"
+        );
+        let compact = serde_json::to_value(
+            &node(
+                &context,
+                "a",
+                &RobotFilter {
+                    compact: true,
+                    ..RobotFilter::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(concise, compact);
+    }
+
+    #[test]
+    fn node_marks_missing_relationship_discriminators_without_redundant_counts() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("data.jsonl"),
+            concat!(
+                "{\"record_type\":\"element\",\"id\":\"a\",\"kind\":\"file\",\"name\":\"a.rs\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"a.rs\"}}\n",
+                "{\"record_type\":\"element\",\"id\":\"b\",\"kind\":\"file\",\"name\":\"b.rs\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"b.rs\"}}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"dep:one\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\"}\n",
+                "{\"record_type\":\"dependency\",\"id\":\"dep:two\",\"source\":\"a\",\"target\":\"b\",\"kind\":\"import\"}\n"
+            ),
+        )
+        .unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let result = node(&context, "a", &RobotFilter::default()).unwrap();
+        assert_eq!(result.dependencies.len(), 1);
+        assert!(result.dependencies[0].references.is_empty());
+        assert_eq!(result.dependencies[0].undiscriminated_count, 2);
+        let output = serde_json::to_value(result).unwrap();
+        assert!(output["dependencies"][0].get("record_count").is_none());
+        assert_eq!(output["dependencies"][0]["undiscriminated_count"], 2);
     }
 
     #[test]

@@ -109,6 +109,30 @@ string_enum!(DependencyKind {
     GeneratedFrom => "generated_from",
 });
 
+/// A stable, answer-bearing discriminator for one dependency record.
+///
+/// The tag is intentionally neutral: consumers do not need to infer whether a
+/// value came from a symbol import, an implemented trait, or a future
+/// relationship kind by parsing the canonical record ID.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct RelationshipReference {
+    pub tag: String,
+    pub value: String,
+}
+
+/// Exact dependency evidence disclosed by the evidence projection.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DependencyEvidence {
+    pub record_id: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub kind: DependencyKind,
+    pub provenance: Option<Provenance>,
+    pub confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceTrace>,
+}
+
 string_enum!(FactStateValue {
     Unknown => "unknown",
     Allowed => "allowed",

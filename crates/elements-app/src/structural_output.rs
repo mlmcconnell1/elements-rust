@@ -374,6 +374,7 @@ fn omission_code(key: &str) -> Option<&'static str> {
             Some("exact_witness")
         }
         "coverage_detail" | "coverage_witnesses" => Some("coverage_detail"),
+        "evidence" => Some("relationship_evidence"),
         "retrieval_trace" | "trace" => Some("retrieval_trace"),
         "diagnostics" | "parse_warnings" => Some("diagnostics"),
         _ => None,

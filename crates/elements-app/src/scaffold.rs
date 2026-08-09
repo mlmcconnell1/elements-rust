@@ -1206,6 +1206,13 @@ fn records_from_facts(
                             optional: false,
                             extensions: BTreeMap::from([
                                 (
+                                    "relationship_reference".into(),
+                                    serde_json::json!({
+                                        "tag": "imported_symbol",
+                                        "value": name,
+                                    }),
+                                ),
+                                (
                                     "imported_name".into(),
                                     serde_json::Value::String(name.into()),
                                 ),
@@ -1375,7 +1382,13 @@ fn emit_relations(
             kind: DependencyKind::Implements,
             direction: "outbound".into(),
             optional: false,
-            extensions: BTreeMap::new(),
+            extensions: BTreeMap::from([(
+                "relationship_reference".into(),
+                serde_json::json!({
+                    "tag": "implemented_trait",
+                    "value": target_symbol.qualified_name,
+                }),
+            )]),
         }));
     }
     Ok(())

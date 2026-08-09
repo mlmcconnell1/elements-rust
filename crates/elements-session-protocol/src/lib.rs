@@ -2,10 +2,10 @@
 
 use elements_schema::{
     AffectedObservedTarget, ApplicabilityContext, AssertionLifecycle, ChangeApplicability,
-    CorrespondenceChangeAnchor, ObservedElementRecord, PlannedArchitectureAssertion,
-    PlannedAssertionChangeAnchor, ReconciliationAspect, ReconciliationChangeAnchor,
-    ReconciliationRecord, ReconciliationState, RetainedCheckpointQueryRequest,
-    RetainedCheckpointQueryResponse,
+    CorrespondenceChangeAnchor, DependencyEvidence, ObservedElementRecord,
+    PlannedArchitectureAssertion, PlannedAssertionChangeAnchor, ReconciliationAspect,
+    ReconciliationChangeAnchor, ReconciliationRecord, ReconciliationState, RelationshipReference,
+    RetainedCheckpointQueryRequest, RetainedCheckpointQueryResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1391,6 +1391,17 @@ pub struct DependencyProjection {
     pub kind: String,
     pub source: String,
     pub confidence: f64,
+    #[serde(default)]
+    pub references: Vec<RelationshipReference>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub undiscriminated_count: usize,
+    #[serde(default)]
+    pub evidence: Vec<DependencyEvidence>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip predicates receive references.
+const fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
