@@ -131,7 +131,7 @@ rejects every 1.2-only method with `-32601` and
 session, or reading repository/provider state.
 
 Every workflow method uses `V6WorkflowParams`. The caller supplies the typed
-`elements.workflow/1.0` request. For `architecture.explain`, when both inline
+`elements.workflow/2.0` request. For `architecture.explain`, when both inline
 v6 and Element-change record sets are omitted, the server resolves the
 production repository authority established by `session/open`. Isolated
 callers and conformance tests may supply both collections inline; an explicit
@@ -147,6 +147,23 @@ service, so continuation tokens, bounds, freshness, evidence, and authority
 labels are identical to CLI/service execution. Supplied records are never
 persisted, and workflow execution does not write to Goals, Beads, Rosetta, or
 any other provider.
+
+### Projection-v2 cutover and rollback
+
+The transport protocol remains `elements-viewer-session` 1.2; the breaking
+change is isolated to the payload families. A protocol-1.2 server advertises
+`projection_contracts` containing both `elements.structural-response/2.0` and
+`elements.workflow/2.0`. The paired viewer requires both values before binding
+structural operations. If either is absent, it stops with the typed
+`operation_registry_invalid` diagnostic instead of decoding the old shape as if
+it were current. Protocol 1.0 and 1.1 initialization remains legacy-shaped and
+does not advertise the v2 capability.
+
+The release unit is the viewer/engine pair recorded in `compatibility.json`.
+To roll back, stop the viewer, restore the previous paired archive (including
+its pinned engine), and rerun the normal clean-install smoke test; do not mix a
+pre-cutover viewer with a v2 engine or vice versa. The compatibility ledger and
+fixture matrix are the approval record for promoting a later pair.
 
 `change.inspect` accepts both `elements.change/2.0` and
 `elements.change/3.0`. The projection retains exact typed applicability and,

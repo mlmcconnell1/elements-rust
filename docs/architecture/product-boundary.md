@@ -82,7 +82,7 @@ uses the current content-derived structural snapshot, and records the
 evaluation clock automatically. It writes no repository, temporary, or cache
 artifact and does not retain the generated reconciliation revisions.
 `explain` takes its exact reconciliation revision as the positional `<ID>` and
-uses retained v6 records by default. Strict `elements.workflow/1.0` input
+uses retained v6 records by default. Strict `elements.workflow/2.0` input
 remains an expert override for both verbs.
 
 An ordinary reconcile-to-explain workflow explicitly creates and selects one

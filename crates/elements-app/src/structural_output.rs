@@ -16,7 +16,7 @@ use crate::{
     operation_registry::{self, MAX_OPERATION_OUTPUT_BYTES},
 };
 
-pub const STRUCTURAL_RESPONSE_SCHEMA_VERSION: &str = "elements.structural-response/1.0";
+pub const STRUCTURAL_RESPONSE_SCHEMA_VERSION: &str = "elements.structural-response/2.0";
 pub const STRUCTURAL_AUTHORITY: &str = "elements_architecture";
 pub const DEFAULT_STRUCTURAL_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MIN_STRUCTURAL_OUTPUT_BYTES: usize = 512;

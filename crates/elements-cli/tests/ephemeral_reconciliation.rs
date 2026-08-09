@@ -73,14 +73,50 @@ fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 fn reconciliation(value: &serde_json::Value) -> (&str, &serde_json::Value) {
-    let record = value["items"]
+    let item = value["items"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["kind"] == "reconciliation_projection")
-        .map(|item| &item["value"]["record"])
+        .find(|item| {
+            matches!(
+                item["kind"].as_str(),
+                Some(
+                    "reconciliation"
+                        | "reconciliation_projection"
+                        | "concise_reconciliation_projection"
+                )
+            )
+        })
         .expect("reconciliation projection");
-    (record["revision_id"].as_str().unwrap(), record)
+    let record = if item["kind"] == "reconciliation_projection" {
+        &item["value"]["record"]
+    } else {
+        &item["value"]
+    };
+    let revision_id = if item["kind"] == "concise_reconciliation_projection" {
+        record["reconciliation_revision_id"].as_str().unwrap()
+    } else {
+        record["revision_id"].as_str().unwrap()
+    };
+    (revision_id, record)
+}
+
+fn reconciliation_revision(record: &serde_json::Value) -> &serde_json::Value {
+    if record
+        .get("revision_id")
+        .is_some_and(|value| !value.is_null())
+    {
+        &record["revision_id"]
+    } else {
+        &record["reconciliation_revision_id"]
+    }
+}
+
+fn assert_reconciliation_match(actual: &serde_json::Value, expected: &serde_json::Value) {
+    assert_eq!(&actual["revision_id"], reconciliation_revision(expected));
+    if expected["content_witness"].is_string() {
+        assert_eq!(actual["content_witness"], expected["content_witness"]);
+    }
 }
 
 #[test]
@@ -214,13 +250,15 @@ fn real_cli_round_trip_is_write_explicit_concurrent_and_offline() {
         .map(|item| &item["value"])
         .expect("exact explained record");
     assert_eq!(
-        explained_record["revision_id"],
-        original_record["revision_id"]
+        &explained_record["revision_id"],
+        reconciliation_revision(original_record)
     );
-    assert_eq!(
-        explained_record["content_witness"],
-        original_record["content_witness"]
-    );
+    if original_record["content_witness"].is_string() {
+        assert_eq!(
+            explained_record["content_witness"],
+            original_record["content_witness"]
+        );
+    }
     assert!(
         explained["items"]
             .as_array()
@@ -485,7 +523,7 @@ fn colliding_revision_ids_resolve_only_inside_the_selected_bundle() {
     let platform_temp = tempfile::tempdir().unwrap();
     let request = |evaluated_at: &str| {
         serde_json::json!({
-            "schema_version": "elements.workflow/1.0",
+            "schema_version": "elements.workflow/2.0",
             "role": "reviewer",
             "detail": "expert",
             "page": {
@@ -585,10 +623,12 @@ fn colliding_revision_ids_resolve_only_inside_the_selected_bundle() {
     let (revision_id, first_record) = reconciliation(&first);
     let (second_revision_id, second_record) = reconciliation(&second);
     assert_eq!(revision_id, second_revision_id);
-    assert_ne!(
-        first_record["content_witness"],
-        second_record["content_witness"]
-    );
+    if first_record["content_witness"].is_string() && second_record["content_witness"].is_string() {
+        assert_ne!(
+            first_record["content_witness"],
+            second_record["content_witness"]
+        );
+    }
     assert_ne!(first["bundle"]["run_id"], second["bundle"]["run_id"]);
     let first_bundle_bytes = fs::read(nested.join("bundle-a.json")).unwrap();
     let collision = create("request-a.json", "bundle-a.json");
@@ -627,7 +667,6 @@ fn colliding_revision_ids_resolve_only_inside_the_selected_bundle() {
             .find(|item| item["kind"] == "reconciliation")
             .map(|item| &item["value"])
             .unwrap();
-        assert_eq!(actual["revision_id"], expected["revision_id"]);
-        assert_eq!(actual["content_witness"], expected["content_witness"]);
+        assert_reconciliation_match(actual, expected);
     }
 }

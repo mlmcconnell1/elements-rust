@@ -220,6 +220,9 @@ pub struct ServerCapabilities {
     pub change_anchors_v3: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lenses_v6: bool,
+    /// Major-versioned payload contracts required by the paired viewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projection_contracts: Vec<String>,
     #[serde(default, skip_serializing_if = "V6WorkflowCapabilities::is_empty")]
     pub workflows_v6: V6WorkflowCapabilities,
     /// Version of the application-owned structural operation registry.
@@ -1964,7 +1967,7 @@ mod tests {
             "session_id": "session-1",
             "revision": 3,
             "request": {
-                "schema_version": "elements.workflow/1.0",
+                "schema_version": "elements.workflow/2.0",
                 "operation": "reconcile"
             },
             "v6_records": [],
@@ -1979,7 +1982,7 @@ mod tests {
         let repository_backed: V6WorkflowParams = serde_json::from_value(serde_json::json!({
             "session_id": "session-1",
             "request": {
-                "schema_version": "elements.workflow/1.0",
+                "schema_version": "elements.workflow/2.0",
                 "operation": "reconcile"
             }
         }))

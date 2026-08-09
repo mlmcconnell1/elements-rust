@@ -1391,7 +1391,7 @@ mod tests {
         let explain = provider_request(&serde_json::json!({
             "operation": "architecture.explain",
             "request": {
-                "schema_version": "elements.workflow/1.0",
+                "schema_version": "elements.workflow/2.0",
                 "role": "implementer",
                 "detail": "expert",
                 "page": {
@@ -1435,7 +1435,7 @@ mod tests {
         let missing = provider_request(&serde_json::json!({
             "operation": "architecture.explain",
             "request": {
-                "schema_version": "elements.workflow/1.0",
+                "schema_version": "elements.workflow/2.0",
                 "page": {
                     "limit": 1,
                     "max_bytes": 262_144,

@@ -191,7 +191,7 @@ fn canonical_session_checkpoint_list_and_explain_use_only_retained_authority() {
             "session_id": "session-1",
             "revision": 1,
             "request": {
-                "schema_version": "elements.workflow/1.0",
+                "schema_version": "elements.workflow/2.0",
                 "role": "implementer",
                 "detail": "expert",
                 "page": {"limit": 32, "max_bytes": 262_144, "max_tokens": 65_536},
@@ -207,7 +207,7 @@ fn canonical_session_checkpoint_list_and_explain_use_only_retained_authority() {
             "session_id": "session-1",
             "revision": 1,
             "request": {
-                "schema_version": "elements.workflow/1.0",
+                "schema_version": "elements.workflow/2.0",
                 "page": {"limit": 1, "max_bytes": 262_144, "max_tokens": 65_536},
                 "operation": "explain_violation",
                 "reconciliation_revision_id": retained_revision_id
@@ -240,7 +240,7 @@ fn canonical_session_checkpoint_list_and_explain_use_only_retained_authority() {
             "session_id": "session-1",
             "revision": 1,
             "request": {
-                "schema_version": "elements.workflow/1.0",
+                "schema_version": "elements.workflow/2.0",
                 "page": {"limit": 1, "max_bytes": 262_144, "max_tokens": 65_536},
                 "operation": "explain_violation",
                 "reconciliation_revision_id": "retained-reconciliation-revision:missing"

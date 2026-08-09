@@ -1089,7 +1089,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralCycles,
         "elements.structural.cycles.request/1.0",
-        "elements.structural.cycles.response/1.0",
+        "elements.structural.cycles.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::DetectAndReport,
@@ -1107,7 +1107,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralFreshness,
         "elements.structural.freshness.request/1.0",
-        "elements.structural.freshness.response/1.0",
+        "elements.structural.freshness.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::single(),
         FreshnessPolicy::DetectAndReport,
@@ -1122,7 +1122,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralGraph,
         "elements.structural.graph.request/1.0",
-        "elements.structural.graph.response/1.0",
+        "elements.structural.graph.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::DetectAndReport,
@@ -1153,7 +1153,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralImpact,
         "elements.structural.impact.request/1.0",
-        "elements.structural.impact.response/1.0",
+        "elements.structural.impact.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::DetectAndReport,
@@ -1172,7 +1172,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralLayers,
         "elements.structural.layers.request/1.0",
-        "elements.structural.layers.response/1.0",
+        "elements.structural.layers.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::DetectAndReport,
@@ -1190,7 +1190,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralNode,
         "elements.structural.node.request/1.0",
-        "elements.structural.node.response/1.0",
+        "elements.structural.node.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::single(),
         FreshnessPolicy::DetectAndReport,
@@ -1208,7 +1208,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralScaffoldCheck,
         "elements.structural.scaffold-check.request/1.0",
-        "elements.structural.scaffold-check.response/1.0",
+        "elements.structural.scaffold-check.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::single(),
         FreshnessPolicy::DetectAndReport,
@@ -1219,7 +1219,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralScaffoldRefresh,
         "elements.structural.scaffold-refresh.request/1.0",
-        "elements.structural.scaffold-refresh.response/1.0",
+        "elements.structural.scaffold-refresh.response/2.0",
         MutabilityClass::PersistentRefresh,
         OperationBounds::single(),
         FreshnessPolicy::ExplicitRefresh,
@@ -1233,7 +1233,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralSearch,
         "elements.structural.search.request/1.0",
-        "elements.structural.search.response/1.0",
+        "elements.structural.search.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::DetectAndReport,
@@ -1251,7 +1251,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralSnapshotList,
         "elements.structural.snapshot-list.request/1.0",
-        "elements.structural.snapshot-list.response/1.0",
+        "elements.structural.snapshot-list.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::RecordedWitness,
@@ -1265,7 +1265,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralSummary,
         "elements.structural.summary.request/1.0",
-        "elements.structural.summary.response/1.0",
+        "elements.structural.summary.response/2.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::DetectAndReport,
@@ -1626,9 +1626,18 @@ mod tests {
                     descriptor.id,
                     contract.as_str()
                 );
+                let Some((namespace, version)) = contract.as_str().rsplit_once('/') else {
+                    panic!(
+                        "{} has unversioned contract {}",
+                        descriptor.id,
+                        contract.as_str()
+                    );
+                };
                 assert!(
-                    contract.as_str().ends_with("/1.0"),
-                    "{} has unversioned contract {}",
+                    namespace.starts_with("elements.")
+                        && version.split('.').count() == 2
+                        && version.split('.').all(|part| part.parse::<u32>().is_ok()),
+                    "{} has malformed contract version {}",
                     descriptor.id,
                     contract.as_str()
                 );

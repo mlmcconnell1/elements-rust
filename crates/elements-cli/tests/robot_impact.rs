@@ -68,6 +68,6 @@ fn canonical_impact_uses_the_primary_structural_envelope() {
     assert_eq!(response["operation_id"], "structural.impact");
     assert_eq!(
         response["schema_version"],
-        "elements.structural-response/1.0"
+        "elements.structural-response/2.0"
     );
 }

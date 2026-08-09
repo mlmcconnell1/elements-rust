@@ -94,7 +94,7 @@ fn conventional_nested_retain_is_explicit_complete_and_idempotent() {
     fs::write(
         &fixed_request,
         serde_json::to_vec(&serde_json::json!({
-            "schema_version": "elements.workflow/1.0",
+            "schema_version": "elements.workflow/2.0",
             "role": "implementer",
             "detail": "expert",
             "page": {
@@ -407,7 +407,7 @@ fn checkpoint_discovery_and_explain_keep_retained_and_bundle_authorities_isolate
     fs::write(
         &second_request,
         serde_json::to_vec(&serde_json::json!({
-            "schema_version": "elements.workflow/1.0",
+            "schema_version": "elements.workflow/2.0",
             "role": "implementer",
             "detail": "expert",
             "page": {

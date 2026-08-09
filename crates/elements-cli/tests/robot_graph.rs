@@ -31,7 +31,7 @@ fn canonical_graph_requires_an_exact_anchor_and_uses_the_common_envelope() {
     assert_eq!(response["operation_id"], "structural.graph");
     assert_eq!(
         response["schema_version"],
-        "elements.structural-response/1.0"
+        "elements.structural-response/2.0"
     );
     assert!(!response["result"]["nodes"].as_array().unwrap().is_empty());
 }

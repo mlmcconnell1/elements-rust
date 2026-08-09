@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::{ErrorKind, MachineError};
 
 /// Version of the transport-independent workflow request and response contract.
-pub const WORKFLOW_SCHEMA_VERSION: &str = "elements.workflow/1.0";
+pub const WORKFLOW_SCHEMA_VERSION: &str = "elements.workflow/2.0";
 /// Maximum records returned by one workflow page.
 pub const MAX_WORKFLOW_PAGE_SIZE: usize = 1024;
 /// Maximum serialized item bytes accepted by one workflow page.

@@ -1453,7 +1453,7 @@ struct PrimaryWorkflowArtifactsCli {
 
 #[derive(Clone, Debug, Args)]
 struct PrimaryReconcileCli {
-    /// Strict elements.workflow/1.0 reconcile request (expert override).
+    /// Strict elements.workflow/2.0 reconcile request (expert override).
     #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
     input: Option<PathBuf>,
     /// Read the strict expert reconcile request from standard input.
@@ -1499,7 +1499,7 @@ struct PrimaryExplainCli {
         conflicts_with_all = ["input", "stdin"]
     )]
     reconciliation_revision_id: Option<String>,
-    /// Strict elements.workflow/1.0 explain request (expert override).
+    /// Strict elements.workflow/2.0 explain request (expert override).
     #[arg(
         long,
         value_name = "PATH",
@@ -7417,7 +7417,7 @@ mod tests {
         fs::write(
             root.path().join("nested/request.json"),
             br#"{
-                "schema_version":"elements.workflow/1.0",
+                "schema_version":"elements.workflow/2.0",
                 "role":"reviewer",
                 "detail":"expert",
                 "page":{"limit":32,"max_bytes":65536,"max_tokens":16384},
@@ -7443,14 +7443,14 @@ mod tests {
             String::from_utf8_lossy(&stderr)
         );
         let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(response["schema_version"], "elements.workflow/1.0");
+        assert_eq!(response["schema_version"], "elements.workflow/2.0");
         assert_eq!(response["operation"], "reconcile");
         assert!(response["items"].is_array());
         assert!(stderr.is_empty());
 
         fs::write(
             root.path().join("nested/request.json"),
-            br#"{"schema_version":"elements.workflow/1.0","operation":"orient","focus_element_ids":[]}"#,
+            br#"{"schema_version":"elements.workflow/2.0","operation":"orient","focus_element_ids":[]}"#,
         )
         .unwrap();
         stdout.clear();
@@ -7535,7 +7535,7 @@ mod tests {
         fs::write(
             root.path().join("nested/request.json"),
             serde_json::to_vec(&serde_json::json!({
-                "schema_version": "elements.workflow/1.0",
+                "schema_version": "elements.workflow/2.0",
                 "operation": "explain_violation",
                 "reconciliation_revision_id": retained_revision_id
             }))

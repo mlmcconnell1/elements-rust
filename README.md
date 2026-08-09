@@ -159,7 +159,7 @@ interchangeable.
 
 Explicit `--v6-records` and `--change-ledger` paths remain available for
 offline inputs. Both commands also retain strict `--input`/`--stdin`
-`elements.workflow/1.0` requests as expert overrides. `explain --from` is an
+`elements.workflow/2.0` requests as expert overrides. `explain --from` is an
 isolated authority selection and therefore cannot be combined with those
 retained or strict-request authority options.
 

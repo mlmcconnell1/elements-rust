@@ -1692,6 +1692,14 @@ impl<W: Write, P: Write> Server<W, P> {
                     migration_v6: v12,
                     change_anchors_v3: v12,
                     lenses_v6: v12,
+                    projection_contracts: if v12 {
+                        vec![
+                            "elements.structural-response/2.0".into(),
+                            "elements.workflow/2.0".into(),
+                        ]
+                    } else {
+                        Vec::new()
+                    },
                     workflows_v6: V6WorkflowCapabilities {
                         propose_architecture: v12,
                         review_architecture_proposal: v12,
@@ -3731,6 +3739,10 @@ mod tests {
         assert_eq!(
             initialized["negotiated_version"],
             json!({"major": 1, "minor": 2})
+        );
+        assert_eq!(
+            initialized["capabilities"]["projection_contracts"],
+            json!(["elements.structural-response/2.0", "elements.workflow/2.0"])
         );
         for capability in [
             "native_v6_records",
