@@ -31,7 +31,7 @@ use crate::{ErrorKind, MachineError};
 /// Version of the transport-independent workflow request and response contract.
 pub const WORKFLOW_SCHEMA_VERSION: &str = "elements.workflow/1.0";
 /// Maximum records returned by one workflow page.
-pub const MAX_WORKFLOW_PAGE_SIZE: usize = 128;
+pub const MAX_WORKFLOW_PAGE_SIZE: usize = 1024;
 /// Maximum serialized item bytes accepted by one workflow page.
 pub const MAX_WORKFLOW_PAGE_BYTES: usize = 256 * 1024;
 /// Maximum approximate tokens accepted by one workflow page.
@@ -97,7 +97,7 @@ impl Default for WorkflowPageRequest {
     fn default() -> Self {
         Self {
             continuation: None,
-            limit: 32,
+            limit: MAX_WORKFLOW_PAGE_SIZE,
             max_bytes: 64 * 1024,
             max_tokens: 16 * 1024,
         }
@@ -337,6 +337,42 @@ pub struct ReconciliationProjection {
     pub analyzer_witnesses: Vec<String>,
 }
 
+/// Answer-bearing reconciliation row used by the default concise projection.
+/// Snapshot, applicability, producer, and input witnesses are hoisted to the
+/// response context; complete record evidence remains available in expert mode.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ConciseReconciliationProjection {
+    pub reconciliation_revision_id: V6Identity,
+    pub planned_assertion_revision_id: V6Identity,
+    pub aspect: ReconciliationAspect,
+    pub state: ReconciliationState,
+    pub subcode: V6Identity,
+    pub hard_gate: bool,
+}
+
+impl ConciseReconciliationProjection {
+    fn from_outcome(outcome: &elements_core::reconciliation_v6::ReconciliationOutcome) -> Self {
+        let record = &outcome.record;
+        Self {
+            reconciliation_revision_id: record.revision_id.clone(),
+            planned_assertion_revision_id: record.planned_assertion_revision_id.clone(),
+            aspect: record.aspect,
+            state: record.state,
+            subcode: record.subcode.clone(),
+            hard_gate: outcome.hard_gate,
+        }
+    }
+}
+
+/// Page-constant inputs for a reconciliation response.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReconciliationContext {
+    pub applicability: ApplicabilityContext,
+    pub snapshot: SnapshotWitness,
+    pub producer_version: V6Identity,
+    pub evaluated_at: V6Identity,
+}
+
 /// Kind of concise architecture presentation row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -426,6 +462,7 @@ pub struct ArchitectureProjectionRow {
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum WorkflowItem {
     ArchitectureProjection(ArchitectureProjectionRow),
+    ConciseReconciliationProjection(ConciseReconciliationProjection),
     PlannedAssertion(PlannedArchitectureAssertion),
     RelationshipDefinition(RelationshipTypeDefinition),
     LensDefinition(LensDefinition),
@@ -448,6 +485,8 @@ pub struct WorkflowResponse {
     pub role_projection: RoleProjection,
     pub authority: WorkflowAuthority,
     pub freshness: WorkflowFreshnessReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconciliation_context: Option<ReconciliationContext>,
     pub source_content_witness: String,
     pub items: Vec<WorkflowItem>,
     pub omissions: Vec<WorkflowOmission>,
@@ -571,6 +610,7 @@ impl<'a> V6ArchitectureEvaluator<'a> {
             snapshot,
             producer_version,
             evaluated_at,
+            WorkflowDetail::Expert,
         )?;
         items.sort_by_key(item_sort_key);
         Ok(items)
@@ -649,7 +689,14 @@ pub fn execute_dataset(
             snapshot,
             producer_version,
             evaluated_at,
-        } => evaluator.reconcile(applicability, snapshot, producer_version, evaluated_at)?,
+        } => reconcile_items(
+            records,
+            applicability,
+            snapshot,
+            producer_version,
+            evaluated_at,
+            request.detail,
+        )?,
         WorkflowOperationRequest::ExplainViolation {
             reconciliation_revision_id,
         } => evaluator.explain(reconciliation_revision_id, request.detail)?,
@@ -660,9 +707,16 @@ pub fn execute_dataset(
     items.sort_by_key(item_sort_key);
     let missing_correspondence_count = items
         .iter()
-        .filter(|item| {
-            matches!(item, WorkflowItem::ReconciliationProjection(value)
-                if value.record.subcode.as_str() == elements_core::reconciliation_v6::subcode::ENDPOINT_MISSING)
+        .filter(|item| match item {
+            WorkflowItem::ReconciliationProjection(value) => {
+                value.record.subcode.as_str()
+                    == elements_core::reconciliation_v6::subcode::ENDPOINT_MISSING
+            }
+            WorkflowItem::ConciseReconciliationProjection(value) => {
+                value.subcode.as_str()
+                    == elements_core::reconciliation_v6::subcode::ENDPOINT_MISSING
+            }
+            _ => false,
         })
         .count();
     if missing_correspondence_count > 0 {
@@ -710,6 +764,20 @@ pub fn execute_dataset(
         role_projection: role_projection(request.role),
         authority: authority(),
         freshness,
+        reconciliation_context: match &request.operation {
+            WorkflowOperationRequest::Reconcile {
+                applicability,
+                snapshot,
+                producer_version,
+                evaluated_at,
+            } => Some(ReconciliationContext {
+                applicability: applicability.clone(),
+                snapshot: snapshot.clone(),
+                producer_version: producer_version.clone(),
+                evaluated_at: evaluated_at.clone(),
+            }),
+            _ => None,
+        },
         source_content_witness,
         items,
         omissions,
@@ -1489,6 +1557,7 @@ fn reconcile_items(
     snapshot: &SnapshotWitness,
     producer_version: &V6Identity,
     evaluated_at: &V6Identity,
+    detail: WorkflowDetail,
 ) -> Result<Vec<WorkflowItem>, MachineError> {
     ReconciliationService::evaluate(
         records,
@@ -1503,21 +1572,26 @@ fn reconcile_items(
     .map(|outcomes| {
         outcomes
             .into_iter()
-            .map(|outcome| {
-                WorkflowItem::ReconciliationProjection(ReconciliationProjection {
-                    record: outcome.record,
-                    hard_gate: outcome.hard_gate,
-                    freshness_witnesses: outcome
-                        .freshness_witnesses
-                        .into_iter()
-                        .map(|value| value.to_string())
-                        .collect(),
-                    analyzer_witnesses: outcome
-                        .analyzer_witnesses
-                        .into_iter()
-                        .map(|value| value.to_string())
-                        .collect(),
-                })
+            .map(|outcome| match detail {
+                WorkflowDetail::Concise => WorkflowItem::ConciseReconciliationProjection(
+                    ConciseReconciliationProjection::from_outcome(&outcome),
+                ),
+                WorkflowDetail::Expert => {
+                    WorkflowItem::ReconciliationProjection(ReconciliationProjection {
+                        record: outcome.record,
+                        hard_gate: outcome.hard_gate,
+                        freshness_witnesses: outcome
+                            .freshness_witnesses
+                            .into_iter()
+                            .map(|value| value.to_string())
+                            .collect(),
+                        analyzer_witnesses: outcome
+                            .analyzer_witnesses
+                            .into_iter()
+                            .map(|value| value.to_string())
+                            .collect(),
+                    })
+                }
             })
             .collect()
     })
@@ -1950,6 +2024,9 @@ fn retrieval_trace(items: &[WorkflowItem]) -> Vec<RetrievalTrace> {
 }
 
 fn direct_retrieval_trace(item: &WorkflowItem) -> Option<RetrievalTrace> {
+    if matches!(item, WorkflowItem::ConciseReconciliationProjection(_)) {
+        return None;
+    }
     let (record_type, record_id, revision_id, content_witness) = match item {
         WorkflowItem::PlannedAssertion(value) => Some((
             "planned_architecture_assertion",
@@ -2006,6 +2083,7 @@ fn direct_retrieval_trace(item: &WorkflowItem) -> Option<RetrievalTrace> {
             value.record.content_witness.as_str(),
         )),
         WorkflowItem::ArchitectureProjection(_)
+        | WorkflowItem::ConciseReconciliationProjection(_)
         | WorkflowItem::ElementChange(_)
         | WorkflowItem::ArchitectureProposalPreview(_)
         | WorkflowItem::Explanation(_) => None,
@@ -2067,6 +2145,11 @@ fn item_sort_key(item: &WorkflowItem) -> (u8, String, String) {
             6,
             value.record.reconciliation_id.to_string(),
             value.record.revision_id.to_string(),
+        ),
+        WorkflowItem::ConciseReconciliationProjection(value) => (
+            6,
+            value.reconciliation_revision_id.to_string(),
+            value.planned_assertion_revision_id.to_string(),
         ),
         WorkflowItem::ObservedElement(value) => {
             (8, value.id.to_string(), value.revision_id.to_string())
@@ -2346,7 +2429,9 @@ fn role_projection(role: WorkflowRole) -> RoleProjection {
 const fn expert_item_count(items: &[WorkflowItem], operation: WorkflowOperation) -> usize {
     if matches!(
         operation,
-        WorkflowOperation::ShowLens | WorkflowOperation::ExplainViolation
+        WorkflowOperation::Reconcile
+            | WorkflowOperation::ShowLens
+            | WorkflowOperation::ExplainViolation
     ) {
         items.len()
     } else {
@@ -3206,6 +3291,49 @@ mod tests {
             execute(&mutated, &workflow).unwrap_err().kind,
             ErrorKind::StaleState
         );
+    }
+
+    #[test]
+    fn concise_reconcile_hoists_context_and_default_pages_are_byte_first() {
+        let records = records();
+        let snapshot = records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.snapshot.clone()),
+                _ => None,
+            })
+            .expect("fixture snapshot");
+        let mut workflow = request(WorkflowOperationRequest::Reconcile {
+            applicability: context(),
+            snapshot,
+            producer_version: V6Identity::new("elements.reconciliation/2.0").unwrap(),
+            evaluated_at: V6Identity::new("2026-07-28T02:00:00Z").unwrap(),
+        });
+        workflow.detail = WorkflowDetail::Concise;
+
+        let response = execute(&records, &workflow).expect("concise reconciliation");
+        assert!(response.reconciliation_context.is_some());
+        assert!(
+            response
+                .items
+                .iter()
+                .all(|item| matches!(item, WorkflowItem::ConciseReconciliationProjection(_)))
+        );
+        for item in &response.items {
+            let encoded = serde_json::to_string(item).unwrap();
+            assert!(!encoded.contains("\"producer_version\""));
+            assert!(!encoded.contains("\"input_witnesses\""));
+            assert!(!encoded.contains("\"freshness_witnesses\""));
+            assert!(!encoded.contains("\"analyzer_witnesses\""));
+        }
+        assert_eq!(response.page.returned, response.page.total);
+        assert!(!response.page.has_more);
+
+        workflow.page.limit = 1;
+        workflow.page.continuation = None;
+        let explicit = execute(&records, &workflow).expect("explicit reconciliation limit");
+        assert!(explicit.page.returned <= 1);
+        assert_eq!(WorkflowPageRequest::default().limit, MAX_WORKFLOW_PAGE_SIZE);
     }
 
     #[test]
