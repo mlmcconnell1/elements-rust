@@ -9,7 +9,7 @@ use std::{
 };
 
 use elements_core::correspondence::{
-    CorrespondencePage, CorrespondenceResolution, RetainedCorrespondences,
+    CorrespondencePage, CorrespondenceResolution, RetainedCorrespondences, finalize_correspondence,
 };
 use elements_schema::{
     ApplicabilityContext, ContentWitness, CorrespondenceRevision, IntentLifecycle, IntentRecord,
@@ -31,6 +31,8 @@ const DEFAULT_V6_OBSERVATIONS: &str = ".elements/elements.observations.jsonl";
 pub struct CorrespondenceMutationPlan {
     pub schema_version: String,
     pub source_content_witness: ContentWitness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_content_witness: Option<ContentWitness>,
     pub plan_digest: ContentWitness,
     pub record: CorrespondenceRevision,
     pub append_jsonl: String,
@@ -68,6 +70,20 @@ pub struct CorrespondenceApplicationReceipt {
     pub content_witness: ContentWitness,
     pub source_content_witness_before: ContentWitness,
     pub source_content_witness_after: ContentWitness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_content_witness_before: Option<ContentWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_content_witness_after: Option<ContentWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_revision_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_snapshot_witness: Option<ContentWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_snapshot_witness: Option<ContentWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_observed_state_witness: Option<ContentWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_observed_state_witness: Option<ContentWitness>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -436,20 +452,46 @@ pub fn plan_correspondence(
     let authority_path = repository_root.join(DEFAULT_V6_AUTHORITY);
     let source = fs::read(&authority_path)
         .map_err(|error| io_error("read v6 architecture authority", &authority_path, &error))?;
-    let retained =
-        RetainedCorrespondences::try_from_records(composed_records(repository_root, &source)?)
+    let mut composed = composed_records(repository_root, &source)?;
+    let record = if record.supersedes.is_some() {
+        let finalized =
+            finalize_correspondence(record).map_err(|error| invalid(error.to_string()))?;
+        composed.push(V6Record::Correspondence(finalized.clone()));
+        RetainedCorrespondences::try_from_records(composed)
             .map_err(|error| invalid(error.to_string()))?;
-    let record = retained
-        .preview_append(record)
-        .map_err(|error| invalid(error.to_string()))?;
+        finalized
+    } else {
+        let retained = RetainedCorrespondences::try_from_records(composed)
+            .map_err(|error| invalid(error.to_string()))?;
+        retained
+            .preview_append(record)
+            .map_err(|error| invalid(error.to_string()))?
+    };
     let mut append_jsonl =
         serde_json::to_string(&record).map_err(|error| internal(error.to_string()))?;
     append_jsonl.push('\n');
     let source_content_witness = bytes_witness(&source)?;
-    let plan_digest = plan_witness(&source_content_witness, &record, &append_jsonl)?;
+    let observation_content_witness = record
+        .supersedes
+        .as_ref()
+        .map(|_| observation_bytes(repository_root))
+        .transpose()?
+        .map(|bytes| bytes_witness(&bytes))
+        .transpose()?;
+    let plan_digest = if let Some(observation_witness) = &observation_content_witness {
+        supersession_plan_witness(
+            &source_content_witness,
+            observation_witness,
+            &record,
+            &append_jsonl,
+        )?
+    } else {
+        plan_witness(&source_content_witness, &record, &append_jsonl)?
+    };
     Ok(CorrespondenceMutationPlan {
         schema_version: "elements.correspondence-mutation-plan/1.0".into(),
         source_content_witness,
+        observation_content_witness,
         plan_digest,
         record,
         append_jsonl,
@@ -592,6 +634,11 @@ pub fn apply_correspondence(
         ));
     }
     let authority_path = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let _observation_lock = plan
+        .observation_content_witness
+        .as_ref()
+        .map(|_| acquire_lock(&repository_root.join(DEFAULT_V6_OBSERVATIONS)))
+        .transpose()?;
     let _lock = acquire_lock(&authority_path)?;
     validate_plan(repository_root, plan)?;
     let mut bytes = fs::read(&authority_path)
@@ -600,7 +647,34 @@ pub fn apply_correspondence(
         bytes.push(b'\n');
     }
     bytes.extend_from_slice(plan.append_jsonl.as_bytes());
+    let observation_after = plan
+        .observation_content_witness
+        .as_ref()
+        .map(|_| observation_bytes(repository_root))
+        .transpose()?
+        .map(|bytes| bytes_witness(&bytes))
+        .transpose()?;
+    if observation_after != plan.observation_content_witness {
+        return Err(MachineError::new(
+            ErrorKind::StaleState,
+            "observations changed while applying correspondence supersession",
+            true,
+        ));
+    }
     crate::merge::write_file(&authority_path, &bytes)?;
+    let anchor = plan.record.supersedes.as_ref();
+    let selected_witness = |revision: &CorrespondenceRevision| {
+        revision
+            .selected_primary_element_id
+            .as_ref()
+            .and_then(|id| {
+                revision
+                    .candidates
+                    .iter()
+                    .find(|candidate| &candidate.observed_element_id == id)
+                    .map(|candidate| candidate.observed_state_witness.clone())
+            })
+    };
     let receipt = CorrespondenceApplicationReceipt {
         schema_version: "elements.correspondence-application/1.0".into(),
         plan_digest: plan.plan_digest.clone(),
@@ -611,6 +685,15 @@ pub fn apply_correspondence(
         content_witness: plan.record.content_witness.clone(),
         source_content_witness_before: plan.source_content_witness.clone(),
         source_content_witness_after: bytes_witness(&bytes)?,
+        observation_content_witness_before: plan.observation_content_witness.clone(),
+        observation_content_witness_after: observation_after,
+        superseded_revision_id: anchor.map(|value| value.predecessor_revision_id.clone()),
+        predecessor_snapshot_witness: anchor
+            .map(|value| value.predecessor_snapshot.content_witness.clone()),
+        replacement_snapshot_witness: anchor.map(|_| plan.record.snapshot.content_witness.clone()),
+        predecessor_observed_state_witness: anchor
+            .map(|value| value.predecessor_observed_state_witness.clone()),
+        replacement_observed_state_witness: anchor.and_then(|_| selected_witness(&plan.record)),
     };
     ledger.push(CorrespondenceGateRecord::Receipt(receipt.clone()));
     write_gate_records(repository_root, &ledger)?;
@@ -620,13 +703,23 @@ pub fn apply_correspondence(
 fn validate_plan(root: &Path, plan: &CorrespondenceMutationPlan) -> Result<(), MachineError> {
     let canonical =
         serde_json::to_string(&plan.record).map_err(|error| internal(error.to_string()))? + "\n";
-    if plan.schema_version != "elements.correspondence-mutation-plan/1.0"
-        || canonical != plan.append_jsonl
-        || plan_witness(
+    let expected_digest = if let Some(observation_witness) = &plan.observation_content_witness {
+        supersession_plan_witness(
+            &plan.source_content_witness,
+            observation_witness,
+            &plan.record,
+            &plan.append_jsonl,
+        )?
+    } else {
+        plan_witness(
             &plan.source_content_witness,
             &plan.record,
             &plan.append_jsonl,
-        )? != plan.plan_digest
+        )?
+    };
+    if plan.schema_version != "elements.correspondence-mutation-plan/1.0"
+        || canonical != plan.append_jsonl
+        || expected_digest != plan.plan_digest
     {
         return Err(invalid("invalid or altered correspondence plan"));
     }
@@ -640,6 +733,17 @@ fn validate_plan(root: &Path, plan: &CorrespondenceMutationPlan) -> Result<(), M
             true,
         ));
     }
+    if let Some(expected_observations) = &plan.observation_content_witness {
+        let observations = observation_bytes(root)?;
+        let actual = bytes_witness(&observations)?;
+        if &actual != expected_observations {
+            return Err(MachineError::new(
+                ErrorKind::StaleState,
+                "observations changed after correspondence supersession planning",
+                true,
+            ));
+        }
+    }
     let mut records = composed_records(root, &authority)?;
     records.push(V6Record::Correspondence(plan.record.clone()));
     RetainedCorrespondences::try_from_records(records)
@@ -649,13 +753,20 @@ fn validate_plan(root: &Path, plan: &CorrespondenceMutationPlan) -> Result<(), M
 
 fn composed_records(root: &Path, authority: &[u8]) -> Result<Vec<V6Record>, MachineError> {
     let mut records = decode_records(authority)?;
-    let observations = root.join(DEFAULT_V6_OBSERVATIONS);
-    if observations.is_file() {
-        records.extend(decode_records(&fs::read(&observations).map_err(
-            |error| io_error("read v6 observations", &observations, &error),
-        )?)?);
+    let observations = observation_bytes(root)?;
+    if !observations.is_empty() {
+        records.extend(decode_records(&observations)?);
     }
     Ok(records)
+}
+
+fn observation_bytes(root: &Path) -> Result<Vec<u8>, MachineError> {
+    let path = root.join(DEFAULT_V6_OBSERVATIONS);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(io_error("read v6 observations", &path, &error)),
+    }
 }
 
 fn decode_records(bytes: &[u8]) -> Result<Vec<V6Record>, MachineError> {
@@ -678,6 +789,24 @@ fn plan_witness(
     bytes_witness(
         &serde_json::to_vec(&(source, record, append))
             .map_err(|error| internal(error.to_string()))?,
+    )
+}
+
+fn supersession_plan_witness(
+    source: &ContentWitness,
+    observations: &ContentWitness,
+    record: &CorrespondenceRevision,
+    append: &str,
+) -> Result<ContentWitness, MachineError> {
+    bytes_witness(
+        &serde_json::to_vec(&(
+            "correspondence-supersession/1",
+            source,
+            observations,
+            record,
+            append,
+        ))
+        .map_err(|error| internal(error.to_string()))?,
     )
 }
 
@@ -842,6 +971,120 @@ mod tests {
         .unwrap();
         let error = retain_correspondence_plan(temp.path(), &plan).unwrap_err();
         assert_eq!(error.kind, ErrorKind::StaleState);
+    }
+
+    #[test]
+    fn supersession_binds_observation_cas_and_receipt_witnesses() {
+        let temp = tempdir().unwrap();
+        let (authority, observations, record) = correspondence_fixture();
+        fs::create_dir_all(temp.path().join(".elements")).unwrap();
+        fs::write(temp.path().join(DEFAULT_V6_AUTHORITY), &authority).unwrap();
+        fs::write(temp.path().join(DEFAULT_V6_OBSERVATIONS), &observations).unwrap();
+
+        let initial = plan_correspondence(temp.path(), record.clone()).unwrap();
+        retain_correspondence_plan(temp.path(), &initial).unwrap();
+        let actor = V6Identity::new("user:architect").unwrap();
+        decide_correspondence(
+            temp.path(),
+            &initial,
+            CorrespondenceDecisionDisposition::Accept,
+            actor.clone(),
+            "review initial counterpart".into(),
+            V6Identity::new("2026-08-09T05:30:00Z").unwrap(),
+        )
+        .unwrap();
+        apply_correspondence(
+            temp.path(),
+            &initial,
+            actor.clone(),
+            V6Identity::new("2026-08-09T05:31:00Z").unwrap(),
+        )
+        .unwrap();
+
+        let mut refreshed_records = decode_records(observations.as_bytes()).unwrap();
+        let selected = record.selected_primary_element_id.clone().unwrap();
+        let mut refreshed_observed_witness = None;
+        for value in &mut refreshed_records {
+            let V6Record::ObservedElement(observed) = value else {
+                continue;
+            };
+            if observed.id != selected {
+                continue;
+            }
+            observed.revision_id = V6Identity::new("observed:api:2").unwrap();
+            observed.snapshot.snapshot_id = V6Identity::new("snapshot:api:2").unwrap();
+            observed.snapshot.content_witness =
+                ContentWitness::new(format!("sha256:{}", "9".repeat(64))).unwrap();
+            let refreshed = elements_schema::compute_v6_content_witness(
+                &V6Record::ObservedElement(observed.clone()),
+            )
+            .unwrap();
+            observed.content_witness = refreshed;
+            refreshed_observed_witness = Some(observed.content_witness.clone());
+        }
+        let refreshed_observed_witness = refreshed_observed_witness.unwrap();
+        let refreshed_bytes = refreshed_records
+            .iter()
+            .map(|value| serde_json::to_string(value).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(temp.path().join(DEFAULT_V6_OBSERVATIONS), refreshed_bytes).unwrap();
+
+        let mut replacement = record;
+        replacement.revision = 2;
+        replacement.revision_id = V6Identity::new("correspondence-revision:api:2").unwrap();
+        replacement.snapshot.snapshot_id = V6Identity::new("snapshot:api:2").unwrap();
+        replacement.snapshot.content_witness =
+            ContentWitness::new(format!("sha256:{}", "9".repeat(64))).unwrap();
+        replacement.candidates[0].observed_state_witness = refreshed_observed_witness.clone();
+        replacement.supersedes = Some(elements_schema::CorrespondenceSupersessionAnchor {
+            predecessor_correspondence_id: initial.record.correspondence_id.clone(),
+            predecessor_revision_id: initial.record.revision_id.clone(),
+            predecessor_content_witness: initial.record.content_witness.clone(),
+            predecessor_selected_primary_element_id: selected,
+            predecessor_observed_state_witness: initial.record.candidates[0]
+                .observed_state_witness
+                .clone(),
+            predecessor_snapshot: initial.record.snapshot.clone(),
+        });
+        let replacement =
+            elements_core::correspondence::finalize_correspondence(replacement).unwrap();
+        let plan = plan_correspondence(temp.path(), replacement).unwrap();
+        assert!(plan.observation_content_witness.is_some());
+        retain_correspondence_plan(temp.path(), &plan).unwrap();
+        decide_correspondence(
+            temp.path(),
+            &plan,
+            CorrespondenceDecisionDisposition::Accept,
+            actor.clone(),
+            "review refreshed observation for stable Element".into(),
+            V6Identity::new("2026-08-09T05:32:00Z").unwrap(),
+        )
+        .unwrap();
+        let receipt = apply_correspondence(
+            temp.path(),
+            &plan,
+            actor,
+            V6Identity::new("2026-08-09T05:33:00Z").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt.superseded_revision_id,
+            Some(initial.record.revision_id)
+        );
+        assert_eq!(
+            receipt.replacement_observed_state_witness,
+            Some(refreshed_observed_witness)
+        );
+        assert_eq!(
+            receipt.predecessor_snapshot_witness,
+            Some(initial.record.snapshot.content_witness)
+        );
+        assert_eq!(
+            receipt.replacement_snapshot_witness,
+            Some(plan.record.snapshot.content_witness)
+        );
     }
 
     const V5_REVISION_1: &str = r#"{"schema_version":"elements.intent/3.0","record_type":"planned_element","id":"plan-revision:api:1","planned_element_id":"plan:api","revision":1,"content_witness":"sha256:1111111111111111111111111111111111111111111111111111111111111111","recorded_at":"2026-07-23T00:00:00Z","provenance":"declared","project_id":"project:test","name":"API","specificity":"file","lifecycle":"proposed","plan_kind":"concrete","realization":"expected","primary_realization":{"mechanism":"element_id","element_id":"el:api-old"},"realization_binding_revision_id":"binding:api:1"}"#;

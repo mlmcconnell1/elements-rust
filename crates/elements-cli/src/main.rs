@@ -1081,6 +1081,8 @@ enum PrimaryCorrespondenceCommand {
     Candidates(PrimaryCorrespondenceCandidatesCli),
     /// Build and optionally retain an exact append plan from a correspondence record.
     Plan(PrimaryCorrespondencePlanCli),
+    /// Build and optionally retain a replacement plan anchored to an existing revision.
+    Supersede(PrimaryCorrespondencePlanCli),
     /// Record an attributable accept, reject, or defer decision for a retained plan.
     Approve(PrimaryCorrespondenceApproveCli),
     /// Apply an accepted retained plan with exact compare-and-set validation.
@@ -3604,11 +3606,31 @@ fn run_primary_correspondence(
         }
         PrimaryCorrespondenceCommand::Plan(options) => {
             let root = primary_gate_root(&options.repo, working_directory);
-            let record = read_primary_gate_request(
+            let record: arch_schema::CorrespondenceRevision = read_primary_gate_request(
                 options.input.as_deref(),
                 options.stdin,
                 working_directory,
             )?;
+            let plan = correspondence::plan_correspondence(&root, record)?;
+            let status = if options.ephemeral {
+                "previewed"
+            } else {
+                correspondence::retain_correspondence_plan(&root, &plan)?
+            };
+            write_primary_json(&serde_json::json!({"status": status, "plan": plan}), stdout)
+        }
+        PrimaryCorrespondenceCommand::Supersede(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let record: arch_schema::CorrespondenceRevision = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            if record.supersedes.is_none() {
+                return Err(invalid(
+                    "correspondence supersede requires an explicit predecessor anchor",
+                ));
+            }
             let plan = correspondence::plan_correspondence(&root, record)?;
             let status = if options.ephemeral {
                 "previewed"

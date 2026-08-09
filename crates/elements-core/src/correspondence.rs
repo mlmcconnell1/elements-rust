@@ -97,6 +97,16 @@ impl RetainedCorrespondences {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let superseded_revision_ids = records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::Correspondence(value) => value
+                    .supersedes
+                    .as_ref()
+                    .map(|anchor| anchor.predecessor_revision_id.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
 
         let current_assertions = current_assertion_revisions(&assertions);
         let current_plan_revisions = current_assertions
@@ -117,7 +127,13 @@ impl RetainedCorrespondences {
             V6Record::Correspondence(value) => Some(value.clone()),
             _ => None,
         }) {
-            verify_exact_inputs(&correspondence, &assertions, &observed, &definitions)?;
+            verify_exact_inputs(
+                &correspondence,
+                &assertions,
+                &observed,
+                &definitions,
+                superseded_revision_ids.contains(correspondence.revision_id.as_str()),
+            )?;
             histories
                 .entry(correspondence.correspondence_id.to_string())
                 .or_default()
@@ -457,6 +473,7 @@ fn verify_exact_inputs(
     assertions: &[&PlannedArchitectureAssertion],
     observed: &[&ObservedElementRecord],
     definitions: &[&RelationshipTypeDefinition],
+    allow_stale_compatible: bool,
 ) -> Result<(), DomainError> {
     let planned = assertions
         .iter()
@@ -484,7 +501,10 @@ fn verify_exact_inputs(
                 && context_key(&observed.applicability).ok()
                     == context_key(&record.applicability).ok()
         });
-        if !exact && candidate.disposition == CorrespondenceCandidateDisposition::Compatible {
+        if !exact
+            && candidate.disposition == CorrespondenceCandidateDisposition::Compatible
+            && !allow_stale_compatible
+        {
             return Err(conflict(format!(
                 "compatible candidate {:?} lacks an exact observed witness in the correspondence snapshot/context",
                 candidate.observed_element_id.as_str()
