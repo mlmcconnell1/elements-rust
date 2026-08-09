@@ -168,6 +168,11 @@ cardinality assertions only when each is a real reviewed constraint. Use the
 `plan`/`approve`/`apply` flow above, then create or update Beads for
 realization. After implementation:
 
+Convenience gate commands can resolve the accountable actor from explicit
+attribution configuration while retaining `--actor` and timestamp overrides
+for fixtures. See [architecture mutation attribution](architecture/attribution.md)
+for precedence, strict-request behavior, and controlled-time policy.
+
 ```bash
 elements-rust scaffold --repo .
 elements-rust reconcile

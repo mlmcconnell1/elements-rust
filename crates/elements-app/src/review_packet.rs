@@ -77,6 +77,10 @@ pub struct ReviewPacketReceipt {
     pub disposition: ReviewPacketDisposition,
     pub member_count: usize,
     pub source_content_witness: ContentWitness,
+    /// Actor resolved by the caller and retained in the decision/application
+    /// response so convenience commands never hide accountability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_actor: Option<ReviewPacketPrincipal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -348,7 +352,9 @@ impl ReviewPacketService {
             .map_err(|error| serialization_error("compute packet decision witness", error))?;
         validate_packet(&next)?;
         let status = retain_packet(repository_root, &next)?;
-        Ok(receipt(&next, status, ReviewPacketProjectionRole::Reviewer))
+        let mut response = receipt(&next, status, ReviewPacketProjectionRole::Reviewer);
+        response.resolved_actor = next.attribution.approver.clone();
+        Ok(response)
     }
 
     /// Materializes exactly one accepted packet through the native atomic
@@ -442,8 +448,10 @@ impl ReviewPacketService {
             .map_err(|error| serialization_error("compute packet application witness", error))?;
         validate_packet(&completed)?;
         let status = retain_packet(repository_root, &completed)?;
+        let mut packet_receipt = receipt(&completed, status, ReviewPacketProjectionRole::Executor);
+        packet_receipt.resolved_actor = completed.attribution.executor.clone();
         Ok(ReviewPacketApplyReceipt {
-            packet: receipt(&completed, status, ReviewPacketProjectionRole::Executor),
+            packet: packet_receipt,
             materialization_status: applied.status,
             source_content_witness_after: ContentWitness::new(applied.source_content_witness_after)
                 .map_err(|error| invalid_packet(error.to_string()))?,
@@ -502,6 +510,7 @@ fn receipt(
         disposition: packet.disposition,
         member_count: packet.members.len(),
         source_content_witness: packet.source_content_witness.clone(),
+        resolved_actor: None,
         warnings: Vec::new(),
         next_actions: packet.concise_projection(role).next_actions,
     }

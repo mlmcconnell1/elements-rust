@@ -1050,7 +1050,7 @@ struct PrimaryReviewPacketDecisionCli {
     #[command(flatten)]
     selector: PrimaryReviewPacketSelectorCli,
     #[arg(long)]
-    actor: String,
+    actor: Option<String>,
     #[arg(long, value_enum, default_value_t = ReviewPacketPrincipalKindCli::Human)]
     actor_kind: ReviewPacketPrincipalKindCli,
     #[arg(long)]
@@ -1066,7 +1066,7 @@ struct PrimaryReviewPacketApplyCli {
     #[command(flatten)]
     selector: PrimaryReviewPacketSelectorCli,
     #[arg(long)]
-    actor: String,
+    actor: Option<String>,
     #[arg(long, value_enum, default_value_t = ReviewPacketPrincipalKindCli::Agent)]
     actor_kind: ReviewPacketPrincipalKindCli,
     #[arg(long)]
@@ -1126,13 +1126,13 @@ struct PrimaryCorrespondencePlanCli {
 struct PrimaryCorrespondenceApproveCli {
     plan_digest: String,
     #[arg(long)]
-    actor: String,
+    actor: Option<String>,
     #[arg(long, value_enum, default_value = "accept")]
     decision: PrimaryDecisionCli,
     #[arg(long)]
     reason: String,
     #[arg(long)]
-    decided_at: String,
+    decided_at: Option<String>,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
 }
@@ -1141,9 +1141,9 @@ struct PrimaryCorrespondenceApproveCli {
 struct PrimaryCorrespondenceApplyCli {
     plan_digest: String,
     #[arg(long)]
-    actor: String,
+    actor: Option<String>,
     #[arg(long)]
-    applied_at: String,
+    applied_at: Option<String>,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
 }
@@ -3271,27 +3271,22 @@ fn run_primary_batch_approve(
     let request = if let Some(digest) = options.plan_digest.as_deref() {
         let digest = arch_schema::ContentWitness::new(digest)
             .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+        let attribution = resolved_gate_attribution(
+            &root,
+            arch_app::attribution::AttributionOperation::Decision,
+            options.actor.clone(),
+            options.decided_at.clone(),
+            None,
+        )?;
         PrimaryBatchDecisionRequest {
             plan: arch_app::architecture_decision_gate::retained_batch_plan(&root, &digest)?,
             decision: options.decision.unwrap_or_default().into(),
-            actor: arch_schema::V6Identity::new(
-                options
-                    .actor
-                    .clone()
-                    .ok_or_else(|| invalid("digest approval requires --actor"))?,
-            )
-            .map_err(|error| invalid(&format!("invalid approval actor: {error}")))?,
+            actor: attribution.actor,
             reason: options
                 .reason
                 .clone()
-                .unwrap_or_else(|| "reviewed exact atomic acceptance batch".into()),
-            decided_at: arch_schema::V6Identity::new(
-                options
-                    .decided_at
-                    .clone()
-                    .ok_or_else(|| invalid("digest approval requires --decided-at"))?,
-            )
-            .map_err(|error| invalid(&format!("invalid decision timestamp: {error}")))?,
+                .ok_or_else(|| invalid("digest approval requires --reason"))?,
+            decided_at: attribution.timestamp,
         }
     } else {
         read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
@@ -3319,22 +3314,17 @@ fn run_primary_batch_apply(
     let request = if let Some(digest) = options.plan_digest.as_deref() {
         let digest = arch_schema::ContentWitness::new(digest)
             .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+        let attribution = resolved_gate_attribution(
+            &root,
+            arch_app::attribution::AttributionOperation::Application,
+            options.actor.clone(),
+            None,
+            options.applied_at.clone(),
+        )?;
         PrimaryBatchApplyRequest {
             plan: arch_app::architecture_decision_gate::retained_batch_plan(&root, &digest)?,
-            actor: arch_schema::V6Identity::new(
-                options
-                    .actor
-                    .clone()
-                    .ok_or_else(|| invalid("digest application requires --actor"))?,
-            )
-            .map_err(|error| invalid(&format!("invalid application actor: {error}")))?,
-            applied_at: arch_schema::V6Identity::new(
-                options
-                    .applied_at
-                    .clone()
-                    .ok_or_else(|| invalid("digest application requires --applied-at"))?,
-            )
-            .map_err(|error| invalid(&format!("invalid application timestamp: {error}")))?,
+            actor: attribution.actor,
+            applied_at: attribution.timestamp,
         }
     } else {
         read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
@@ -3491,29 +3481,22 @@ fn run_primary_approve(
         let plan_digest = arch_schema::ContentWitness::new(plan_digest)
             .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
         let plan = arch_app::architecture_decision_gate::retained_plan(&root, &plan_digest)?;
-        let actor = arch_schema::V6Identity::new(
-            options
-                .actor
-                .clone()
-                .ok_or_else(|| invalid("digest approval requires --actor"))?,
-        )
-        .map_err(|error| invalid(&format!("invalid approval actor: {error}")))?;
-        let decided_at = arch_schema::V6Identity::new(
-            options
-                .decided_at
-                .clone()
-                .ok_or_else(|| invalid("digest approval requires --decided-at"))?,
-        )
-        .map_err(|error| invalid(&format!("invalid decision timestamp: {error}")))?;
+        let attribution = resolved_gate_attribution(
+            &root,
+            arch_app::attribution::AttributionOperation::Decision,
+            options.actor.clone(),
+            options.decided_at.clone(),
+            None,
+        )?;
         PrimaryArchitectureDecisionRequest {
             plan,
             decision: options.decision.unwrap_or_default().into(),
-            actor,
+            actor: attribution.actor,
             reason: options
                 .reason
                 .clone()
-                .unwrap_or_else(|| "reviewed exact architecture plan".into()),
-            decided_at,
+                .ok_or_else(|| invalid("digest approval requires --reason"))?,
+            decided_at: attribution.timestamp,
         }
     } else {
         read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
@@ -3542,24 +3525,17 @@ fn run_primary_apply(
         let plan_digest = arch_schema::ContentWitness::new(plan_digest)
             .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
         let plan = arch_app::architecture_decision_gate::retained_plan(&root, &plan_digest)?;
-        let actor = arch_schema::V6Identity::new(
-            options
-                .actor
-                .clone()
-                .ok_or_else(|| invalid("digest application requires --actor"))?,
-        )
-        .map_err(|error| invalid(&format!("invalid application actor: {error}")))?;
-        let applied_at = arch_schema::V6Identity::new(
-            options
-                .applied_at
-                .clone()
-                .ok_or_else(|| invalid("digest application requires --applied-at"))?,
-        )
-        .map_err(|error| invalid(&format!("invalid application timestamp: {error}")))?;
+        let attribution = resolved_gate_attribution(
+            &root,
+            arch_app::attribution::AttributionOperation::Application,
+            options.actor.clone(),
+            None,
+            options.applied_at.clone(),
+        )?;
         PrimaryArchitectureApplyRequest {
             plan,
-            actor,
-            applied_at,
+            actor: attribution.actor,
+            applied_at: attribution.timestamp,
         }
     } else {
         read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
@@ -3682,18 +3658,23 @@ fn run_primary_correspondence(
                     correspondence::CorrespondenceDecisionDisposition::Defer
                 }
             };
+            let attribution = resolved_gate_attribution(
+                &root,
+                arch_app::attribution::AttributionOperation::Decision,
+                options.actor.clone(),
+                options.decided_at.clone(),
+                None,
+            )?;
             let record = correspondence::decide_correspondence(
                 &root,
                 &plan,
                 decision,
-                arch_schema::V6Identity::new(&options.actor)
-                    .map_err(|error| invalid(&format!("invalid actor: {error}")))?,
+                attribution.actor.clone(),
                 options.reason.clone(),
-                arch_schema::V6Identity::new(&options.decided_at)
-                    .map_err(|error| invalid(&format!("invalid decision timestamp: {error}")))?,
+                attribution.timestamp,
             )?;
             write_primary_json(
-                &serde_json::json!({"status": "recorded", "record": record}),
+                &serde_json::json!({"status": "recorded", "resolved_actor": attribution.actor, "record": record}),
                 stdout,
             )
         }
@@ -3702,16 +3683,21 @@ fn run_primary_correspondence(
             let digest = arch_schema::ContentWitness::new(&options.plan_digest)
                 .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
             let plan = correspondence::retained_correspondence_plan(&root, &digest)?;
+            let attribution = resolved_gate_attribution(
+                &root,
+                arch_app::attribution::AttributionOperation::Application,
+                options.actor.clone(),
+                None,
+                options.applied_at.clone(),
+            )?;
             let receipt = correspondence::apply_correspondence(
                 &root,
                 &plan,
-                arch_schema::V6Identity::new(&options.actor)
-                    .map_err(|error| invalid(&format!("invalid actor: {error}")))?,
-                arch_schema::V6Identity::new(&options.applied_at)
-                    .map_err(|error| invalid(&format!("invalid application timestamp: {error}")))?,
+                attribution.actor.clone(),
+                attribution.timestamp,
             )?;
             write_primary_json(
-                &serde_json::json!({"status": "applied", "receipt": receipt}),
+                &serde_json::json!({"status": "applied", "resolved_actor": attribution.actor, "receipt": receipt}),
                 stdout,
             )
         }
@@ -3752,16 +3738,24 @@ fn packet_principal(
     })
 }
 
-fn packet_timestamp(
-    value: Option<&str>,
-    label: &str,
-) -> Result<arch_schema::V6Identity, MachineError> {
-    let value = value.map_or_else(
-        || Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-        str::to_owned,
-    );
-    arch_schema::V6Identity::new(value)
-        .map_err(|error| invalid(&format!("invalid packet {label}: {error}")))
+fn resolved_gate_attribution(
+    repository_root: &Path,
+    operation: arch_app::attribution::AttributionOperation,
+    actor: Option<String>,
+    decided_at: Option<String>,
+    applied_at: Option<String>,
+) -> Result<arch_app::attribution::ResolvedAttribution, MachineError> {
+    let generated = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    arch_app::attribution::resolve(
+        repository_root,
+        operation,
+        &arch_app::attribution::AttributionOverrides {
+            actor,
+            decided_at,
+            applied_at,
+        },
+        &generated,
+    )
 }
 
 fn packet_witness(value: &str, label: &str) -> Result<arch_schema::ContentWitness, MachineError> {
@@ -3905,15 +3899,19 @@ fn run_primary_review_packet(
         ),
         PrimaryReviewPacketCommand::Apply(options) => {
             let (root, selector) = packet_selector(&options.selector, working_directory)?;
+            let attribution = resolved_gate_attribution(
+                &root,
+                arch_app::attribution::AttributionOperation::Application,
+                options.actor.clone(),
+                None,
+                options.applied_at.clone(),
+            )?;
             let receipt = ReviewPacketService::apply(
                 &root,
                 &selector,
                 ReviewPacketApplyInput {
-                    actor: packet_principal(options.actor_kind, &options.actor)?,
-                    applied_at: packet_timestamp(
-                        options.applied_at.as_deref(),
-                        "application timestamp",
-                    )?,
+                    actor: packet_principal(options.actor_kind, attribution.actor.as_str())?,
+                    applied_at: attribution.timestamp,
                     current_source_content_witness: packet_witness(
                         &options.current_source_content_witness,
                         "source content witness",
@@ -3932,13 +3930,20 @@ fn run_primary_review_packet_decision(
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
     let (root, selector) = packet_selector(&options.selector, working_directory)?;
+    let attribution = resolved_gate_attribution(
+        &root,
+        arch_app::attribution::AttributionOperation::Decision,
+        options.actor.clone(),
+        options.decided_at.clone(),
+        None,
+    )?;
     let receipt = ReviewPacketService::decide(
         &root,
         &selector,
         disposition,
         ReviewPacketDecisionInput {
-            actor: packet_principal(options.actor_kind, &options.actor)?,
-            decided_at: packet_timestamp(options.decided_at.as_deref(), "decision timestamp")?,
+            actor: packet_principal(options.actor_kind, attribution.actor.as_str())?,
+            decided_at: attribution.timestamp,
             current_source_content_witness: packet_witness(
                 &options.current_source_content_witness,
                 "source content witness",
