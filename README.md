@@ -75,6 +75,15 @@ malformed, or excluded boundary never falls through to an outer package.
 Generated-only or ignored branches do not mint directory Elements, and
 symlinks are never followed.
 
+For a write-free current-source review, `elements_app::current_overlay` builds
+an ephemeral overlay against the retained registry. It reports each
+observation as `registered_current`, `registered_alias`,
+`tentative_fingerprint`, or `unregistered`; only the first two states enter
+the derived topology. Tentative and new observations retain their locator and
+kind but receive no fabricated canonical ID, and deletions or changed package
+manifests make completeness explicitly indeterminate. The overlay does not
+write the scaffold, observations, registry, annotations, or retained history.
+
 ## Semantic enrichment
 
 `enrich` is a first-class command family for direct semantic evidence about

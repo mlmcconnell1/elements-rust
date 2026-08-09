@@ -210,6 +210,41 @@ pub enum MatchResult {
     Alias,
     Fingerprint,
 }
+
+/// The identity evidence available to a read-only current-source overlay.
+///
+/// Unlike [`MatchResult`], this vocabulary makes the authority boundary
+/// explicit: only locator matches already retained by the registry are
+/// authoritative, while fingerprint matches and observations absent from the
+/// registry remain provisional.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOnlyIdentityState {
+    RegisteredCurrent,
+    RegisteredAlias,
+    TentativeFingerprint,
+    Unregistered,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadOnlyIdentityMatch {
+    pub state: ReadOnlyIdentityState,
+    pub id: Option<String>,
+}
+
+impl ReadOnlyIdentityMatch {
+    #[must_use]
+    pub fn authoritative_id(&self) -> Option<&str> {
+        match self.state {
+            ReadOnlyIdentityState::RegisteredCurrent | ReadOnlyIdentityState::RegisteredAlias => {
+                self.id.as_deref()
+            }
+            ReadOnlyIdentityState::TentativeFingerprint | ReadOnlyIdentityState::Unregistered => {
+                None
+            }
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MatchStep {
     CurrentLocator,
@@ -429,6 +464,109 @@ impl Registry {
         validate_identity_evidence(kind, fp)?;
         self.resolve_filtered(kind, loc, fp, |_| true)
     }
+
+    /// Match one current observation without minting or updating registry
+    /// identity. Fingerprint matches are deliberately returned as tentative;
+    /// callers must not use them to rewrite aliases, locators, or topology.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid locator or an ambiguous match.
+    pub fn resolve_read_only(
+        &self,
+        kind: Kind,
+        mut loc: Locator,
+        fp: &str,
+    ) -> Result<ReadOnlyIdentityMatch, RegistryError> {
+        loc.kind = match loc.kind {
+            None => Some(kind),
+            Some(k) if k == kind => Some(k),
+            Some(k) => {
+                return Err(RegistryError::Invalid(format!(
+                    "locator.kind {k:?} does not match snapshot kind {kind:?}"
+                )));
+            }
+        };
+        validate_locator(kind, &loc)?;
+        validate_identity_evidence(kind, fp)?;
+        self.resolve_read_only_filtered(kind, loc, fp, |_| true)
+    }
+
+    /// Start a read-only session that prevents one current observation from
+    /// claiming the same registered identity as a different observation.
+    #[must_use]
+    pub fn read_only_session(&self) -> ReadOnlySession<'_> {
+        ReadOnlySession {
+            registry: self,
+            claimed: BTreeMap::new(),
+        }
+    }
+
+    fn resolve_read_only_filtered<F>(
+        &self,
+        kind: Kind,
+        loc: Locator,
+        fp: &str,
+        available: F,
+    ) -> Result<ReadOnlyIdentityMatch, RegistryError>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let candidates = |step: MatchStep| -> Vec<String> {
+            self.entries
+                .iter()
+                .filter(|(id, e)| {
+                    available(id)
+                        && e.kind == kind
+                        && match step {
+                            MatchStep::CurrentLocator => e.current_locator.semantically_eq(&loc),
+                            MatchStep::AliasLocator => {
+                                e.alias_locators.iter().any(|a| a.semantically_eq(&loc))
+                            }
+                            MatchStep::Fingerprint => !fp.is_empty() && e.fingerprint == fp,
+                        }
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for (step, state) in [
+            (
+                MatchStep::CurrentLocator,
+                ReadOnlyIdentityState::RegisteredCurrent,
+            ),
+            (
+                MatchStep::AliasLocator,
+                ReadOnlyIdentityState::RegisteredAlias,
+            ),
+            (
+                MatchStep::Fingerprint,
+                ReadOnlyIdentityState::TentativeFingerprint,
+            ),
+        ] {
+            if step == MatchStep::Fingerprint && fp.is_empty() {
+                continue;
+            }
+            let ids = candidates(step);
+            if ids.len() > 1 {
+                return Err(RegistryError::Ambiguous(Box::new(Ambiguity {
+                    step,
+                    kind,
+                    locator: loc,
+                    fingerprint: fp.into(),
+                    candidates: ids,
+                })));
+            }
+            if let Some(id) = ids.into_iter().next() {
+                return Ok(ReadOnlyIdentityMatch {
+                    state,
+                    id: Some(id),
+                });
+            }
+        }
+        Ok(ReadOnlyIdentityMatch {
+            state: ReadOnlyIdentityState::Unregistered,
+            id: None,
+        })
+    }
     fn resolve_filtered<F>(
         &mut self,
         kind: Kind,
@@ -530,6 +668,49 @@ impl Registry {
 pub struct Session<'a> {
     registry: &'a mut Registry,
     claimed: BTreeMap<String, Locator>,
+}
+
+/// Read-only counterpart to [`Session`]. It records claims only in memory and
+/// never changes the registry or its dirty state.
+pub struct ReadOnlySession<'a> {
+    registry: &'a Registry,
+    claimed: BTreeMap<String, Locator>,
+}
+
+impl ReadOnlySession<'_> {
+    /// # Errors
+    /// Returns an error for an invalid locator or an ambiguous match.
+    pub fn resolve(
+        &mut self,
+        kind: Kind,
+        mut loc: Locator,
+        fp: &str,
+    ) -> Result<ReadOnlyIdentityMatch, RegistryError> {
+        loc.kind = match loc.kind {
+            None => Some(kind),
+            Some(k) if k == kind => Some(k),
+            Some(k) => {
+                return Err(RegistryError::Invalid(format!(
+                    "locator.kind {k:?} does not match snapshot kind {kind:?}"
+                )));
+            }
+        };
+        validate_locator(kind, &loc)?;
+        validate_identity_evidence(kind, fp)?;
+        let claimed = &self.claimed;
+        let incoming = &loc;
+        let result = self
+            .registry
+            .resolve_read_only_filtered(kind, loc.clone(), fp, |id| {
+                claimed
+                    .get(id)
+                    .is_none_or(|previous| previous.semantically_eq(incoming))
+            })?;
+        if let Some(id) = &result.id {
+            self.claimed.insert(id.clone(), loc);
+        }
+        Ok(result)
+    }
 }
 impl Session<'_> {
     /// # Errors
@@ -816,6 +997,67 @@ mod tests {
         let (e, m) = r.resolve(Kind::File, file("a.go"), "sha:b").unwrap();
         assert_eq!(m, MatchResult::Alias);
         assert_eq!(e.fingerprint, "sha:b");
+    }
+
+    #[test]
+    fn read_only_matching_never_mints_or_rotates_identity() {
+        let mut registry = Registry::new();
+        let id = registry
+            .resolve(Kind::File, file("old.go"), "sha:file")
+            .unwrap()
+            .0
+            .id
+            .clone();
+        let before = {
+            let mut bytes = Vec::new();
+            registry.save(&mut bytes).unwrap();
+            bytes
+        };
+
+        let current = registry
+            .resolve_read_only(Kind::File, file("old.go"), "sha:changed")
+            .unwrap();
+        assert_eq!(current.state, ReadOnlyIdentityState::RegisteredCurrent);
+        assert_eq!(current.id.as_deref(), Some(id.as_str()));
+
+        let tentative = registry
+            .resolve_read_only(Kind::File, file("new.go"), "sha:file")
+            .unwrap();
+        assert_eq!(tentative.state, ReadOnlyIdentityState::TentativeFingerprint);
+        assert_eq!(tentative.authoritative_id(), None);
+
+        let unregistered = registry
+            .resolve_read_only(Kind::File, file("other.go"), "")
+            .unwrap();
+        assert_eq!(unregistered.state, ReadOnlyIdentityState::Unregistered);
+        assert_eq!(unregistered.id, None);
+
+        let mut after = Vec::new();
+        registry.save(&mut after).unwrap();
+        assert_eq!(before, after);
+        assert!(!Registry::load(&after[..]).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn read_only_session_does_not_claim_one_fingerprint_twice() {
+        let mut registry = Registry::new();
+        let id = registry
+            .resolve(Kind::File, file("old.go"), "sha:file")
+            .unwrap()
+            .0
+            .id
+            .clone();
+        let mut session = registry.read_only_session();
+        let first = session
+            .resolve(Kind::File, file("new.go"), "sha:file")
+            .unwrap();
+        let second = session
+            .resolve(Kind::File, file("another.go"), "sha:file")
+            .unwrap();
+        assert_eq!(first.state, ReadOnlyIdentityState::TentativeFingerprint);
+        assert_eq!(first.id.as_deref(), Some(id.as_str()));
+        assert_eq!(second.state, ReadOnlyIdentityState::Unregistered);
+        assert_eq!(second.id, None);
     }
     #[test]
     fn load_comments_and_round_trip() {

@@ -412,7 +412,7 @@ pub fn reconciliation_snapshot_for_repository(
     })
 }
 
-fn source_input_witnesses_for_repository(
+pub(crate) fn source_input_witnesses_for_repository(
     repo_root: &Path,
     languages: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, ContentWitness>, ScaffoldError> {
