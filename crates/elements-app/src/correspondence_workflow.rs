@@ -270,6 +270,18 @@ impl CorrespondenceDataset {
             .map_err(Into::into)
     }
 
+    /// Bounded native history with derived current, stale, or superseded state.
+    pub fn history_resolution(
+        &self,
+        correspondence_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<CorrespondencePage<CorrespondenceResolution>, MachineError> {
+        self.native
+            .history_resolution_page(correspondence_id, offset, limit)
+            .map_err(Into::into)
+    }
+
     /// Resolves one stable plan against native v6 records and separately retained v5 bindings.
     ///
     /// A legacy-only result has an empty `native_v6.records` collection; no snapshot,

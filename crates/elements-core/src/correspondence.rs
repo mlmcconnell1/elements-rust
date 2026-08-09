@@ -25,6 +25,7 @@ pub enum CorrespondenceResolutionState {
     Stale,
     Incompatible,
     Conflicting,
+    Superseded,
 }
 
 /// One current correspondence with its effective, conflict-aware resolution.
@@ -35,6 +36,8 @@ pub struct CorrespondenceResolution {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_primary_element_id: Option<String>,
     pub candidate_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_by: Vec<String>,
 }
 
 /// Deterministic bounded query page.
@@ -53,6 +56,7 @@ pub struct RetainedCorrespondences {
     histories: BTreeMap<String, Vec<CorrespondenceRevision>>,
     current_plan_revisions: BTreeSet<String>,
     accepted_current_nodes: BTreeSet<String>,
+    supersession_successors: BTreeMap<String, String>,
 }
 
 impl RetainedCorrespondences {
@@ -123,11 +127,13 @@ impl RetainedCorrespondences {
             history.sort_by_key(|record| record.revision);
             validate_history(history)?;
         }
+        let supersession_successors = validate_supersession_lineage(&histories)?;
         validate_terminal_primary_selections(&histories, &current_assertions)?;
         Ok(Self {
             histories,
             current_plan_revisions,
             accepted_current_nodes,
+            supersession_successors,
         })
     }
 
@@ -150,6 +156,25 @@ impl RetainedCorrespondences {
         limit: usize,
     ) -> Result<CorrespondencePage<CorrespondenceRevision>, DomainError> {
         page(self.history(correspondence_id), offset, limit)
+    }
+
+    /// Bounded history with effective lifecycle state for every retained revision.
+    ///
+    /// Superseded predecessors remain queryable and are never rewritten or
+    /// omitted from the underlying immutable history.
+    pub fn history_resolution_page(
+        &self,
+        correspondence_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<CorrespondencePage<CorrespondenceResolution>, DomainError> {
+        let conflicts = self.primary_conflicts();
+        let records = self
+            .history(correspondence_id)
+            .iter()
+            .map(|record| self.resolve(record, &conflicts))
+            .collect::<Vec<_>>();
+        page(&records, offset, limit)
     }
 
     /// Current revisions in stable logical-identity order.
@@ -319,7 +344,15 @@ impl RetainedCorrespondences {
             || record.candidates.iter().any(|candidate| {
                 candidate.disposition == CorrespondenceCandidateDisposition::Conflicting
             });
-        let state = if conflicting {
+        let superseded_by = self
+            .supersession_successors
+            .get(record.revision_id.as_str())
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let state = if !superseded_by.is_empty() {
+            CorrespondenceResolutionState::Superseded
+        } else if conflicting {
             CorrespondenceResolutionState::Conflicting
         } else if !current_plan
             || record
@@ -365,6 +398,7 @@ impl RetainedCorrespondences {
             state,
             effective_primary_element_id,
             candidate_count: record.candidates.len(),
+            superseded_by,
         }
     }
 }
@@ -490,6 +524,80 @@ fn validate_history(history: &[CorrespondenceRevision]) -> Result<(), DomainErro
     Ok(())
 }
 
+fn validate_supersession_lineage(
+    histories: &BTreeMap<String, Vec<CorrespondenceRevision>>,
+) -> Result<BTreeMap<String, String>, DomainError> {
+    let mut successors = BTreeMap::new();
+    for history in histories.values() {
+        for (index, replacement) in history.iter().enumerate() {
+            let Some(anchor) = &replacement.supersedes else {
+                continue;
+            };
+            let predecessor = index
+                .checked_sub(1)
+                .and_then(|position| history.get(position))
+                .ok_or_else(|| {
+                    conflict(format!(
+                        "correspondence {:?} replacement must supersede its current predecessor",
+                        replacement.revision_id.as_str()
+                    ))
+                })?;
+            let predecessor_selected = predecessor
+                .selected_primary_element_id
+                .as_ref()
+                .ok_or_else(|| {
+                    conflict(format!(
+                        "correspondence {:?} predecessor has no selected primary counterpart",
+                        predecessor.revision_id.as_str()
+                    ))
+                })?;
+            if anchor.predecessor_correspondence_id != replacement.correspondence_id
+                || anchor.predecessor_revision_id != predecessor.revision_id
+                || anchor.predecessor_content_witness != predecessor.content_witness
+                || predecessor_selected != &anchor.predecessor_selected_primary_element_id
+                || anchor.predecessor_snapshot != predecessor.snapshot
+            {
+                return Err(conflict(format!(
+                    "correspondence {:?} supersession anchor does not match its exact predecessor",
+                    replacement.revision_id.as_str()
+                )));
+            }
+            let predecessor_witness = predecessor
+                .candidates
+                .iter()
+                .find(|candidate| {
+                    candidate.observed_element_id == anchor.predecessor_selected_primary_element_id
+                })
+                .map(|candidate| &candidate.observed_state_witness)
+                .ok_or_else(|| {
+                    conflict(format!(
+                        "correspondence {:?} predecessor anchor lacks its selected candidate",
+                        predecessor.revision_id.as_str()
+                    ))
+                })?;
+            if predecessor_witness != &anchor.predecessor_observed_state_witness {
+                return Err(conflict(format!(
+                    "correspondence {:?} predecessor observed-state witness does not match",
+                    predecessor.revision_id.as_str()
+                )));
+            }
+            if successors
+                .insert(
+                    predecessor.revision_id.to_string(),
+                    replacement.revision_id.to_string(),
+                )
+                .is_some()
+            {
+                return Err(conflict(format!(
+                    "correspondence {:?} has multiple superseding successors",
+                    predecessor.revision_id.as_str()
+                )));
+            }
+        }
+    }
+    Ok(successors)
+}
+
 fn context_key(context: &ApplicabilityContext) -> Result<String, DomainError> {
     let mut canonical = context.clone();
     canonical.scope_element_ids.sort();
@@ -606,9 +714,10 @@ fn conflict(message: impl Into<String>) -> DomainError {
 #[cfg(test)]
 mod tests {
     use elements_schema::{
-        CorrespondenceCandidate, CorrespondenceMechanism, ProjectId, SnapshotWitness,
-        V6_CORRESPONDENCE_SCHEMA_VERSION, V6_PLANNED_ASSERTION_SCHEMA_VERSION,
-        V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity, V6Provenance, V6ProvenanceKind,
+        CorrespondenceCandidate, CorrespondenceMechanism, CorrespondenceSupersessionAnchor,
+        ProjectId, SnapshotWitness, V6_CORRESPONDENCE_SCHEMA_VERSION,
+        V6_PLANNED_ASSERTION_SCHEMA_VERSION, V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity,
+        V6Provenance, V6ProvenanceKind,
     };
     use serde_json::json;
 
@@ -785,6 +894,7 @@ mod tests {
             input_witnesses: vec![planned.content_witness.clone(), witness('2')],
             snapshot: snapshot(plane),
             applicability: context(plane, reversed_context),
+            supersedes: None,
             provenance: provenance(),
             recorded_at: id("2026-07-27T12:03:00Z"),
         };
@@ -1071,6 +1181,93 @@ mod tests {
             retained
                 .history_page("correspondence:a", 0, MAX_CORRESPONDENCE_QUERY_LIMIT + 1)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn refreshed_observation_supersedes_prior_revision_without_erasing_history() {
+        let plan = planned(
+            "assertion:a",
+            "assertion-revision:a:1",
+            AssertionLifecycle::Accepted,
+        );
+        let implementation = observed("el:api", "semantic");
+        let V6Record::PlannedAssertion(plan) = plan else {
+            unreachable!()
+        };
+        let V6Record::ObservedElement(old_observed) = implementation else {
+            unreachable!()
+        };
+        let first = correspondence(
+            "correspondence:a",
+            "correspondence-revision:a:1",
+            &plan,
+            Some(&old_observed),
+            "semantic",
+            false,
+        );
+        let V6Record::Correspondence(first) = first else {
+            unreachable!()
+        };
+
+        let mut refreshed_observed = old_observed.clone();
+        refreshed_observed.revision_id = id("observed:semantic:el:api:2");
+        refreshed_observed.snapshot.snapshot_id = id("snapshot:semantic:2");
+        refreshed_observed.snapshot.content_witness = witness('9');
+        refreshed_observed.content_witness = zero_witness();
+        refreshed_observed.content_witness =
+            compute_v6_content_witness(&V6Record::ObservedElement(refreshed_observed.clone()))
+                .unwrap();
+
+        let mut replacement = first.clone();
+        replacement.revision = 2;
+        replacement.revision_id = id("correspondence-revision:a:2");
+        replacement.snapshot = refreshed_observed.snapshot.clone();
+        replacement.candidates[0].observed_state_witness =
+            refreshed_observed.content_witness.clone();
+        replacement.input_witnesses = vec![
+            plan.content_witness.clone(),
+            refreshed_observed.content_witness.clone(),
+        ];
+        replacement.supersedes = Some(CorrespondenceSupersessionAnchor {
+            predecessor_correspondence_id: first.correspondence_id.clone(),
+            predecessor_revision_id: first.revision_id.clone(),
+            predecessor_content_witness: first.content_witness.clone(),
+            predecessor_selected_primary_element_id: first
+                .selected_primary_element_id
+                .clone()
+                .unwrap(),
+            predecessor_observed_state_witness: old_observed.content_witness.clone(),
+            predecessor_snapshot: first.snapshot.clone(),
+        });
+        let replacement = finalize_correspondence(replacement).unwrap();
+
+        let retained = RetainedCorrespondences::try_from_records([
+            V6Record::PlannedAssertion(plan),
+            V6Record::ObservedElement(old_observed),
+            V6Record::ObservedElement(refreshed_observed),
+            V6Record::Correspondence(first),
+            V6Record::Correspondence(replacement),
+        ])
+        .unwrap();
+        assert_eq!(
+            retained.current_page(0, 10).unwrap().records[0].state,
+            CorrespondenceResolutionState::Resolved
+        );
+        let history = retained
+            .history_resolution_page("correspondence:a", 0, 10)
+            .unwrap();
+        assert_eq!(
+            history.records[0].state,
+            CorrespondenceResolutionState::Superseded
+        );
+        assert_eq!(
+            history.records[0].superseded_by,
+            vec!["correspondence-revision:a:2"]
+        );
+        assert_eq!(
+            history.records[1].state,
+            CorrespondenceResolutionState::Resolved
         );
     }
 }

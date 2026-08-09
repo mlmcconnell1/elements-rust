@@ -1788,6 +1788,7 @@ mod tests {
             input_witnesses: vec![planned.content_witness.clone(), witness('2')],
             snapshot: snapshot(),
             applicability: context(),
+            supersedes: None,
             provenance: V6Provenance {
                 kind: V6ProvenanceKind::Declared,
                 actor: id("user:architect"),

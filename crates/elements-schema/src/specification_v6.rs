@@ -833,6 +833,22 @@ pub enum CorrespondenceMechanism {
     Analyzer,
 }
 
+/// Exact predecessor evidence retained by a correspondence replacement.
+///
+/// The predecessor is never rewritten. A replacement revision carries this
+/// anchor so consumers can verify that the same planned assertion and stable
+/// observed Element identity were reviewed against a refreshed observation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrespondenceSupersessionAnchor {
+    pub predecessor_correspondence_id: V6Identity,
+    pub predecessor_revision_id: V6Identity,
+    pub predecessor_content_witness: ContentWitness,
+    pub predecessor_selected_primary_element_id: V6Identity,
+    pub predecessor_observed_state_witness: ContentWitness,
+    pub predecessor_snapshot: SnapshotWitness,
+}
+
 /// One exact planned-to-observed correspondence revision.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -866,6 +882,9 @@ pub struct CorrespondenceRevision {
     pub input_witnesses: Vec<ContentWitness>,
     pub snapshot: SnapshotWitness,
     pub applicability: ApplicabilityContext,
+    /// Optional append-only replacement link to an earlier revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<CorrespondenceSupersessionAnchor>,
     pub provenance: V6Provenance,
     pub recorded_at: V6Identity,
 }
@@ -1734,6 +1753,28 @@ fn validate_correspondence(
             "semantic_plane",
             "must equal applicability.semantic_plane",
         );
+    }
+    if let Some(anchor) = &record.supersedes {
+        if anchor.predecessor_correspondence_id == record.correspondence_id
+            && anchor.predecessor_revision_id == record.revision_id
+        {
+            result.error(
+                whole,
+                V6ValidationCode::InvalidCorrespondence,
+                "supersedes",
+                "a correspondence revision cannot supersede itself",
+            );
+        }
+        if record.selected_primary_element_id.as_ref()
+            != Some(&anchor.predecessor_selected_primary_element_id)
+        {
+            result.error(
+                whole,
+                V6ValidationCode::InvalidCorrespondence,
+                "supersedes.predecessor_selected_primary_element_id",
+                "replacement must preserve the predecessor stable observed Element identity",
+            );
+        }
     }
     validate_correspondence_candidates(result, whole, record);
 }
