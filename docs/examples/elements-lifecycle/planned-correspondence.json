@@ -1,0 +1,15 @@
+{
+  "schema_version": "elements.planned-correspondence/1.0",
+  "record_type": "planned_correspondence",
+  "planned_correspondence_id": "planned-correspondence:account-service",
+  "planned_assertion_id": "plan:account-service",
+  "applicability": {
+    "project_id": "project:service"
+  },
+  "match": {
+    "element_kind": "file",
+    "repo_relative_path": "src/domain/accounts/service.py",
+    "language": "python"
+  },
+  "advisory": "Planned move of src/accounts.py."
+}

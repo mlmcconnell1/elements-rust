@@ -11,6 +11,7 @@ mod reference;
 mod retained_reconciliation_checkpoint;
 mod review_packet;
 mod specification_v6;
+mod specification_v7;
 
 pub use annotation::*;
 pub use architecture_decision_gate::*;
@@ -23,6 +24,7 @@ pub use reference::*;
 pub use retained_reconciliation_checkpoint::*;
 pub use review_packet::*;
 pub use specification_v6::*;
+pub use specification_v7::*;
 
 /// Stable crate identity used by initial workspace dependency checks.
 pub const CRATE_NAME: &str = "elements-schema";

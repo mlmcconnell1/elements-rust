@@ -1,0 +1,197 @@
+//! Read-only resolution of Specification 7 planned correspondence.
+
+use elements_schema::{
+    CoverageState, PlannedCorrespondence, RESOLVED_CORRESPONDENCE_SCHEMA_VERSION,
+    ResolvedCorrespondence, ResolvedCorrespondenceCandidate, ResolvedCorrespondenceState, V6Record,
+    compute_planned_correspondence_witness,
+};
+
+/// Resolves one exact planned source correspondence against current v6 observations.
+///
+/// # Errors
+///
+/// Returns a stable validation or serialization error when the planned input
+/// cannot be evaluated.
+pub fn resolve_planned_correspondence(
+    planned: &PlannedCorrespondence,
+    records: &[V6Record],
+) -> Result<ResolvedCorrespondence, String> {
+    planned.validate()?;
+    let mut observed = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::ObservedElement(value)
+                if value.applicability.project_id == planned.applicability.project_id =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    observed.sort_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then(left.revision_id.cmp(&right.revision_id))
+    });
+    let snapshot = observed.first().map(|value| value.snapshot.clone());
+    let candidates = observed
+        .iter()
+        .filter(|value| {
+            value.element_kind == planned.match_expectation.element_kind
+                && value.semantic_locator.as_ref().is_some_and(|locator| {
+                    locator.repo_relative_path
+                        == planned.match_expectation.repo_relative_path.as_str()
+                        && planned
+                            .match_expectation
+                            .language
+                            .as_ref()
+                            .is_none_or(|language| locator.language == language.as_str())
+                })
+        })
+        .map(|value| ResolvedCorrespondenceCandidate {
+            observed_element_id: value.id.clone(),
+            observed_revision_id: value.revision_id.clone(),
+            observed_state_witness: value.content_witness.clone(),
+        })
+        .collect::<Vec<_>>();
+    let complete = snapshot.as_ref().is_some_and(|current| {
+        records.iter().any(|record| match record {
+            V6Record::ObservationCoverage(coverage) => {
+                coverage.state == CoverageState::Complete
+                    && coverage.snapshot == *current
+                    && coverage.applicability.project_id == planned.applicability.project_id
+                    && coverage.relationship_type_id.is_none()
+                    && coverage.relationship_family_id.is_none()
+            }
+            _ => false,
+        })
+    });
+    let (state, reason) = match candidates.len() {
+        1 => (ResolvedCorrespondenceState::Satisfied, "exact_match"),
+        count if count > 1 => (
+            ResolvedCorrespondenceState::Ambiguous,
+            "multiple_exact_matches",
+        ),
+        _ if complete => (
+            ResolvedCorrespondenceState::Missing,
+            "complete_coverage_no_match",
+        ),
+        _ => (
+            ResolvedCorrespondenceState::Indeterminate,
+            "insufficient_current_coverage",
+        ),
+    };
+    let planned_correspondence_witness = compute_planned_correspondence_witness(planned)?;
+    Ok(ResolvedCorrespondence {
+        schema_version: RESOLVED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+        record_type: "resolved_correspondence".into(),
+        planned_correspondence_id: planned.planned_correspondence_id.clone(),
+        planned_assertion_id: planned.planned_assertion_id.clone(),
+        planned_correspondence_witness,
+        state,
+        reason: elements_schema::V6Identity::new(reason).map_err(|error| error.to_string())?,
+        candidates,
+        snapshot,
+        advisory: planned.advisory.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elements_schema::{PlannedSourceMatch, V6Identity};
+
+    const DIGEST_A: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn planned(advisory: &str) -> PlannedCorrespondence {
+        PlannedCorrespondence {
+            schema_version: "elements.planned-correspondence/1.0".into(),
+            record_type: "planned_correspondence".into(),
+            planned_correspondence_id: V6Identity::new("planned-correspondence:service").unwrap(),
+            planned_assertion_id: V6Identity::new("plan:service").unwrap(),
+            applicability: serde_json::from_value(serde_json::json!({"project_id":"project:test"}))
+                .unwrap(),
+            match_expectation: PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("src/service.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            },
+            advisory: Some(advisory.into()),
+        }
+    }
+
+    fn observation(id: &str, witness: &str) -> V6Record {
+        serde_json::from_value(serde_json::json!({
+            "schema_version":"elements.graph/2.0", "record_type":"observed_element",
+            "id":id, "revision_id":format!("observed:{id}:1"), "element_kind":"file", "name":"service.py",
+            "semantic_locator":{"kind":"file","language":"python","repo_relative_path":"src/service.py"},
+            "source_fragments":[], "content_witness":witness,
+            "snapshot":{"snapshot_id":"snapshot:test","content_witness":DIGEST_A,"observed_at":"content-addressed","provider_id":"elements.test","input_witnesses":[DIGEST_A]},
+            "applicability":{"project_id":"project:test","semantic_plane":"elements.plane/source"},
+            "provenance":{"kind":"observed","actor":"elements.test"}, "recorded_at":"content-addressed"
+        })).unwrap()
+    }
+
+    fn complete_coverage() -> V6Record {
+        serde_json::from_value(serde_json::json!({
+            "schema_version":"elements.observation_coverage/1.0", "record_type":"observation_coverage",
+            "coverage_id":"coverage:source:test", "revision_id":"coverage:source:test:1", "revision":1,
+            "content_witness":DIGEST_B, "state":"complete",
+            "applicability":{"project_id":"project:test","semantic_plane":"elements.plane/source"},
+            "snapshot":{"snapshot_id":"snapshot:test","content_witness":DIGEST_A,"observed_at":"content-addressed","provider_id":"elements.test","input_witnesses":[DIGEST_A]},
+            "provider_id":"elements.test", "analyzer_id":"elements.test", "analyzer_version":"1",
+            "relationship_definition_revision_ids":[], "input_witnesses":[DIGEST_A],
+            "provenance":{"kind":"observed","actor":"elements.test"}, "recorded_at":"content-addressed"
+        })).unwrap()
+    }
+
+    #[test]
+    fn resolution_is_cardinality_and_coverage_aware() {
+        let one = vec![observation("el:file-one", DIGEST_A)];
+        assert_eq!(
+            resolve_planned_correspondence(&planned("one"), &one)
+                .unwrap()
+                .state,
+            ResolvedCorrespondenceState::Satisfied
+        );
+        let two = vec![
+            observation("el:file-one", DIGEST_A),
+            observation("el:file-two", DIGEST_B),
+        ];
+        assert_eq!(
+            resolve_planned_correspondence(&planned("two"), &two)
+                .unwrap()
+                .state,
+            ResolvedCorrespondenceState::Ambiguous
+        );
+        let mut no_match = vec![observation("el:file-one", DIGEST_A), complete_coverage()];
+        if let V6Record::ObservedElement(value) = &mut no_match[0] {
+            value.semantic_locator.as_mut().unwrap().repo_relative_path = "src/other.py".into();
+        }
+        assert_eq!(
+            resolve_planned_correspondence(&planned("missing"), &no_match)
+                .unwrap()
+                .state,
+            ResolvedCorrespondenceState::Missing
+        );
+    }
+
+    #[test]
+    fn advisory_changes_no_normative_resolution_fields() {
+        let records = vec![observation("el:file-one", DIGEST_A)];
+        let left = resolve_planned_correspondence(&planned("Move src/old.py."), &records).unwrap();
+        let right =
+            resolve_planned_correspondence(&planned("Inspect history first."), &records).unwrap();
+        assert_eq!(left.state, right.state);
+        assert_eq!(left.reason, right.reason);
+        assert_eq!(left.candidates, right.candidates);
+        assert_ne!(
+            left.planned_correspondence_witness,
+            right.planned_correspondence_witness
+        );
+        assert_ne!(left.advisory, right.advisory);
+    }
+}

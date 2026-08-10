@@ -31,6 +31,7 @@ pub enum OperationId {
     ArchitectureCorrespondenceCandidates,
     ArchitectureCorrespondenceList,
     ArchitectureCorrespondencePlan,
+    ArchitectureCorrespondenceResolvePlanned,
     ArchitectureCorrespondenceSupersede,
     ArchitectureExplain,
     ArchitectureIntentAdditionApply,
@@ -82,6 +83,9 @@ impl OperationId {
             Self::ArchitectureCorrespondenceCandidates => "architecture.correspondence.candidates",
             Self::ArchitectureCorrespondenceList => "architecture.correspondence.list",
             Self::ArchitectureCorrespondencePlan => "architecture.correspondence.plan",
+            Self::ArchitectureCorrespondenceResolvePlanned => {
+                "architecture.correspondence.resolve_planned"
+            }
             Self::ArchitectureCorrespondenceSupersede => "architecture.correspondence.supersede",
             Self::ArchitectureExplain => "architecture.explain",
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
@@ -133,6 +137,7 @@ impl OperationId {
             | Self::ArchitectureCorrespondenceCandidates
             | Self::ArchitectureCorrespondenceList
             | Self::ArchitectureCorrespondencePlan
+            | Self::ArchitectureCorrespondenceResolvePlanned
             | Self::ArchitectureCorrespondenceSupersede
             | Self::ArchitectureLensList
             | Self::ArchitectureObservationCoverageList
@@ -684,6 +689,21 @@ static OPERATIONS: &[OperationDescriptor] = &[
             Transport::DirectCli,
             "correspondence",
             Some("plan"),
+        )],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureCorrespondenceResolvePlanned,
+        "elements.planned-correspondence/1.0",
+        "elements.resolved-correspondence/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("resolve-planned"),
         )],
         &[],
     ),
@@ -1564,6 +1584,21 @@ pub fn capability_document_for(
                     "selected primary correspondence clearing is mandatory and atomic with withdrawal",
                 ],
             },
+            CapabilityRecipe {
+                recipe_id: "brownfield.planned-correspondence-check",
+                description: "Check one dangling exact-path realization expectation against current observations without retaining evidence or requiring review.",
+                steps: vec![CapabilityRecipeStep {
+                    sequence: 1,
+                    operation_id: "architecture.correspondence.resolve_planned",
+                    purpose: "Return satisfied, missing, ambiguous, or indeterminate resolved correspondence plus non-normative agent guidance.",
+                    required_before: vec![],
+                }],
+                decision_boundaries: vec![
+                    "only structured match fields affect resolution",
+                    "advisory text is returned but never parsed for conformance",
+                    "ordinary resolution is read-only and ephemeral",
+                ],
+            },
         ],
     };
     validate_recipes(&document.recipes)?;
@@ -1647,6 +1682,7 @@ mod tests {
         "architecture.correspondence.candidates",
         "architecture.correspondence.list",
         "architecture.correspondence.plan",
+        "architecture.correspondence.resolve_planned",
         "architecture.correspondence.supersede",
         "architecture.explain",
         "architecture.intent.addition.apply",

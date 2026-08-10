@@ -15,6 +15,7 @@ pub mod lineage;
 mod model;
 mod overlay;
 pub mod planned_assertions;
+pub mod planned_correspondence;
 pub mod pyextract;
 pub mod reconciliation_v6;
 pub mod registry;

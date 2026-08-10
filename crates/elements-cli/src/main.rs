@@ -1091,6 +1091,8 @@ struct PrimaryCorrespondenceCli {
 enum PrimaryCorrespondenceCommand {
     /// List bounded observed candidates without selecting a counterpart.
     Candidates(PrimaryCorrespondenceCandidatesCli),
+    /// Resolve one planned correspondence against current observations without writing.
+    ResolvePlanned(PrimaryCorrespondenceResolvePlannedCli),
     /// Build and optionally retain an exact append plan from a correspondence record.
     Plan(PrimaryCorrespondencePlanCli),
     /// Build and optionally retain a replacement plan anchored to an existing revision.
@@ -1099,6 +1101,17 @@ enum PrimaryCorrespondenceCommand {
     Approve(PrimaryCorrespondenceApproveCli),
     /// Apply an accepted retained plan with exact compare-and-set validation.
     Apply(PrimaryCorrespondenceApplyCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCorrespondenceResolvePlannedCli {
+    /// JSON file containing one elements.planned-correspondence/1.0 record.
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -3671,6 +3684,27 @@ fn run_primary_correspondence(
                 &serde_json::json!({"status": "candidates_only_no_selection", "assertion_id": assertion.assertion_id, "assertion_revision_id": assertion.id, "requires_human_review": true, "candidates": candidates}),
                 stdout,
             )
+        }
+        PrimaryCorrespondenceCommand::ResolvePlanned(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let planned: arch_schema::PlannedCorrespondence = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            planned.validate().map_err(|message| {
+                MachineError::new(arch_app::ErrorKind::InvalidInput, message, false)
+            })?;
+            let records = arch_app::change_provider::load_v6_observation_records(
+                &root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+            )?;
+            let resolved = elements_core::planned_correspondence::resolve_planned_correspondence(
+                &planned, &records,
+            )
+            .map_err(|message| {
+                MachineError::new(arch_app::ErrorKind::InvalidInput, message, false)
+            })?;
+            write_primary_json(&resolved, stdout)
         }
         PrimaryCorrespondenceCommand::Plan(options) => {
             let root = primary_gate_root(&options.repo, working_directory);
