@@ -62,6 +62,27 @@ the unchanged advisory for orientation.
 Absence never becomes `missing` merely because a path is not present. A stale,
 partial, absent, or conflicting observation basis remains indeterminate.
 
+## Structured brownfield transitions
+
+Dogfood may attach an optional structured `transition` to a planned
+correspondence. It contains a stable `group_id`, a source path and match
+anchor, and bounded `expected_output_paths`. A move has one expected output; a
+split has at least two. The target `match.repo_relative_path` must be one of
+those outputs. This identity is shared by the planned records for one split;
+advisory prose is not used to infer it.
+
+With current complete source coverage, resolution additionally reports:
+
+- `misplaced` / `source_still_present` when the expected target is absent but
+  the structured source anchor remains observed;
+- `partially_realized` / `partially_realized_split` when a split has at least
+  one other expected output observed but the requested output is absent.
+
+The response echoes the transition and returns bounded `related_candidates`
+with observed paths so agents can distinguish these findings from an ordinary
+missing target. Without complete coverage, the result remains
+`indeterminate`.
+
 ```bash
 elements-rust scaffold --repo .
 elements-rust correspondence resolve-planned \

@@ -1586,11 +1586,11 @@ pub fn capability_document_for(
             },
             CapabilityRecipe {
                 recipe_id: "brownfield.planned-correspondence-check",
-                description: "Check one dangling exact-path realization expectation against current observations without retaining evidence or requiring review.",
+                description: "Check one structured exact-path or brownfield transition expectation against current observations without retaining evidence or requiring review.",
                 steps: vec![CapabilityRecipeStep {
                     sequence: 1,
                     operation_id: "architecture.correspondence.resolve_planned",
-                    purpose: "Return satisfied, missing, ambiguous, or indeterminate resolved correspondence plus non-normative agent guidance.",
+                    purpose: "Return satisfied, missing, ambiguous, indeterminate, misplaced, or partially realized correspondence plus structured related evidence and non-normative agent guidance.",
                     required_before: vec![],
                 }],
                 decision_boundaries: vec![

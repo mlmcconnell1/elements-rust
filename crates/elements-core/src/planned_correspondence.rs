@@ -1,14 +1,126 @@
 //! Read-only resolution of Specification 7 planned correspondence.
 
 use elements_schema::{
-    CoverageState, PlannedCorrespondence, RESOLVED_CORRESPONDENCE_SCHEMA_VERSION,
-    ResolvedCorrespondence, ResolvedCorrespondenceCandidate, ResolvedCorrespondenceState, V6Record,
-    compute_planned_correspondence_witness,
+    CoverageState, ObservedElementRecord, PlannedCorrespondence,
+    PlannedCorrespondenceTransitionKind, PlannedSourceMatch, ProjectId,
+    RESOLVED_CORRESPONDENCE_SCHEMA_VERSION, ResolvedCorrespondence,
+    ResolvedCorrespondenceCandidate, ResolvedCorrespondenceState, SnapshotWitness, V6Identity,
+    V6Record, compute_planned_correspondence_witness,
 };
 
 const SOURCE_SEMANTIC_PLANE: &str = "elements.plane/source";
 const SOURCE_CONTAINS_RELATIONSHIP: &str = "elements.core/source_contains";
 const SOURCE_RELATIONSHIP_FAMILY: &str = "elements.family/source";
+
+fn matches_path(
+    observed: &ObservedElementRecord,
+    expectation: &PlannedSourceMatch,
+    path: &str,
+) -> bool {
+    observed.element_kind == expectation.element_kind
+        && observed.semantic_locator.as_ref().is_some_and(|locator| {
+            locator.repo_relative_path == path
+                && expectation
+                    .language
+                    .as_ref()
+                    .is_none_or(|language| locator.language == language.as_str())
+        })
+}
+
+fn candidates_for_path(
+    observed: &[&ObservedElementRecord],
+    expectation: &PlannedSourceMatch,
+    path: &str,
+) -> Vec<ResolvedCorrespondenceCandidate> {
+    observed
+        .iter()
+        .filter(|value| matches_path(value, expectation, path))
+        .map(|value| ResolvedCorrespondenceCandidate {
+            observed_element_id: value.id.clone(),
+            observed_revision_id: value.revision_id.clone(),
+            observed_state_witness: value.content_witness.clone(),
+            observed_repo_relative_path: value
+                .semantic_locator
+                .as_ref()
+                .and_then(|locator| V6Identity::new(locator.repo_relative_path.clone()).ok()),
+        })
+        .collect()
+}
+
+fn transition_evidence(
+    observed: &[&ObservedElementRecord],
+    planned: &PlannedCorrespondence,
+) -> (Vec<ResolvedCorrespondenceCandidate>, bool, bool) {
+    let Some(transition) = &planned.transition else {
+        return (Vec::new(), false, false);
+    };
+    let mut related_candidates = candidates_for_path(
+        observed,
+        &transition.source,
+        transition.source.repo_relative_path.as_str(),
+    );
+    for path in &transition.expected_output_paths {
+        if path != &planned.match_expectation.repo_relative_path {
+            related_candidates.extend(candidates_for_path(
+                observed,
+                &planned.match_expectation,
+                path.as_str(),
+            ));
+        }
+    }
+    related_candidates.sort_by(|left, right| {
+        left.observed_element_id
+            .cmp(&right.observed_element_id)
+            .then(left.observed_revision_id.cmp(&right.observed_revision_id))
+    });
+    related_candidates.dedup_by(|left, right| {
+        left.observed_element_id == right.observed_element_id
+            && left.observed_revision_id == right.observed_revision_id
+    });
+    let source_present = related_candidates.iter().any(|candidate| {
+        candidate.observed_repo_relative_path.as_ref()
+            == Some(&transition.source.repo_relative_path)
+    });
+    let realized_split_output =
+        matches!(transition.kind, PlannedCorrespondenceTransitionKind::Split)
+            && related_candidates.iter().any(|candidate| {
+                transition
+                    .expected_output_paths
+                    .iter()
+                    .any(|path| Some(path) == candidate.observed_repo_relative_path.as_ref())
+            });
+    (related_candidates, source_present, realized_split_output)
+}
+
+fn has_complete_source_coverage(
+    records: &[V6Record],
+    current: &SnapshotWitness,
+    project_id: &ProjectId,
+) -> bool {
+    records.iter().any(|record| match record {
+        V6Record::ObservationCoverage(coverage) => {
+            coverage.state == CoverageState::Complete
+                && coverage.snapshot == *current
+                && coverage.applicability.project_id == *project_id
+                && coverage
+                    .applicability
+                    .semantic_plane
+                    .as_ref()
+                    .is_some_and(|plane| plane.as_str() == SOURCE_SEMANTIC_PLANE)
+                && (coverage
+                    .relationship_type_id
+                    .as_ref()
+                    .is_some_and(|relationship| {
+                        relationship.as_str() == SOURCE_CONTAINS_RELATIONSHIP
+                    })
+                    || coverage
+                        .relationship_family_id
+                        .as_ref()
+                        .is_some_and(|family| family.as_str() == SOURCE_RELATIONSHIP_FAMILY))
+        }
+        _ => false,
+    })
+}
 
 /// Resolves one exact planned source correspondence against current v6 observations.
 ///
@@ -38,56 +150,29 @@ pub fn resolve_planned_correspondence(
             .then(left.revision_id.cmp(&right.revision_id))
     });
     let snapshot = observed.first().map(|value| value.snapshot.clone());
-    let candidates = observed
-        .iter()
-        .filter(|value| {
-            value.element_kind == planned.match_expectation.element_kind
-                && value.semantic_locator.as_ref().is_some_and(|locator| {
-                    locator.repo_relative_path
-                        == planned.match_expectation.repo_relative_path.as_str()
-                        && planned
-                            .match_expectation
-                            .language
-                            .as_ref()
-                            .is_none_or(|language| locator.language == language.as_str())
-                })
-        })
-        .map(|value| ResolvedCorrespondenceCandidate {
-            observed_element_id: value.id.clone(),
-            observed_revision_id: value.revision_id.clone(),
-            observed_state_witness: value.content_witness.clone(),
-        })
-        .collect::<Vec<_>>();
+    let candidates = candidates_for_path(
+        &observed,
+        &planned.match_expectation,
+        planned.match_expectation.repo_relative_path.as_str(),
+    );
+    let (related_candidates, source_present, realized_split_output) =
+        transition_evidence(&observed, planned);
     let complete = snapshot.as_ref().is_some_and(|current| {
-        records.iter().any(|record| match record {
-            V6Record::ObservationCoverage(coverage) => {
-                coverage.state == CoverageState::Complete
-                    && coverage.snapshot == *current
-                    && coverage.applicability.project_id == planned.applicability.project_id
-                    && coverage
-                        .applicability
-                        .semantic_plane
-                        .as_ref()
-                        .is_some_and(|plane| plane.as_str() == SOURCE_SEMANTIC_PLANE)
-                    && (coverage
-                        .relationship_type_id
-                        .as_ref()
-                        .is_some_and(|relationship| {
-                            relationship.as_str() == SOURCE_CONTAINS_RELATIONSHIP
-                        })
-                        || coverage
-                            .relationship_family_id
-                            .as_ref()
-                            .is_some_and(|family| family.as_str() == SOURCE_RELATIONSHIP_FAMILY))
-            }
-            _ => false,
-        })
+        has_complete_source_coverage(records, current, &planned.applicability.project_id)
     });
     let (state, reason) = match candidates.len() {
         1 => (ResolvedCorrespondenceState::Satisfied, "exact_match"),
         count if count > 1 => (
             ResolvedCorrespondenceState::Ambiguous,
             "multiple_exact_matches",
+        ),
+        _ if complete && realized_split_output => (
+            ResolvedCorrespondenceState::PartiallyRealized,
+            "partially_realized_split",
+        ),
+        _ if complete && source_present => (
+            ResolvedCorrespondenceState::Misplaced,
+            "source_still_present",
         ),
         _ if complete => (
             ResolvedCorrespondenceState::Missing,
@@ -108,6 +193,8 @@ pub fn resolve_planned_correspondence(
         state,
         reason: elements_schema::V6Identity::new(reason).map_err(|error| error.to_string())?,
         candidates,
+        related_candidates,
+        transition: planned.transition.clone(),
         snapshot,
         advisory: planned.advisory.clone(),
     })
@@ -136,6 +223,7 @@ mod tests {
                 repo_relative_path: V6Identity::new("src/service.py").unwrap(),
                 language: Some(V6Identity::new("python").unwrap()),
             },
+            transition: None,
             advisory: Some(advisory.into()),
         }
     }

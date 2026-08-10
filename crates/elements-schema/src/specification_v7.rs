@@ -17,6 +17,23 @@ pub struct PlannedSourceMatch {
     pub language: Option<V6Identity>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedCorrespondenceTransitionKind {
+    Move,
+    Split,
+}
+
+/// Structured identity and anchors for one brownfield source transition.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceTransition {
+    pub kind: PlannedCorrespondenceTransitionKind,
+    pub group_id: V6Identity,
+    pub source: PlannedSourceMatch,
+    pub expected_output_paths: Vec<V6Identity>,
+}
+
 /// Reviewed intent whose observed counterpart may not exist yet.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +45,8 @@ pub struct PlannedCorrespondence {
     pub applicability: ApplicabilityContext,
     #[serde(rename = "match")]
     pub match_expectation: PlannedSourceMatch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<PlannedCorrespondenceTransition>,
     /// Human/agent guidance which resolution never interprets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<String>,
@@ -39,6 +58,8 @@ pub struct ResolvedCorrespondenceCandidate {
     pub observed_element_id: V6Identity,
     pub observed_revision_id: V6Identity,
     pub observed_state_witness: ContentWitness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_repo_relative_path: Option<V6Identity>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -48,6 +69,8 @@ pub enum ResolvedCorrespondenceState {
     Missing,
     Ambiguous,
     Indeterminate,
+    Misplaced,
+    PartiallyRealized,
 }
 
 /// Read-only, snapshot-aware evaluation of one planned correspondence.
@@ -62,6 +85,10 @@ pub struct ResolvedCorrespondence {
     pub state: ResolvedCorrespondenceState,
     pub reason: V6Identity,
     pub candidates: Vec<ResolvedCorrespondenceCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_candidates: Vec<ResolvedCorrespondenceCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<PlannedCorrespondenceTransition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotWitness>,
     /// Echoed for agent orientation only; it cannot affect state or candidates.
@@ -100,6 +127,49 @@ impl PlannedCorrespondence {
             .is_some_and(|value| value.len() > 16_384)
         {
             return Err("advisory exceeds 16384 bytes".into());
+        }
+        if let Some(transition) = &self.transition {
+            validate_repo_relative_path(transition.source.repo_relative_path.as_str())?;
+            if transition.expected_output_paths.is_empty() {
+                return Err("transition.expected_output_paths must not be empty".into());
+            }
+            if transition.expected_output_paths.len() > 32 {
+                return Err("transition.expected_output_paths exceeds 32 paths".into());
+            }
+            if !transition
+                .expected_output_paths
+                .iter()
+                .any(|path| path == &self.match_expectation.repo_relative_path)
+            {
+                return Err(
+                    "transition.expected_output_paths must include match.repo_relative_path".into(),
+                );
+            }
+            if matches!(transition.kind, PlannedCorrespondenceTransitionKind::Split)
+                && transition.expected_output_paths.len() < 2
+            {
+                return Err("split transitions require at least two output paths".into());
+            }
+            for path in &transition.expected_output_paths {
+                validate_repo_relative_path(path.as_str())?;
+            }
+            for (index, path) in transition.expected_output_paths.iter().enumerate() {
+                if transition.expected_output_paths[index + 1..]
+                    .iter()
+                    .any(|candidate| candidate == path)
+                {
+                    return Err("transition.expected_output_paths must be unique".into());
+                }
+            }
+            if transition
+                .expected_output_paths
+                .iter()
+                .any(|path| path == &transition.source.repo_relative_path)
+            {
+                return Err(
+                    "transition.expected_output_paths must not include the source path".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -151,6 +221,7 @@ mod tests {
                 repo_relative_path: V6Identity::new(path).unwrap(),
                 language: Some(V6Identity::new("python").unwrap()),
             },
+            transition: None,
             advisory: advisory.map(str::to_owned),
         }
     }
@@ -174,5 +245,32 @@ mod tests {
             assert!(record(path, None).validate().is_err(), "{path}");
         }
         assert!(record("src/service.py", Some("  ")).validate().is_err());
+    }
+
+    #[test]
+    fn transitions_require_structured_outputs() {
+        let mut value = record("new/api.py", None);
+        value.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Split,
+            group_id: V6Identity::new("transition:service").unwrap(),
+            source: PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("legacy/service.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            },
+            expected_output_paths: vec![
+                V6Identity::new("new/core.py").unwrap(),
+                V6Identity::new("new/api.py").unwrap(),
+            ],
+        });
+        assert!(value.validate().is_ok());
+
+        value
+            .transition
+            .as_mut()
+            .unwrap()
+            .expected_output_paths
+            .pop();
+        assert!(value.validate().is_err());
     }
 }

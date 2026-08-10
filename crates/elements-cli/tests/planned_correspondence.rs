@@ -27,6 +27,37 @@ fn request(root: &Path, path: &str, advisory: &str) {
     .unwrap();
 }
 
+fn transition_request(
+    root: &Path,
+    path: &str,
+    advisory: &str,
+    kind: &str,
+    group_id: &str,
+    source_path: &str,
+    expected_output_paths: &[&str],
+) {
+    let value = serde_json::json!({
+        "schema_version": "elements.planned-correspondence/1.0",
+        "record_type": "planned_correspondence",
+        "planned_correspondence_id": "planned-correspondence:service",
+        "planned_assertion_id": "plan:service",
+        "applicability": {"project_id": "project:demo"},
+        "match": {"element_kind": "file", "repo_relative_path": path, "language": "python"},
+        "transition": {
+            "kind": kind,
+            "group_id": group_id,
+            "source": {"element_kind": "file", "repo_relative_path": source_path, "language": "python"},
+            "expected_output_paths": expected_output_paths
+        },
+        "advisory": advisory
+    });
+    fs::write(
+        root.join("planned.json"),
+        serde_json::to_vec_pretty(&value).unwrap(),
+    )
+    .unwrap();
+}
+
 fn make_source_coverage_complete(root: &Path) {
     let observations_path = root.join(".elements/elements.observations.jsonl");
     let input = fs::read_to_string(&observations_path).unwrap();
@@ -177,6 +208,85 @@ fn valid_complete_source_coverage_proves_missing_target() {
     let resolved: serde_json::Value = serde_json::from_slice(&resolved.stdout).unwrap();
     assert_eq!(resolved["state"], "missing");
     assert_eq!(resolved["reason"], "complete_coverage_no_match");
+}
+
+#[test]
+fn complete_transition_coverage_reports_misplaced_and_partial_split() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("legacy")).unwrap();
+    fs::create_dir_all(root.path().join("new")).unwrap();
+    fs::write(root.path().join("legacy/move.py"), "def move(): pass\n").unwrap();
+    fs::write(root.path().join("legacy/split.py"), "def split(): pass\n").unwrap();
+    fs::write(root.path().join("new/split_core.py"), "def core(): pass\n").unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    make_source_coverage_complete(root.path());
+
+    transition_request(
+        root.path(),
+        "new/move.py",
+        "Move the legacy module.",
+        "move",
+        "transition:move",
+        "legacy/move.py",
+        &["new/move.py"],
+    );
+    let misplaced = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(misplaced.status.success());
+    let misplaced: serde_json::Value = serde_json::from_slice(&misplaced.stdout).unwrap();
+    assert_eq!(misplaced["state"], "misplaced");
+    assert_eq!(misplaced["reason"], "source_still_present");
+    assert_eq!(misplaced["transition"]["group_id"], "transition:move");
+    assert_eq!(
+        misplaced["related_candidates"][0]["observed_repo_relative_path"],
+        "legacy/move.py"
+    );
+
+    transition_request(
+        root.path(),
+        "new/split_api.py",
+        "Split the legacy module into API and core outputs.",
+        "split",
+        "transition:split",
+        "legacy/split.py",
+        &["new/split_core.py", "new/split_api.py"],
+    );
+    let partial = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(partial.status.success());
+    let partial: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(partial["state"], "partially_realized");
+    assert_eq!(partial["reason"], "partially_realized_split");
+    let related = partial["related_candidates"].as_array().unwrap();
+    assert!(
+        related
+            .iter()
+            .any(|candidate| { candidate["observed_repo_relative_path"] == "legacy/split.py" })
+    );
+    assert!(
+        related
+            .iter()
+            .any(|candidate| { candidate["observed_repo_relative_path"] == "new/split_core.py" })
+    );
 }
 
 #[test]
