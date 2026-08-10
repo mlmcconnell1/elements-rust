@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ApplicabilityContext, ContentWitness, ElementChangeLedgerRecord, PlannedCorrespondenceEvidence,
     ProjectId, ReconciliationRecord, SnapshotWitness, V6Identity, V6Record,
+    current_correspondence_revision_ids,
 };
 
 /// Wire contract for a self-contained ephemeral reconciliation run.
@@ -636,6 +637,8 @@ fn validate_evidence_closure(
     let mut observed_id_snapshots = BTreeSet::new();
     let mut relationship_definitions = BTreeMap::new();
     let mut correspondences = BTreeMap::new();
+    let current_correspondence_revision_ids =
+        current_correspondence_revision_ids(&bundle.supporting_records);
     let mut coverage = BTreeSet::new();
     for record in &bundle.supporting_records {
         match record {
@@ -660,7 +663,9 @@ fn validate_evidence_closure(
                 coverage.insert(value.revision_id.as_str());
             }
             V6Record::Correspondence(value) => {
-                correspondences.insert(value.revision_id.as_str(), value);
+                if current_correspondence_revision_ids.contains(value.revision_id.as_str()) {
+                    correspondences.insert(value.revision_id.as_str(), value);
+                }
             }
             V6Record::LensDefinition(_) | V6Record::Reconciliation(_) => {}
         }
@@ -707,7 +712,9 @@ fn validate_evidence_closure(
     }
     for (index, record) in bundle.supporting_records.iter().enumerate() {
         match record {
-            V6Record::Correspondence(value) => {
+            V6Record::Correspondence(value)
+                if current_correspondence_revision_ids.contains(value.revision_id.as_str()) =>
+            {
                 require_ref(
                     assertions
                         .get(value.planned_assertion_revision_id.as_str())
@@ -795,6 +802,7 @@ fn validate_evidence_closure(
             V6Record::PlannedAssertion(_)
             | V6Record::RelationshipType(_)
             | V6Record::ObservedElement(_)
+            | V6Record::Correspondence(_)
             | V6Record::LensDefinition(_)
             | V6Record::Reconciliation(_) => {}
         }
@@ -961,6 +969,11 @@ const fn change_record_kind(record: &ElementChangeLedgerRecord) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        CorrespondenceCandidate, CorrespondenceCandidateDisposition,
+        CorrespondenceSupersessionAnchor,
+    };
+
     use super::*;
 
     const V6_FIXTURE: &str =
@@ -1291,6 +1304,84 @@ mod tests {
             "{:?}",
             bundle.validate().issues
         );
+    }
+
+    #[test]
+    fn superseded_correspondence_candidates_are_retained_without_active_reference_errors() {
+        let mut bundle = valid_bundle();
+        let correspondence_index = bundle
+            .supporting_records
+            .iter()
+            .position(|record| matches!(record, V6Record::Correspondence(_)))
+            .unwrap();
+        let original = match &bundle.supporting_records[correspondence_index] {
+            V6Record::Correspondence(value) => value.clone(),
+            _ => unreachable!(),
+        };
+
+        let mut historical = original.clone();
+        historical.snapshot.snapshot_id = V6Identity::new("snapshot:0.1.8").unwrap();
+        historical.snapshot.content_witness = witness('8');
+        historical.candidates.push(CorrespondenceCandidate {
+            observed_element_id: V6Identity::new("el:historical-only").unwrap(),
+            observed_state_witness: witness('7'),
+            disposition: CorrespondenceCandidateDisposition::Stale,
+            confidence: 0.0,
+            rationale: V6Identity::new("historical-only").unwrap(),
+        });
+        historical.content_witness =
+            crate::compute_v6_content_witness(&V6Record::Correspondence(historical.clone()))
+                .unwrap();
+
+        let mut current = original.clone();
+        current.revision = 2;
+        current.revision_id = V6Identity::new("correspondence-revision:system:2").unwrap();
+        current.supersedes = Some(CorrespondenceSupersessionAnchor {
+            predecessor_correspondence_id: historical.correspondence_id.clone(),
+            predecessor_revision_id: historical.revision_id.clone(),
+            predecessor_content_witness: historical.content_witness.clone(),
+            predecessor_selected_primary_element_id: historical
+                .selected_primary_element_id
+                .clone()
+                .unwrap(),
+            predecessor_observed_state_witness: historical.candidates[0]
+                .observed_state_witness
+                .clone(),
+            predecessor_snapshot: historical.snapshot.clone(),
+        });
+        current.content_witness =
+            crate::compute_v6_content_witness(&V6Record::Correspondence(current.clone())).unwrap();
+        bundle.supporting_records[correspondence_index] = V6Record::Correspondence(historical);
+        bundle
+            .supporting_records
+            .push(V6Record::Correspondence(current.clone()));
+
+        let reconciliation = &mut bundle.reconciliations[0];
+        reconciliation.endpoint_correspondence_revision_ids = vec![current.revision_id.clone()];
+        reconciliation.content_witness =
+            crate::compute_v6_content_witness(&V6Record::Reconciliation(reconciliation.clone()))
+                .unwrap();
+        bundle.run_id = compute_reconciliation_bundle_run_id(
+            &bundle.request.request_content_witness,
+            &bundle.source_content_witness,
+            &bundle.reconciliations,
+        )
+        .unwrap();
+        bundle.bundle_id = compute_reconciliation_bundle_id(&bundle.run_id).unwrap();
+        refresh_witness(&mut bundle);
+
+        let validation = bundle.validate();
+        assert!(
+            !validation.has_errors(),
+            "retained history must not create active reference errors: {:?}",
+            validation.issues
+        );
+        assert!(bundle.supporting_records.iter().any(|record| {
+            matches!(record, V6Record::Correspondence(value) if value.revision_id == original.revision_id)
+        }));
+        assert!(bundle.supporting_records.iter().any(|record| {
+            matches!(record, V6Record::Correspondence(value) if value.revision_id == current.revision_id)
+        }));
     }
 
     #[test]

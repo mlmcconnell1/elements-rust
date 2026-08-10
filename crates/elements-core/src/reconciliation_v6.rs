@@ -13,7 +13,8 @@ use elements_schema::{
     PlacementMatch, PlannedArchitectureAssertion, PlannedAssertionTarget, ReconciliationAspect,
     ReconciliationRecord, ReconciliationState, RelationshipMatch, RelationshipTypeDefinition,
     RelationshipTypeId, SnapshotWitness, V6_RECONCILIATION_SCHEMA_VERSION, V6Identity,
-    V6ProvenanceKind, V6Record, V6ValidationCode, compute_v6_content_witness, validate_v6_records,
+    V6ProvenanceKind, V6Record, V6ValidationCode, compute_v6_content_witness,
+    current_correspondence_revision_ids, validate_v6_records,
 };
 
 use crate::{DomainError, DomainErrorKind};
@@ -876,9 +877,14 @@ fn resolve_planned(
 }
 
 fn current_correspondences(records: &[V6Record]) -> BTreeMap<String, &CorrespondenceRevision> {
+    let current_revision_ids = current_correspondence_revision_ids(records);
     let mut current = BTreeMap::new();
     for correspondence in records.iter().filter_map(|record| match record {
-        V6Record::Correspondence(value) => Some(value),
+        V6Record::Correspondence(value)
+            if current_revision_ids.contains(value.revision_id.as_str()) =>
+        {
+            Some(value)
+        }
         _ => None,
     }) {
         current

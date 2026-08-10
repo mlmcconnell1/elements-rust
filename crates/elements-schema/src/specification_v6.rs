@@ -2402,6 +2402,58 @@ pub fn validate_v6_records<'a>(
     result
 }
 
+/// Returns the retained correspondence revision heads.
+///
+/// Correspondence history is append-only. A replacement explicitly names its
+/// predecessor, while older streams may only provide contiguous revisions for
+/// one stable correspondence identity. In both cases, active consumers must
+/// evaluate the latest non-superseded revision for each correspondence rather
+/// than treating every retained historical revision as current evidence.
+#[must_use]
+pub fn current_correspondence_revision_ids(records: &[V6Record]) -> BTreeSet<String> {
+    let superseded = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::Correspondence(value) => value
+                .supersedes
+                .as_ref()
+                .map(|anchor| anchor.predecessor_revision_id.to_string()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut heads = BTreeMap::<String, &CorrespondenceRevision>::new();
+    for value in records.iter().filter_map(|record| match record {
+        V6Record::Correspondence(value) => Some(value),
+        _ => None,
+    }) {
+        if superseded.contains(value.revision_id.as_str()) {
+            continue;
+        }
+        heads
+            .entry(value.correspondence_id.to_string())
+            .and_modify(|head| {
+                if (
+                    value.revision,
+                    value.recorded_at.as_str(),
+                    value.revision_id.as_str(),
+                    value.content_witness.as_str(),
+                ) > (
+                    head.revision,
+                    head.recorded_at.as_str(),
+                    head.revision_id.as_str(),
+                    head.content_witness.as_str(),
+                ) {
+                    *head = value;
+                }
+            })
+            .or_insert(value);
+    }
+    heads
+        .into_values()
+        .map(|value| value.revision_id.to_string())
+        .collect()
+}
+
 /// Machine-readable public manifest for schema and capability discovery.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

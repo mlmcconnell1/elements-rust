@@ -23,7 +23,7 @@ use elements_schema::{
     PlannedCorrespondenceConflictKind, PlannedCorrespondenceResolution,
     PlannedCorrespondenceRevision, ReconciliationAspect, ReconciliationRecord, ReconciliationState,
     RelationshipMatch, RelationshipTypeDefinition, SnapshotWitness, V6Identity, V6Provenance,
-    V6Record, V6ValidationCode, validate_v6_records,
+    V6Record, V6ValidationCode, current_correspondence_revision_ids, validate_v6_records,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1250,11 +1250,13 @@ fn current_correspondences<'a>(
     records: &'a [V6Record],
     current_assertion_revision_ids: &BTreeSet<&str>,
 ) -> BTreeMap<&'a str, &'a CorrespondenceRevision> {
+    let current_correspondence_revision_ids = current_correspondence_revision_ids(records);
     let mut current = BTreeMap::<&str, &CorrespondenceRevision>::new();
     for value in records.iter().filter_map(|record| match record {
         V6Record::Correspondence(value)
-            if current_assertion_revision_ids
-                .contains(value.planned_assertion_revision_id.as_str()) =>
+            if current_correspondence_revision_ids.contains(value.revision_id.as_str())
+                && current_assertion_revision_ids
+                    .contains(value.planned_assertion_revision_id.as_str()) =>
         {
             Some(value)
         }
@@ -2530,6 +2532,7 @@ fn freshness_report(
     records: &[V6Record],
     expected_snapshot: Option<&SnapshotWitness>,
 ) -> WorkflowFreshnessReport {
+    let current_correspondence_revision_ids = current_correspondence_revision_ids(records);
     let mut snapshot_ids = BTreeSet::new();
     let mut snapshot_witnesses = BTreeSet::new();
     let mut observation_snapshot_ids = BTreeSet::new();
@@ -2540,7 +2543,11 @@ fn freshness_report(
             V6Record::ObservedElement(value) => (Some(&value.snapshot), true),
             V6Record::ObservedRelationship(value) => (Some(&value.snapshot), true),
             V6Record::ObservationCoverage(value) => (Some(&value.snapshot), true),
-            V6Record::Correspondence(value) => (Some(&value.snapshot), false),
+            V6Record::Correspondence(value)
+                if current_correspondence_revision_ids.contains(value.revision_id.as_str()) =>
+            {
+                (Some(&value.snapshot), false)
+            }
             V6Record::Reconciliation(value) => {
                 stale |= value.state == ReconciliationState::Stale;
                 (
@@ -2550,6 +2557,7 @@ fn freshness_report(
             }
             V6Record::PlannedAssertion(_)
             | V6Record::RelationshipType(_)
+            | V6Record::Correspondence(_)
             | V6Record::LensDefinition(_) => (None, false),
         };
         if let Some(snapshot) = snapshot {
@@ -2661,7 +2669,9 @@ fn internal(message: impl Into<String>) -> MachineError {
 #[cfg(test)]
 mod tests {
     use elements_schema::{
-        PlannedCorrespondence, PlannedSourceMatch, V6Record, compute_v6_content_witness,
+        CorrespondenceCandidate, CorrespondenceCandidateDisposition,
+        CorrespondenceSupersessionAnchor, PlannedCorrespondence, PlannedSourceMatch, V6Record,
+        compute_v6_content_witness,
     };
 
     use super::*;
@@ -3869,6 +3879,87 @@ mod tests {
         assert_eq!(
             freshness_report(&[], Some(&later)).status,
             WorkflowFreshness::Indeterminate
+        );
+    }
+
+    #[test]
+    fn reconciliation_freshness_ignores_retained_superseded_correspondence_heads() {
+        let source = records();
+        let assertion = source
+            .iter()
+            .find(|record| matches!(record, V6Record::PlannedAssertion(_)))
+            .cloned()
+            .unwrap();
+        let observed = source
+            .iter()
+            .find(|record| matches!(record, V6Record::ObservedElement(_)))
+            .cloned()
+            .unwrap();
+        let original = source
+            .iter()
+            .find_map(|record| match record {
+                V6Record::Correspondence(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+        let mut historical = original.clone();
+        historical.snapshot.snapshot_id = V6Identity::new("snapshot:0.1.7").unwrap();
+        historical.snapshot.content_witness =
+            ContentWitness::new(format!("sha256:{}", "7".repeat(64))).unwrap();
+        historical.candidates.push(CorrespondenceCandidate {
+            observed_element_id: V6Identity::new("el:historical-only").unwrap(),
+            observed_state_witness: ContentWitness::new(format!("sha256:{}", "8".repeat(64)))
+                .unwrap(),
+            disposition: CorrespondenceCandidateDisposition::Stale,
+            confidence: 0.0,
+            rationale: V6Identity::new("historical-only").unwrap(),
+        });
+        historical.content_witness =
+            compute_v6_content_witness(&V6Record::Correspondence(historical.clone())).unwrap();
+
+        let mut current = original.clone();
+        current.revision = 2;
+        current.revision_id = V6Identity::new("correspondence-revision:system:2").unwrap();
+        current.snapshot.snapshot_id = V6Identity::new("snapshot:0.1.9").unwrap();
+        current.snapshot.content_witness =
+            ContentWitness::new(format!("sha256:{}", "9".repeat(64))).unwrap();
+        current.supersedes = Some(CorrespondenceSupersessionAnchor {
+            predecessor_correspondence_id: historical.correspondence_id.clone(),
+            predecessor_revision_id: historical.revision_id.clone(),
+            predecessor_content_witness: historical.content_witness.clone(),
+            predecessor_selected_primary_element_id: historical
+                .selected_primary_element_id
+                .clone()
+                .unwrap(),
+            predecessor_observed_state_witness: historical.candidates[0]
+                .observed_state_witness
+                .clone(),
+            predecessor_snapshot: historical.snapshot.clone(),
+        });
+        current.content_witness =
+            compute_v6_content_witness(&V6Record::Correspondence(current.clone())).unwrap();
+
+        let mut current_observed = observed;
+        if let V6Record::ObservedElement(value) = &mut current_observed {
+            value.snapshot = current.snapshot.clone();
+        }
+        let records = vec![
+            assertion,
+            current_observed,
+            V6Record::Correspondence(historical),
+            V6Record::Correspondence(current.clone()),
+        ];
+
+        let report = freshness_report(&records, Some(&current.snapshot));
+        assert_eq!(report.status, WorkflowFreshness::Current);
+        assert_eq!(
+            report.snapshot_ids,
+            vec![current.snapshot.snapshot_id.to_string()]
+        );
+        assert_eq!(
+            report.snapshot_witnesses,
+            vec![current.snapshot.content_witness.to_string()]
         );
     }
 }
