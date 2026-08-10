@@ -1,5 +1,7 @@
 use std::{fs, path::Path, process::Command};
 
+use elements_schema::{CoverageState, V6Record, compute_v6_content_witness, decode_v6_record};
+
 fn run(root: &Path, arguments: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_elements-rust"))
         .current_dir(root)
@@ -23,6 +25,41 @@ fn request(root: &Path, path: &str, advisory: &str) {
         serde_json::to_vec_pretty(&value).unwrap(),
     )
     .unwrap();
+}
+
+fn make_source_coverage_complete(root: &Path) {
+    let observations_path = root.join(".elements/elements.observations.jsonl");
+    let input = fs::read_to_string(&observations_path).unwrap();
+    let mut found_source_coverage = false;
+    let output = input
+        .lines()
+        .map(|line| {
+            let mut record = decode_v6_record(line).unwrap();
+            let is_source_coverage = matches!(&record, V6Record::ObservationCoverage(coverage)
+                if coverage
+                    .relationship_type_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == "elements.core/source_contains"));
+            if is_source_coverage {
+                if let V6Record::ObservationCoverage(coverage) = &mut record {
+                    coverage.state = CoverageState::Complete;
+                    coverage.limitations = None;
+                }
+                let content_witness = compute_v6_content_witness(&record).unwrap();
+                if let V6Record::ObservationCoverage(coverage) = &mut record {
+                    coverage.content_witness = content_witness;
+                }
+                found_source_coverage = true;
+            }
+            serde_json::to_string(&record).unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        found_source_coverage,
+        "scaffold should emit source coverage"
+    );
+    fs::write(observations_path, format!("{output}\n")).unwrap();
 }
 
 #[test]
@@ -108,6 +145,38 @@ fn fresh_agent_can_resolve_exact_path_without_writes_or_correspondence_review() 
     let missing: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
     assert_eq!(missing["state"], "indeterminate");
     assert_eq!(missing["reason"], "insufficient_current_coverage");
+}
+
+#[test]
+fn valid_complete_source_coverage_proves_missing_target() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("src.py"), "print('source')\n").unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    make_source_coverage_complete(root.path());
+
+    request(root.path(), "missing.py", "Create the planned source file.");
+    let resolved = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let resolved: serde_json::Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    assert_eq!(resolved["state"], "missing");
+    assert_eq!(resolved["reason"], "complete_coverage_no_match");
 }
 
 #[test]

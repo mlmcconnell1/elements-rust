@@ -52,7 +52,11 @@ the unchanged advisory for orientation.
 
 - one exact applicable candidate: `satisfied`;
 - more than one: `ambiguous`;
-- none with complete compatible source coverage: `missing`;
+- none with complete compatible source coverage: `missing`. For the v6
+  `ObservationCoverageRecord` contract, compatible source coverage is a
+  complete record at the current snapshot and project whose selector is
+  `elements.core/source_contains` or `elements.family/source` in the source
+  semantic plane;
 - none without complete compatible source coverage: `indeterminate`.
 
 Absence never becomes `missing` merely because a path is not present. A stale,

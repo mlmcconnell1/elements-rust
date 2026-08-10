@@ -6,6 +6,10 @@ use elements_schema::{
     compute_planned_correspondence_witness,
 };
 
+const SOURCE_SEMANTIC_PLANE: &str = "elements.plane/source";
+const SOURCE_CONTAINS_RELATIONSHIP: &str = "elements.core/source_contains";
+const SOURCE_RELATIONSHIP_FAMILY: &str = "elements.family/source";
+
 /// Resolves one exact planned source correspondence against current v6 observations.
 ///
 /// # Errors
@@ -60,8 +64,21 @@ pub fn resolve_planned_correspondence(
                 coverage.state == CoverageState::Complete
                     && coverage.snapshot == *current
                     && coverage.applicability.project_id == planned.applicability.project_id
-                    && coverage.relationship_type_id.is_none()
-                    && coverage.relationship_family_id.is_none()
+                    && coverage
+                        .applicability
+                        .semantic_plane
+                        .as_ref()
+                        .is_some_and(|plane| plane.as_str() == SOURCE_SEMANTIC_PLANE)
+                    && (coverage
+                        .relationship_type_id
+                        .as_ref()
+                        .is_some_and(|relationship| {
+                            relationship.as_str() == SOURCE_CONTAINS_RELATIONSHIP
+                        })
+                        || coverage
+                            .relationship_family_id
+                            .as_ref()
+                            .is_some_and(|family| family.as_str() == SOURCE_RELATIONSHIP_FAMILY))
             }
             _ => false,
         })
@@ -140,6 +157,7 @@ mod tests {
             "schema_version":"elements.observation_coverage/1.0", "record_type":"observation_coverage",
             "coverage_id":"coverage:source:test", "revision_id":"coverage:source:test:1", "revision":1,
             "content_witness":DIGEST_B, "state":"complete",
+            "relationship_type_id":"elements.core/source_contains",
             "applicability":{"project_id":"project:test","semantic_plane":"elements.plane/source"},
             "snapshot":{"snapshot_id":"snapshot:test","content_witness":DIGEST_A,"observed_at":"content-addressed","provider_id":"elements.test","input_witnesses":[DIGEST_A]},
             "provider_id":"elements.test", "analyzer_id":"elements.test", "analyzer_version":"1",
