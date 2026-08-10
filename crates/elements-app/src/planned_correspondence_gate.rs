@@ -50,6 +50,26 @@ pub struct PlannedCorrespondenceApplyResponse {
     pub receipt: PlannedCorrespondenceApplicationReceipt,
 }
 
+/// Loads the current applied v7 revisions for ordinary reconciliation.
+/// Missing storage is an honest empty set; malformed present storage fails.
+pub fn load_planned_correspondence_revisions(
+    repository_root: &Path,
+) -> Result<Vec<PlannedCorrespondenceRevision>, MachineError> {
+    let revisions = read_revisions(&read_optional(&store_path(repository_root))?)?;
+    let mut current = std::collections::BTreeMap::new();
+    for revision in revisions {
+        current
+            .entry(revision.planned_correspondence_id.to_string())
+            .and_modify(|existing: &mut PlannedCorrespondenceRevision| {
+                if revision.revision > existing.revision {
+                    *existing = revision.clone();
+                }
+            })
+            .or_insert(revision);
+    }
+    Ok(current.into_values().collect())
+}
+
 /// Builds an exact write-free v7 revision append plan.
 ///
 /// # Errors

@@ -132,12 +132,45 @@ pub fn resolve_planned_correspondence(
     planned: &PlannedCorrespondence,
     records: &[V6Record],
 ) -> Result<ResolvedCorrespondence, String> {
+    let snapshot = records.iter().find_map(|record| match record {
+        V6Record::ObservedElement(value)
+            if value.applicability.project_id == planned.applicability.project_id =>
+        {
+            Some(value.snapshot.clone())
+        }
+        _ => None,
+    });
+    resolve_planned_correspondence_with_snapshot(planned, records, snapshot.as_ref())
+}
+
+/// Resolves one planned correspondence against the caller's exact ordinary
+/// reconciliation snapshot. The operation remains read-only and does not
+/// persist the derived result.
+///
+/// # Errors
+///
+/// Returns a stable validation or serialization error when the planned input
+/// or derived resolution cannot be represented.
+pub fn resolve_planned_correspondence_at(
+    planned: &PlannedCorrespondence,
+    records: &[V6Record],
+    snapshot: &SnapshotWitness,
+) -> Result<ResolvedCorrespondence, String> {
+    resolve_planned_correspondence_with_snapshot(planned, records, Some(snapshot))
+}
+
+fn resolve_planned_correspondence_with_snapshot(
+    planned: &PlannedCorrespondence,
+    records: &[V6Record],
+    snapshot: Option<&SnapshotWitness>,
+) -> Result<ResolvedCorrespondence, String> {
     planned.validate()?;
     let mut observed = records
         .iter()
         .filter_map(|record| match record {
             V6Record::ObservedElement(value)
-                if value.applicability.project_id == planned.applicability.project_id =>
+                if value.applicability.project_id == planned.applicability.project_id
+                    && snapshot.is_none_or(|current| value.snapshot == *current) =>
             {
                 Some(value)
             }
@@ -149,7 +182,6 @@ pub fn resolve_planned_correspondence(
             .cmp(&right.id)
             .then(left.revision_id.cmp(&right.revision_id))
     });
-    let snapshot = observed.first().map(|value| value.snapshot.clone());
     let candidates = candidates_for_path(
         &observed,
         &planned.match_expectation,
@@ -157,7 +189,7 @@ pub fn resolve_planned_correspondence(
     );
     let (related_candidates, source_present, realized_split_output) =
         transition_evidence(&observed, planned);
-    let complete = snapshot.as_ref().is_some_and(|current| {
+    let complete = snapshot.is_some_and(|current| {
         has_complete_source_coverage(records, current, &planned.applicability.project_id)
     });
     let (state, reason) = match candidates.len() {
@@ -195,7 +227,7 @@ pub fn resolve_planned_correspondence(
         candidates,
         related_candidates,
         transition: planned.transition.clone(),
-        snapshot,
+        snapshot: snapshot.cloned(),
         advisory: planned.advisory.clone(),
     })
 }

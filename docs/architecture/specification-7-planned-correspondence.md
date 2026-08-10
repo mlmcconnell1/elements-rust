@@ -1,8 +1,8 @@
 # Specification 7: planned and resolved correspondence
 
-Status: implemented MVP proposal for agent review. Specification 6 remains the
-retained compatibility baseline while the broader multi-application v7 review
-and migration are completed.
+Status: implemented additive v7 surface. Specification 6 remains the retained
+compatibility baseline; reviewed v7 revisions are integrated through the
+unified read-only reconciliation projection without being decoded as v6.
 
 ## Problem
 
@@ -104,7 +104,19 @@ The reviewed lifecycle is:
 Exact retries are idempotent. A revision is never overwritten; later changes
 must name the immediate predecessor revision and its content witness. Resolving
 one planned record remains read-only and ephemeral by default; retention of a
-resolved result is a separate explicit workflow concern.
+resolved result is a separate explicit workflow concern. Once an accepted v7
+revision is applied, ordinary `reconcile` discovers every applicable current
+revision in one bounded operation and emits a
+`planned_correspondence_resolution` row alongside v6 reconciliation rows.
+The row carries the exact v7 revision witness and any typed
+`v6_correspondence` or `physical_placement` conflict; consumers branch on the
+conflict kind and reason identity rather than parsing explanatory text.
+
+Bare `reconcile` does not write either the v7 store or a resolved result. An
+explicit `--explainable`, `--bundle`, or `--retain` workflow includes the v7
+revision and derived resolution in the selected evidence bundle. Checkpoint
+promotion preserves that evidence as part of the bundle while keeping the v7
+revision family separate from `elements.v6.jsonl`.
 
 ```bash
 elements-rust scaffold --repo .
@@ -113,21 +125,21 @@ elements-rust correspondence resolve-planned \
 ```
 
 Resolution requires no approval, retention, copied snapshot witness, or manual
-candidate selection. Durable authoring and lifecycle mutation will use the
-reviewed architecture gate after MVP dogfood; they must not make routine
-resolution more burdensome.
+candidate selection. Durable authoring and lifecycle mutation use the reviewed
+architecture gate; routine resolution remains bounded and read-only.
 
 ## Version and migration boundary
 
-These contracts are an additive Specification 7 surface. The MVP planned input
-is not yet canonically retained; it becomes reviewed normative authority only
-after the deferred decision-gate integration. Existing v6 records
+These contracts are an additive Specification 7 surface. Applied v7 planned
+inputs are canonically retained in their own append-only store and are
+discovered by the ordinary reconciliation surface. Existing v6 records
 and content witnesses remain byte-identical and readable. A v6 correspondence
 is not reinterpreted as planned correspondence, and a planned correspondence is
 not incomplete v6 evidence. Future canonical retention must advertise the new
 record schemas independently, append revisions rather than rewrite history,
-and define typed conflicts with explicit v6 correspondence and source-plane
-placement.
+and preserve typed conflicts with explicit v6 correspondence and source-plane
+placement. Bundle and checkpoint consumers accept the optional typed v7
+evidence section while continuing to treat v6 authority as independent.
 
 Move, split, merge, identity-continuity, selector, cardinality beyond exactly
 one, and reviewed durable-retention semantics are deferred until the exact-path

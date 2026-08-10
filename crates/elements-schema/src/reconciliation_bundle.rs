@@ -8,8 +8,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ApplicabilityContext, ContentWitness, ElementChangeLedgerRecord, ProjectId,
-    ReconciliationRecord, SnapshotWitness, V6Identity, V6Record,
+    ApplicabilityContext, ContentWitness, ElementChangeLedgerRecord, PlannedCorrespondenceEvidence,
+    ProjectId, ReconciliationRecord, SnapshotWitness, V6Identity, V6Record,
 };
 
 /// Wire contract for a self-contained ephemeral reconciliation run.
@@ -64,6 +64,8 @@ pub struct EphemeralReconciliationBundle {
     pub supporting_records: Vec<V6Record>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub change_records: Vec<ElementChangeLedgerRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_correspondence_evidence: Option<PlannedCorrespondenceEvidence>,
     pub content_witness: ContentWitness,
 }
 
@@ -160,6 +162,22 @@ impl EphemeralReconciliationBundle {
             (left.native_id(), change_record_kind(left))
                 .cmp(&(right.native_id(), change_record_kind(right)))
         });
+        if let Some(evidence) = &mut self.planned_correspondence_evidence {
+            evidence.revisions.sort_by(|left, right| {
+                (left.planned_correspondence_id.as_str(), left.revision)
+                    .cmp(&(right.planned_correspondence_id.as_str(), right.revision))
+            });
+            evidence.resolutions.sort_by(|left, right| {
+                (
+                    left.resolved.planned_correspondence_id.as_str(),
+                    left.planned_correspondence_revision_id.as_str(),
+                )
+                    .cmp(&(
+                        right.resolved.planned_correspondence_id.as_str(),
+                        right.planned_correspondence_revision_id.as_str(),
+                    ))
+            });
+        }
     }
 
     /// Validates the complete bundle using the normative limits.
@@ -308,8 +326,57 @@ pub fn validate_reconciliation_bundle_with_limits(
     validate_envelope(bundle, limits, &mut result);
     validate_records(bundle, &mut result);
     validate_changes(bundle, &mut result);
+    validate_planned_correspondence_evidence(bundle, &mut result);
     result.sort();
     result
+}
+
+fn validate_planned_correspondence_evidence(
+    bundle: &EphemeralReconciliationBundle,
+    result: &mut ReconciliationBundleValidationResult,
+) {
+    let Some(evidence) = &bundle.planned_correspondence_evidence else {
+        return;
+    };
+    let revisions = evidence
+        .revisions
+        .iter()
+        .map(|revision| revision.planned_correspondence_id.as_str())
+        .collect::<BTreeSet<_>>();
+    for (index, revision) in evidence.revisions.iter().enumerate() {
+        if let Err(error) = revision.validate() {
+            result.error(
+                ReconciliationBundleValidationCode::InvalidSupportingRecord,
+                format!("planned_correspondence_evidence.revisions[{index}]"),
+                error,
+            );
+        }
+        if revision.record.applicability.project_id != bundle.project_id {
+            result.error(
+                ReconciliationBundleValidationCode::ProjectMismatch,
+                format!("planned_correspondence_evidence.revisions[{index}].applicability"),
+                "must equal bundle project_id",
+            );
+        }
+    }
+    for (index, resolution) in evidence.resolutions.iter().enumerate() {
+        if !revisions.contains(resolution.resolved.planned_correspondence_id.as_str()) {
+            result.error(
+                ReconciliationBundleValidationCode::BrokenReference,
+                format!("planned_correspondence_evidence.resolutions[{index}]"),
+                "resolution references an absent planned correspondence revision",
+            );
+        }
+        if resolution.resolved.planned_correspondence_witness
+            != resolution.planned_correspondence_witness
+        {
+            result.error(
+                ReconciliationBundleValidationCode::InvalidSupportingRecord,
+                format!("planned_correspondence_evidence.resolutions[{index}]"),
+                "resolution witness must match its wrapper witness",
+            );
+        }
+    }
 }
 
 fn validate_envelope(
@@ -971,6 +1038,7 @@ mod tests {
             reconciliations: vec![reconciliation],
             supporting_records,
             change_records: Vec::new(),
+            planned_correspondence_evidence: None,
             content_witness: witness('0'),
         };
         bundle.canonicalize();

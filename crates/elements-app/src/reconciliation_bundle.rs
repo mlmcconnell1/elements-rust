@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use elements_schema::{
     ContentWitness, ElementChangeLedgerRecord, EphemeralReconciliationBundle,
-    ReconciliationBundleProducer, ReconciliationBundleRequest, ReconciliationBundleRetention,
-    ReconciliationRecord, V6Identity, V6Record, compute_reconciliation_bundle_content_witness,
-    compute_reconciliation_bundle_id, compute_reconciliation_bundle_request_witness,
-    compute_reconciliation_bundle_run_id,
+    PlannedCorrespondenceEvidence, ReconciliationBundleProducer, ReconciliationBundleRequest,
+    ReconciliationBundleRetention, ReconciliationRecord, V6Identity, V6Record,
+    compute_reconciliation_bundle_content_witness, compute_reconciliation_bundle_id,
+    compute_reconciliation_bundle_request_witness, compute_reconciliation_bundle_run_id,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ use crate::{
     ErrorKind, MachineError,
     workflow_v6::{
         ReconciliationProjection, V6ArchitectureEvaluator, WorkflowDataset,
-        WorkflowOperationRequest, WorkflowRequest, WorkflowResponse, execute_dataset,
+        WorkflowOperationRequest, WorkflowRequest, WorkflowResponse,
     },
 };
 
@@ -48,6 +48,26 @@ pub fn build_reconciliation_bundle(
     dataset: WorkflowDataset<'_>,
     request: &WorkflowRequest,
 ) -> Result<ReconciliationBundleBuild, MachineError> {
+    build_reconciliation_bundle_with_planned(dataset, &[], request)
+}
+
+/// Builds a self-contained ephemeral bundle for the unified v6/v7 reconcile
+/// surface. v7 revisions remain separately typed evidence in the bundle.
+#[allow(clippy::too_many_lines)]
+pub fn build_unified_reconciliation_bundle(
+    dataset: WorkflowDataset<'_>,
+    planned_correspondences: &[elements_schema::PlannedCorrespondenceRevision],
+    request: &WorkflowRequest,
+) -> Result<ReconciliationBundleBuild, MachineError> {
+    build_reconciliation_bundle_with_planned(dataset, planned_correspondences, request)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_reconciliation_bundle_with_planned(
+    dataset: WorkflowDataset<'_>,
+    planned_correspondences: &[elements_schema::PlannedCorrespondenceRevision],
+    request: &WorkflowRequest,
+) -> Result<ReconciliationBundleBuild, MachineError> {
     let WorkflowOperationRequest::Reconcile {
         applicability,
         snapshot,
@@ -62,7 +82,13 @@ pub fn build_reconciliation_bundle(
 
     // This is the public workflow validation boundary and produces the normal
     // response without changing its established paging semantics.
-    let response = execute_dataset(dataset, request)?;
+    let response = crate::workflow_v6::execute_unified_dataset(
+        crate::workflow_v6::UnifiedWorkflowDataset {
+            v6: dataset,
+            planned_correspondences,
+        },
+        request,
+    )?;
     let evaluator = V6ArchitectureEvaluator::new(dataset)?;
     let reconciliation_items =
         evaluator.reconcile(applicability, snapshot, producer_version, evaluated_at)?;
@@ -81,12 +107,20 @@ pub fn build_reconciliation_bundle(
 
     let supporting_records = evidence_closure(dataset.v6_records, &reconciliations);
     let change_records = matching_change_closure(dataset.change_records, &reconciliations);
-    let source_content_witness =
-        ContentWitness::new(evaluator.source_content_witness()).map_err(|error| {
+    let base_source_content_witness = ContentWitness::new(evaluator.source_content_witness())
+        .map_err(|error| {
             internal(format!(
                 "shared evaluator returned an invalid source witness: {error}"
             ))
         })?;
+    let source_content_witness =
+        unified_source_content_witness(&base_source_content_witness, planned_correspondences)?;
+    let planned_resolutions = crate::workflow_v6::resolve_planned_correspondences(
+        dataset.v6_records,
+        planned_correspondences,
+        applicability,
+        snapshot,
+    )?;
 
     let request_id = content_identity(
         "reconciliation-request",
@@ -137,6 +171,12 @@ pub fn build_reconciliation_bundle(
         reconciliations,
         supporting_records,
         change_records,
+        planned_correspondence_evidence: (!planned_correspondences.is_empty()).then(|| {
+            PlannedCorrespondenceEvidence {
+                revisions: planned_correspondences.to_vec(),
+                resolutions: planned_resolutions,
+            }
+        }),
         content_witness: zero_witness()?,
     };
     bundle.canonicalize();
@@ -478,6 +518,22 @@ fn zero_witness() -> Result<ContentWitness, MachineError> {
         .map_err(|error| internal(format!("construct bundle witness placeholder: {error}")))
 }
 
+fn unified_source_content_witness(
+    v6_witness: &ContentWitness,
+    planned: &[elements_schema::PlannedCorrespondenceRevision],
+) -> Result<ContentWitness, MachineError> {
+    if planned.is_empty() {
+        return Ok(v6_witness.clone());
+    }
+    let bytes = serde_json::to_vec(&(v6_witness, planned))
+        .map_err(|error| internal(format!("serialize unified source witness: {error}")))?;
+    let mut digest = Sha256::new();
+    digest.update(b"elements.reconciliation.unified-source/1\0");
+    digest.update(bytes);
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+        .map_err(|error| internal(format!("construct unified source witness: {error}")))
+}
+
 fn content_identity(
     prefix: &str,
     domain: &[u8],
@@ -510,7 +566,7 @@ mod tests {
     use super::*;
     use crate::workflow_v6::{
         MAX_WORKFLOW_PAGE_BYTES, MAX_WORKFLOW_PAGE_TOKENS, WORKFLOW_SCHEMA_VERSION, WorkflowDetail,
-        WorkflowOperationRequest, WorkflowPageRequest, WorkflowRole,
+        WorkflowOperationRequest, WorkflowPageRequest, WorkflowRole, execute_dataset,
     };
 
     const GOLDEN: &str = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl");

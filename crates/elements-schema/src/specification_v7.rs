@@ -105,6 +105,50 @@ pub struct ResolvedCorrespondence {
     pub advisory: Option<String>,
 }
 
+/// Why a retained v7 correspondence cannot be treated as an unqualified
+/// answer by the unified reconciliation surface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedCorrespondenceConflictKind {
+    V6Correspondence,
+    PhysicalPlacement,
+}
+
+/// Typed conflict between v7 planned correspondence and another architecture
+/// evidence family. The message is explanatory only; consumers branch on kind.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceConflict {
+    pub kind: PlannedCorrespondenceConflictKind,
+    pub planned_correspondence_id: V6Identity,
+    pub planned_assertion_id: V6Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v6_correspondence_revision_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_element_id: Option<V6Identity>,
+    pub reason: V6Identity,
+}
+
+/// Unified ordinary-reconcile evidence for one accepted retained v7 revision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceResolution {
+    pub planned_correspondence_revision_id: V6Identity,
+    pub planned_correspondence_witness: ContentWitness,
+    pub resolved: ResolvedCorrespondence,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<PlannedCorrespondenceConflict>,
+}
+
+/// Explicitly retained v7 inputs and derived results carried by a selected
+/// ephemeral bundle. This is evidence, never a second v6 authority.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceEvidence {
+    pub revisions: Vec<PlannedCorrespondenceRevision>,
+    pub resolutions: Vec<PlannedCorrespondenceResolution>,
+}
+
 /// One immutable reviewed revision in the canonical v7 planned-correspondence store.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

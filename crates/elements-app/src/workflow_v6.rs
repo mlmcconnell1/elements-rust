@@ -19,9 +19,11 @@ use elements_schema::{
     ApplicabilityContext, AssertionEndpoint, AssertionLifecycle, AssertionStrength, ContentWitness,
     CorrespondenceRevision, ElementChangeLedgerRecord, LensDefinition, ObservationCoverageRecord,
     ObservedElementRecord, ObservedRelationshipRecord, PlacementMatch,
-    PlannedArchitectureAssertion, PlannedAssertionTarget, ReconciliationAspect,
-    ReconciliationRecord, ReconciliationState, RelationshipMatch, RelationshipTypeDefinition,
-    SnapshotWitness, V6Identity, V6Provenance, V6Record, V6ValidationCode, validate_v6_records,
+    PlannedArchitectureAssertion, PlannedAssertionTarget, PlannedCorrespondenceConflict,
+    PlannedCorrespondenceConflictKind, PlannedCorrespondenceResolution,
+    PlannedCorrespondenceRevision, ReconciliationAspect, ReconciliationRecord, ReconciliationState,
+    RelationshipMatch, RelationshipTypeDefinition, SnapshotWitness, V6Identity, V6Provenance,
+    V6Record, V6ValidationCode, validate_v6_records,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -472,6 +474,7 @@ pub enum WorkflowItem {
     Correspondence(CorrespondenceRevision),
     Reconciliation(ReconciliationRecord),
     ReconciliationProjection(ReconciliationProjection),
+    PlannedCorrespondenceResolution(PlannedCorrespondenceResolution),
     ElementChange(ElementChangeLedgerRecord),
     ArchitectureProposalPreview(ArchitectureProposalPreview),
     Explanation(String),
@@ -501,6 +504,14 @@ pub struct WorkflowResponse {
 pub struct WorkflowDataset<'a> {
     pub v6_records: &'a [V6Record],
     pub change_records: &'a [ElementChangeLedgerRecord],
+}
+
+/// The v6 workflow authority plus the separately retained v7 correspondence
+/// revisions used by the unified ordinary reconcile surface.
+#[derive(Clone, Copy, Debug)]
+pub struct UnifiedWorkflowDataset<'a> {
+    pub v6: WorkflowDataset<'a>,
+    pub planned_correspondences: &'a [PlannedCorrespondenceRevision],
 }
 
 impl<'a> WorkflowDataset<'a> {
@@ -661,11 +672,31 @@ pub fn execute_dataset(
     dataset: WorkflowDataset<'_>,
     request: &WorkflowRequest,
 ) -> Result<WorkflowResponse, MachineError> {
+    execute_dataset_with_planned(dataset, &[], request)
+}
+
+/// Executes the ordinary workflow while also projecting accepted retained v7
+/// planned-correspondence revisions. Resolution remains ephemeral.
+pub fn execute_unified_dataset(
+    dataset: UnifiedWorkflowDataset<'_>,
+    request: &WorkflowRequest,
+) -> Result<WorkflowResponse, MachineError> {
+    execute_dataset_with_planned(dataset.v6, dataset.planned_correspondences, request)
+}
+
+fn execute_dataset_with_planned(
+    dataset: WorkflowDataset<'_>,
+    planned_correspondences: &[PlannedCorrespondenceRevision],
+    request: &WorkflowRequest,
+) -> Result<WorkflowResponse, MachineError> {
     validate_request(request)?;
     let evaluator = V6ArchitectureEvaluator::new(dataset)?;
     let records = dataset.v6_records;
     let operation = request.operation.operation();
-    let source_content_witness = evaluator.source_content_witness().to_owned();
+    let source_content_witness = unified_source_content_witness(
+        evaluator.source_content_witness(),
+        planned_correspondences,
+    )?;
     let mut omissions = Vec::new();
     let mut preview_digest = None;
     let mut items = match &request.operation {
@@ -704,6 +735,19 @@ pub fn execute_dataset(
             lens_items(records, lens_id, request.detail)?
         }
     };
+    if let WorkflowOperationRequest::Reconcile {
+        applicability,
+        snapshot,
+        ..
+    } = &request.operation
+    {
+        items.extend(planned_correspondence_items(
+            records,
+            planned_correspondences,
+            applicability,
+            snapshot,
+        )?);
+    }
     items.sort_by_key(item_sort_key);
     let missing_correspondence_count = items
         .iter()
@@ -1597,6 +1641,141 @@ fn reconcile_items(
     })
 }
 
+fn planned_correspondence_items(
+    records: &[V6Record],
+    revisions: &[PlannedCorrespondenceRevision],
+    applicability: &ApplicabilityContext,
+    snapshot: &SnapshotWitness,
+) -> Result<Vec<WorkflowItem>, MachineError> {
+    resolve_planned_correspondences(records, revisions, applicability, snapshot).map(|values| {
+        values
+            .into_iter()
+            .map(WorkflowItem::PlannedCorrespondenceResolution)
+            .collect()
+    })
+}
+
+/// Resolves every current applicable retained v7 revision without workflow
+/// paging. Bundle construction uses this complete bounded authority set.
+pub(crate) fn resolve_planned_correspondences(
+    records: &[V6Record],
+    revisions: &[PlannedCorrespondenceRevision],
+    applicability: &ApplicabilityContext,
+    snapshot: &SnapshotWitness,
+) -> Result<Vec<PlannedCorrespondenceResolution>, MachineError> {
+    let mut current = BTreeMap::<String, &PlannedCorrespondenceRevision>::new();
+    for revision in revisions {
+        revision.validate().map_err(|error| invalid(&error))?;
+        if revision.record.applicability.project_id != applicability.project_id {
+            continue;
+        }
+        current
+            .entry(revision.planned_correspondence_id.to_string())
+            .and_modify(|existing| {
+                if revision.revision > existing.revision {
+                    *existing = revision;
+                }
+            })
+            .or_insert(revision);
+    }
+
+    current
+        .into_values()
+        .map(|revision| {
+            let resolved =
+                elements_core::planned_correspondence::resolve_planned_correspondence_at(
+                    &revision.record,
+                    records,
+                    snapshot,
+                )
+                .map_err(|error| {
+                    invalid(&format!("resolve retained planned correspondence: {error}"))
+                })?;
+            let mut conflicts = Vec::new();
+
+            for correspondence in records.iter().filter_map(|record| match record {
+                V6Record::Correspondence(value)
+                    if value.planned_assertion_id == revision.record.planned_assertion_id
+                        && value.snapshot == *snapshot
+                        && value.applicability.project_id == applicability.project_id =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            }) {
+                if let Some(primary) = &correspondence.selected_primary_element_id {
+                    let v7_matches = resolved
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.observed_element_id == *primary);
+                    if !v7_matches {
+                        conflicts.push(PlannedCorrespondenceConflict {
+                            kind: PlannedCorrespondenceConflictKind::V6Correspondence,
+                            planned_correspondence_id: revision
+                                .record
+                                .planned_correspondence_id
+                                .clone(),
+                            planned_assertion_id: revision.record.planned_assertion_id.clone(),
+                            v6_correspondence_revision_id: Some(correspondence.revision_id.clone()),
+                            observed_element_id: Some(primary.clone()),
+                            reason: V6Identity::new("v6_selected_primary_disagrees")
+                                .expect("static conflict reason is valid"),
+                        });
+                    }
+                }
+            }
+
+            let placement_revision_ids = records
+                .iter()
+                .filter_map(|record| match record {
+                    V6Record::PlannedAssertion(value)
+                        if value.assertion_id == revision.record.planned_assertion_id
+                            && matches!(value.target, PlannedAssertionTarget::Placement { .. }) =>
+                    {
+                        Some(value.id.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            let placement_is_satisfied = records.iter().any(|record| match record {
+                V6Record::Reconciliation(value)
+                    if placement_revision_ids.contains(&value.planned_assertion_revision_id)
+                        && value.snapshot == *snapshot
+                        && value.applicability.project_id == applicability.project_id
+                        && value.state == ReconciliationState::Satisfied
+                        && value.subcode.as_str().starts_with("placement.") =>
+                {
+                    true
+                }
+                _ => false,
+            });
+            if placement_is_satisfied
+                && resolved.state != elements_schema::ResolvedCorrespondenceState::Satisfied
+            {
+                conflicts.push(PlannedCorrespondenceConflict {
+                    kind: PlannedCorrespondenceConflictKind::PhysicalPlacement,
+                    planned_correspondence_id: revision.record.planned_correspondence_id.clone(),
+                    planned_assertion_id: revision.record.planned_assertion_id.clone(),
+                    v6_correspondence_revision_id: None,
+                    observed_element_id: resolved
+                        .candidates
+                        .first()
+                        .map(|value| value.observed_element_id.clone()),
+                    reason: V6Identity::new("v6_physical_placement_disagrees")
+                        .expect("static conflict reason is valid"),
+                });
+            }
+
+            Ok(PlannedCorrespondenceResolution {
+                planned_correspondence_revision_id: revision.revision_id.clone(),
+                planned_correspondence_witness: revision.content_witness.clone(),
+                resolved,
+                conflicts,
+            })
+        })
+        .collect()
+}
+
 fn explanation_items(
     records: &[V6Record],
     change_records: &[ElementChangeLedgerRecord],
@@ -2082,6 +2261,12 @@ fn direct_retrieval_trace(item: &WorkflowItem) -> Option<RetrievalTrace> {
             value.record.revision_id.as_str(),
             value.record.content_witness.as_str(),
         )),
+        WorkflowItem::PlannedCorrespondenceResolution(value) => Some((
+            "planned_correspondence_revision",
+            value.resolved.planned_correspondence_id.as_str(),
+            value.planned_correspondence_revision_id.as_str(),
+            value.planned_correspondence_witness.as_str(),
+        )),
         WorkflowItem::ArchitectureProjection(_)
         | WorkflowItem::ConciseReconciliationProjection(_)
         | WorkflowItem::ElementChange(_)
@@ -2118,6 +2303,21 @@ fn domain_witness(domain: &[u8], bytes: &[u8]) -> String {
     format!("sha256:{:x}", digest.finalize())
 }
 
+fn unified_source_content_witness(
+    v6_witness: &str,
+    planned: &[PlannedCorrespondenceRevision],
+) -> Result<String, MachineError> {
+    if planned.is_empty() {
+        return Ok(v6_witness.to_owned());
+    }
+    let bytes = serde_json::to_vec(&(v6_witness, planned))
+        .map_err(|error| internal(format!("serialize unified source witness: {error}")))?;
+    Ok(domain_witness(
+        b"elements.reconciliation.unified-source/1\0",
+        &bytes,
+    ))
+}
+
 fn item_sort_key(item: &WorkflowItem) -> (u8, String, String) {
     match item {
         WorkflowItem::ArchitectureProjection(value) => {
@@ -2150,6 +2350,11 @@ fn item_sort_key(item: &WorkflowItem) -> (u8, String, String) {
             6,
             value.reconciliation_revision_id.to_string(),
             value.planned_assertion_revision_id.to_string(),
+        ),
+        WorkflowItem::PlannedCorrespondenceResolution(value) => (
+            7,
+            value.resolved.planned_correspondence_id.to_string(),
+            value.planned_correspondence_revision_id.to_string(),
         ),
         WorkflowItem::ObservedElement(value) => {
             (8, value.id.to_string(), value.revision_id.to_string())
@@ -2449,7 +2654,9 @@ fn internal(message: impl Into<String>) -> MachineError {
 
 #[cfg(test)]
 mod tests {
-    use elements_schema::{V6Record, compute_v6_content_witness};
+    use elements_schema::{
+        PlannedCorrespondence, PlannedSourceMatch, V6Record, compute_v6_content_witness,
+    };
 
     use super::*;
 
@@ -2532,6 +2739,104 @@ mod tests {
         observed.content_witness =
             compute_v6_content_witness(&V6Record::ObservedElement(observed.clone())).unwrap();
         observed
+    }
+
+    #[test]
+    fn unified_reconcile_projects_retained_v7_resolution_ephemerally() {
+        let mut records = records();
+        let mut observed: ObservedElementRecord = serde_json::from_value(serde_json::json!({
+            "schema_version": "elements.graph/2.0",
+            "record_type": "observed_element",
+            "id": "el:unified",
+            "revision_id": "observed:unified:1",
+            "element_kind": "file",
+            "name": "service.py",
+            "semantic_locator": {
+                "kind": "file",
+                "language": "python",
+                "repo_relative_path": "src/service.py"
+            },
+            "source_fragments": [],
+            "content_witness": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "snapshot": {
+                "snapshot_id": "snapshot:test",
+                "content_witness": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "observed_at": "2026-07-27T12:05:00Z",
+                "provider_id": "elements",
+                "input_witnesses": ["sha256:2222222222222222222222222222222222222222222222222222222222222222"]
+            },
+            "applicability": {"project_id": "project:test", "semantic_plane": "semantic"},
+            "provenance": {"kind": "observed", "actor": "analyzer:python"},
+            "recorded_at": "2026-07-27T12:05:00Z"
+        }))
+        .unwrap();
+        observed.content_witness =
+            compute_v6_content_witness(&V6Record::ObservedElement(observed.clone())).unwrap();
+        records.push(V6Record::ObservedElement(observed.clone()));
+        let locator = observed.semantic_locator.clone().unwrap();
+        let planned = PlannedCorrespondence {
+            schema_version: elements_schema::PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+            record_type: "planned_correspondence".into(),
+            planned_correspondence_id: V6Identity::new("planned-correspondence:unified").unwrap(),
+            planned_assertion_id: V6Identity::new("plan:unified").unwrap(),
+            applicability: serde_json::from_value(serde_json::json!({
+                "project_id": "project:test"
+            }))
+            .unwrap(),
+            match_expectation: PlannedSourceMatch {
+                element_kind: observed.element_kind,
+                repo_relative_path: V6Identity::new(locator.repo_relative_path).unwrap(),
+                language: Some(V6Identity::new(locator.language).unwrap()),
+            },
+            transition: None,
+            advisory: Some("guide only".into()),
+        };
+        let revision = PlannedCorrespondenceRevision {
+            record_type: "planned_correspondence_revision".into(),
+            schema_version: elements_schema::PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+            planned_correspondence_id: planned.planned_correspondence_id.clone(),
+            revision_id: V6Identity::new("planned-correspondence-revision:unified:1").unwrap(),
+            revision: 1,
+            content_witness: elements_schema::compute_planned_correspondence_witness(&planned)
+                .unwrap(),
+            previous_revision_id: None,
+            previous_content_witness: None,
+            record: planned,
+        };
+        let snapshot = records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.snapshot.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let response = execute_unified_dataset(
+            UnifiedWorkflowDataset {
+                v6: WorkflowDataset::records_only(&records),
+                planned_correspondences: std::slice::from_ref(&revision),
+            },
+            &request(WorkflowOperationRequest::Reconcile {
+                applicability: serde_json::from_value(serde_json::json!({
+                    "project_id": "project:test",
+                    "semantic_plane": "semantic"
+                }))
+                .unwrap(),
+                snapshot,
+                producer_version: V6Identity::new("elements.test/reconcile").unwrap(),
+                evaluated_at: V6Identity::new("2026-08-10T00:00:00Z").unwrap(),
+            }),
+        )
+        .unwrap();
+        let row = response.items.iter().find_map(|item| match item {
+            WorkflowItem::PlannedCorrespondenceResolution(value) => Some(value),
+            _ => None,
+        });
+        assert!(row.is_some());
+        assert!(row.unwrap().conflicts.is_empty());
+        assert!(response
+            .items
+            .iter()
+            .all(|item| !matches!(item, WorkflowItem::Reconciliation(value) if value.record_type == "resolved_correspondence")));
     }
 
     fn finalize_reconciliation(mut reconciliation: ReconciliationRecord) -> ReconciliationRecord {

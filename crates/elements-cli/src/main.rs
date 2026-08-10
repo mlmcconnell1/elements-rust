@@ -2676,10 +2676,16 @@ fn execute_primary_workflow_response(
     working_directory: &Path,
 ) -> Result<arch_app::workflow_v6::WorkflowResponse, MachineError> {
     let dataset = load_primary_workflow_dataset(options, working_directory)?;
-    arch_app::workflow_v6::execute_dataset(
-        arch_app::workflow_v6::WorkflowDataset {
-            v6_records: &dataset.v6_records,
-            change_records: &dataset.change_records,
+    let planned = arch_app::planned_correspondence_gate::load_planned_correspondence_revisions(
+        &primary_workflow_artifact_root(options, working_directory),
+    )?;
+    arch_app::workflow_v6::execute_unified_dataset(
+        arch_app::workflow_v6::UnifiedWorkflowDataset {
+            v6: arch_app::workflow_v6::WorkflowDataset {
+                v6_records: &dataset.v6_records,
+                change_records: &dataset.change_records,
+            },
+            planned_correspondences: &planned,
         },
         request,
     )
@@ -2858,11 +2864,15 @@ fn run_primary_reconcile(
     }
 
     let dataset = load_primary_workflow_dataset(&options.artifacts, working_directory)?;
-    let mut built = arch_app::reconciliation_bundle::build_reconciliation_bundle(
+    let planned = arch_app::planned_correspondence_gate::load_planned_correspondence_revisions(
+        &primary_workflow_artifact_root(&options.artifacts, working_directory),
+    )?;
+    let mut built = arch_app::reconciliation_bundle::build_unified_reconciliation_bundle(
         arch_app::workflow_v6::WorkflowDataset {
             v6_records: &dataset.v6_records,
             change_records: &dataset.change_records,
         },
+        &planned,
         &request,
     )?;
     let stored = if let Some(path) = options.bundle.as_deref() {
@@ -2920,11 +2930,15 @@ fn run_primary_retain(
         };
         validate_primary_workflow_operation(&request, PrimaryWorkflowOperation::Reconcile)?;
         let dataset = load_primary_workflow_dataset(&options.artifacts, working_directory)?;
-        arch_app::reconciliation_bundle::build_reconciliation_bundle(
+        let planned = arch_app::planned_correspondence_gate::load_planned_correspondence_revisions(
+            &repository_root,
+        )?;
+        arch_app::reconciliation_bundle::build_unified_reconciliation_bundle(
             arch_app::workflow_v6::WorkflowDataset {
                 v6_records: &dataset.v6_records,
                 change_records: &dataset.change_records,
             },
+            &planned,
             &request,
         )?
         .bundle

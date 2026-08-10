@@ -1650,7 +1650,7 @@ pub fn capability_document_for(
             },
             CapabilityRecipe {
                 recipe_id: "brownfield.planned-correspondence-check",
-                description: "Check one structured exact-path or brownfield transition expectation against current observations without retaining evidence or requiring review.",
+                description: "Check one structured exact-path or brownfield transition expectation against current observations without retaining evidence or requiring review; accepted retained v7 revisions also appear on ordinary reconcile.",
                 steps: vec![CapabilityRecipeStep {
                     sequence: 1,
                     operation_id: "architecture.correspondence.resolve_planned",
@@ -1685,11 +1685,19 @@ pub fn capability_document_for(
                         purpose: "Append the accepted v7 revision with exact stale checks and an immutable receipt.",
                         required_before: vec!["architecture.planned_correspondence.approve"],
                     },
+                    CapabilityRecipeStep {
+                        sequence: 4,
+                        operation_id: "architecture.reconcile",
+                        purpose: "Resolve all applicable accepted v7 revisions alongside ordinary v6 reconciliation; derived rows remain ephemeral unless a bundle or checkpoint is explicitly selected.",
+                        required_before: vec!["architecture.planned_correspondence.apply"],
+                    },
                 ],
                 decision_boundaries: vec![
                     "v7 planned-correspondence revisions are stored separately from elements.v6.jsonl",
                     "planning and review never materialize a revision",
                     "ordinary planned-correspondence resolution remains ephemeral unless explicitly retained by a later workflow",
+                    "v7 evidence remains a separate typed authority family and does not become a v6 record",
+                    "v6 correspondence or physical-placement disagreement is returned as a typed conflict",
                 ],
             },
         ],
