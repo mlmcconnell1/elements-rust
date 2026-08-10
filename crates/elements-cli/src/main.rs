@@ -2320,6 +2320,12 @@ fn primary_dispatch(
             } else {
                 arch_app::structural_output::StructuralDetail::Concise
             },
+            maximum_items: (projection.operation_id == "structural.current").then(|| {
+                arch_app::operation_registry::operation(projection.operation_id)
+                    .expect("registered structural.current operation")
+                    .bounds
+                    .maximum_items
+            }),
             maximum_bytes: projection
                 .maximum_bytes
                 .unwrap_or(arch_app::structural_output::DEFAULT_STRUCTURAL_OUTPUT_BYTES),

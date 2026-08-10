@@ -67,6 +67,11 @@ impl StructuralDetail {
 pub struct StructuralProjectionRequest {
     #[serde(default)]
     pub detail: StructuralDetail,
+    /// Optional item-count cap requested by a transport. Callers that expose
+    /// registry-bounded item paging validate this against the operation's
+    /// maximum before projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_items: Option<usize>,
     #[serde(default = "default_output_bytes")]
     pub maximum_bytes: usize,
     #[serde(default)]
@@ -77,6 +82,7 @@ impl Default for StructuralProjectionRequest {
     fn default() -> Self {
         Self {
             detail: StructuralDetail::Concise,
+            maximum_items: None,
             maximum_bytes: DEFAULT_STRUCTURAL_OUTPUT_BYTES,
             continuation: None,
         }
@@ -132,12 +138,12 @@ pub fn project_structural_result(
     freshness: &StructuralFreshness,
     request: &StructuralProjectionRequest,
 ) -> Result<StructuralResponseEnvelope, MachineError> {
-    if operation_registry::operation(operation_id).is_none() {
-        return Err(invalid_projection(
+    let operation = operation_registry::operation(operation_id).ok_or_else(|| {
+        invalid_projection(
             "STRUCTURAL_OPERATION_UNKNOWN",
             format!("unknown structural operation {operation_id:?}"),
-        ));
-    }
+        )
+    })?;
     if !(MIN_STRUCTURAL_OUTPUT_BYTES..=MAX_OPERATION_OUTPUT_BYTES).contains(&request.maximum_bytes)
     {
         return Err(invalid_projection(
@@ -146,6 +152,15 @@ pub fn project_structural_result(
                 "maximum_bytes must be between {MIN_STRUCTURAL_OUTPUT_BYTES} and {MAX_OPERATION_OUTPUT_BYTES}"
             ),
         ));
+    }
+    if let Some(maximum_items) = request.maximum_items {
+        let maximum_allowed = operation.bounds.maximum_items;
+        if !(1..=maximum_allowed).contains(&maximum_items) {
+            return Err(invalid_projection(
+                "STRUCTURAL_ITEM_BOUNDS",
+                format!("maximum_items must be between 1 and {maximum_allowed}"),
+            ));
+        }
     }
 
     let result_witness = result_witness(authoritative_result)?;
@@ -186,10 +201,11 @@ fn bounded_page(
         ));
     }
 
+    let maximum_items = request.maximum_items.unwrap_or(usize::MAX);
     let mut returned_items = if units.is_empty() {
         1
     } else {
-        total_items.saturating_sub(offset)
+        total_items.saturating_sub(offset).min(maximum_items)
     };
     loop {
         let next_offset = offset.saturating_add(returned_items);

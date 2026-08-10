@@ -402,11 +402,17 @@ pub fn execute(
         Ok(result) => result,
         Err(error) => return from_machine_error(operation_id, &error),
     };
+    let mut projection = request.projection.clone();
+    if operation_id == OperationId::StructuralCurrent.as_str() && projection.maximum_items.is_none()
+    {
+        projection.maximum_items = operation_registry::operation(operation_id)
+            .map(|operation| operation.bounds.maximum_items);
+    }
     let output = match project_structural_result(
         operation_id,
         &authoritative,
         &context.structural_freshness,
-        &request.projection,
+        &projection,
     ) {
         Ok(output) => output,
         Err(error) => return from_machine_error(operation_id, &error),
@@ -1258,9 +1264,11 @@ mod tests {
         .unwrap();
         let context =
             DatasetContext::load(Some(&root.path().join(DEFAULT_SCAFFOLD)), root.path()).unwrap();
-        let request = provider_request(&serde_json::json!({
+        let mut request = provider_request(&serde_json::json!({
             "operation": "structural.current"
         }));
+        request.projection.detail = StructuralDetail::Concise;
+        request.projection.maximum_items = Some(1);
         let response = execute(
             RosettaProviderDataset {
                 context: Some(&context),
@@ -1270,6 +1278,10 @@ mod tests {
         );
         assert_eq!(response.operation_id, "structural.current");
         let output = response.output.unwrap();
+        assert_eq!(output.bounds.returned_items, 1);
+        assert!(output.bounds.truncated);
+        let continuation = output.continuation.clone().unwrap();
+        assert!(continuation.starts_with("structural-page-v1|structural.current|concise|"));
         assert_eq!(output.result["completeness"], "indeterminate");
         assert!(
             output.result["elements"]
@@ -1277,6 +1289,31 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|element| element["identity_state"] == "unregistered")
+        );
+
+        request.projection.continuation = Some(continuation);
+        let next = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &request,
+        );
+        let next_output = next.output.unwrap();
+        assert_eq!(next_output.bounds.returned_items, 1);
+        assert_eq!(next_output.result_witness, output.result_witness);
+
+        request.projection.continuation = Some("not-a-current-token".into());
+        let invalid = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &request,
+        );
+        assert_eq!(
+            invalid.degradation.unwrap().code,
+            "STRUCTURAL_CONTINUATION_INVALID"
         );
     }
 
@@ -1632,6 +1669,7 @@ mod tests {
             task_metadata: None,
             projection: StructuralProjectionRequest {
                 detail: StructuralDetail::Evidence,
+                maximum_items: None,
                 maximum_bytes: 64 * 1024,
                 continuation: None,
             },

@@ -27,6 +27,7 @@ use elements_app::{
     },
     robot_reconcile::{IntentEvaluationOptions, reconciliation},
     scaffold::{self, ScaffoldOptions},
+    structural_output::{StructuralDetail, StructuralProjectionRequest, project_structural_result},
     workflow_v6::{
         self, ArchitectureProjectionRow, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem,
         WorkflowRequest,
@@ -1521,10 +1522,44 @@ impl<W: Write, P: Write> Server<W, P> {
                         true,
                     ))
                 })?;
+                let overlay_value = serde_json::to_value(overlay.document()).map_err(|error| {
+                    machine_io(MachineError::new(
+                        elements_app::ErrorKind::Internal,
+                        format!("serialize current overlay: {error}"),
+                        false,
+                    ))
+                })?;
+                let projection = project_structural_result(
+                    OperationId::StructuralCurrent.as_str(),
+                    &overlay_value,
+                    &context.structural_freshness,
+                    &StructuralProjectionRequest {
+                        detail: StructuralDetail::Concise,
+                        maximum_items: Some(p.page.page_size.map_or_else(
+                            || {
+                                operation_registry::operation(
+                                    OperationId::StructuralCurrent.as_str(),
+                                )
+                                .expect("registered structural.current operation")
+                                .bounds
+                                .maximum_items
+                            },
+                            |size| size as usize,
+                        )),
+                        maximum_bytes: operation_registry::operation(
+                            OperationId::StructuralCurrent.as_str(),
+                        )
+                        .expect("registered structural.current operation")
+                        .bounds
+                        .maximum_output_bytes,
+                        continuation: p.page.page_token,
+                    },
+                )
+                .map_err(machine_io)?;
                 self.cancel_checkpoint(message.id.as_ref())?;
                 self.result(
                     message.id,
-                    json!({"revision": self.revision, "data": overlay.document()}),
+                    json!({"revision": self.revision, "data": projection}),
                 )?;
             }
             method::RECONCILE => {
@@ -4138,7 +4173,7 @@ mod tests {
                 request(
                     3,
                     protocol::canonical_method::STRUCTURAL_CURRENT,
-                    json!({"session_id": "session-1", "revision": 1}),
+                    json!({"session_id": "session-1", "revision": 1, "page_size": 1}),
                 ),
             ],
             root.path().to_path_buf(),
@@ -4149,8 +4184,79 @@ mod tests {
             .unwrap();
         assert!(current.error.is_none(), "{current:?}");
         assert_eq!(
-            current.result.as_ref().unwrap()["data"]["completeness"],
+            current.result.as_ref().unwrap()["data"]["result"]["completeness"],
             "indeterminate"
+        );
+        assert_eq!(
+            current.result.as_ref().unwrap()["data"]["operation_id"],
+            "structural.current"
+        );
+        let data = &current.result.as_ref().unwrap()["data"];
+        assert_eq!(data["bounds"]["returned_items"], 1);
+        assert!(data["bounds"]["truncated"].as_bool().unwrap());
+        let continuation = data["continuation"].as_str().unwrap().to_owned();
+
+        let paged = replies_in(
+            &[
+                request(
+                    1,
+                    method::INITIALIZE,
+                    json!({
+                        "protocol_name": protocol::PROTOCOL_NAME,
+                        "supported_versions": protocol::SUPPORTED_VERSIONS,
+                        "client": {"name": "viewer", "version": "1"},
+                        "capabilities": {}
+                    }),
+                ),
+                request(2, method::OPEN, json!({"input": scaffold})),
+                request(
+                    3,
+                    protocol::canonical_method::STRUCTURAL_CURRENT,
+                    json!({
+                        "session_id": "session-1",
+                        "revision": 1,
+                        "page_size": 1,
+                        "page_token": continuation
+                    }),
+                ),
+                request(
+                    4,
+                    protocol::canonical_method::STRUCTURAL_CURRENT,
+                    json!({
+                        "session_id": "session-1",
+                        "revision": 1,
+                        "page_size": 1,
+                        "page_token": "not-a-current-token"
+                    }),
+                ),
+            ],
+            root.path().to_path_buf(),
+        );
+        let next = paged
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap();
+        assert!(next.error.is_none(), "{next:?}");
+        assert_eq!(
+            next.result.as_ref().unwrap()["data"]["bounds"]["returned_items"],
+            1
+        );
+        let invalid = paged
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(4)))
+            .unwrap();
+        assert_eq!(
+            invalid
+                .error
+                .as_ref()
+                .unwrap()
+                .data
+                .as_ref()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap()["code"],
+            "STRUCTURAL_CONTINUATION_INVALID"
         );
     }
 
