@@ -1093,6 +1093,12 @@ enum PrimaryCorrespondenceCommand {
     Candidates(PrimaryCorrespondenceCandidatesCli),
     /// Resolve one planned correspondence against current observations without writing.
     ResolvePlanned(PrimaryCorrespondenceResolvePlannedCli),
+    /// Build and optionally retain an exact append plan for a reviewed v7 revision.
+    PlanPlanned(PrimaryPlannedCorrespondencePlanCli),
+    /// Record an attributable decision for a retained reviewed v7 revision plan.
+    ApprovePlanned(PrimaryPlannedCorrespondenceApproveCli),
+    /// Apply an accepted retained reviewed v7 revision plan.
+    ApplyPlanned(PrimaryPlannedCorrespondenceApplyCli),
     /// Build and optionally retain an exact append plan from a correspondence record.
     Plan(PrimaryCorrespondencePlanCli),
     /// Build and optionally retain a replacement plan anchored to an existing revision.
@@ -1110,6 +1116,46 @@ struct PrimaryCorrespondenceResolvePlannedCli {
     input: Option<PathBuf>,
     #[arg(long, required_unless_present = "input", conflicts_with = "input")]
     stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryPlannedCorrespondencePlanCli {
+    /// JSON file containing one planned_correspondence_revision record.
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Do not retain the digest-addressed plan in the v7 review ledger.
+    #[arg(long)]
+    ephemeral: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryPlannedCorrespondenceApproveCli {
+    plan_digest: String,
+    #[arg(long)]
+    actor: Option<String>,
+    #[arg(long, value_enum, default_value = "accept")]
+    decision: PrimaryDecisionCli,
+    #[arg(long)]
+    reason: String,
+    #[arg(long)]
+    decided_at: Option<String>,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryPlannedCorrespondenceApplyCli {
+    plan_digest: String,
+    #[arg(long)]
+    actor: Option<String>,
+    #[arg(long)]
+    applied_at: Option<String>,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
 }
@@ -3711,6 +3757,90 @@ fn run_primary_correspondence(
                 MachineError::new(arch_app::ErrorKind::InvalidInput, message, false)
             })?;
             write_primary_json(&resolved, stdout)
+        }
+        PrimaryCorrespondenceCommand::PlanPlanned(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let revision: arch_schema::PlannedCorrespondenceRevision = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            let plan = arch_app::planned_correspondence_gate::plan_planned_correspondence(
+                &root, revision,
+            )?;
+            let status = if options.ephemeral {
+                "previewed"
+            } else {
+                arch_app::planned_correspondence_gate::retain_planned_correspondence_plan(
+                    &root, &plan,
+                )?
+            };
+            write_primary_json(&serde_json::json!({"status": status, "plan": plan}), stdout)
+        }
+        PrimaryCorrespondenceCommand::ApprovePlanned(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let digest = arch_schema::ContentWitness::new(&options.plan_digest)
+                .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+            let plan = arch_app::planned_correspondence_gate::retained_planned_correspondence_plan(
+                &root, &digest,
+            )?;
+            let decision = match options.decision {
+                PrimaryDecisionCli::Accept => {
+                    arch_schema::PlannedCorrespondenceDecisionDisposition::Accept
+                }
+                PrimaryDecisionCli::Reject => {
+                    arch_schema::PlannedCorrespondenceDecisionDisposition::Reject
+                }
+                PrimaryDecisionCli::Defer => {
+                    arch_schema::PlannedCorrespondenceDecisionDisposition::Defer
+                }
+            };
+            let attribution = resolved_gate_attribution(
+                &root,
+                arch_app::attribution::AttributionOperation::Decision,
+                options.actor.clone(),
+                options.decided_at.clone(),
+                None,
+            )?;
+            let response = arch_app::planned_correspondence_gate::decide_planned_correspondence(
+                &root,
+                &plan,
+                arch_app::planned_correspondence_gate::PlannedCorrespondenceReviewInput {
+                    decision,
+                    actor: attribution.actor.clone(),
+                    reason: options.reason.clone(),
+                    decided_at: attribution.timestamp,
+                },
+            )?;
+            write_primary_json(
+                &serde_json::json!({"status": response.status, "resolved_actor": attribution.actor, "record": response.record}),
+                stdout,
+            )
+        }
+        PrimaryCorrespondenceCommand::ApplyPlanned(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let digest = arch_schema::ContentWitness::new(&options.plan_digest)
+                .map_err(|error| invalid(&format!("invalid plan digest: {error}")))?;
+            let plan = arch_app::planned_correspondence_gate::retained_planned_correspondence_plan(
+                &root, &digest,
+            )?;
+            let attribution = resolved_gate_attribution(
+                &root,
+                arch_app::attribution::AttributionOperation::Application,
+                options.actor.clone(),
+                None,
+                options.applied_at.clone(),
+            )?;
+            let response = arch_app::planned_correspondence_gate::apply_planned_correspondence(
+                &root,
+                &plan,
+                attribution.actor.clone(),
+                attribution.timestamp,
+            )?;
+            write_primary_json(
+                &serde_json::json!({"status": response.status, "resolved_actor": attribution.actor, "receipt": response.receipt}),
+                stdout,
+            )
         }
         PrimaryCorrespondenceCommand::Plan(options) => {
             let root = primary_gate_root(&options.repo, working_directory);

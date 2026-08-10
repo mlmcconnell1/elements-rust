@@ -83,6 +83,29 @@ with observed paths so agents can distinguish these findings from an ordinary
 missing target. Without complete coverage, the result remains
 `indeterminate`.
 
+## Reviewed retention
+
+Reviewed v7 revisions use a distinct append-only authority:
+`.elements/elements.planned-correspondence.jsonl`. Review plans, decisions,
+and application receipts live in the separate
+`.elements/elements.planned-correspondence-decisions.jsonl` ledger. Neither
+file is a v6 record stream, and applying a v7 revision never appends to
+`.elements/elements.v6.jsonl`.
+
+The reviewed lifecycle is:
+
+1. `correspondence plan-planned` creates a write-free plan pinned to the v7
+   store witness and exact next revision.
+2. `correspondence approve-planned` appends an attributable accept, reject, or
+   defer decision to the v7 review ledger.
+3. `correspondence apply-planned` appends the accepted revision and an
+   immutable receipt after compare-and-set validation.
+
+Exact retries are idempotent. A revision is never overwritten; later changes
+must name the immediate predecessor revision and its content witness. Resolving
+one planned record remains read-only and ephemeral by default; retention of a
+resolved result is a separate explicit workflow concern.
+
 ```bash
 elements-rust scaffold --repo .
 elements-rust correspondence resolve-planned \

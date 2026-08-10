@@ -1,12 +1,21 @@
 //! Additive Specification 7 correspondence contracts.
 
-use crate::{ApplicabilityContext, ContentWitness, SnapshotWitness, V6Identity};
+use crate::{
+    ApplicabilityContext, ArchitectureApplicationOutcome, ContentWitness, SnapshotWitness,
+    V6Identity,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const V7_SYSTEM_SPEC_VERSION: &str = "7.0";
 pub const PLANNED_CORRESPONDENCE_SCHEMA_VERSION: &str = "elements.planned-correspondence/1.0";
 pub const RESOLVED_CORRESPONDENCE_SCHEMA_VERSION: &str = "elements.resolved-correspondence/1.0";
+pub const PLANNED_CORRESPONDENCE_PLAN_SCHEMA_VERSION: &str =
+    "elements.planned-correspondence-plan/1.0";
+pub const PLANNED_CORRESPONDENCE_DECISION_SCHEMA_VERSION: &str =
+    "elements.planned-correspondence-decision/1.0";
+pub const PLANNED_CORRESPONDENCE_RECEIPT_SCHEMA_VERSION: &str =
+    "elements.planned-correspondence-receipt/1.0";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +103,159 @@ pub struct ResolvedCorrespondence {
     /// Echoed for agent orientation only; it cannot affect state or candidates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<String>,
+}
+
+/// One immutable reviewed revision in the canonical v7 planned-correspondence store.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceRevision {
+    pub record_type: String,
+    pub schema_version: String,
+    pub planned_correspondence_id: V6Identity,
+    pub revision_id: V6Identity,
+    pub revision: u64,
+    pub content_witness: ContentWitness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_revision_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_content_witness: Option<ContentWitness>,
+    pub record: PlannedCorrespondence,
+}
+
+/// Exact write-free append proposal for the separate v7 reviewed store.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceMutationPlan {
+    pub record_type: String,
+    pub schema_version: String,
+    pub source_content_witness: ContentWitness,
+    pub plan_digest: ContentWitness,
+    pub record: PlannedCorrespondenceRevision,
+    pub append_jsonl: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedCorrespondenceDecisionDisposition {
+    Accept,
+    Reject,
+    Defer,
+}
+
+/// Attributable review decision for one exact v7 plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceDecision {
+    pub record_type: String,
+    pub schema_version: String,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness: ContentWitness,
+    pub decision: PlannedCorrespondenceDecisionDisposition,
+    pub actor: V6Identity,
+    pub reason: String,
+    pub decided_at: V6Identity,
+    pub record_witness: ContentWitness,
+}
+
+/// Immutable evidence that one accepted v7 plan was applied.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceApplicationReceipt {
+    pub record_type: String,
+    pub schema_version: String,
+    pub decision_witness: ContentWitness,
+    pub actor: V6Identity,
+    pub applied_at: V6Identity,
+    pub plan_digest: ContentWitness,
+    pub source_content_witness_before: ContentWitness,
+    pub source_content_witness_after: ContentWitness,
+    pub planned_correspondence_id: V6Identity,
+    pub revision_id: V6Identity,
+    pub content_witness: ContentWitness,
+    pub outcome: ArchitectureApplicationOutcome,
+    pub record_witness: ContentWitness,
+}
+
+/// Separate v7 review history; it is never decoded as a v6 authority record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlannedCorrespondenceReviewLedgerRecord {
+    PlannedCorrespondenceMutationPlan(Box<PlannedCorrespondenceMutationPlan>),
+    PlannedCorrespondenceDecision(PlannedCorrespondenceDecision),
+    PlannedCorrespondenceApplicationReceipt(PlannedCorrespondenceApplicationReceipt),
+}
+
+impl Serialize for PlannedCorrespondenceReviewLedgerRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::PlannedCorrespondenceMutationPlan(value) => value.serialize(serializer),
+            Self::PlannedCorrespondenceDecision(value) => value.serialize(serializer),
+            Self::PlannedCorrespondenceApplicationReceipt(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PlannedCorrespondenceReviewLedgerRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value.get("record_type").and_then(serde_json::Value::as_str) {
+            Some("planned_correspondence_mutation_plan") => serde_json::from_value(value)
+                .map(|value| Self::PlannedCorrespondenceMutationPlan(Box::new(value)))
+                .map_err(D::Error::custom),
+            Some("planned_correspondence_decision") => serde_json::from_value(value)
+                .map(Self::PlannedCorrespondenceDecision)
+                .map_err(D::Error::custom),
+            Some("planned_correspondence_application_receipt") => serde_json::from_value(value)
+                .map(Self::PlannedCorrespondenceApplicationReceipt)
+                .map_err(D::Error::custom),
+            Some(record_type) => Err(D::Error::custom(format!(
+                "unsupported planned correspondence review record type {record_type:?}"
+            ))),
+            None => Err(D::Error::custom(
+                "planned correspondence review record lacks record_type",
+            )),
+        }
+    }
+}
+
+impl PlannedCorrespondenceRevision {
+    /// Validates identity, contiguous revision metadata, and the exact record witness.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable validation message when the revision envelope,
+    /// predecessor metadata, planned record, or content witness is invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.record_type != "planned_correspondence_revision"
+            || self.schema_version != PLANNED_CORRESPONDENCE_SCHEMA_VERSION
+            || self.revision == 0
+            || self.planned_correspondence_id != self.record.planned_correspondence_id
+        {
+            return Err("invalid planned correspondence revision envelope".into());
+        }
+        if self.revision == 1
+            && (self.previous_revision_id.is_some() || self.previous_content_witness.is_some())
+        {
+            return Err("first planned correspondence revision cannot have a predecessor".into());
+        }
+        if self.revision > 1
+            && (self.previous_revision_id.is_none() || self.previous_content_witness.is_none())
+        {
+            return Err("later planned correspondence revisions require a predecessor".into());
+        }
+        self.record.validate()?;
+        let expected = compute_planned_correspondence_witness(&self.record)?;
+        if expected != self.content_witness {
+            return Err("planned correspondence content witness does not match record".into());
+        }
+        Ok(())
+    }
 }
 
 impl PlannedCorrespondence {

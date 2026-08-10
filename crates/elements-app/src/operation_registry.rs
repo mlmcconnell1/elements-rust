@@ -33,6 +33,9 @@ pub enum OperationId {
     ArchitectureCorrespondencePlan,
     ArchitectureCorrespondenceResolvePlanned,
     ArchitectureCorrespondenceSupersede,
+    ArchitecturePlannedCorrespondenceApply,
+    ArchitecturePlannedCorrespondenceApprove,
+    ArchitecturePlannedCorrespondencePlan,
     ArchitectureExplain,
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
@@ -87,6 +90,15 @@ impl OperationId {
                 "architecture.correspondence.resolve_planned"
             }
             Self::ArchitectureCorrespondenceSupersede => "architecture.correspondence.supersede",
+            Self::ArchitecturePlannedCorrespondenceApply => {
+                "architecture.planned_correspondence.apply"
+            }
+            Self::ArchitecturePlannedCorrespondenceApprove => {
+                "architecture.planned_correspondence.approve"
+            }
+            Self::ArchitecturePlannedCorrespondencePlan => {
+                "architecture.planned_correspondence.plan"
+            }
             Self::ArchitectureExplain => "architecture.explain",
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
@@ -145,6 +157,11 @@ impl OperationId {
             | Self::ArchitectureReconciliationList
             | Self::ArchitectureRelationshipList
             | Self::StructuralSnapshotList => ApplicationService::WorkflowV6,
+            Self::ArchitecturePlannedCorrespondenceApply
+            | Self::ArchitecturePlannedCorrespondenceApprove
+            | Self::ArchitecturePlannedCorrespondencePlan => {
+                ApplicationService::PlannedCorrespondenceGate
+            }
             Self::ArchitectureExplain | Self::ArchitectureReconciliationCheckpointList => {
                 ApplicationService::RetainedReconciliationCheckpointQuery
             }
@@ -235,6 +252,7 @@ pub enum ApplicationService {
     ChangeProvider,
     Freshness,
     PlannedAssertionWorkflow,
+    PlannedCorrespondenceGate,
     RetainedReconciliationCheckpointQuery,
     RobotGraph,
     RobotImpact,
@@ -253,6 +271,7 @@ impl ApplicationService {
             Self::ChangeProvider => "change_provider",
             Self::Freshness => "freshness",
             Self::PlannedAssertionWorkflow => "planned_assertion_workflow",
+            Self::PlannedCorrespondenceGate => "planned_correspondence_gate",
             Self::RetainedReconciliationCheckpointQuery => {
                 "retained_reconciliation_checkpoint_query"
             }
@@ -938,6 +957,51 @@ static OPERATIONS: &[OperationDescriptor] = &[
         &[],
     ),
     descriptor(
+        OperationId::ArchitecturePlannedCorrespondenceApply,
+        "elements.planned-correspondence-apply.request/1.0",
+        "elements.planned-correspondence-apply.response/1.0",
+        MutabilityClass::GuardedMutation,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("apply-planned"),
+        )],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitecturePlannedCorrespondenceApprove,
+        "elements.planned-correspondence-approve.request/1.0",
+        "elements.planned-correspondence-approve.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("approve-planned"),
+        )],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitecturePlannedCorrespondencePlan,
+        "elements.planned-correspondence-plan.request/1.0",
+        "elements.planned-correspondence-plan.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("plan-planned"),
+        )],
+        &[],
+    ),
+    descriptor(
         OperationId::ArchitectureReconcile,
         "elements.architecture.reconcile.request/1.0",
         "elements.architecture.reconcile.response/1.0",
@@ -1599,6 +1663,35 @@ pub fn capability_document_for(
                     "ordinary resolution is read-only and ephemeral",
                 ],
             },
+            CapabilityRecipe {
+                recipe_id: "brownfield.planned-correspondence-review",
+                description: "Review and retain one exact v7 planned-correspondence revision without writing to the v6 authority.",
+                steps: vec![
+                    CapabilityRecipeStep {
+                        sequence: 1,
+                        operation_id: "architecture.planned_correspondence.plan",
+                        purpose: "Build an exact append plan pinned to the current v7 planned-correspondence store.",
+                        required_before: vec![],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 2,
+                        operation_id: "architecture.planned_correspondence.approve",
+                        purpose: "Record an attributable accept, reject, or defer decision in the separate v7 review ledger.",
+                        required_before: vec!["architecture.planned_correspondence.plan"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 3,
+                        operation_id: "architecture.planned_correspondence.apply",
+                        purpose: "Append the accepted v7 revision with exact stale checks and an immutable receipt.",
+                        required_before: vec!["architecture.planned_correspondence.approve"],
+                    },
+                ],
+                decision_boundaries: vec![
+                    "v7 planned-correspondence revisions are stored separately from elements.v6.jsonl",
+                    "planning and review never materialize a revision",
+                    "ordinary planned-correspondence resolution remains ephemeral unless explicitly retained by a later workflow",
+                ],
+            },
         ],
     };
     validate_recipes(&document.recipes)?;
@@ -1697,6 +1790,9 @@ mod tests {
         "architecture.mutation.batch.plan",
         "architecture.mutation.plan",
         "architecture.observation_coverage.list",
+        "architecture.planned_correspondence.apply",
+        "architecture.planned_correspondence.approve",
+        "architecture.planned_correspondence.plan",
         "architecture.reconcile",
         "architecture.reconciliation.checkpoint.list",
         "architecture.reconciliation.list",

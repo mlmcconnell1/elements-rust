@@ -205,6 +205,16 @@ pub fn storage_manifest() -> StorageManifest {
             "canonical retained v6 architecture records",
         ),
         artifact(
+            "planned_correspondence_v7",
+            crate::planned_correspondence_gate::DEFAULT_PLANNED_CORRESPONDENCE_STORE,
+            StorageRole::AuthoredRetainedArchitecture,
+            StorageFormat::Jsonl,
+            true,
+            false,
+            false,
+            "canonical reviewed v7 planned-correspondence revisions, separate from v6 authority",
+        ),
+        artifact(
             "authored_annotations",
             ".elements/elements.annotations.jsonl",
             StorageRole::AuthoredRetainedArchitecture,
@@ -333,6 +343,16 @@ pub fn storage_manifest() -> StorageManifest {
             false,
             false,
             "exact local architecture plans, approvals, and application receipts",
+        ),
+        artifact(
+            "planned_correspondence_v7_decisions",
+            crate::planned_correspondence_gate::DEFAULT_PLANNED_CORRESPONDENCE_LEDGER,
+            StorageRole::AppendOnlyHistory,
+            StorageFormat::Jsonl,
+            true,
+            false,
+            false,
+            "exact v7 planned-correspondence plans, decisions, and application receipts",
         ),
         artifact(
             "atomic_intent_addition_receipts",
