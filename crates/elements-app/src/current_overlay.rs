@@ -143,6 +143,12 @@ impl From<elements_core::ModelBuildError> for CurrentOverlayError {
 ///
 /// The generated scaffold is transient. Its random IDs are never returned,
 /// persisted, or used as evidence.
+///
+/// # Errors
+///
+/// Returns an error when a current element lacks a usable locator or when the
+/// retained registry cannot provide the required read-only identity mapping.
+#[allow(clippy::too_many_lines)]
 pub fn build(
     current: &ScaffoldOutput,
     retained: &registry::Registry,
@@ -265,6 +271,11 @@ pub fn build(
 /// Generate and evaluate a current overlay without changing any `.elements`
 /// artifact. The retained registry is read once and all new identities remain
 /// unregistered in the result.
+///
+/// # Errors
+///
+/// Returns an error when the registry, scaffold, or current overlay cannot be
+/// read or evaluated.
 pub fn build_for_repository(
     repo_root: &Path,
     options: &ScaffoldOptions,
@@ -365,7 +376,7 @@ fn authoritative_records(records: &[Record], identities: &BTreeMap<String, Strin
                     continue;
                 };
                 let mut element = element.as_ref().clone();
-                element.common.id = id.clone();
+                element.common.id.clone_from(id);
                 output.push(Record::Element(Box::new(element)));
             }
             Record::Containment(value) => {
@@ -375,8 +386,8 @@ fn authoritative_records(records: &[Record], identities: &BTreeMap<String, Strin
                     continue;
                 };
                 let mut value = value.clone();
-                value.parent = parent.clone();
-                value.child = child.clone();
+                value.parent.clone_from(parent);
+                value.child.clone_from(child);
                 value.common.id = format!(
                     "overlay:containment:{parent}:{child}:{:?}",
                     value.containment_type
@@ -390,8 +401,8 @@ fn authoritative_records(records: &[Record], identities: &BTreeMap<String, Strin
                     continue;
                 };
                 let mut value = value.clone();
-                value.source = source.clone();
-                value.target = target.clone();
+                value.source.clone_from(source);
+                value.target.clone_from(target);
                 value.common.id = format!("overlay:dependency:{source}:{target}:{:?}", value.kind);
                 output.push(Record::Dependency(value));
             }
@@ -449,7 +460,7 @@ fn add_manifest_invalidations(
         let owns = manifests.iter().any(|manifest| {
             manifest == "."
                 || manifest == package_path
-                || (manifest != "." && package_path.starts_with(&format!("{manifest}/")))
+                || package_path.starts_with(&format!("{manifest}/"))
         });
         if owns {
             invalidations.push(OverlayInvalidation {
@@ -539,7 +550,11 @@ mod tests {
             package_path: matches!(kind, "package" | "file")
                 .then_some("crate".into())
                 .unwrap_or_default(),
-            repo_relative_path: (kind == "file").then_some(path.into()).unwrap_or_default(),
+            repo_relative_path: if kind == "file" {
+                path.into()
+            } else {
+                String::new()
+            },
             ..SemanticLocator::default()
         }
     }
@@ -561,9 +576,11 @@ mod tests {
             },
             kind,
             name: path.into(),
-            language: (kind == ElementKind::File)
-                .then_some("rust".into())
-                .unwrap_or_default(),
+            language: if kind == ElementKind::File {
+                "rust".into()
+            } else {
+                String::new()
+            },
             origin: None,
             stability: None,
             structural_level: None,
@@ -616,6 +633,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn current_overlay_is_identity_honest_deterministic_and_read_only() {
         let mut registry = Registry::new();

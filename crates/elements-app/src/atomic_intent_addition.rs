@@ -53,6 +53,7 @@ pub struct AtomicIntentAdditionContract {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AtomicIntentAdditionAuthorization {
     pub planning_is_write_free_and_not_authorization: bool,
     pub apply_requires_the_exact_digest_bound_plan: bool,
@@ -68,6 +69,7 @@ pub struct AtomicIntentAdditionContractBounds {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AtomicIntentAdditionSemantics {
     pub resolves_batch_local_references: bool,
     pub preserves_proposed_lifecycle: bool,
@@ -88,9 +90,11 @@ pub fn contract(include_examples: bool) -> AtomicIntentAdditionContract {
             maximum_encoded_bytes: ATOMIC_INTENT_ADDITION_MAX_BYTES,
         },
         request_schema: addition_request_schema(),
-        examples: include_examples
-            .then(|| vec![addition_example()])
-            .unwrap_or_default(),
+        examples: if include_examples {
+            vec![addition_example()]
+        } else {
+            Vec::new()
+        },
         authorization: AtomicIntentAdditionAuthorization {
             planning_is_write_free_and_not_authorization: true,
             apply_requires_the_exact_digest_bound_plan: true,
@@ -140,10 +144,10 @@ fn addition_request_schema() -> Value {
 fn prefix_local_schema_refs(value: &mut Value, prefix: &str) {
     match value {
         Value::Object(map) => {
-            if let Some(Value::String(reference)) = map.get_mut("$ref") {
-                if let Some(name) = reference.strip_prefix("#/$defs/") {
-                    *reference = format!("{prefix}{name}");
-                }
+            if let Some(Value::String(reference)) = map.get_mut("$ref")
+                && let Some(name) = reference.strip_prefix("#/$defs/")
+            {
+                *reference = format!("{prefix}{name}");
             }
             for child in map.values_mut() {
                 prefix_local_schema_refs(child, prefix);
@@ -250,6 +254,18 @@ pub struct AtomicIntentAdditionApplicationReceipt {
 }
 
 /// Builds a deterministic plan from a complete bounded addition request.
+///
+/// # Errors
+///
+/// Returns an error when the request, retained authority, observations, or
+/// correspondence declarations are invalid or inconsistent.
+///
+/// # Panics
+///
+/// Panics only if an already validated correspondence refers to an assertion
+/// that is absent from the requested additions; validation establishes that
+/// this cannot occur.
+#[allow(clippy::too_many_lines)]
 pub fn plan_addition(
     repository_root: &Path,
     request: AtomicIntentAdditionRequest,
@@ -432,6 +448,11 @@ pub fn plan_addition(
 }
 
 /// Applies an exact plan as one append, or returns an unchanged success on retry.
+///
+/// # Errors
+///
+/// Returns an error when the plan is invalid, stale, conflicts with retained
+/// authority, or cannot be durably appended with its receipt.
 pub fn apply_addition(
     repository_root: &Path,
     plan: &AtomicIntentAdditionPlan,
@@ -573,13 +594,13 @@ fn hierarchy_item(
         .into_iter()
         .filter_map(endpoint_id)
         .map(|id| {
-            if !known.contains(id.as_str()) {
+            if known.contains(id.as_str()) {
+                Ok(id.to_string())
+            } else {
                 Err(invalid(format!(
                     "unresolved planned assertion reference {:?}",
                     id.as_str()
                 )))
-            } else {
-                Ok(id.to_string())
             }
         })
         .collect::<Result<Vec<_>, _>>()?;

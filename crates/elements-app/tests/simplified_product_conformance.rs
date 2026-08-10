@@ -216,6 +216,7 @@ fn anchors_projections_continuations_and_task_metadata_obey_the_product_boundary
         &context.structural_freshness,
         &StructuralProjectionRequest {
             detail: StructuralDetail::Evidence,
+            maximum_items: None,
             maximum_bytes: 64 * 1024,
             continuation: None,
         },
@@ -227,6 +228,7 @@ fn anchors_projections_continuations_and_task_metadata_obey_the_product_boundary
         &context.structural_freshness,
         &StructuralProjectionRequest {
             detail: StructuralDetail::Concise,
+            maximum_items: None,
             maximum_bytes: 64 * 1024,
             continuation: None,
         },
@@ -245,6 +247,7 @@ fn anchors_projections_continuations_and_task_metadata_obey_the_product_boundary
                 &context.structural_freshness,
                 &StructuralProjectionRequest {
                     detail: StructuralDetail::Evidence,
+                    maximum_items: None,
                     maximum_bytes,
                     continuation: None,
                 },
@@ -268,6 +271,7 @@ fn anchors_projections_continuations_and_task_metadata_obey_the_product_boundary
             &context.structural_freshness,
             &StructuralProjectionRequest {
                 detail: StructuralDetail::Evidence,
+                maximum_items: None,
                 maximum_bytes,
                 continuation: Some(token),
             },

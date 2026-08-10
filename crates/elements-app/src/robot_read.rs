@@ -1905,6 +1905,7 @@ fn dependency_evidence(dependency: &Dependency) -> DependencyEvidence {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if callback requires &T.
 const fn is_zero(value: &usize) -> bool {
     *value == 0
 }
@@ -2167,7 +2168,7 @@ mod hierarchy_tests {
             "dep:a-b:Bar"
         );
         let compact = serde_json::to_value(
-            &node(
+            node(
                 &context,
                 "a",
                 &RobotFilter {

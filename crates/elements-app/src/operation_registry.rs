@@ -171,10 +171,10 @@ impl OperationId {
             | Self::ArchitectureMutationBatchApply
             | Self::ArchitectureMutationBatchApprove
             | Self::ArchitectureMutationBatchPlan => ApplicationService::ArchitectureDecisionGate,
-            Self::ArchitectureIntentAdditionApply | Self::ArchitectureIntentAdditionPlan => {
-                ApplicationService::ArchitectureDecisionGate
-            }
-            Self::ArchitectureIntentWithdrawalApply | Self::ArchitectureIntentWithdrawalPlan => {
+            Self::ArchitectureIntentAdditionApply
+            | Self::ArchitectureIntentAdditionPlan
+            | Self::ArchitectureIntentWithdrawalApply
+            | Self::ArchitectureIntentWithdrawalPlan => {
                 ApplicationService::ArchitectureDecisionGate
             }
             Self::ChangeAnchorList | Self::ChangeResolve => ApplicationService::ChangeProvider,
@@ -1395,6 +1395,11 @@ pub const fn operations() -> &'static [OperationDescriptor] {
 }
 
 /// Build the primary CLI's registry-derived capability document.
+///
+/// # Panics
+///
+/// Panics only if the static operation registry produces an invalid unfiltered
+/// capability document.
 #[must_use]
 pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryDocument {
     capability_document_for(detail, None, None).expect("unfiltered capability document is valid")
@@ -1406,6 +1411,12 @@ pub fn capability_document(detail: CapabilityDetailMode) -> CapabilityDiscoveryD
 /// recipe selector narrows the workflow guidance to one registered recipe.
 /// Selectors are deliberately exact: compatibility aliases and prose are not
 /// accepted as alternate identities.
+///
+/// # Errors
+///
+/// Returns an error when an exact operation or recipe selector is unknown, or
+/// when the bounded capability document cannot be serialized.
+#[allow(clippy::too_many_lines)]
 pub fn capability_document_for(
     detail: CapabilityDetailMode,
     operation_id: Option<&str>,
@@ -1435,12 +1446,16 @@ pub fn capability_document_for(
             freshness: descriptor.freshness,
             evidence: descriptor.evidence,
             detail_modes: supported_detail_modes.clone(),
-            routes: include_expert_transport
-                .then(|| descriptor.transports.to_vec())
-                .unwrap_or_default(),
-            compatibility_aliases: include_expert_transport
-                .then(|| descriptor.compatibility_aliases.to_vec())
-                .unwrap_or_default(),
+            routes: if include_expert_transport {
+                descriptor.transports.to_vec()
+            } else {
+                Vec::new()
+            },
+            compatibility_aliases: if include_expert_transport {
+                descriptor.compatibility_aliases.to_vec()
+            } else {
+                Vec::new()
+            },
             contract: if detail == CapabilityDetailMode::Concise {
                 None
             } else {
@@ -1466,14 +1481,8 @@ pub fn capability_document_for(
                             ),
                         ))
                     }
-                    OperationId::ArchitectureCorrespondencePlan => {
-                        Some(CapabilityContract::Correspondence(
-                            crate::correspondence_request::contract(
-                                detail == CapabilityDetailMode::Expert,
-                            ),
-                        ))
-                    }
-                    OperationId::ArchitectureCorrespondenceSupersede => {
+                    OperationId::ArchitectureCorrespondencePlan
+                    | OperationId::ArchitectureCorrespondenceSupersede => {
                         Some(CapabilityContract::Correspondence(
                             crate::correspondence_request::contract(
                                 detail == CapabilityDetailMode::Expert,

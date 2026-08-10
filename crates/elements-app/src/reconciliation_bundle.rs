@@ -53,6 +53,11 @@ pub fn build_reconciliation_bundle(
 
 /// Builds a self-contained ephemeral bundle for the unified v6/v7 reconcile
 /// surface. v7 revisions remain separately typed evidence in the bundle.
+///
+/// # Errors
+///
+/// Returns an error when the request is not a reconcile request or when bundle
+/// construction encounters invalid records, bounds, or witnesses.
 #[allow(clippy::too_many_lines)]
 pub fn build_unified_reconciliation_bundle(
     dataset: WorkflowDataset<'_>,

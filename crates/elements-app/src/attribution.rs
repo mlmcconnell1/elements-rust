@@ -111,6 +111,13 @@ impl Default for Layer {
 /// The `generated_timestamp` is supplied by the caller so deterministic
 /// fixtures can control it. It is used only when no timestamp was configured
 /// and policy does not require an explicit timestamp.
+///
+/// # Errors
+///
+/// Returns an error when attribution configuration is unreadable or malformed,
+/// the actor is invalid or absent, or the selected timestamp is invalid or
+/// unavailable under the active policy.
+#[allow(clippy::too_many_lines)] // Keeps the documented precedence chain together.
 pub fn resolve(
     repository_root: &Path,
     operation: AttributionOperation,
@@ -161,7 +168,7 @@ pub fn resolve(
         .or_else(|| user.file.actor.as_deref().map(|value| (value, user.source)))
         .ok_or_else(|| missing_actor(repository_root))?;
     let actor = V6Identity::new(actor_value.0)
-        .map_err(|error| malformed("actor", actor_value.1, error.to_string()))?;
+        .map_err(|error| malformed("actor", actor_value.1, &error.to_string()))?;
 
     let env_time = match operation {
         AttributionOperation::Decision => env::var(DECIDED_AT_ENV).ok(),
@@ -213,7 +220,7 @@ pub fn resolve(
                     .map(|value| (value, user.source))
             }),
     };
-    let require_explicit = requires_explicit_times(&explicit_config, &repository, &user)?;
+    let require_explicit = requires_explicit_times(explicit_config.as_ref(), &repository, &user)?;
     let time_value = overrides
         .decided_at
         .as_deref()
@@ -239,11 +246,11 @@ pub fn resolve(
         return Err(malformed(
             "timestamp",
             time_value.1,
-            "must be a canonical whole-second UTC timestamp".into(),
+            "must be a canonical whole-second UTC timestamp",
         ));
     }
     let timestamp = V6Identity::new(time_value.0)
-        .map_err(|error| malformed("timestamp", time_value.1, error.to_string()))?;
+        .map_err(|error| malformed("timestamp", time_value.1, &error.to_string()))?;
     Ok(ResolvedAttribution {
         actor,
         timestamp,
@@ -253,7 +260,7 @@ pub fn resolve(
 }
 
 fn requires_explicit_times(
-    explicit: &Option<Layer>,
+    explicit: Option<&Layer>,
     repository: &Layer,
     user: &Layer,
 ) -> Result<bool, MachineError> {
@@ -271,7 +278,6 @@ fn requires_explicit_times(
         };
     }
     Ok(explicit
-        .as_ref()
         .and_then(|layer| layer.file.require_explicit_times)
         .or(repository.file.require_explicit_times)
         .or(user.file.require_explicit_times)
@@ -319,7 +325,7 @@ fn file_error(path: &Path, source: AttributionSource, message: String) -> Machin
         .with_detail("path", path.display().to_string())
 }
 
-fn malformed(field: &str, source: AttributionSource, message: String) -> MachineError {
+fn malformed(field: &str, source: AttributionSource, message: &str) -> MachineError {
     MachineError::new(
         ErrorKind::InvalidInput,
         format!("invalid attribution {field}: {message}"),

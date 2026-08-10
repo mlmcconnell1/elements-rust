@@ -56,6 +56,7 @@ pub struct AtomicIntentWithdrawalContract {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AtomicIntentWithdrawalAuthorization {
     pub planning_is_write_free_and_not_authorization: bool,
     pub apply_requires_the_exact_digest_bound_plan: bool,
@@ -71,6 +72,7 @@ pub struct AtomicIntentWithdrawalContractBounds {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AtomicIntentWithdrawalSemantics {
     pub exact_current_revision_witnesses_required: bool,
     pub proposed_and_deferred_are_rejected_into_withdrawn: bool,
@@ -107,9 +109,11 @@ pub fn contract(include_examples: bool) -> AtomicIntentWithdrawalContract {
                 "selection": {"type": "object", "additionalProperties": false, "required": ["assertion_id", "expected_revision_id", "expected_content_witness", "revision_id", "recorded_at", "provenance", "actor", "authority_witness", "rationale"], "properties": {"assertion_id": {"$ref": "#/$defs/identity"}, "expected_revision_id": {"description": "Exact currently selected assertion revision; stale heads reject the whole transaction.", "$ref": "#/$defs/identity"}, "expected_content_witness": {"$ref": "#/$defs/witness"}, "revision_id": {"description": "Identity for the new withdrawn revision.", "$ref": "#/$defs/identity"}, "recorded_at": {"$ref": "#/$defs/identity"}, "provenance": {"$ref": "#/$defs/provenance"}, "actor": {"$ref": "#/$defs/identity"}, "authority_witness": {"$ref": "#/$defs/witness"}, "rationale": {"$ref": "#/$defs/identity"}}}
             }
         }),
-        examples: include_examples
-            .then(|| vec![withdrawal_example()])
-            .unwrap_or_default(),
+        examples: if include_examples {
+            vec![withdrawal_example()]
+        } else {
+            Vec::new()
+        },
         authorization: AtomicIntentWithdrawalAuthorization {
             planning_is_write_free_and_not_authorization: true,
             apply_requires_the_exact_digest_bound_plan: true,
@@ -218,6 +222,13 @@ pub struct AtomicIntentWithdrawalApplicationReceipt {
     pub record_witness: ContentWitness,
 }
 
+/// Builds a deterministic withdrawal plan from exact current revisions.
+///
+/// # Errors
+///
+/// Returns an error when the request, retained authority, observations, or
+/// selected revision witnesses are invalid or stale.
+#[allow(clippy::too_many_lines)]
 pub fn plan_withdrawal(
     repository_root: &Path,
     request: AtomicIntentWithdrawalRequest,
@@ -414,6 +425,13 @@ pub fn plan_withdrawal(
     Ok(plan)
 }
 
+/// Applies an exact withdrawal plan as one append, or returns an unchanged
+/// success on retry.
+///
+/// # Errors
+///
+/// Returns an error when the plan is invalid, stale, conflicts with retained
+/// authority, or cannot be durably appended with its receipt.
 pub fn apply_withdrawal(
     repository_root: &Path,
     plan: &AtomicIntentWithdrawalPlan,
@@ -1059,6 +1077,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn taxonomy_reset_plans_52_mixed_lifecycle_assertions_and_clears_24_correspondences() {
         let fixture = fixture_records();

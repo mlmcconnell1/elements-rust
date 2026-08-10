@@ -353,7 +353,9 @@ impl ReviewPacketService {
         validate_packet(&next)?;
         let status = retain_packet(repository_root, &next)?;
         let mut response = receipt(&next, status, ReviewPacketProjectionRole::Reviewer);
-        response.resolved_actor = next.attribution.approver.clone();
+        response
+            .resolved_actor
+            .clone_from(&next.attribution.approver);
         Ok(response)
     }
 
@@ -449,7 +451,9 @@ impl ReviewPacketService {
         validate_packet(&completed)?;
         let status = retain_packet(repository_root, &completed)?;
         let mut packet_receipt = receipt(&completed, status, ReviewPacketProjectionRole::Executor);
-        packet_receipt.resolved_actor = completed.attribution.executor.clone();
+        packet_receipt
+            .resolved_actor
+            .clone_from(&completed.attribution.executor);
         Ok(ReviewPacketApplyReceipt {
             packet: packet_receipt,
             materialization_status: applied.status,

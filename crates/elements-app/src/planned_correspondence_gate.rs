@@ -52,6 +52,10 @@ pub struct PlannedCorrespondenceApplyResponse {
 
 /// Loads the current applied v7 revisions for ordinary reconciliation.
 /// Missing storage is an honest empty set; malformed present storage fails.
+///
+/// # Errors
+///
+/// Returns an error when the retained v7 store is unreadable or malformed.
 pub fn load_planned_correspondence_revisions(
     repository_root: &Path,
 ) -> Result<Vec<PlannedCorrespondenceRevision>, MachineError> {

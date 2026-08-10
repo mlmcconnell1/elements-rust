@@ -94,7 +94,7 @@ enum CorrespondenceGateRecord {
     #[serde(rename = "correspondence_decision")]
     Decision(CorrespondenceDecision),
     #[serde(rename = "correspondence_application_receipt")]
-    Receipt(CorrespondenceApplicationReceipt),
+    Receipt(Box<CorrespondenceApplicationReceipt>),
 }
 
 /// A retained v5 binding reference. This is deliberately not a v6 correspondence.
@@ -287,6 +287,10 @@ impl CorrespondenceDataset {
     }
 
     /// Bounded native history with derived current, stale, or superseded state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the requested page bound or offset is invalid.
     pub fn history_resolution(
         &self,
         correspondence_id: &str,
@@ -620,7 +624,7 @@ pub fn apply_correspondence(
     let mut ledger = gate_records(repository_root)?;
     if let Some(receipt) = ledger.iter().find_map(|record| match record {
         CorrespondenceGateRecord::Receipt(value) if value.plan_digest == plan.plan_digest => {
-            Some(value)
+            Some(value.as_ref())
         }
         _ => None,
     }) {
@@ -707,7 +711,7 @@ pub fn apply_correspondence(
             .map(|value| value.predecessor_observed_state_witness.clone()),
         replacement_observed_state_witness: anchor.and_then(|_| selected_witness(&plan.record)),
     };
-    ledger.push(CorrespondenceGateRecord::Receipt(receipt.clone()));
+    ledger.push(CorrespondenceGateRecord::Receipt(Box::new(receipt.clone())));
     write_gate_records(repository_root, &ledger)?;
     Ok(receipt)
 }
@@ -998,6 +1002,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::StaleState);
     }
 
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn supersession_binds_observation_cas_and_receipt_witnesses() {
         let temp = tempdir().unwrap();

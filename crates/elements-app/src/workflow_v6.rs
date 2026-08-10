@@ -677,6 +677,11 @@ pub fn execute_dataset(
 
 /// Executes the ordinary workflow while also projecting accepted retained v7
 /// planned-correspondence revisions. Resolution remains ephemeral.
+///
+/// # Errors
+///
+/// Returns the same typed errors as [`execute`], including invalid records,
+/// bounds, stale continuations, and malformed planned correspondence.
 pub fn execute_unified_dataset(
     dataset: UnifiedWorkflowDataset<'_>,
     request: &WorkflowRequest,
@@ -684,6 +689,7 @@ pub fn execute_unified_dataset(
     execute_dataset_with_planned(dataset.v6, dataset.planned_correspondences, request)
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_dataset_with_planned(
     dataset: WorkflowDataset<'_>,
     planned_correspondences: &[PlannedCorrespondenceRevision],
@@ -1657,6 +1663,7 @@ fn planned_correspondence_items(
 
 /// Resolves every current applicable retained v7 revision without workflow
 /// paging. Bundle construction uses this complete bounded authority set.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_planned_correspondences(
     records: &[V6Record],
     revisions: &[PlannedCorrespondenceRevision],
@@ -1689,7 +1696,7 @@ pub(crate) fn resolve_planned_correspondences(
                     snapshot,
                 )
                 .map_err(|error| {
-                    invalid(&format!("resolve retained planned correspondence: {error}"))
+                    invalid(format!("resolve retained planned correspondence: {error}"))
                 })?;
             let mut conflicts = Vec::new();
 
@@ -1737,17 +1744,16 @@ pub(crate) fn resolve_planned_correspondences(
                     _ => None,
                 })
                 .collect::<BTreeSet<_>>();
-            let placement_is_satisfied = records.iter().any(|record| match record {
-                V6Record::Reconciliation(value)
-                    if placement_revision_ids.contains(&value.planned_assertion_revision_id)
-                        && value.snapshot == *snapshot
-                        && value.applicability.project_id == applicability.project_id
-                        && value.state == ReconciliationState::Satisfied
-                        && value.subcode.as_str().starts_with("placement.") =>
-                {
-                    true
-                }
-                _ => false,
+            let placement_is_satisfied = records.iter().any(|record| {
+                matches!(
+                    record,
+                    V6Record::Reconciliation(value)
+                        if placement_revision_ids.contains(&value.planned_assertion_revision_id)
+                            && value.snapshot == *snapshot
+                            && value.applicability.project_id == applicability.project_id
+                            && value.state == ReconciliationState::Satisfied
+                            && value.subcode.as_str().starts_with("placement.")
+                )
             });
             if placement_is_satisfied
                 && resolved.state != elements_schema::ResolvedCorrespondenceState::Satisfied
