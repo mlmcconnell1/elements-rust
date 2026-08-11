@@ -1138,6 +1138,26 @@ struct PrimaryCorrespondenceResolvePlannedBatchCli {
 enum PrimaryPlannedTransitionKindCli {
     Move,
     Split,
+    Merge,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum PrimaryPlannedLegacySourcePolicyCli {
+    MustDisappear,
+    MayCoexist,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum PrimaryPlannedIdentityPolicyCli {
+    Preserve,
+    Recreate,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum PrimaryPlannedLifecycleCli {
+    Deferred,
+    Withdrawn,
+    Superseded,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1184,13 +1204,13 @@ struct PrimaryPlannedCorrespondenceTemplateCli {
     /// Immediate predecessor content witness for revisions after the first.
     #[arg(long)]
     previous_content_witness: Option<String>,
-    /// Optional structured move or split transition.
+    /// Optional structured move, split, or merge transition.
     #[arg(long, value_enum)]
     transition_kind: Option<PrimaryPlannedTransitionKindCli>,
     /// Stable transition group identity.
     #[arg(long)]
     group_id: Option<String>,
-    /// Exact normalized source path for a move or split.
+    /// Exact normalized primary source path for a move, split, or merge.
     #[arg(long)]
     source_path: Option<String>,
     /// Source Element kind; defaults to the target kind.
@@ -1199,7 +1219,19 @@ struct PrimaryPlannedCorrespondenceTemplateCli {
     /// Source language; defaults to the target language.
     #[arg(long)]
     source_language: Option<String>,
-    /// Expected output path; repeat for every move or split output.
+    /// Additional normalized source path; repeat for merge inputs.
+    #[arg(long = "additional-source-path")]
+    additional_source_paths: Vec<String>,
+    /// Whether legacy transition sources may remain after the target appears.
+    #[arg(long, value_enum)]
+    legacy_source_policy: Option<PrimaryPlannedLegacySourcePolicyCli>,
+    /// Whether the transition must preserve or explicitly recreate observed identity.
+    #[arg(long, value_enum)]
+    identity_policy: Option<PrimaryPlannedIdentityPolicyCli>,
+    /// Explicit terminal lifecycle for a retained revision; omit for active/replacement intent.
+    #[arg(long, value_enum)]
+    lifecycle: Option<PrimaryPlannedLifecycleCli>,
+    /// Expected output path; repeat for every move or split output, or once for a merge.
     #[arg(long = "expected-output-path")]
     expected_output_paths: Vec<String>,
 }
@@ -3859,10 +3891,13 @@ fn build_primary_planned_correspondence_template(
                 || options.source_path.is_some()
                 || options.source_kind.is_some()
                 || options.source_language.is_some()
+                || !options.additional_source_paths.is_empty()
+                || options.legacy_source_policy.is_some()
+                || options.identity_policy.is_some()
                 || !options.expected_output_paths.is_empty()
             {
                 return Err(invalid(
-                    "transition fields require --transition-kind move or split",
+                    "transition fields require --transition-kind move, split, or merge",
                 ));
             }
             None
@@ -3886,6 +3921,19 @@ fn build_primary_planned_correspondence_template(
                 || Ok(language.clone()),
                 |value| identity(value, "--source-language").map(Some),
             )?;
+            let additional_sources = options
+                .additional_source_paths
+                .iter()
+                .map(|value| {
+                    identity(value, "--additional-source-path").map(|repo_relative_path| {
+                        arch_schema::PlannedSourceMatch {
+                            element_kind: source_kind.clone(),
+                            repo_relative_path,
+                            language: source_language.clone(),
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let expected_output_paths = options
                 .expected_output_paths
                 .iter()
@@ -3899,6 +3947,9 @@ fn build_primary_planned_correspondence_template(
                     PrimaryPlannedTransitionKindCli::Split => {
                         arch_schema::PlannedCorrespondenceTransitionKind::Split
                     }
+                    PrimaryPlannedTransitionKindCli::Merge => {
+                        arch_schema::PlannedCorrespondenceTransitionKind::Merge
+                    }
                 },
                 group_id,
                 source: arch_schema::PlannedSourceMatch {
@@ -3906,7 +3957,24 @@ fn build_primary_planned_correspondence_template(
                     repo_relative_path: source_path,
                     language: source_language,
                 },
+                additional_sources,
                 expected_output_paths,
+                legacy_source_policy: options.legacy_source_policy.map(|policy| match policy {
+                    PrimaryPlannedLegacySourcePolicyCli::MustDisappear => {
+                        arch_schema::PlannedCorrespondenceLegacySourcePolicy::MustDisappear
+                    }
+                    PrimaryPlannedLegacySourcePolicyCli::MayCoexist => {
+                        arch_schema::PlannedCorrespondenceLegacySourcePolicy::MayCoexist
+                    }
+                }),
+                identity_policy: options.identity_policy.map(|policy| match policy {
+                    PrimaryPlannedIdentityPolicyCli::Preserve => {
+                        arch_schema::PlannedCorrespondenceIdentityPolicy::Preserve
+                    }
+                    PrimaryPlannedIdentityPolicyCli::Recreate => {
+                        arch_schema::PlannedCorrespondenceIdentityPolicy::Recreate
+                    }
+                }),
             })
         }
     };
@@ -3918,6 +3986,17 @@ fn build_primary_planned_correspondence_template(
             "--planned-correspondence-id",
         )?,
         planned_assertion_id: identity(&options.planned_assertion_id, "--planned-assertion-id")?,
+        lifecycle: options.lifecycle.map(|lifecycle| match lifecycle {
+            PrimaryPlannedLifecycleCli::Deferred => {
+                arch_schema::PlannedCorrespondenceLifecycle::Deferred
+            }
+            PrimaryPlannedLifecycleCli::Withdrawn => {
+                arch_schema::PlannedCorrespondenceLifecycle::Withdrawn
+            }
+            PrimaryPlannedLifecycleCli::Superseded => {
+                arch_schema::PlannedCorrespondenceLifecycle::Superseded
+            }
+        }),
         planned_assertion_revision_id,
         planned_assertion_witness,
         applicability: serde_json::from_value(serde_json::json!({"project_id": project_id}))

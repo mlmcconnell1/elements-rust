@@ -1,7 +1,10 @@
 //! Read-only resolution of Specification 7 planned correspondence.
 
+use std::collections::BTreeSet;
+
 use elements_schema::{
     AssertionLifecycle, CoverageState, ObservedElementRecord, PlannedCorrespondence,
+    PlannedCorrespondenceIdentityPolicy, PlannedCorrespondenceLegacySourcePolicy,
     PlannedCorrespondenceTransitionKind, PlannedSourceMatch, ProjectId,
     RESOLVED_CORRESPONDENCE_SCHEMA_VERSION, ResolvedCorrespondence,
     ResolvedCorrespondenceCandidate, ResolvedCorrespondenceState, SnapshotWitness, V6Identity,
@@ -50,22 +53,27 @@ fn candidates_for_path(
 fn transition_evidence(
     observed: &[&ObservedElementRecord],
     planned: &PlannedCorrespondence,
-) -> (Vec<ResolvedCorrespondenceCandidate>, bool, bool) {
+) -> (Vec<ResolvedCorrespondenceCandidate>, bool, bool, bool) {
     let Some(transition) = &planned.transition else {
-        return (Vec::new(), false, false);
+        return (Vec::new(), false, false, false);
     };
-    let mut related_candidates = candidates_for_path(
-        observed,
-        &transition.source,
-        transition.source.repo_relative_path.as_str(),
-    );
-    for path in &transition.expected_output_paths {
-        if path != &planned.match_expectation.repo_relative_path {
-            related_candidates.extend(candidates_for_path(
-                observed,
-                &planned.match_expectation,
-                path.as_str(),
-            ));
+    let sources = std::iter::once(&transition.source).chain(&transition.additional_sources);
+    let source_matches = sources.collect::<Vec<_>>();
+    let mut related_candidates = source_matches
+        .iter()
+        .flat_map(|source| {
+            candidates_for_path(observed, source, source.repo_relative_path.as_str())
+        })
+        .collect::<Vec<_>>();
+    if !matches!(transition.kind, PlannedCorrespondenceTransitionKind::Merge) {
+        for path in &transition.expected_output_paths {
+            if path != &planned.match_expectation.repo_relative_path {
+                related_candidates.extend(candidates_for_path(
+                    observed,
+                    &planned.match_expectation,
+                    path.as_str(),
+                ));
+            }
         }
     }
     related_candidates.sort_by(|left, right| {
@@ -77,10 +85,19 @@ fn transition_evidence(
         left.observed_element_id == right.observed_element_id
             && left.observed_revision_id == right.observed_revision_id
     });
-    let source_present = related_candidates.iter().any(|candidate| {
-        candidate.observed_repo_relative_path.as_ref()
-            == Some(&transition.source.repo_relative_path)
-    });
+    let observed_source_count = source_matches
+        .iter()
+        .filter(|source| {
+            related_candidates.iter().any(|candidate| {
+                candidate.observed_repo_relative_path.as_ref() == Some(&source.repo_relative_path)
+            })
+        })
+        .count();
+    let source_present = observed_source_count > 0;
+    let partially_realized_merge =
+        matches!(transition.kind, PlannedCorrespondenceTransitionKind::Merge)
+            && observed_source_count > 0
+            && observed_source_count < source_matches.len();
     let realized_split_output =
         matches!(transition.kind, PlannedCorrespondenceTransitionKind::Split)
             && related_candidates.iter().any(|candidate| {
@@ -89,7 +106,134 @@ fn transition_evidence(
                     .iter()
                     .any(|path| Some(path) == candidate.observed_repo_relative_path.as_ref())
             });
-    (related_candidates, source_present, realized_split_output)
+    (
+        related_candidates,
+        source_present,
+        realized_split_output,
+        partially_realized_merge,
+    )
+}
+
+fn legacy_source_policy(
+    planned: &PlannedCorrespondence,
+) -> Option<PlannedCorrespondenceLegacySourcePolicy> {
+    planned.transition.as_ref().map(|transition| {
+        transition
+            .legacy_source_policy
+            .unwrap_or(match transition.kind {
+                PlannedCorrespondenceTransitionKind::Split => {
+                    PlannedCorrespondenceLegacySourcePolicy::MayCoexist
+                }
+                PlannedCorrespondenceTransitionKind::Move
+                | PlannedCorrespondenceTransitionKind::Merge => {
+                    PlannedCorrespondenceLegacySourcePolicy::MustDisappear
+                }
+            })
+    })
+}
+
+fn identity_continuity_is_witnessed(
+    planned: &PlannedCorrespondence,
+    target_candidates: &[ResolvedCorrespondenceCandidate],
+    records: &[V6Record],
+    snapshot: &SnapshotWitness,
+) -> bool {
+    let Some(transition) = &planned.transition else {
+        return false;
+    };
+    if planned.planned_assertion_revision_id.is_none()
+        || planned.planned_assertion_witness.is_none()
+    {
+        return false;
+    }
+    let source_observations = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::ObservedElement(value)
+                if value.applicability.project_id == planned.applicability.project_id
+                    && matches_path(
+                        value,
+                        &transition.source,
+                        transition.source.repo_relative_path.as_str(),
+                    ) =>
+            {
+                Some((value.id.as_str(), &value.content_witness))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let target_ids = target_candidates
+        .iter()
+        .map(|candidate| candidate.observed_element_id.as_str())
+        .collect::<BTreeSet<_>>();
+    records.iter().any(|record| match record {
+        V6Record::Correspondence(value)
+            if value.planned_assertion_id == planned.planned_assertion_id
+                && value.snapshot == *snapshot
+                && value.applicability.project_id == planned.applicability.project_id
+                && planned
+                    .planned_assertion_revision_id
+                    .as_ref()
+                    .is_none_or(|revision_id| {
+                        value.planned_assertion_revision_id == *revision_id
+                            && planned.planned_assertion_witness.as_ref()
+                                == Some(&value.planned_assertion_witness)
+                    }) =>
+        {
+            let Some(selected) = &value.selected_primary_element_id else {
+                return false;
+            };
+            let Some(anchor) = &value.supersedes else {
+                return false;
+            };
+            target_ids.contains(selected.as_str())
+                && source_observations.iter().any(|(id, witness)| {
+                    *id == anchor.predecessor_selected_primary_element_id.as_str()
+                        && *witness == &anchor.predecessor_observed_state_witness
+                })
+        }
+        _ => false,
+    })
+}
+
+fn resolve_inactive_planned_correspondence(
+    planned: &PlannedCorrespondence,
+    snapshot: Option<&SnapshotWitness>,
+    lifecycle: elements_schema::PlannedCorrespondenceLifecycle,
+) -> Result<ResolvedCorrespondence, String> {
+    let (state, reason) = match lifecycle {
+        elements_schema::PlannedCorrespondenceLifecycle::Deferred => (
+            ResolvedCorrespondenceState::Deferred,
+            "correspondence_deferred",
+        ),
+        elements_schema::PlannedCorrespondenceLifecycle::Withdrawn => (
+            ResolvedCorrespondenceState::Withdrawn,
+            "correspondence_withdrawn",
+        ),
+        elements_schema::PlannedCorrespondenceLifecycle::Superseded => (
+            ResolvedCorrespondenceState::Superseded,
+            "correspondence_superseded",
+        ),
+        elements_schema::PlannedCorrespondenceLifecycle::Active => {
+            return Err("active planned correspondence cannot use inactive resolver".into());
+        }
+    };
+    Ok(ResolvedCorrespondence {
+        schema_version: RESOLVED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+        record_type: "resolved_correspondence".into(),
+        planned_correspondence_id: planned.planned_correspondence_id.clone(),
+        planned_assertion_id: planned.planned_assertion_id.clone(),
+        planned_assertion_revision_id: planned.planned_assertion_revision_id.clone(),
+        planned_assertion_witness: planned.planned_assertion_witness.clone(),
+        planned_correspondence_witness: compute_planned_correspondence_witness(planned)?,
+        state,
+        reason: V6Identity::new(reason).map_err(|error| error.to_string())?,
+        candidates: Vec::new(),
+        related_candidates: Vec::new(),
+        transition: planned.transition.clone(),
+        snapshot: snapshot.cloned(),
+        advisory: planned.advisory.clone(),
+    })
 }
 
 fn has_complete_source_coverage(
@@ -183,12 +327,18 @@ pub fn resolve_planned_correspondence_at(
     resolve_planned_correspondence_with_snapshot(planned, records, Some(snapshot))
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_planned_correspondence_with_snapshot(
     planned: &PlannedCorrespondence,
     records: &[V6Record],
     snapshot: Option<&SnapshotWitness>,
 ) -> Result<ResolvedCorrespondence, String> {
     planned.validate()?;
+    if let Some(lifecycle) = planned.lifecycle
+        && lifecycle != elements_schema::PlannedCorrespondenceLifecycle::Active
+    {
+        return resolve_inactive_planned_correspondence(planned, snapshot, lifecycle);
+    }
     let assertion_anchor_available = has_applicable_planned_assertion_anchor(planned, records);
     let mut observed = records
         .iter()
@@ -216,21 +366,82 @@ fn resolve_planned_correspondence_with_snapshot(
     } else {
         Vec::new()
     };
-    let (related_candidates, source_present, realized_split_output) = if assertion_anchor_available
-    {
-        transition_evidence(&observed, planned)
-    } else {
-        (Vec::new(), false, false)
-    };
+    let (related_candidates, source_present, realized_split_output, partially_realized_merge) =
+        if assertion_anchor_available {
+            transition_evidence(&observed, planned)
+        } else {
+            (Vec::new(), false, false, false)
+        };
     let complete = snapshot.is_some_and(|current| {
         has_complete_source_coverage(records, current, &planned.applicability.project_id)
     });
+    let identity_continuity_witnessed = match (
+        planned
+            .transition
+            .as_ref()
+            .and_then(|transition| transition.identity_policy),
+        snapshot,
+        candidates.len(),
+    ) {
+        (Some(PlannedCorrespondenceIdentityPolicy::Preserve), Some(current), 1) => {
+            identity_continuity_is_witnessed(planned, &candidates, records, current)
+        }
+        _ => true,
+    };
     let (state, reason) = if assertion_anchor_available {
         match candidates.len() {
+            1 if source_present
+                && legacy_source_policy(planned)
+                    == Some(PlannedCorrespondenceLegacySourcePolicy::MustDisappear) =>
+            {
+                (
+                    ResolvedCorrespondenceState::Misplaced,
+                    "source_still_present",
+                )
+            }
+            1 if source_present
+                && legacy_source_policy(planned)
+                    == Some(PlannedCorrespondenceLegacySourcePolicy::MayCoexist)
+                && planned.transition.as_ref().is_none_or(|transition| {
+                    transition.identity_policy
+                        != Some(PlannedCorrespondenceIdentityPolicy::Preserve)
+                }) =>
+            {
+                (
+                    ResolvedCorrespondenceState::Satisfied,
+                    "exact_match_legacy_source_allowed",
+                )
+            }
+            1 if !identity_continuity_witnessed => (
+                ResolvedCorrespondenceState::Indeterminate,
+                "identity_continuity_unproven",
+            ),
+            1 if source_present
+                && legacy_source_policy(planned)
+                    == Some(PlannedCorrespondenceLegacySourcePolicy::MayCoexist) =>
+            {
+                (
+                    ResolvedCorrespondenceState::Satisfied,
+                    "exact_match_legacy_source_allowed",
+                )
+            }
+            1 if planned.transition.as_ref().is_some_and(|transition| {
+                transition.identity_policy == Some(PlannedCorrespondenceIdentityPolicy::Recreate)
+            }) =>
+            {
+                (
+                    ResolvedCorrespondenceState::Satisfied,
+                    "exact_match_identity_recreated",
+                )
+            }
             1 => (ResolvedCorrespondenceState::Satisfied, "exact_match"),
             count if count > 1 => (
                 ResolvedCorrespondenceState::Ambiguous,
                 "multiple_exact_matches",
+            ),
+            _ if complete && partially_realized_merge => (
+                ResolvedCorrespondenceState::PartiallyRealized,
+                "partially_realized_merge",
             ),
             _ if complete && realized_split_output => (
                 ResolvedCorrespondenceState::PartiallyRealized,
@@ -238,7 +449,13 @@ fn resolve_planned_correspondence_with_snapshot(
             ),
             _ if complete && source_present => (
                 ResolvedCorrespondenceState::Misplaced,
-                "source_still_present",
+                if planned.transition.as_ref().is_some_and(|transition| {
+                    transition.kind == PlannedCorrespondenceTransitionKind::Merge
+                }) {
+                    "merge_sources_still_present"
+                } else {
+                    "source_still_present"
+                },
             ),
             _ if complete => (
                 ResolvedCorrespondenceState::Missing,
@@ -277,7 +494,10 @@ fn resolve_planned_correspondence_with_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elements_schema::{PlannedSourceMatch, V6Identity, compute_v6_content_witness};
+    use elements_schema::{
+        PlannedCorrespondenceLegacySourcePolicy, PlannedCorrespondenceTransition,
+        PlannedSourceMatch, V6Identity, compute_v6_content_witness,
+    };
 
     const DIGEST_A: &str =
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -290,6 +510,7 @@ mod tests {
             record_type: "planned_correspondence".into(),
             planned_correspondence_id: V6Identity::new("planned-correspondence:service").unwrap(),
             planned_assertion_id: V6Identity::new("plan:service").unwrap(),
+            lifecycle: None,
             planned_assertion_revision_id: None,
             planned_assertion_witness: None,
             applicability: serde_json::from_value(serde_json::json!({"project_id":"project:test"}))
@@ -304,16 +525,62 @@ mod tests {
         }
     }
 
-    fn observation(id: &str, witness: &str) -> V6Record {
+    fn observation_at(id: &str, path: &str, witness: &str) -> V6Record {
         serde_json::from_value(serde_json::json!({
             "schema_version":"elements.graph/2.0", "record_type":"observed_element",
             "id":id, "revision_id":format!("observed:{id}:1"), "element_kind":"file", "name":"service.py",
-            "semantic_locator":{"kind":"file","language":"python","repo_relative_path":"src/service.py"},
+            "semantic_locator":{"kind":"file","language":"python","repo_relative_path":path},
             "source_fragments":[], "content_witness":witness,
             "snapshot":{"snapshot_id":"snapshot:test","content_witness":DIGEST_A,"observed_at":"content-addressed","provider_id":"elements.test","input_witnesses":[DIGEST_A]},
             "applicability":{"project_id":"project:test","semantic_plane":"elements.plane/source"},
             "provenance":{"kind":"observed","actor":"elements.test"}, "recorded_at":"content-addressed"
         })).unwrap()
+    }
+
+    fn observation(id: &str, witness: &str) -> V6Record {
+        observation_at(id, "src/service.py", witness)
+    }
+
+    fn continuity_correspondence(planned_witness: &elements_schema::ContentWitness) -> V6Record {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "elements.correspondence/2.0",
+            "record_type": "correspondence_revision",
+            "correspondence_id": "correspondence:service",
+            "revision_id": "correspondence-revision:service:2",
+            "revision": 2,
+            "content_witness": DIGEST_B,
+            "planned_assertion_id": "plan:service",
+            "planned_assertion_revision_id": "assertion-revision:service:1",
+            "planned_assertion_witness": planned_witness,
+            "semantic_plane": "elements.plane/source",
+            "mechanism": "element_id",
+            "mechanism_evidence": "evidence:rename",
+            "candidates": [{
+                "observed_element_id": "el:new",
+                "observed_state_witness": DIGEST_A,
+                "disposition": "compatible",
+                "confidence": 1.0,
+                "rationale": "rationale:continuity"
+            }],
+            "selected_primary_element_id": "el:new",
+            "ambiguous": false,
+            "confidence": 1.0,
+            "analyzer_versions": ["elements.test:1"],
+            "input_witnesses": [DIGEST_A],
+            "snapshot": {"snapshot_id":"snapshot:test","content_witness":DIGEST_A,"observed_at":"content-addressed","provider_id":"elements.test","input_witnesses":[DIGEST_A]},
+            "applicability": {"project_id":"project:test","semantic_plane":"elements.plane/source"},
+            "supersedes": {
+                "predecessor_correspondence_id": "correspondence:service",
+                "predecessor_revision_id": "correspondence-revision:service:1",
+                "predecessor_content_witness": DIGEST_A,
+                "predecessor_selected_primary_element_id": "el:old",
+                "predecessor_observed_state_witness": DIGEST_A,
+                "predecessor_snapshot": {"snapshot_id":"snapshot:old","content_witness":DIGEST_A,"observed_at":"content-addressed","provider_id":"elements.test","input_witnesses":[DIGEST_A]}
+            },
+            "provenance": {"kind":"observed","actor":"elements.test"},
+            "recorded_at": "content-addressed"
+        }))
+        .unwrap()
     }
 
     fn complete_coverage() -> V6Record {
@@ -427,5 +694,131 @@ mod tests {
             "planned_assertion_revision_unavailable"
         );
         assert!(stale.candidates.is_empty());
+    }
+
+    #[test]
+    fn merge_and_legacy_source_policy_are_typed() {
+        let mut merge = planned("merge");
+        merge.match_expectation.repo_relative_path = V6Identity::new("new/service.py").unwrap();
+        merge.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Merge,
+            group_id: V6Identity::new("transition:merge").unwrap(),
+            source: PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("legacy/api.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            },
+            additional_sources: vec![PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("legacy/db.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            }],
+            expected_output_paths: vec![V6Identity::new("new/service.py").unwrap()],
+            legacy_source_policy: None,
+            identity_policy: None,
+        });
+        let coverage = complete_coverage();
+        let partial = resolve_planned_correspondence(
+            &merge,
+            &[
+                observation_at("el:api", "legacy/api.py", DIGEST_A),
+                coverage.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            partial.state,
+            ResolvedCorrespondenceState::PartiallyRealized
+        );
+        assert_eq!(partial.reason.as_str(), "partially_realized_merge");
+
+        let all_sources = resolve_planned_correspondence(
+            &merge,
+            &[
+                observation_at("el:api", "legacy/api.py", DIGEST_A),
+                observation_at("el:db", "legacy/db.py", DIGEST_B),
+                coverage.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(all_sources.state, ResolvedCorrespondenceState::Misplaced);
+        assert_eq!(all_sources.reason.as_str(), "merge_sources_still_present");
+
+        let target = observation_at("el:service", "new/service.py", DIGEST_A);
+        let mut coexist = merge.clone();
+        coexist.transition.as_mut().unwrap().legacy_source_policy =
+            Some(PlannedCorrespondenceLegacySourcePolicy::MayCoexist);
+        let allowed = resolve_planned_correspondence(
+            &coexist,
+            &[
+                target,
+                observation_at("el:api", "legacy/api.py", DIGEST_A),
+                coverage,
+            ],
+        )
+        .unwrap();
+        assert_eq!(allowed.state, ResolvedCorrespondenceState::Satisfied);
+        assert_eq!(allowed.reason.as_str(), "exact_match_legacy_source_allowed");
+    }
+
+    #[test]
+    fn identity_preservation_requires_witnessed_correspondence_supersession() {
+        let mut moved = planned("identity");
+        moved.match_expectation.repo_relative_path = V6Identity::new("new/service.py").unwrap();
+        moved.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Move,
+            group_id: V6Identity::new("transition:identity").unwrap(),
+            source: PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("legacy/service.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            },
+            additional_sources: Vec::new(),
+            expected_output_paths: vec![V6Identity::new("new/service.py").unwrap()],
+            legacy_source_policy: Some(PlannedCorrespondenceLegacySourcePolicy::MayCoexist),
+            identity_policy: Some(PlannedCorrespondenceIdentityPolicy::Preserve),
+        });
+        let assertion = accepted_assertion();
+        let (assertion_revision_id, assertion_witness) = match &assertion {
+            V6Record::PlannedAssertion(value) => (value.id.clone(), value.content_witness.clone()),
+            _ => unreachable!(),
+        };
+        moved.planned_assertion_revision_id = Some(assertion_revision_id);
+        moved.planned_assertion_witness = Some(assertion_witness);
+        let planned_witness = moved.planned_assertion_witness.clone().unwrap();
+        let target = observation_at("el:new", "new/service.py", DIGEST_A);
+        let old = observation_at("el:old", "legacy/service.py", DIGEST_A);
+        let unproven =
+            resolve_planned_correspondence(&moved, &[assertion.clone(), target.clone()]).unwrap();
+        assert_eq!(unproven.state, ResolvedCorrespondenceState::Indeterminate);
+        assert_eq!(unproven.reason.as_str(), "identity_continuity_unproven");
+
+        let proven = resolve_planned_correspondence(
+            &moved,
+            &[
+                assertion,
+                target,
+                old,
+                continuity_correspondence(&planned_witness),
+            ],
+        )
+        .unwrap();
+        assert_eq!(proven.state, ResolvedCorrespondenceState::Satisfied);
+        assert_eq!(proven.reason.as_str(), "exact_match_legacy_source_allowed");
+    }
+
+    #[test]
+    fn inactive_lifecycle_is_explicit_and_skips_observation_evaluation() {
+        let mut deferred = planned("deferred");
+        deferred.lifecycle = Some(elements_schema::PlannedCorrespondenceLifecycle::Deferred);
+        let resolved = resolve_planned_correspondence(&deferred, &[]).unwrap();
+        assert_eq!(resolved.state, ResolvedCorrespondenceState::Deferred);
+        assert_eq!(resolved.reason.as_str(), "correspondence_deferred");
+        assert!(resolved.candidates.is_empty());
+
+        deferred.lifecycle = Some(elements_schema::PlannedCorrespondenceLifecycle::Withdrawn);
+        let resolved = resolve_planned_correspondence(&deferred, &[]).unwrap();
+        assert_eq!(resolved.state, ResolvedCorrespondenceState::Withdrawn);
+        assert_eq!(resolved.reason.as_str(), "correspondence_withdrawn");
     }
 }

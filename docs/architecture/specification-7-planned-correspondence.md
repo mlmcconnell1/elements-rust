@@ -70,11 +70,27 @@ partial, absent, or conflicting observation basis remains indeterminate.
 ## Structured brownfield transitions
 
 Dogfood may attach an optional structured `transition` to a planned
-correspondence. It contains a stable `group_id`, a source path and match
-anchor, and bounded `expected_output_paths`. A move has one expected output; a
-split has at least two. The target `match.repo_relative_path` must be one of
-those outputs. This identity is shared by the planned records for one split;
-advisory prose is not used to infer it.
+correspondence. It contains a stable `group_id`, a primary source path and
+match anchor, and bounded `expected_output_paths`. A move has one expected
+output; a split has at least two; a merge has at least two source anchors and
+exactly one output. The target `match.repo_relative_path` must be one of those
+outputs. Additional merge sources use `additional_sources`, not advisory
+prose, and the transition identity is shared by all planned records for one
+split or merge.
+
+Transitions can declare `legacy_source_policy` as `must_disappear` or
+`may_coexist`. Moves and merges default to `must_disappear`; splits default to
+`may_coexist` so incremental output realization remains useful. A target that
+appears while a required legacy source remains is typed `misplaced` with
+`source_still_present`; an allowed legacy source is reported as satisfied with
+the distinct `exact_match_legacy_source_allowed` reason.
+
+An optional `identity_policy` distinguishes `preserve` from `recreate`. A
+preserving transition is only satisfied when the current v6 correspondence
+history contains an exact supersession from a witnessed source Element to the
+target Element; otherwise the result is `indeterminate` /
+`identity_continuity_unproven`. `recreate` is an explicit declaration that no
+continuity claim is being made.
 
 With current complete source coverage, resolution additionally reports:
 
@@ -85,8 +101,10 @@ With current complete source coverage, resolution additionally reports:
 
 The response echoes the transition and returns bounded `related_candidates`
 with observed paths so agents can distinguish these findings from an ordinary
-missing target. Without complete coverage, the result remains
-`indeterminate`.
+missing target. A merge with only some source anchors observed is
+`partially_realized` / `partially_realized_merge`; with all sources observed
+and no target it is `misplaced` / `merge_sources_still_present`. Without
+complete coverage, the result remains `indeterminate`.
 
 ## Reviewed retention
 
@@ -105,6 +123,14 @@ The reviewed lifecycle is:
    defer decision to the v7 review ledger.
 3. `correspondence apply-planned` appends the accepted revision and an
    immutable receipt after compare-and-set validation.
+
+An applied revision is active unless its structured `lifecycle` is explicitly
+`deferred`, `withdrawn`, or `superseded`. A later active revision uses the
+ordinary exact predecessor fields to replace an earlier revision; terminal
+revisions remain in the append-only store and resolve to typed lifecycle states
+instead of being evaluated against source observations. Review `reject` and
+`defer` decisions never authorize application, while an explicitly reviewed
+terminal revision supplies durable withdraw/supersede history.
 
 For fresh-context authoring, `correspondence planned-template` emits a
 validated revision envelope and canonical witness from exact IDs and paths;
@@ -160,7 +186,7 @@ and preserve typed conflicts with explicit v6 correspondence and source-plane
 placement. Bundle and checkpoint consumers accept the optional typed v7
 evidence section while continuing to treat v6 authority as independent.
 
-Move, split, merge, identity-continuity, selector, cardinality beyond exactly
-one, and reviewed durable-retention semantics are deferred until the exact-path
-MVP is dogfooded. Advisory text may describe those possibilities but cannot
-substitute for their future structured contracts.
+Identity-continuity, selector, cardinality beyond exactly one, and reviewed
+durable-retention semantics remain deferred until the exact-path transition
+contracts are further dogfooded. Advisory text may describe those
+possibilities but cannot substitute for their future structured contracts.

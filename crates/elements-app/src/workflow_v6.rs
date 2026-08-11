@@ -1984,6 +1984,16 @@ pub fn resolve_planned_correspondences(
                 .map_err(|error| {
                     invalid(format!("resolve retained planned correspondence: {error}"))
                 })?;
+            if revision.record.lifecycle.is_some_and(|lifecycle| {
+                lifecycle != elements_schema::PlannedCorrespondenceLifecycle::Active
+            }) {
+                return Ok(PlannedCorrespondenceResolution {
+                    planned_correspondence_revision_id: revision.revision_id.clone(),
+                    planned_correspondence_witness: revision.content_witness.clone(),
+                    resolved,
+                    conflicts: Vec::new(),
+                });
+            }
             let mut conflicts = Vec::new();
 
             for correspondence in records.iter().filter_map(|record| match record {
@@ -3123,6 +3133,7 @@ mod tests {
             record_type: "planned_correspondence".into(),
             planned_correspondence_id: V6Identity::new("planned-correspondence:unified").unwrap(),
             planned_assertion_id: V6Identity::new("plan:unified").unwrap(),
+            lifecycle: None,
             planned_assertion_revision_id: None,
             planned_assertion_witness: None,
             applicability: serde_json::from_value(serde_json::json!({

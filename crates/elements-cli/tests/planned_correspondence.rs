@@ -444,6 +444,70 @@ fn planned_correspondence_template_emits_valid_revision_and_transition() {
 }
 
 #[test]
+fn planned_correspondence_template_emits_merge_sources_and_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let output = run(
+        root.path(),
+        &[
+            "correspondence",
+            "planned-template",
+            "--planned-correspondence-id",
+            "planned-correspondence:merged-service",
+            "--planned-assertion-id",
+            "plan:merged-service",
+            "--planned-assertion-revision-id",
+            "assertion-revision:merged-service:1",
+            "--planned-assertion-witness",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--project-id",
+            "project:demo",
+            "--path",
+            "new/service.py",
+            "--language",
+            "python",
+            "--revision-id",
+            "planned-correspondence-revision:merged-service:1",
+            "--transition-kind",
+            "merge",
+            "--group-id",
+            "transition:merged-service",
+            "--source-path",
+            "legacy/api.py",
+            "--additional-source-path",
+            "legacy/db.py",
+            "--expected-output-path",
+            "new/service.py",
+            "--legacy-source-policy",
+            "may-coexist",
+            "--identity-policy",
+            "recreate",
+            "--lifecycle",
+            "deferred",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let revision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(revision["record"]["transition"]["kind"], "merge");
+    assert_eq!(
+        revision["record"]["transition"]["additional_sources"][0]["repo_relative_path"],
+        "legacy/db.py"
+    );
+    assert_eq!(
+        revision["record"]["transition"]["legacy_source_policy"],
+        "may_coexist"
+    );
+    assert_eq!(
+        revision["record"]["transition"]["identity_policy"],
+        "recreate"
+    );
+    assert_eq!(revision["record"]["lifecycle"], "deferred");
+}
+
+#[test]
 fn planned_correspondence_template_discovers_current_assertion_anchor() {
     let root = tempfile::tempdir().unwrap();
     assert!(

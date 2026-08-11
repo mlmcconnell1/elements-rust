@@ -34,6 +34,33 @@ pub struct PlannedSourceMatch {
 pub enum PlannedCorrespondenceTransitionKind {
     Move,
     Split,
+    Merge,
+}
+
+/// Whether a transition may temporarily retain its legacy source paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedCorrespondenceLegacySourcePolicy {
+    MustDisappear,
+    MayCoexist,
+}
+
+/// Whether a transition requires a witnessed stable observed identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedCorrespondenceIdentityPolicy {
+    Preserve,
+    Recreate,
+}
+
+/// Lifecycle of a retained planned-correspondence revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedCorrespondenceLifecycle {
+    Active,
+    Deferred,
+    Withdrawn,
+    Superseded,
 }
 
 /// Structured identity and anchors for one brownfield source transition.
@@ -43,7 +70,17 @@ pub struct PlannedCorrespondenceTransition {
     pub kind: PlannedCorrespondenceTransitionKind,
     pub group_id: V6Identity,
     pub source: PlannedSourceMatch,
+    /// Additional source anchors used by a merge transition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_sources: Vec<PlannedSourceMatch>,
     pub expected_output_paths: Vec<V6Identity>,
+    /// Defaults to `must_disappear` for moves and merges, and
+    /// `may_coexist` for splits to preserve the incremental split workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_source_policy: Option<PlannedCorrespondenceLegacySourcePolicy>,
+    /// Optional identity-continuity declaration for the transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_policy: Option<PlannedCorrespondenceIdentityPolicy>,
 }
 
 /// Reviewed intent whose observed counterpart may not exist yet.
@@ -54,6 +91,9 @@ pub struct PlannedCorrespondence {
     pub record_type: String,
     pub planned_correspondence_id: V6Identity,
     pub planned_assertion_id: V6Identity,
+    /// `None` is the legacy/active form; terminal states remain explicit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<PlannedCorrespondenceLifecycle>,
     /// Optional exact v6 assertion revision anchor. When supplied, resolution
     /// requires the matching accepted assertion witness to remain available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +129,9 @@ pub enum ResolvedCorrespondenceState {
     Indeterminate,
     Misplaced,
     PartiallyRealized,
+    Deferred,
+    Withdrawn,
+    Superseded,
 }
 
 /// Read-only, snapshot-aware evaluation of one planned correspondence.
@@ -180,6 +223,9 @@ pub struct PlannedCorrespondenceBatchCounts {
     pub indeterminate: usize,
     pub misplaced: usize,
     pub partially_realized: usize,
+    pub deferred: usize,
+    pub withdrawn: usize,
+    pub superseded: usize,
 }
 
 impl PlannedCorrespondenceBatchResolution {
@@ -223,6 +269,9 @@ impl PlannedCorrespondenceBatchResolution {
                     ResolvedCorrespondenceState::PartiallyRealized => {
                         counts.partially_realized += 1;
                     }
+                    ResolvedCorrespondenceState::Deferred => counts.deferred += 1,
+                    ResolvedCorrespondenceState::Withdrawn => counts.withdrawn += 1,
+                    ResolvedCorrespondenceState::Superseded => counts.superseded += 1,
                 }
                 counts
             },
@@ -412,6 +461,7 @@ impl PlannedCorrespondence {
     ///
     /// Returns a stable validation message for an unsupported schema, wrong
     /// record type, invalid path, or invalid advisory.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != PLANNED_CORRESPONDENCE_SCHEMA_VERSION {
             return Err(format!(
@@ -443,6 +493,9 @@ impl PlannedCorrespondence {
         }
         if let Some(transition) = &self.transition {
             validate_repo_relative_path(transition.source.repo_relative_path.as_str())?;
+            for source in &transition.additional_sources {
+                validate_repo_relative_path(source.repo_relative_path.as_str())?;
+            }
             if transition.expected_output_paths.is_empty() {
                 return Err("transition.expected_output_paths must not be empty".into());
             }
@@ -458,10 +511,31 @@ impl PlannedCorrespondence {
                     "transition.expected_output_paths must include match.repo_relative_path".into(),
                 );
             }
-            if matches!(transition.kind, PlannedCorrespondenceTransitionKind::Split)
-                && transition.expected_output_paths.len() < 2
-            {
-                return Err("split transitions require at least two output paths".into());
+            match transition.kind {
+                PlannedCorrespondenceTransitionKind::Move => {
+                    if !transition.additional_sources.is_empty() {
+                        return Err("move transitions cannot declare additional sources".into());
+                    }
+                    if transition.expected_output_paths.len() != 1 {
+                        return Err("move transitions require exactly one output path".into());
+                    }
+                }
+                PlannedCorrespondenceTransitionKind::Split => {
+                    if !transition.additional_sources.is_empty() {
+                        return Err("split transitions cannot declare additional sources".into());
+                    }
+                    if transition.expected_output_paths.len() < 2 {
+                        return Err("split transitions require at least two output paths".into());
+                    }
+                }
+                PlannedCorrespondenceTransitionKind::Merge => {
+                    if transition.additional_sources.is_empty() {
+                        return Err("merge transitions require at least two source paths".into());
+                    }
+                    if transition.expected_output_paths.len() != 1 {
+                        return Err("merge transitions require exactly one output path".into());
+                    }
+                }
             }
             for path in &transition.expected_output_paths {
                 validate_repo_relative_path(path.as_str())?;
@@ -474,13 +548,27 @@ impl PlannedCorrespondence {
                     return Err("transition.expected_output_paths must be unique".into());
                 }
             }
+            let mut source_paths = vec![&transition.source.repo_relative_path];
+            source_paths.extend(
+                transition
+                    .additional_sources
+                    .iter()
+                    .map(|source| &source.repo_relative_path),
+            );
+            if source_paths
+                .iter()
+                .enumerate()
+                .any(|(index, path)| source_paths[..index].contains(path))
+            {
+                return Err("transition source paths must be unique".into());
+            }
             if transition
                 .expected_output_paths
                 .iter()
-                .any(|path| path == &transition.source.repo_relative_path)
+                .any(|path| source_paths.contains(&path))
             {
                 return Err(
-                    "transition.expected_output_paths must not include the source path".into(),
+                    "transition.expected_output_paths must not include a source path".into(),
                 );
             }
         }
@@ -525,6 +613,7 @@ mod tests {
             record_type: "planned_correspondence".into(),
             planned_correspondence_id: V6Identity::new("planned-correspondence:test").unwrap(),
             planned_assertion_id: V6Identity::new("plan:test").unwrap(),
+            lifecycle: None,
             planned_assertion_revision_id: None,
             planned_assertion_witness: None,
             applicability: serde_json::from_value(serde_json::json!({
@@ -573,10 +662,13 @@ mod tests {
                 repo_relative_path: V6Identity::new("legacy/service.py").unwrap(),
                 language: Some(V6Identity::new("python").unwrap()),
             },
+            additional_sources: Vec::new(),
             expected_output_paths: vec![
                 V6Identity::new("new/core.py").unwrap(),
                 V6Identity::new("new/api.py").unwrap(),
             ],
+            legacy_source_policy: None,
+            identity_policy: None,
         });
         assert!(value.validate().is_ok());
 
@@ -586,6 +678,37 @@ mod tests {
             .unwrap()
             .expected_output_paths
             .pop();
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn merge_transitions_require_multiple_sources_and_one_output() {
+        let mut value = record("new/service.py", None);
+        value.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Merge,
+            group_id: V6Identity::new("transition:merge").unwrap(),
+            source: PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("legacy/api.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            },
+            additional_sources: vec![PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("legacy/db.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            }],
+            expected_output_paths: vec![V6Identity::new("new/service.py").unwrap()],
+            legacy_source_policy: Some(PlannedCorrespondenceLegacySourcePolicy::MustDisappear),
+            identity_policy: Some(PlannedCorrespondenceIdentityPolicy::Preserve),
+        });
+        assert!(value.validate().is_ok());
+
+        value
+            .transition
+            .as_mut()
+            .unwrap()
+            .expected_output_paths
+            .push(V6Identity::new("new/extra.py").unwrap());
         assert!(value.validate().is_err());
     }
 }
