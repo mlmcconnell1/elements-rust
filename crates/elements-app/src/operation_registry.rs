@@ -1718,12 +1718,13 @@ pub fn capability_document_for(
                 steps: vec![CapabilityRecipeStep {
                     sequence: 1,
                     operation_id: "architecture.correspondence.resolve_planned_batch",
-                    purpose: "Return full-batch counts plus deterministic exact resolution details for the bounded page.",
+                    purpose: "Return full-batch counts plus deterministic exact resolution details for the bounded page, with an input-bound continuation when more details remain.",
                     required_before: vec![],
                 }],
                 decision_boundaries: vec![
                     "only current retained v7 revisions are included",
                     "aggregate counts cover the full accepted batch while exact details are bounded",
+                    "continuations bind the retained authority, observation snapshot, applicability, and requested limit",
                     "ordinary resolution is read-only and ephemeral",
                 ],
             },

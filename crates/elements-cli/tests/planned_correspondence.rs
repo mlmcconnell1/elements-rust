@@ -117,6 +117,76 @@ fn make_source_coverage_complete(root: &Path) {
     fs::write(observations_path, format!("{output}\n")).unwrap();
 }
 
+fn make_source_coverage_unrelated(root: &Path) {
+    let observations_path = root.join(".elements/elements.observations.jsonl");
+    let input = fs::read_to_string(&observations_path).unwrap();
+    let output = input
+        .lines()
+        .map(|line| {
+            let mut record = decode_v6_record(line).unwrap();
+            let mut source_coverage_changed = false;
+            if let V6Record::ObservationCoverage(coverage) = &mut record
+                && coverage
+                    .relationship_type_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == "elements.core/source_contains")
+            {
+                coverage.state = CoverageState::Complete;
+                coverage.limitations = None;
+                coverage.applicability.scope_element_ids =
+                    vec![elements_schema::V6Identity::new("el:unrelated").unwrap()];
+                coverage.applicability.scope_path_patterns.clear();
+                source_coverage_changed = true;
+            }
+            if source_coverage_changed {
+                let content_witness = compute_v6_content_witness(&record).unwrap();
+                if let V6Record::ObservationCoverage(coverage) = &mut record {
+                    coverage.content_witness = content_witness;
+                }
+            }
+            serde_json::to_string(&record).unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(observations_path, format!("{output}\n")).unwrap();
+}
+
+fn append_duplicate_observations(root: &Path, path: &str, count: usize) {
+    let observations_path = root.join(".elements/elements.observations.jsonl");
+    let input = fs::read_to_string(&observations_path).unwrap();
+    let template = input.lines().find_map(|line| {
+        let record = decode_v6_record(line).unwrap();
+        match record {
+            V6Record::ObservedElement(value)
+                if value
+                    .semantic_locator
+                    .as_ref()
+                    .is_some_and(|locator| locator.repo_relative_path == path) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
+    });
+    let template = template.expect("scaffold should emit the requested observed path");
+    let mut lines = input.lines().map(str::to_owned).collect::<Vec<_>>();
+    for index in 0..count {
+        let mut duplicate = template.clone();
+        duplicate.id =
+            elements_schema::V6Identity::new(format!("el:duplicate:{path}:{index}")).unwrap();
+        duplicate.revision_id =
+            elements_schema::V6Identity::new(format!("observed:duplicate:{path}:{index}:1"))
+                .unwrap();
+        let mut record = V6Record::ObservedElement(duplicate);
+        let content_witness = compute_v6_content_witness(&record).unwrap();
+        if let V6Record::ObservedElement(value) = &mut record {
+            value.content_witness = content_witness;
+        }
+        lines.push(serde_json::to_string(&record).unwrap());
+    }
+    fs::write(observations_path, format!("{}\n", lines.join("\n"))).unwrap();
+}
+
 fn append_accepted_assertion(root: &Path, assertion_id: &str, revision_id: &str) {
     let mut assertion: elements_schema::PlannedArchitectureAssertion =
         serde_json::from_value(serde_json::json!({
@@ -340,6 +410,110 @@ fn valid_complete_source_coverage_proves_missing_target() {
 }
 
 #[test]
+fn unrelated_bounded_complete_source_coverage_is_indeterminate() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("src.py"), "print('source')\n").unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    make_source_coverage_unrelated(root.path());
+
+    request(root.path(), "missing.py", "Create the planned source file.");
+    let output = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resolved: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(resolved["state"], "indeterminate");
+    assert_eq!(resolved["reason"], "insufficient_current_coverage");
+}
+
+#[test]
+fn exact_and_transition_candidate_limits_are_explicit_through_cli() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("legacy")).unwrap();
+    fs::write(root.path().join("src.py"), "print('source')\n").unwrap();
+    fs::write(root.path().join("legacy/service.py"), "print('legacy')\n").unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    append_duplicate_observations(
+        root.path(),
+        "src.py",
+        elements_schema::MAX_PLANNED_CORRESPONDENCE_CANDIDATES,
+    );
+    append_duplicate_observations(
+        root.path(),
+        "legacy/service.py",
+        elements_schema::MAX_PLANNED_CORRESPONDENCE_CANDIDATES,
+    );
+
+    request(root.path(), "src.py", "Bound exact candidates.");
+    let exact = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(exact.status.success());
+    let exact: serde_json::Value = serde_json::from_slice(&exact.stdout).unwrap();
+    assert_eq!(exact["state"], "indeterminate");
+    assert_eq!(exact["reason"], "exact_candidate_limit_exceeded");
+    assert_eq!(
+        exact["candidates"].as_array().unwrap().len(),
+        elements_schema::MAX_PLANNED_CORRESPONDENCE_CANDIDATES
+    );
+    assert_eq!(exact["candidates_truncated"], true);
+
+    transition_request(
+        root.path(),
+        "new/service.py",
+        "Bound transition candidates.",
+        "move",
+        "transition:bounded",
+        "legacy/service.py",
+        &["new/service.py"],
+    );
+    let transition = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(transition.status.success());
+    let transition: serde_json::Value = serde_json::from_slice(&transition.stdout).unwrap();
+    assert_eq!(transition["state"], "indeterminate");
+    assert_eq!(transition["reason"], "transition_candidate_limit_exceeded");
+    assert_eq!(
+        transition["related_candidates"].as_array().unwrap().len(),
+        elements_schema::MAX_PLANNED_CORRESPONDENCE_CANDIDATES
+    );
+    assert_eq!(transition["candidates_truncated"], true);
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // One staged scenario proves incremental move/split convergence.
 fn complete_transition_coverage_reports_misplaced_and_partial_split() {
     let root = tempfile::tempdir().unwrap();
@@ -543,6 +717,64 @@ fn retained_planned_correspondence_batch_is_bounded_and_aggregated() {
     assert_eq!(report["has_more"], true);
     assert_eq!(report["counts"]["satisfied"], 2);
     assert_eq!(report["resolutions"].as_array().unwrap().len(), 1);
+
+    let continuation = report["continuation"].as_str().unwrap().to_owned();
+    let second = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned-batch",
+            "--repo",
+            ".",
+            "--limit",
+            "1",
+            "--continuation",
+            continuation.as_str(),
+        ],
+    );
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second["total"], 2);
+    assert_eq!(second["returned"], 1);
+    assert_eq!(second["has_more"], false);
+    assert_ne!(
+        report["resolutions"][0]["resolved"]["planned_correspondence_id"],
+        second["resolutions"][0]["resolved"]["planned_correspondence_id"]
+    );
+
+    let stale = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned-batch",
+            "--repo",
+            ".",
+            "--limit",
+            "2",
+            "--continuation",
+            continuation.as_str(),
+        ],
+    );
+    assert!(!stale.status.success());
+
+    let invalid = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned-batch",
+            "--repo",
+            ".",
+            "--limit",
+            "1",
+            "--continuation",
+            "not-a-continuation",
+        ],
+    );
+    assert!(!invalid.status.success());
 }
 
 #[test]

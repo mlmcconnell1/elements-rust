@@ -34,10 +34,11 @@ fn candidates_for_path(
     observed: &[&ObservedElementRecord],
     expectation: &PlannedSourceMatch,
     path: &str,
-) -> Vec<ResolvedCorrespondenceCandidate> {
-    observed
+) -> (Vec<ResolvedCorrespondenceCandidate>, bool) {
+    let mut candidates = observed
         .iter()
         .filter(|value| matches_path(value, expectation, path))
+        .take(MAX_PLANNED_CORRESPONDENCE_CANDIDATES + 1)
         .map(|value| ResolvedCorrespondenceCandidate {
             observed_element_id: value.id.clone(),
             observed_revision_id: value.revision_id.clone(),
@@ -47,7 +48,10 @@ fn candidates_for_path(
                 .as_ref()
                 .and_then(|locator| V6Identity::new(locator.repo_relative_path.clone()).ok()),
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let truncated = candidates.len() > MAX_PLANNED_CORRESPONDENCE_CANDIDATES;
+    candidates.truncate(MAX_PLANNED_CORRESPONDENCE_CANDIDATES);
+    (candidates, truncated)
 }
 
 fn selector_path_matches(pattern: &str, path: &str) -> bool {
@@ -74,6 +78,23 @@ fn selector_path_matches(pattern: &str, path: &str) -> bool {
         }
     }
     pattern[pattern_index..].iter().all(|byte| *byte == b'*')
+}
+
+fn coverage_pattern_covers_selector(scope_pattern: &str, selector_pattern: &str) -> bool {
+    if scope_pattern == "**" || scope_pattern == selector_pattern {
+        return true;
+    }
+    if let Some(prefix) = scope_pattern.strip_suffix("/**") {
+        return selector_pattern
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.starts_with('/'));
+    }
+    if let Some(prefix) = scope_pattern.strip_suffix("/*") {
+        return selector_pattern
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.starts_with('/') && !suffix[1..].contains('/'));
+    }
+    false
 }
 
 fn matches_selector(
@@ -163,26 +184,27 @@ fn candidates_for_selection(
 fn transition_evidence(
     observed: &[&ObservedElementRecord],
     planned: &PlannedCorrespondence,
-) -> (Vec<ResolvedCorrespondenceCandidate>, bool, bool, bool) {
+) -> (Vec<ResolvedCorrespondenceCandidate>, bool, bool, bool, bool) {
     let Some(transition) = &planned.transition else {
-        return (Vec::new(), false, false, false);
+        return (Vec::new(), false, false, false, false);
     };
     let sources = std::iter::once(&transition.source).chain(&transition.additional_sources);
     let source_matches = sources.collect::<Vec<_>>();
-    let mut related_candidates = source_matches
-        .iter()
-        .flat_map(|source| {
-            candidates_for_path(observed, source, source.repo_relative_path.as_str())
-        })
-        .collect::<Vec<_>>();
+    let mut related_candidates = Vec::new();
+    let mut truncated = false;
+    for source in &source_matches {
+        let (candidates, source_truncated) =
+            candidates_for_path(observed, source, source.repo_relative_path.as_str());
+        related_candidates.extend(candidates);
+        truncated |= source_truncated;
+    }
     if !matches!(transition.kind, PlannedCorrespondenceTransitionKind::Merge) {
         for path in &transition.expected_output_paths {
             if path != &planned.match_expectation.repo_relative_path {
-                related_candidates.extend(candidates_for_path(
-                    observed,
-                    &planned.match_expectation,
-                    path.as_str(),
-                ));
+                let (candidates, path_truncated) =
+                    candidates_for_path(observed, &planned.match_expectation, path.as_str());
+                related_candidates.extend(candidates);
+                truncated |= path_truncated;
             }
         }
     }
@@ -195,6 +217,10 @@ fn transition_evidence(
         left.observed_element_id == right.observed_element_id
             && left.observed_revision_id == right.observed_revision_id
     });
+    if related_candidates.len() > MAX_PLANNED_CORRESPONDENCE_CANDIDATES {
+        related_candidates.truncate(MAX_PLANNED_CORRESPONDENCE_CANDIDATES);
+        truncated = true;
+    }
     let observed_source_count = source_matches
         .iter()
         .filter(|source| {
@@ -221,6 +247,7 @@ fn transition_evidence(
         source_present,
         realized_split_output,
         partially_realized_merge,
+        truncated,
     )
 }
 
@@ -352,9 +379,68 @@ fn has_complete_source_coverage(
     records: &[V6Record],
     current: &SnapshotWitness,
     project_id: &ProjectId,
+    planned: &PlannedCorrespondence,
+    observed: &[&ObservedElementRecord],
 ) -> bool {
     records.iter().any(|record| match record {
         V6Record::ObservationCoverage(coverage) => {
+            let path_scope_matches = if let Some(selection) = &planned.selection {
+                if selection.selector.path_patterns.is_empty() {
+                    coverage.applicability.scope_path_patterns.is_empty()
+                } else {
+                    selection.selector.path_patterns.iter().all(|selector| {
+                        coverage
+                            .applicability
+                            .scope_path_patterns
+                            .iter()
+                            .any(|scope| {
+                                coverage_pattern_covers_selector(scope.as_str(), selector.as_str())
+                            })
+                    })
+                }
+            } else {
+                let mut paths = vec![planned.match_expectation.repo_relative_path.as_str()];
+                if let Some(transition) = &planned.transition {
+                    paths.push(transition.source.repo_relative_path.as_str());
+                    paths.extend(
+                        transition
+                            .additional_sources
+                            .iter()
+                            .map(|source| source.repo_relative_path.as_str()),
+                    );
+                    paths.extend(
+                        transition
+                            .expected_output_paths
+                            .iter()
+                            .map(V6Identity::as_str),
+                    );
+                }
+                coverage.applicability.scope_path_patterns.is_empty()
+                    || paths.iter().all(|path| {
+                        coverage
+                            .applicability
+                            .scope_path_patterns
+                            .iter()
+                            .any(|pattern| selector_path_matches(pattern.as_str(), path))
+                    })
+            };
+            let element_scope_matches = if coverage.applicability.scope_element_ids.is_empty() {
+                planned.applicability.scope_element_ids.is_empty()
+            } else if planned.applicability.scope_element_ids.is_empty() {
+                observed.iter().any(|value| {
+                    value
+                        .applicability
+                        .scope_element_ids
+                        .iter()
+                        .any(|scope| coverage.applicability.scope_element_ids.contains(scope))
+                })
+            } else {
+                planned
+                    .applicability
+                    .scope_element_ids
+                    .iter()
+                    .all(|scope| coverage.applicability.scope_element_ids.contains(scope))
+            };
             coverage.state == CoverageState::Complete
                 && coverage.snapshot == *current
                 && coverage.applicability.project_id == *project_id
@@ -373,6 +459,12 @@ fn has_complete_source_coverage(
                         .relationship_family_id
                         .as_ref()
                         .is_some_and(|family| family.as_str() == SOURCE_RELATIONSHIP_FAMILY))
+                && coverage
+                    .limitations
+                    .as_deref()
+                    .is_none_or(|limitations| limitations.trim().is_empty())
+                && path_scope_matches
+                && element_scope_matches
         }
         _ => false,
     })
@@ -477,26 +569,38 @@ fn resolve_planned_correspondence_with_snapshot(
                 planned.match_expectation.language.as_ref(),
             )
         } else {
-            (
-                candidates_for_path(
+            {
+                let (candidates, truncated) = candidates_for_path(
                     &observed,
                     &planned.match_expectation,
                     planned.match_expectation.repo_relative_path.as_str(),
-                ),
-                false,
-            )
+                );
+                (candidates, truncated)
+            }
         }
     } else {
         (Vec::new(), false)
     };
-    let (related_candidates, source_present, realized_split_output, partially_realized_merge) =
-        if assertion_anchor_available {
-            transition_evidence(&observed, planned)
-        } else {
-            (Vec::new(), false, false, false)
-        };
+    let (
+        related_candidates,
+        source_present,
+        realized_split_output,
+        partially_realized_merge,
+        related_candidates_truncated,
+    ) = if assertion_anchor_available {
+        transition_evidence(&observed, planned)
+    } else {
+        (Vec::new(), false, false, false, false)
+    };
+    let candidates_truncated = candidates_truncated || related_candidates_truncated;
     let complete = snapshot.is_some_and(|current| {
-        has_complete_source_coverage(records, current, &planned.applicability.project_id)
+        has_complete_source_coverage(
+            records,
+            current,
+            &planned.applicability.project_id,
+            planned,
+            &observed,
+        )
     });
     let identity_continuity_witnessed = match (
         planned
@@ -512,7 +616,12 @@ fn resolve_planned_correspondence_with_snapshot(
         _ => true,
     };
     let (state, reason) = if assertion_anchor_available {
-        if let Some(selection) = &planned.selection {
+        if related_candidates_truncated {
+            (
+                ResolvedCorrespondenceState::Indeterminate,
+                "transition_candidate_limit_exceeded",
+            )
+        } else if let Some(selection) = &planned.selection {
             if candidates_truncated
                 && matches!(
                     selection.cardinality,
@@ -585,6 +694,11 @@ fn resolve_planned_correspondence_with_snapshot(
                     },
                 }
             }
+        } else if candidates_truncated {
+            (
+                ResolvedCorrespondenceState::Indeterminate,
+                "exact_candidate_limit_exceeded",
+            )
         } else {
             match candidates.len() {
                 1 if source_present
@@ -792,7 +906,7 @@ mod tests {
             "coverage_id":"coverage:source:test", "revision_id":"coverage:source:test:1", "revision":1,
             "content_witness":DIGEST_B, "state":"complete",
             "relationship_type_id":"elements.core/source_contains",
-            "applicability":{"project_id":"project:test","semantic_plane":"elements.plane/source"},
+            "applicability":{"project_id":"project:test","semantic_plane":"elements.plane/source","scope_path_patterns":["**"]},
             "snapshot":{"snapshot_id":"snapshot:test","content_witness":DIGEST_A,"observed_at":"content-addressed","provider_id":"elements.test","input_witnesses":[DIGEST_A]},
             "provider_id":"elements.test", "analyzer_id":"elements.test", "analyzer_version":"1",
             "relationship_definition_revision_ids":[], "input_witnesses":[DIGEST_A],
@@ -853,6 +967,122 @@ mod tests {
                 .state,
             ResolvedCorrespondenceState::Missing
         );
+    }
+
+    #[test]
+    fn exact_and_transition_candidates_are_bounded() {
+        let mut exact_records = Vec::new();
+        for index in 0..=MAX_PLANNED_CORRESPONDENCE_CANDIDATES {
+            exact_records.push(observation_at(
+                &format!("el:duplicate-{index}"),
+                "src/service.py",
+                DIGEST_A,
+            ));
+        }
+        let exact =
+            resolve_planned_correspondence(&planned("duplicate exact"), &exact_records).unwrap();
+        assert_eq!(exact.state, ResolvedCorrespondenceState::Indeterminate);
+        assert_eq!(exact.reason.as_str(), "exact_candidate_limit_exceeded");
+        assert!(exact.candidates_truncated);
+        assert_eq!(
+            exact.candidates.len(),
+            MAX_PLANNED_CORRESPONDENCE_CANDIDATES
+        );
+
+        let mut moved = planned("bounded transition");
+        moved.match_expectation.repo_relative_path = V6Identity::new("new/service.py").unwrap();
+        moved.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Move,
+            group_id: V6Identity::new("transition:bounded").unwrap(),
+            source: PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("legacy/service.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            },
+            additional_sources: Vec::new(),
+            expected_output_paths: vec![V6Identity::new("new/service.py").unwrap()],
+            legacy_source_policy: None,
+            identity_policy: None,
+        });
+        let mut transition_records = Vec::new();
+        for index in 0..=MAX_PLANNED_CORRESPONDENCE_CANDIDATES {
+            transition_records.push(observation_at(
+                &format!("el:source-{index}"),
+                "legacy/service.py",
+                DIGEST_A,
+            ));
+        }
+        let transition = resolve_planned_correspondence(&moved, &transition_records).unwrap();
+        assert_eq!(transition.state, ResolvedCorrespondenceState::Indeterminate);
+        assert_eq!(
+            transition.reason.as_str(),
+            "transition_candidate_limit_exceeded"
+        );
+        assert!(transition.candidates_truncated);
+        assert_eq!(
+            transition.related_candidates.len(),
+            MAX_PLANNED_CORRESPONDENCE_CANDIDATES
+        );
+    }
+
+    #[test]
+    fn bounded_coverage_scope_controls_absence_claims() {
+        let cases = [
+            (vec!["**"], None, ResolvedCorrespondenceState::Missing),
+            (
+                vec!["tests/**"],
+                None,
+                ResolvedCorrespondenceState::Indeterminate,
+            ),
+            (
+                vec!["**"],
+                Some("generated files excluded"),
+                ResolvedCorrespondenceState::Indeterminate,
+            ),
+        ];
+        for (scope_path_patterns, limitations, expected_state) in cases {
+            let mut coverage = complete_coverage();
+            if let V6Record::ObservationCoverage(value) = &mut coverage {
+                value.applicability.scope_path_patterns = scope_path_patterns
+                    .into_iter()
+                    .map(V6Identity::new)
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                value.limitations = limitations.map(str::to_owned);
+            }
+            let resolved = resolve_planned_correspondence(
+                &planned("bounded coverage"),
+                &[
+                    observation_at("el:other", "src/other.py", DIGEST_A),
+                    coverage,
+                ],
+            )
+            .unwrap();
+            assert_eq!(resolved.state, expected_state);
+        }
+
+        let mut observed = observation_at("el:other", "src/other.py", DIGEST_A);
+        if let V6Record::ObservedElement(value) = &mut observed {
+            value.applicability.scope_element_ids = vec![V6Identity::new("el:root").unwrap()];
+        }
+        let mut scoped = complete_coverage();
+        if let V6Record::ObservationCoverage(value) = &mut scoped {
+            value.applicability.scope_path_patterns.clear();
+            value.applicability.scope_element_ids = vec![V6Identity::new("el:other").unwrap()];
+        }
+        let unrelated = resolve_planned_correspondence(
+            &planned("unrelated root"),
+            &[observed.clone(), scoped.clone()],
+        )
+        .unwrap();
+        assert_eq!(unrelated.state, ResolvedCorrespondenceState::Indeterminate);
+
+        if let V6Record::ObservationCoverage(value) = &mut scoped {
+            value.applicability.scope_element_ids = vec![V6Identity::new("el:root").unwrap()];
+        }
+        let matching =
+            resolve_planned_correspondence(&planned("matching root"), &[observed, scoped]).unwrap();
+        assert_eq!(matching.state, ResolvedCorrespondenceState::Missing);
     }
 
     #[test]

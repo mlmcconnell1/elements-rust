@@ -20,6 +20,9 @@ pub const PLANNED_CORRESPONDENCE_BATCH_RESOLUTION_SCHEMA_VERSION: &str =
     "elements.planned-correspondence-batch-resolution/1.0";
 pub const MAX_PLANNED_CORRESPONDENCE_BATCH_RESOLUTIONS: usize = 128;
 pub const MAX_PLANNED_CORRESPONDENCE_CANDIDATES: usize = 128;
+pub const MAX_PLANNED_CORRESPONDENCE_SELECTOR_VALUES: usize = 128;
+pub const MAX_PLANNED_CORRESPONDENCE_ADDITIONAL_SOURCES: usize = 32;
+pub const MAX_PLANNED_CORRESPONDENCE_OUTPUT_PATHS: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -236,6 +239,8 @@ pub struct PlannedCorrespondenceBatchResolution {
     pub returned: usize,
     pub limit: usize,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
     pub counts: PlannedCorrespondenceBatchCounts,
     pub resolutions: Vec<PlannedCorrespondenceResolution>,
 }
@@ -265,8 +270,29 @@ impl PlannedCorrespondenceBatchResolution {
     pub fn from_resolutions(
         project_id: ProjectId,
         snapshot: SnapshotWitness,
+        resolutions: Vec<PlannedCorrespondenceResolution>,
+        limit: usize,
+    ) -> Result<Self, String> {
+        Self::from_resolutions_page(project_id, snapshot, resolutions, limit, 0, None)
+    }
+
+    /// Builds one deterministic page from complete resolution results.
+    ///
+    /// `offset` must be produced from the same retained authority and request
+    /// inputs as the page's continuation. The caller owns validating that
+    /// opaque continuation before invoking this constructor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the limit is outside the advertised bound or the
+    /// offset is beyond the complete resolution collection.
+    pub fn from_resolutions_page(
+        project_id: ProjectId,
+        snapshot: SnapshotWitness,
         mut resolutions: Vec<PlannedCorrespondenceResolution>,
         limit: usize,
+        offset: usize,
+        continuation: Option<String>,
     ) -> Result<Self, String> {
         if !(1..=MAX_PLANNED_CORRESPONDENCE_BATCH_RESOLUTIONS).contains(&limit) {
             return Err(format!(
@@ -284,6 +310,9 @@ impl PlannedCorrespondenceBatchResolution {
                 ))
         });
         let total = resolutions.len();
+        if offset > total {
+            return Err("planned correspondence batch offset exceeds total".into());
+        }
         let counts = resolutions.iter().fold(
             PlannedCorrespondenceBatchCounts::default(),
             |mut counts, resolution| {
@@ -303,18 +332,24 @@ impl PlannedCorrespondenceBatchResolution {
                 counts
             },
         );
-        resolutions.truncate(limit);
+        let page = resolutions
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        let returned = page.len();
         Ok(Self {
             schema_version: PLANNED_CORRESPONDENCE_BATCH_RESOLUTION_SCHEMA_VERSION.into(),
             record_type: "planned_correspondence_batch_resolution".into(),
             project_id,
             snapshot,
             total,
-            returned: resolutions.len(),
+            returned,
             limit,
-            has_more: total > resolutions.len(),
+            has_more: offset + returned < total,
+            continuation,
             counts,
-            resolutions,
+            resolutions: page,
         })
     }
 }
@@ -532,6 +567,18 @@ impl PlannedCorrespondence {
                         .into(),
                 );
             }
+            for (dimension, count) in [
+                ("element_kinds", selector.element_kinds.len()),
+                ("semantic_locators", selector.semantic_locators.len()),
+                ("path_patterns", selector.path_patterns.len()),
+                ("tags", selector.tags.len()),
+            ] {
+                if count > MAX_PLANNED_CORRESPONDENCE_SELECTOR_VALUES {
+                    return Err(format!(
+                        "planned correspondence selector.{dimension} exceeds {MAX_PLANNED_CORRESPONDENCE_SELECTOR_VALUES} values"
+                    ));
+                }
+            }
             for pattern in &selector.path_patterns {
                 validate_selector_path_pattern(pattern.as_str())?;
             }
@@ -556,6 +603,11 @@ impl PlannedCorrespondence {
             return Err("advisory exceeds 16384 bytes".into());
         }
         if let Some(transition) = &self.transition {
+            if transition.additional_sources.len() > MAX_PLANNED_CORRESPONDENCE_ADDITIONAL_SOURCES {
+                return Err(format!(
+                    "transition.additional_sources exceeds {MAX_PLANNED_CORRESPONDENCE_ADDITIONAL_SOURCES} sources"
+                ));
+            }
             validate_repo_relative_path(transition.source.repo_relative_path.as_str())?;
             for source in &transition.additional_sources {
                 validate_repo_relative_path(source.repo_relative_path.as_str())?;
@@ -563,8 +615,10 @@ impl PlannedCorrespondence {
             if transition.expected_output_paths.is_empty() {
                 return Err("transition.expected_output_paths must not be empty".into());
             }
-            if transition.expected_output_paths.len() > 32 {
-                return Err("transition.expected_output_paths exceeds 32 paths".into());
+            if transition.expected_output_paths.len() > MAX_PLANNED_CORRESPONDENCE_OUTPUT_PATHS {
+                return Err(format!(
+                    "transition.expected_output_paths exceeds {MAX_PLANNED_CORRESPONDENCE_OUTPUT_PATHS} paths"
+                ));
             }
             if !transition
                 .expected_output_paths
@@ -751,6 +805,14 @@ mod tests {
             vec![V6Identity::new("role:service").unwrap()];
         assert!(value.validate().is_err());
 
+        value.selection.as_mut().unwrap().selector.tags.clear();
+        value.selection.as_mut().unwrap().selector.semantic_locators = (0
+            ..=MAX_PLANNED_CORRESPONDENCE_SELECTOR_VALUES)
+            .map(|index| V6Identity::new(format!("locator:{index}")).unwrap())
+            .collect();
+        let error = value.validate().unwrap_err();
+        assert!(error.contains("selector.semantic_locators exceeds"));
+
         let mut transition = record("new/service.py", None);
         transition.selection = Some(PlannedCorrespondenceSelection {
             selector: V6ElementSelector {
@@ -798,6 +860,17 @@ mod tests {
         });
         assert!(value.validate().is_ok());
 
+        value.transition.as_mut().unwrap().additional_sources = (0
+            ..=MAX_PLANNED_CORRESPONDENCE_ADDITIONAL_SOURCES)
+            .map(|index| PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new(format!("legacy/extra-{index}.py")).unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            })
+            .collect();
+        let error = value.validate().unwrap_err();
+        assert!(error.contains("transition.additional_sources exceeds"));
+
         value
             .transition
             .as_mut()
@@ -836,5 +909,85 @@ mod tests {
             .expected_output_paths
             .push(V6Identity::new("new/extra.py").unwrap());
         assert!(value.validate().is_err());
+    }
+
+    fn batch_resolution(id: &str) -> PlannedCorrespondenceResolution {
+        let planned_id = V6Identity::new(format!("planned-correspondence:{id}")).unwrap();
+        let revision_id =
+            V6Identity::new(format!("planned-correspondence-revision:{id}:1")).unwrap();
+        let witness = ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap();
+        PlannedCorrespondenceResolution {
+            planned_correspondence_revision_id: revision_id,
+            planned_correspondence_witness: witness.clone(),
+            resolved: ResolvedCorrespondence {
+                schema_version: RESOLVED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+                record_type: "resolved_correspondence".into(),
+                planned_correspondence_id: planned_id,
+                planned_assertion_id: V6Identity::new(format!("plan:{id}")).unwrap(),
+                planned_assertion_revision_id: None,
+                planned_assertion_witness: None,
+                planned_correspondence_witness: witness,
+                selection: None,
+                state: ResolvedCorrespondenceState::Satisfied,
+                reason: V6Identity::new("exact_match").unwrap(),
+                candidates: Vec::new(),
+                candidates_truncated: false,
+                related_candidates: Vec::new(),
+                transition: None,
+                snapshot: None,
+                advisory: None,
+            },
+            conflicts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn batch_pages_are_sorted_and_non_overlapping() {
+        let snapshot: SnapshotWitness = serde_json::from_value(serde_json::json!({
+            "snapshot_id": "snapshot:test",
+            "content_witness": format!("sha256:{}", "b".repeat(64)),
+            "observed_at": "content-addressed",
+            "provider_id": "elements.test"
+        }))
+        .unwrap();
+        let first = PlannedCorrespondenceBatchResolution::from_resolutions_page(
+            serde_json::from_value(serde_json::json!("project:test")).unwrap(),
+            snapshot.clone(),
+            vec![batch_resolution("b"), batch_resolution("a")],
+            1,
+            0,
+            Some("next-page".into()),
+        )
+        .unwrap();
+        assert_eq!(first.total, 2);
+        assert_eq!(first.returned, 1);
+        assert!(first.has_more);
+        assert_eq!(first.continuation.as_deref(), Some("next-page"));
+        assert_eq!(
+            first.resolutions[0]
+                .resolved
+                .planned_correspondence_id
+                .as_str(),
+            "planned-correspondence:a"
+        );
+
+        let second = PlannedCorrespondenceBatchResolution::from_resolutions_page(
+            serde_json::from_value(serde_json::json!("project:test")).unwrap(),
+            snapshot,
+            vec![batch_resolution("b"), batch_resolution("a")],
+            1,
+            1,
+            None,
+        )
+        .unwrap();
+        assert!(!second.has_more);
+        assert_eq!(second.continuation, None);
+        assert_eq!(
+            second.resolutions[0]
+                .resolved
+                .planned_correspondence_id
+                .as_str(),
+            "planned-correspondence:b"
+        );
     }
 }

@@ -1132,6 +1132,9 @@ struct PrimaryCorrespondenceResolvePlannedBatchCli {
     /// Maximum exact resolution details returned; aggregate counts cover the full batch.
     #[arg(long, default_value_t = 32, value_parser = parse_primary_limit)]
     limit: usize,
+    /// Opaque continuation emitted by the preceding batch page.
+    #[arg(long)]
+    continuation: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -4193,6 +4196,7 @@ fn run_primary_correspondence(
                 &applicability,
                 &snapshot,
                 options.limit,
+                options.continuation.as_deref(),
             )?;
             write_primary_json(&report, stdout)
         }

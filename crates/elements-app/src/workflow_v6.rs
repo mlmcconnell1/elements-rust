@@ -2110,15 +2110,90 @@ pub fn resolve_planned_correspondence_batch(
     applicability: &ApplicabilityContext,
     snapshot: &SnapshotWitness,
     limit: usize,
+    continuation: Option<&str>,
 ) -> Result<elements_schema::PlannedCorrespondenceBatchResolution, MachineError> {
     let resolutions = resolve_planned_correspondences(records, revisions, applicability, snapshot)?;
-    elements_schema::PlannedCorrespondenceBatchResolution::from_resolutions(
+    let request_witness = planned_correspondence_batch_request_witness(
+        records,
+        revisions,
+        applicability,
+        snapshot,
+        limit,
+    )
+    .map_err(|error| {
+        internal(format!(
+            "witness planned correspondence batch request: {error}"
+        ))
+    })?;
+    let offset = decode_planned_correspondence_batch_continuation(continuation, &request_witness)?;
+    let resolutions_total = resolutions.len();
+    let next_offset = offset.saturating_add(limit).min(resolutions_total);
+    let next_continuation = (next_offset < resolutions_total)
+        .then(|| encode_planned_correspondence_batch_continuation(&request_witness, next_offset));
+    let report = elements_schema::PlannedCorrespondenceBatchResolution::from_resolutions_page(
         applicability.project_id.clone(),
         snapshot.clone(),
         resolutions,
         limit,
+        offset,
+        next_continuation,
     )
-    .map_err(|error| invalid(format!("build planned correspondence batch: {error}")))
+    .map_err(|error| invalid(format!("build planned correspondence batch: {error}")))?;
+    let output_bytes = serde_json::to_vec(&report)
+        .map_err(|error| internal(format!("serialize planned correspondence batch: {error}")))?
+        .len();
+    if output_bytes > crate::operation_registry::MAX_OPERATION_OUTPUT_BYTES {
+        return Err(
+            invalid("planned correspondence batch exceeds the operation output bound")
+                .with_detail("output_bytes", output_bytes.to_string())
+                .with_detail(
+                    "maximum_output_bytes",
+                    crate::operation_registry::MAX_OPERATION_OUTPUT_BYTES.to_string(),
+                ),
+        );
+    }
+    Ok(report)
+}
+
+fn planned_correspondence_batch_request_witness(
+    records: &[V6Record],
+    revisions: &[PlannedCorrespondenceRevision],
+    applicability: &ApplicabilityContext,
+    snapshot: &SnapshotWitness,
+    limit: usize,
+) -> Result<String, String> {
+    let bytes = serde_json::to_vec(&(records, revisions, applicability, snapshot, limit))
+        .map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn encode_planned_correspondence_batch_continuation(witness: &str, offset: usize) -> String {
+    format!("pcb1.{witness}.{offset}")
+}
+
+fn decode_planned_correspondence_batch_continuation(
+    continuation: Option<&str>,
+    witness: &str,
+) -> Result<usize, MachineError> {
+    let Some(continuation) = continuation else {
+        return Ok(0);
+    };
+    let parts = continuation.split('.').collect::<Vec<_>>();
+    if parts.len() != 3 || parts[0] != "pcb1" || parts[1] != witness {
+        return Err(MachineError::new(
+            ErrorKind::StaleState,
+            "planned correspondence batch continuation does not match the retained authority or request",
+            true,
+        ));
+    }
+    parts[2].parse::<usize>().map_err(|_| {
+        MachineError::new(
+            ErrorKind::InvalidInput,
+            "planned correspondence batch continuation has an invalid offset",
+            true,
+        )
+        .with_detail("continuation", continuation)
+    })
 }
 
 fn explanation_items(
@@ -3198,6 +3273,7 @@ mod tests {
             &context.applicability,
             &context.snapshot,
             32,
+            None,
         )
         .unwrap();
         assert_eq!(batch.total, 1);
