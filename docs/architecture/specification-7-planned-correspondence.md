@@ -173,6 +173,14 @@ The batch form reports counts for the complete current set while returning only
 the requested deterministic detail page, so agents do not need one process per
 planned record.
 
+The CLI regression `complete_transition_coverage_reports_misplaced_and_partial_split`
+dogfoods the incremental path in a temporary Python-shaped repository: a move
+progresses from legacy-source evidence to a satisfied target, a split progresses
+from partial output to both outputs, and legacy cleanup reaches final satisfied
+state. It asserts that the reviewed intent bytes remain unchanged across each
+observation refresh and realization step; no correspondence supersession is
+needed merely because the observed snapshot advanced.
+
 ## Version and migration boundary
 
 These contracts are an additive Specification 7 surface. Applied v7 planned

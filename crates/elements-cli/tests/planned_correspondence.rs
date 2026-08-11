@@ -247,6 +247,7 @@ fn valid_complete_source_coverage_proves_missing_target() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One staged scenario proves incremental move/split convergence.
 fn complete_transition_coverage_reports_misplaced_and_partial_split() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("legacy")).unwrap();
@@ -290,6 +291,33 @@ fn complete_transition_coverage_reports_misplaced_and_partial_split() {
         "legacy/move.py"
     );
 
+    let move_intent_bytes = fs::read(root.path().join("planned.json")).unwrap();
+    fs::rename(
+        root.path().join("legacy/move.py"),
+        root.path().join("new/move.py"),
+    )
+    .unwrap();
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    make_source_coverage_complete(root.path());
+    let moved = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(moved.status.success());
+    let moved: serde_json::Value = serde_json::from_slice(&moved.stdout).unwrap();
+    assert_eq!(moved["state"], "satisfied");
+    assert_eq!(moved["reason"], "exact_match");
+    assert_eq!(
+        fs::read(root.path().join("planned.json")).unwrap(),
+        move_intent_bytes,
+        "realization refresh must not require reauthoring the move intent"
+    );
+
     transition_request(
         root.path(),
         "new/split_api.py",
@@ -322,6 +350,59 @@ fn complete_transition_coverage_reports_misplaced_and_partial_split() {
         related
             .iter()
             .any(|candidate| { candidate["observed_repo_relative_path"] == "new/split_core.py" })
+    );
+
+    let split_intent_bytes = fs::read(root.path().join("planned.json")).unwrap();
+    fs::write(root.path().join("new/split_api.py"), "def api(): pass\n").unwrap();
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    make_source_coverage_complete(root.path());
+    let complete_split = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(complete_split.status.success());
+    let complete_split: serde_json::Value = serde_json::from_slice(&complete_split.stdout).unwrap();
+    assert_eq!(complete_split["state"], "satisfied");
+    assert_eq!(
+        complete_split["reason"],
+        "exact_match_legacy_source_allowed"
+    );
+    assert_eq!(
+        fs::read(root.path().join("planned.json")).unwrap(),
+        split_intent_bytes,
+        "incremental split realization must reuse the reviewed intent"
+    );
+
+    fs::create_dir_all(root.path().join("archive")).unwrap();
+    fs::rename(
+        root.path().join("legacy/split.py"),
+        root.path().join("archive/split.py"),
+    )
+    .unwrap();
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    make_source_coverage_complete(root.path());
+    let final_split = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(final_split.status.success());
+    let final_split: serde_json::Value = serde_json::from_slice(&final_split.stdout).unwrap();
+    assert_eq!(final_split["state"], "satisfied");
+    assert_eq!(final_split["reason"], "exact_match");
+    assert_eq!(
+        fs::read(root.path().join("planned.json")).unwrap(),
+        split_intent_bytes,
+        "legacy cleanup must not require superseding unchanged split intent"
     );
 }
 
