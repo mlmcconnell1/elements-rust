@@ -1621,7 +1621,7 @@ impl<W: Write, P: Write> Server<W, P> {
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
-                    json!({"revision":self.revision,"status":status,"intent_path":intent_path,"findings":findings,"items":items,"total_findings":total_findings,"next_page_token":truncated.then(||format!("analysis-v1:{end}")),"truncated":truncated}),
+                    json!({"revision":self.revision,"status":status,"intent_path":intent_path,"findings":findings,"items":items,"total_findings":total_findings,"next_page_token":truncated.then(||format!("analysis-v1:{end}")),"truncated":truncated,"intent_scaffold_coverage":value.intent_scaffold_coverage}),
                 )?;
             }
             method::PLAN_MIGRATION_AUDIT => {
@@ -3069,7 +3069,7 @@ fn native_child_counts_from_refs(
                     | elements_app::workflow_v6::ArchitecturePresentationKind::LevelSkipEllipsis => {
                         count.constituent += 1;
                     }
-                };
+                }
                 counts
             },
         )
@@ -4130,6 +4130,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn canonical_structural_current_dispatches_the_read_only_overlay() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join(".elements")).unwrap();

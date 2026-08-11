@@ -1122,7 +1122,7 @@ struct PrimaryCorrespondenceResolvePlannedCli {
 
 #[derive(Clone, Debug, Args)]
 struct PrimaryPlannedCorrespondencePlanCli {
-    /// JSON file containing one planned_correspondence_revision record.
+    /// JSON file containing one `planned_correspondence_revision` record.
     #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
     input: Option<PathBuf>,
     #[arg(long, required_unless_present = "input", conflicts_with = "input")]
@@ -6141,6 +6141,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn advertised_correspondence_cli_routes_execute_the_production_workflow() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join(".elements")).unwrap();

@@ -67,6 +67,9 @@ pub struct EphemeralReconciliationBundle {
     pub change_records: Vec<ElementChangeLedgerRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_correspondence_evidence: Option<PlannedCorrespondenceEvidence>,
+    /// The page-constant advisory returned by the ordinary reconcile run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_scaffold_coverage: Option<crate::IntentScaffoldCoverageReport>,
     pub content_witness: ContentWitness,
 }
 
@@ -1052,6 +1055,7 @@ mod tests {
             supporting_records,
             change_records: Vec::new(),
             planned_correspondence_evidence: None,
+            intent_scaffold_coverage: None,
             content_witness: witness('0'),
         };
         bundle.canonicalize();

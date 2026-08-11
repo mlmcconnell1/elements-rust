@@ -6,7 +6,10 @@ use elements_core::{
     IntentContext, RealizationFreshness, ReconciliationFinding, ReconciliationResult,
     ReconciliationState, current_planned_elements, intent, reconcile,
 };
-use elements_schema::{IntentLifecycle, IntentRecord};
+use elements_schema::{
+    INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS, IntentLifecycle, IntentRecord,
+    IntentScaffoldCoverageInput, IntentScaffoldObservationCoverage, IntentScaffoldObservationState,
+};
 use serde::Serialize;
 
 use crate::{DatasetContext, ErrorKind, MachineError};
@@ -34,6 +37,28 @@ pub struct ReconciliationResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<EvaluationAction>,
     pub result: ReconciliationResult,
+    /// Compatibility reconciliation cannot reinterpret legacy intent as native
+    /// v6 scaffold evidence, so this remains explicitly indeterminate.
+    pub intent_scaffold_coverage: elements_schema::IntentScaffoldCoverageReport,
+}
+
+fn compatibility_coverage_report() -> elements_schema::IntentScaffoldCoverageReport {
+    elements_core::evaluate_intent_scaffold_coverage(&IntentScaffoldCoverageInput {
+        accepted_intents: Vec::new(),
+        correspondences: Vec::new(),
+        scaffold_units: Vec::new(),
+        exclusions: Vec::new(),
+        observation_coverage: IntentScaffoldObservationCoverage {
+            state: IntentScaffoldObservationState::NotObserved,
+            coverage_revision_ids: Vec::new(),
+            snapshot: None,
+            evidence_witnesses: Vec::new(),
+            limitations: Some(
+                "legacy compatibility reconciliation does not reinterpret v5 intent or legacy model records as native scaffold coverage evidence".into(),
+            ),
+        },
+        max_findings: INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS,
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -116,6 +141,7 @@ pub fn reconciliation(
                         requires_human_approval: false,
                     }],
                     result: ReconciliationResult::default(),
+                    intent_scaffold_coverage: compatibility_coverage_report(),
                 });
             }
             return Ok(ReconciliationResponse {
@@ -125,6 +151,7 @@ pub fn reconciliation(
                 reasons: Vec::new(),
                 actions: Vec::new(),
                 result: ReconciliationResult::default(),
+                intent_scaffold_coverage: compatibility_coverage_report(),
             });
         }
         Err(error) => {
@@ -179,6 +206,7 @@ pub fn reconciliation(
         reasons,
         actions,
         result,
+        intent_scaffold_coverage: compatibility_coverage_report(),
     })
 }
 

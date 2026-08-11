@@ -1217,6 +1217,7 @@ mod tests {
             supporting_records,
             change_records: Vec::new(),
             planned_correspondence_evidence: None,
+            intent_scaffold_coverage: None,
             content_witness: witness('0'),
         };
         refresh_bundle(&mut value);

@@ -2,10 +2,10 @@
 
 use elements_schema::{
     AffectedObservedTarget, ApplicabilityContext, AssertionLifecycle, ChangeApplicability,
-    CorrespondenceChangeAnchor, DependencyEvidence, ObservedElementRecord,
-    PlannedArchitectureAssertion, PlannedAssertionChangeAnchor, ReconciliationAspect,
-    ReconciliationChangeAnchor, ReconciliationRecord, ReconciliationState, RelationshipReference,
-    RetainedCheckpointQueryRequest, RetainedCheckpointQueryResponse,
+    CorrespondenceChangeAnchor, DependencyEvidence, IntentScaffoldCoverageReport,
+    ObservedElementRecord, PlannedArchitectureAssertion, PlannedAssertionChangeAnchor,
+    ReconciliationAspect, ReconciliationChangeAnchor, ReconciliationRecord, ReconciliationState,
+    RelationshipReference, RetainedCheckpointQueryRequest, RetainedCheckpointQueryResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1564,6 +1564,7 @@ pub struct ReconciliationProjectionResult {
     pub total_findings: usize,
     #[serde(default)]
     pub next_page_token: Option<String>,
+    pub intent_scaffold_coverage: IntentScaffoldCoverageReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -182,6 +182,7 @@ fn build_reconciliation_bundle_with_planned(
                 resolutions: planned_resolutions,
             }
         }),
+        intent_scaffold_coverage: response.intent_scaffold_coverage.clone(),
         content_witness: zero_witness()?,
     };
     bundle.canonicalize();

@@ -29,10 +29,24 @@ fn reconciliation_and_policy_match_stable_goldens() {
         String::new(),
         BTreeSet::default(),
     );
-    assert_eq!(
-        normalized(enrich_views::reconciliation(&context, &options).unwrap()),
-        expected("expected-reconciliation.json")
+    let actual_reconciliation =
+        normalized(enrich_views::reconciliation(&context, &options).unwrap());
+    assert!(
+        actual_reconciliation
+            .get("intent_scaffold_coverage")
+            .is_some_and(serde_json::Value::is_object)
     );
+    let mut comparable_reconciliation = actual_reconciliation;
+    comparable_reconciliation
+        .as_object_mut()
+        .unwrap()
+        .remove("intent_scaffold_coverage");
+    let mut expected_reconciliation = expected("expected-reconciliation.json");
+    expected_reconciliation
+        .as_object_mut()
+        .unwrap()
+        .remove("intent_scaffold_coverage");
+    assert_eq!(comparable_reconciliation, expected_reconciliation);
     assert_eq!(
         normalized(enrich_views::policy(&context, &options).unwrap()),
         expected("expected-policy.json")

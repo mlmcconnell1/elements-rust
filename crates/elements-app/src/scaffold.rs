@@ -21,12 +21,13 @@ use elements_core::{
 };
 use elements_schema::{
     ApplicabilityContext, CommonFields, Containment, ContainmentType, ContentWitness,
-    CoverageState, Dependency, DependencyKind, Element, ElementKind, FunctionFact, Model,
-    ObservationAuthority, ObservationCoverageRecord, ObservedElementRecord,
-    ObservedRelationshipRecord, Origin, ProjectId, ProjectMetadata, Provenance, Record, RecordType,
-    RelationshipCardinalitySemantics, RelationshipDirection, RelationshipSemantics,
-    RelationshipTypeDefinition, RelationshipTypeId, SemanticLocator, SnapshotWitness, SourceTrace,
-    StructuralLevel, V6_OBSERVATION_COVERAGE_SCHEMA_VERSION,
+    CoverageState, Dependency, DependencyKind, Element, ElementKind, FunctionFact,
+    IntentScaffoldObservationCoverage, IntentScaffoldObservationState, Model, ObservationAuthority,
+    ObservationCoverageRecord, ObservedElementRecord, ObservedRelationshipRecord, Origin,
+    ProjectId, ProjectMetadata, Provenance, Record, RecordType, RelationshipCardinalitySemantics,
+    RelationshipDirection, RelationshipSemantics, RelationshipTypeDefinition, RelationshipTypeId,
+    ScaffoldCoverageEvidence, ScaffoldCoverageExclusion, ScaffoldCoverageUnit, SemanticLocator,
+    SnapshotWitness, SourceTrace, StructuralLevel, V6_OBSERVATION_COVERAGE_SCHEMA_VERSION,
     V6_RELATIONSHIP_REGISTRY_SCHEMA_VERSION, V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity,
     V6Provenance, V6ProvenanceKind, V6Record, compute_v6_content_witness,
 };
@@ -246,6 +247,23 @@ impl ScaffoldOutput {
             )));
         }
         Ok(())
+    }
+
+    /// Expose the bounded broad-unit population selected by this scaffold.
+    ///
+    /// Package units are preferred. When no package unit is available, the
+    /// deterministic top-level architectural directories are used instead.
+    /// The completeness claim is scoped to that selection and explicitly does
+    /// not claim exhaustive filesystem, generated-source, symlink, fixture,
+    /// vendor, or build coverage.
+    #[must_use]
+    pub fn scaffold_coverage_evidence(&self) -> ScaffoldCoverageEvidence {
+        scaffold_coverage_evidence(
+            &self.records,
+            &self.semantic_records,
+            &self.source_snapshot,
+            &self.warnings,
+        )
     }
 }
 
@@ -2320,6 +2338,178 @@ fn semantic_records_from_scaffold(
     Ok(result)
 }
 
+#[derive(Clone, Debug)]
+struct BroadUnitCandidate {
+    unit_id: V6Identity,
+    kind: V6Identity,
+    path: V6Identity,
+    excluded_reason: Option<V6Identity>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn scaffold_coverage_evidence(
+    records: &[Record],
+    semantic_records: &[V6Record],
+    source_snapshot: &SourceSnapshotMetadata,
+    warnings: &[String],
+) -> ScaffoldCoverageEvidence {
+    let observed = semantic_records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::ObservedElement(value) => Some((value.id.as_str(), value)),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut candidates = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Element(element)
+                if matches!(element.kind, ElementKind::Package | ElementKind::Directory) =>
+            {
+                let path = element
+                    .semantic_locator
+                    .as_ref()
+                    .map(|locator| locator.repo_relative_path.as_str())
+                    .filter(|path| !path.is_empty())
+                    .or_else(|| {
+                        element
+                            .common
+                            .source
+                            .as_ref()
+                            .map(|source| source.file.as_str())
+                    })
+                    .unwrap_or(element.common.id.as_str());
+                if path == "." || path.is_empty() {
+                    return None;
+                }
+                let excluded_reason = scaffold_unit_exclusion(path);
+                Some(BroadUnitCandidate {
+                    unit_id: v6_id(element.common.id.clone()),
+                    kind: v6_id(match element.kind {
+                        ElementKind::Package => "package",
+                        ElementKind::Directory => "directory",
+                        _ => unreachable!(),
+                    }),
+                    path: v6_id(path),
+                    excluded_reason,
+                })
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then(left.unit_id.cmp(&right.unit_id))
+    });
+
+    let package_available = candidates.iter().any(|candidate| {
+        candidate.kind.as_str() == "package" && candidate.excluded_reason.is_none()
+    });
+    let use_package_units = package_available;
+    let selected = candidates
+        .iter()
+        .filter(|candidate| candidate.excluded_reason.is_none())
+        .filter(|candidate| {
+            if use_package_units {
+                candidate.kind.as_str() == "package"
+            } else {
+                candidate.kind.as_str() == "directory"
+                    && candidate.path.as_str().split('/').count() == 1
+            }
+        })
+        .collect::<Vec<_>>();
+    let units = selected
+        .iter()
+        .map(|candidate| {
+            let observation = observed.get(candidate.unit_id.as_str());
+            ScaffoldCoverageUnit {
+                unit_id: candidate.unit_id.clone(),
+                kind: candidate.kind.clone(),
+                path: candidate.path.clone(),
+                observed_revision_ids: observation
+                    .into_iter()
+                    .map(|value| value.revision_id.clone())
+                    .collect(),
+                observed_content_witnesses: observation
+                    .into_iter()
+                    .map(|value| value.content_witness.clone())
+                    .collect(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let exclusions = candidates
+        .iter()
+        .filter_map(|candidate| {
+            candidate
+                .excluded_reason
+                .clone()
+                .map(|rationale| ScaffoldCoverageExclusion {
+                    unit_id: candidate.unit_id.clone(),
+                    rationale,
+                })
+        })
+        .collect::<Vec<_>>();
+    let observation_state = if units.is_empty() {
+        IntentScaffoldObservationState::NotObserved
+    } else if warnings.is_empty() {
+        IntentScaffoldObservationState::Complete
+    } else {
+        IntentScaffoldObservationState::Indeterminate
+    };
+    let snapshot = SnapshotWitness {
+        snapshot_id: v6_id(format!(
+            "snapshot:{}",
+            &source_snapshot.content_witness.as_str()[7..]
+        )),
+        content_witness: source_snapshot.content_witness.clone(),
+        observed_at: v6_id("content-addressed"),
+        provider_id: v6_id("elements.source-extractors"),
+        input_witnesses: vec![source_snapshot.content_witness.clone()],
+    };
+    ScaffoldCoverageEvidence {
+        units,
+        exclusions,
+        observation_coverage: IntentScaffoldObservationCoverage {
+            state: observation_state,
+            coverage_revision_ids: vec![v6_id(format!(
+                "scaffold-broad-units:{}",
+                snapshot.snapshot_id
+            ))],
+            snapshot: Some(snapshot),
+            evidence_witnesses: vec![source_snapshot.content_witness.clone()],
+            limitations: Some(
+                "selection covers deterministic source packages/crates, or top-level architectural directories when packages are unavailable; it excludes fixture, vendor, generated, symlink, unsupported-language, and build populations and is not exhaustive filesystem coverage".into(),
+            ),
+        },
+    }
+}
+
+pub(crate) fn scaffold_unit_exclusion(path: &str) -> Option<V6Identity> {
+    let components = path
+        .split('/')
+        .map(str::to_ascii_lowercase)
+        .collect::<BTreeSet<_>>();
+    if components.iter().any(|component| {
+        matches!(
+            component.as_str(),
+            "fixture" | "fixtures" | "testdata" | "golden" | "goldens"
+        )
+    }) {
+        return Some(v6_id("rationale:fixture"));
+    }
+    if components.iter().any(|component| component == "vendor") {
+        return Some(v6_id("rationale:vendor"));
+    }
+    if components.iter().any(|component| component == "generated")
+        || path.to_ascii_lowercase().contains(".generated.")
+        || path.to_ascii_lowercase().contains("_generated.")
+    {
+        return Some(v6_id("rationale:generated"));
+    }
+    None
+}
+
 fn scaffold_project_id(repo_root: &Path, codebase_id: &str) -> Result<ProjectId, ScaffoldError> {
     let metadata_path = repo_root.join(".elements/elements.project.json");
     match fs::read(&metadata_path) {
@@ -3570,6 +3760,114 @@ mod tests {
         assert!(is_fresh(&output, &artifact).expect("freshness"));
         fs::write(&artifact, "stale\n").expect("stale artifact");
         assert!(!is_fresh(&output, &artifact).expect("freshness"));
+    }
+
+    #[test]
+    fn scaffold_coverage_prefers_packages_and_keeps_exclusions_explicit() {
+        let source_snapshot = source_snapshot_metadata(&BTreeMap::new(), &BTreeSet::new());
+        let package = basic_element(
+            "element:package:app",
+            ElementKind::Package,
+            StructuralLevel::Package,
+            "app".into(),
+            "rust".into(),
+            SemanticLocator {
+                kind: "package".into(),
+                repo_relative_path: "crates/app".into(),
+                ..SemanticLocator::default()
+            },
+        );
+        let directory = basic_element(
+            "element:directory:crates",
+            ElementKind::Directory,
+            StructuralLevel::Directory,
+            "crates".into(),
+            String::new(),
+            SemanticLocator {
+                kind: "directory".into(),
+                repo_relative_path: "crates".into(),
+                ..SemanticLocator::default()
+            },
+        );
+        let vendor = basic_element(
+            "element:directory:vendor",
+            ElementKind::Directory,
+            StructuralLevel::Directory,
+            "vendor".into(),
+            String::new(),
+            SemanticLocator {
+                kind: "directory".into(),
+                repo_relative_path: "vendor".into(),
+                ..SemanticLocator::default()
+            },
+        );
+        let evidence = scaffold_coverage_evidence(
+            &[
+                Record::Element(Box::new(package)),
+                Record::Element(Box::new(directory)),
+                Record::Element(Box::new(vendor)),
+            ],
+            &[],
+            &source_snapshot,
+            &[],
+        );
+        assert_eq!(evidence.units.len(), 1);
+        assert_eq!(evidence.units[0].path.as_str(), "crates/app");
+        assert_eq!(evidence.exclusions.len(), 1);
+        assert_eq!(
+            evidence.exclusions[0].rationale.as_str(),
+            "rationale:vendor"
+        );
+        assert_eq!(
+            evidence.observation_coverage.state,
+            IntentScaffoldObservationState::Complete
+        );
+    }
+
+    #[test]
+    fn scaffold_coverage_falls_back_to_top_level_directories_without_packages() {
+        let source_snapshot = source_snapshot_metadata(&BTreeMap::new(), &BTreeSet::new());
+        let source = basic_element(
+            "element:directory:src",
+            ElementKind::Directory,
+            StructuralLevel::Directory,
+            "src".into(),
+            String::new(),
+            SemanticLocator {
+                kind: "directory".into(),
+                repo_relative_path: "src".into(),
+                ..SemanticLocator::default()
+            },
+        );
+        let nested = basic_element(
+            "element:directory:src:module",
+            ElementKind::Directory,
+            StructuralLevel::Directory,
+            "module".into(),
+            String::new(),
+            SemanticLocator {
+                kind: "directory".into(),
+                repo_relative_path: "src/module".into(),
+                ..SemanticLocator::default()
+            },
+        );
+        let evidence = scaffold_coverage_evidence(
+            &[
+                Record::Element(Box::new(source)),
+                Record::Element(Box::new(nested)),
+            ],
+            &[],
+            &source_snapshot,
+            &[],
+        );
+        assert_eq!(
+            evidence
+                .units
+                .iter()
+                .map(|unit| unit.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src"]
+        );
     }
 
     #[test]

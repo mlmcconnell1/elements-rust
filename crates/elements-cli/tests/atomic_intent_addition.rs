@@ -15,6 +15,7 @@ fn run(root: &Path, arguments: &[&str]) -> std::process::Output {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn correspondence_can_be_planned_and_applied_through_the_cli() {
     let root = tempfile::tempdir().unwrap();
     let elements = root.path().join(".elements");

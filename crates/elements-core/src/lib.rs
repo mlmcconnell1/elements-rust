@@ -10,6 +10,7 @@ pub mod extraction;
 pub mod goextract;
 mod graph;
 pub mod intent;
+pub mod intent_scaffold_coverage;
 pub mod jsonl;
 pub mod lineage;
 mod model;
@@ -25,6 +26,7 @@ pub mod strands;
 
 pub use analysis::*;
 pub use graph::{ArchitectureGraph, GraphEdge, RelationKind};
+pub use intent_scaffold_coverage::evaluate_intent_scaffold_coverage;
 pub use lineage::*;
 pub use model::{ArchitectureModel, LookupError, ModelBuildError, SemanticLocatorKey};
 pub use overlay::{

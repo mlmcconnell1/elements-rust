@@ -16,14 +16,18 @@ use elements_core::{
     semantic_graph::{SemanticGraph, core_lenses},
 };
 use elements_schema::{
-    ApplicabilityContext, AssertionEndpoint, AssertionLifecycle, AssertionStrength, ContentWitness,
-    CorrespondenceRevision, ElementChangeLedgerRecord, LensDefinition, ObservationCoverageRecord,
-    ObservedElementRecord, ObservedRelationshipRecord, PlacementMatch,
+    AcceptedIntentCoverage, ApplicabilityContext, AssertionEndpoint, AssertionLifecycle,
+    AssertionStrength, ContentWitness, CorrespondenceRevision, ElementChangeLedgerRecord,
+    IntentScaffoldApplicability, IntentScaffoldCorrespondenceEvidence, IntentScaffoldCoverageInput,
+    IntentScaffoldCoveragePolicy, IntentScaffoldEvidenceState, IntentScaffoldExpectation,
+    IntentScaffoldObservationCoverage, IntentScaffoldObservationState, LensDefinition,
+    ObservationCoverageRecord, ObservedElementRecord, ObservedRelationshipRecord, PlacementMatch,
     PlannedArchitectureAssertion, PlannedAssertionTarget, PlannedCorrespondenceConflict,
     PlannedCorrespondenceConflictKind, PlannedCorrespondenceResolution,
     PlannedCorrespondenceRevision, ReconciliationAspect, ReconciliationRecord, ReconciliationState,
-    RelationshipMatch, RelationshipTypeDefinition, SnapshotWitness, V6Identity, V6Provenance,
-    V6Record, V6ValidationCode, current_correspondence_revision_ids, validate_v6_records,
+    RelationshipMatch, RelationshipTypeDefinition, ScaffoldCoverageExclusion, ScaffoldCoverageUnit,
+    SnapshotWitness, V6Identity, V6Provenance, V6Record, V6ValidationCode,
+    current_correspondence_revision_ids, validate_v6_records,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,6 +44,32 @@ pub const MAX_WORKFLOW_PAGE_BYTES: usize = 256 * 1024;
 pub const MAX_WORKFLOW_PAGE_TOKENS: usize = 64 * 1024;
 /// Semantic contract implemented by the single authoritative v6 evaluator.
 pub const V6_ARCHITECTURE_EVALUATOR_VERSION: &str = "elements.v6_architecture_evaluator/1.0";
+
+/// Caller-owned future policy boundary for the advisory coverage report.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentScaffoldCoveragePolicyProjection {
+    pub policy: IntentScaffoldCoveragePolicy,
+    pub report: elements_schema::IntentScaffoldCoverageReport,
+    pub hard_gate: bool,
+    pub command_success: bool,
+}
+
+/// Project coverage without allowing policy to leak into the evaluator.
+///
+/// `warn` and `strict` are reserved adapter modes. Until a caller explicitly
+/// implements policy, all three modes remain successful and non-gating.
+#[must_use]
+pub fn project_intent_scaffold_coverage_policy(
+    policy: IntentScaffoldCoveragePolicy,
+    report: elements_schema::IntentScaffoldCoverageReport,
+) -> IntentScaffoldCoveragePolicyProjection {
+    IntentScaffoldCoveragePolicyProjection {
+        policy,
+        report,
+        hard_gate: false,
+        command_success: true,
+    }
+}
 
 /// Stable workflow identities advertised through capability discovery.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -490,6 +520,10 @@ pub struct WorkflowResponse {
     pub freshness: WorkflowFreshnessReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconciliation_context: Option<ReconciliationContext>,
+    /// Always present for ordinary reconcile, including concise projections.
+    /// Findings are bounded in the core report and do not affect hard gates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intent_scaffold_coverage: Option<elements_schema::IntentScaffoldCoverageReport>,
     pub source_content_witness: String,
     pub items: Vec<WorkflowItem>,
     pub omissions: Vec<WorkflowOmission>,
@@ -795,6 +829,18 @@ fn execute_dataset_with_planned(
         _ => None,
     };
     let freshness = freshness_report(records, expected_snapshot);
+    let intent_scaffold_coverage = match &request.operation {
+        WorkflowOperationRequest::Reconcile {
+            applicability,
+            snapshot,
+            ..
+        } => Some(intent_scaffold_coverage_report(
+            records,
+            applicability,
+            snapshot,
+        )),
+        _ => None,
+    };
     let (items, page, page_omissions) = page_items(
         items,
         &request.page,
@@ -828,6 +874,7 @@ fn execute_dataset_with_planned(
             }),
             _ => None,
         },
+        intent_scaffold_coverage,
         source_content_witness,
         items,
         omissions,
@@ -1647,6 +1694,232 @@ fn reconcile_items(
             })
             .collect()
     })
+}
+
+/// Build the always-on advisory from the same exact snapshot and applicability
+/// context as the normative reconciler.  This is a projection only: it never
+/// changes the reconciliation rows, freshness classification, or hard gate.
+#[allow(clippy::too_many_lines)]
+fn intent_scaffold_coverage_report(
+    records: &[V6Record],
+    applicability: &ApplicabilityContext,
+    snapshot: &SnapshotWitness,
+) -> elements_schema::IntentScaffoldCoverageReport {
+    let assertions = current_assertions(records);
+    let current_revision_ids = assertions
+        .iter()
+        .map(|assertion| assertion.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let correspondences = current_correspondences(records, &current_revision_ids);
+    let observed = current_observed_elements(records);
+    let mut observed_by_id = BTreeMap::<&str, &ObservedElementRecord>::new();
+    for value in &observed {
+        observed_by_id.insert(value.id.as_str(), value);
+    }
+
+    let mut broad_candidates = observed
+        .iter()
+        .filter_map(|value| {
+            let kind = value.element_kind.as_str();
+            if kind != "package" && kind != "directory" {
+                return None;
+            }
+            let path = value.semantic_locator.as_ref().and_then(|locator| {
+                (!locator.repo_relative_path.is_empty())
+                    .then_some(locator.repo_relative_path.as_str())
+                    .or_else(|| {
+                        (!locator.package_path.is_empty()).then_some(locator.package_path.as_str())
+                    })
+            })?;
+            Some((*value, path, kind))
+        })
+        .collect::<Vec<_>>();
+    broad_candidates
+        .sort_by(|left, right| left.1.cmp(right.1).then_with(|| left.0.id.cmp(&right.0.id)));
+    let package_available = broad_candidates.iter().any(|(_, path, kind)| {
+        *kind == "package" && crate::scaffold::scaffold_unit_exclusion(path).is_none()
+    });
+    let use_package_units = package_available;
+    let mut units = Vec::new();
+    let mut excluded_units = Vec::new();
+    for (value, path, kind) in &broad_candidates {
+        if let Some(rationale) = crate::scaffold::scaffold_unit_exclusion(path) {
+            excluded_units.push(ScaffoldCoverageExclusion {
+                unit_id: value.id.clone(),
+                rationale,
+            });
+            continue;
+        }
+        let selected = if use_package_units {
+            *kind == "package"
+        } else {
+            *kind == "directory" && path.split('/').count() == 1
+        };
+        if selected {
+            units.push(ScaffoldCoverageUnit {
+                unit_id: value.id.clone(),
+                kind: value.element_kind.clone(),
+                path: V6Identity::new(*path).expect("observed path is a valid identity"),
+                observed_revision_ids: vec![value.revision_id.clone()],
+                observed_content_witnesses: vec![value.content_witness.clone()],
+            });
+        }
+    }
+    units.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then(left.unit_id.cmp(&right.unit_id))
+    });
+    let unit_ids = units
+        .iter()
+        .map(|unit| unit.unit_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let unit_by_path = units
+        .iter()
+        .map(|unit| (unit.path.as_str(), unit.unit_id.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let observed_to_unit = observed
+        .iter()
+        .filter_map(|value| {
+            if unit_ids.contains(value.id.as_str()) {
+                return Some((value.id.as_str(), value.id.clone()));
+            }
+            let locator = value.semantic_locator.as_ref()?;
+            let package_path =
+                (!locator.package_path.is_empty()).then_some(locator.package_path.as_str());
+            let source_path = (!locator.repo_relative_path.is_empty())
+                .then_some(locator.repo_relative_path.as_str());
+            let candidate = package_path
+                .and_then(|path| unit_by_path.get(path))
+                .or_else(|| {
+                    source_path.and_then(|path| {
+                        let top = path.split('/').next()?;
+                        unit_by_path.get(top)
+                    })
+                })?;
+            Some((value.id.as_str(), candidate.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    let accepted_intents = assertions
+        .iter()
+        .filter(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
+        .map(|assertion| {
+            let (expectation, rationale) = match &assertion.target {
+                PlannedAssertionTarget::Node {
+                    direct_realization, ..
+                } => match direct_realization {
+                    elements_schema::DirectRealization::Required
+                    | elements_schema::DirectRealization::Permitted => (
+                        IntentScaffoldExpectation::Direct,
+                        V6Identity::new("rationale:accepted-node-realization")
+                            .expect("static rationale is valid"),
+                    ),
+                    elements_schema::DirectRealization::Unasserted => (
+                        IntentScaffoldExpectation::Abstract,
+                        V6Identity::new("rationale:unasserted-node")
+                            .expect("static rationale is valid"),
+                    ),
+                },
+                PlannedAssertionTarget::Relationship { .. }
+                | PlannedAssertionTarget::Placement { .. }
+                | PlannedAssertionTarget::Cardinality { .. } => (
+                    IntentScaffoldExpectation::Excluded,
+                    V6Identity::new("rationale:structural-constraint")
+                        .expect("static rationale is valid"),
+                ),
+            };
+            let applicability = match applicability_match(&assertion.applicability, applicability) {
+                ApplicabilityMatch::Applicable => IntentScaffoldApplicability::Applicable,
+                ApplicabilityMatch::Incompatible => IntentScaffoldApplicability::NotApplicable,
+                ApplicabilityMatch::Indeterminate => IntentScaffoldApplicability::Indeterminate,
+            };
+            AcceptedIntentCoverage {
+                intent_id: assertion.assertion_id.clone(),
+                intent_revision_id: assertion.id.clone(),
+                intent_content_witness: assertion.content_witness.clone(),
+                expectation,
+                applicability,
+                rationale,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut correspondence_evidence = Vec::new();
+    for (intent_revision_id, correspondence) in correspondences {
+        let mut evidence = IntentScaffoldCorrespondenceEvidence {
+            correspondence_revision_id: correspondence.revision_id.clone(),
+            intent_revision_id: V6Identity::new(intent_revision_id)
+                .expect("assertion revision is a valid identity"),
+            state: if correspondence.snapshot == *snapshot {
+                IntentScaffoldEvidenceState::Current
+            } else {
+                IntentScaffoldEvidenceState::Stale
+            },
+            scaffold_unit_ids: correspondence
+                .selected_primary_element_id
+                .as_ref()
+                .and_then(|id| observed_to_unit.get(id.as_str()))
+                .into_iter()
+                .filter(|unit| unit_ids.contains(unit.as_str()))
+                .cloned()
+                .collect(),
+            observed_revision_ids: correspondence
+                .selected_primary_element_id
+                .as_ref()
+                .and_then(|id| observed_by_id.get(id.as_str()))
+                .map(|value| vec![value.revision_id.clone()])
+                .unwrap_or_default(),
+            evidence_witnesses: vec![correspondence.content_witness.clone()],
+        };
+        if correspondence.ambiguous {
+            evidence.state = IntentScaffoldEvidenceState::Indeterminate;
+        } else if evidence.scaffold_unit_ids.is_empty()
+            && evidence.state == IntentScaffoldEvidenceState::Current
+        {
+            evidence.state = IntentScaffoldEvidenceState::Absent;
+        }
+        correspondence_evidence.push(evidence);
+    }
+    correspondence_evidence.sort_by(|left, right| {
+        left.intent_revision_id.cmp(&right.intent_revision_id).then(
+            left.correspondence_revision_id
+                .cmp(&right.correspondence_revision_id),
+        )
+    });
+
+    let observation_state = if units.is_empty() {
+        IntentScaffoldObservationState::NotObserved
+    } else if units.iter().any(|unit| {
+        observed_by_id
+            .get(unit.unit_id.as_str())
+            .is_some_and(|value| value.snapshot != *snapshot)
+    }) {
+        IntentScaffoldObservationState::Stale
+    } else {
+        IntentScaffoldObservationState::Complete
+    };
+    let input = IntentScaffoldCoverageInput {
+        accepted_intents,
+        correspondences: correspondence_evidence,
+        scaffold_units: units,
+        exclusions: excluded_units,
+        observation_coverage: IntentScaffoldObservationCoverage {
+            state: observation_state,
+            coverage_revision_ids: vec![V6Identity::new(format!(
+                "scaffold-broad-units:{}",
+                snapshot.snapshot_id
+            ))
+            .expect("snapshot-scoped coverage identity is valid")],
+            snapshot: Some(snapshot.clone()),
+            evidence_witnesses: vec![snapshot.content_witness.clone()],
+            limitations: Some(
+                "ordinary reconcile derives package/crate or top-level directory units from the selected observed snapshot; unsupported, generated, fixture, vendor, symlink, and build populations remain outside this claim".into(),
+            ),
+        },
+        max_findings: elements_schema::INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS,
+    };
+    elements_core::evaluate_intent_scaffold_coverage(&input)
 }
 
 fn planned_correspondence_items(
@@ -3634,6 +3907,10 @@ mod tests {
 
         let response = execute(&records, &workflow).expect("concise reconciliation");
         assert!(response.reconciliation_context.is_some());
+        let concise_coverage = response
+            .intent_scaffold_coverage
+            .clone()
+            .expect("ordinary reconcile always returns coverage summary");
         assert!(
             response
                 .items
@@ -3654,6 +3931,19 @@ mod tests {
         workflow.page.continuation = None;
         let explicit = execute(&records, &workflow).expect("explicit reconciliation limit");
         assert!(explicit.page.returned <= 1);
+        assert_eq!(explicit.intent_scaffold_coverage, Some(concise_coverage));
+        for policy in [
+            IntentScaffoldCoveragePolicy::Advisory,
+            IntentScaffoldCoveragePolicy::Warn,
+            IntentScaffoldCoveragePolicy::Strict,
+        ] {
+            let projection = project_intent_scaffold_coverage_policy(
+                policy,
+                explicit.intent_scaffold_coverage.clone().unwrap(),
+            );
+            assert!(projection.command_success);
+            assert!(!projection.hard_gate);
+        }
         assert_eq!(WorkflowPageRequest::default().limit, MAX_WORKFLOW_PAGE_SIZE);
     }
 
