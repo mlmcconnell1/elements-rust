@@ -568,6 +568,7 @@ mod tests {
                 repo_relative_path: V6Identity::new("src/demo.py").unwrap(),
                 language: Some(V6Identity::new("python").unwrap()),
             },
+            selection: None,
             transition: None,
             advisory: Some("review the planned location".into()),
         };

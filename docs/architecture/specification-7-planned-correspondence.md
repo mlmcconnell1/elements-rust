@@ -17,9 +17,12 @@ conformance rule.
 ## Records
 
 `planned_correspondence` is prospective normative intent anchored to one stable planned
-assertion. Its structured `match` alone selects observed candidates. The MVP
-supports exactly one direct counterpart selected by exact normalized
-repository-relative path, Element kind, and optional language.
+assertion. Its legacy structured `match` selects one direct counterpart by exact
+normalized repository-relative path, Element kind, and optional language. A
+record may additionally provide a v6-compatible `selection` with path patterns
+or semantic-locator values and an explicit cardinality. In that mode `match`
+remains the exact human-facing anchor while `selection` determines the observed
+candidate set.
 
 ```json
 {
@@ -34,6 +37,13 @@ repository-relative path, Element kind, and optional language.
     "element_kind": "file",
     "repo_relative_path": "src/domain/accounts/service.py",
     "language": "python"
+  },
+  "selection": {
+    "selector": {
+      "element_kinds": ["file"],
+      "path_patterns": ["src/domain/*.py"]
+    },
+    "cardinality": "one_or_more"
   },
   "advisory": "Planned move of src/accounts.py."
 }
@@ -52,6 +62,57 @@ and ephemeral. It reports the planned identities, state, typed reason, ordered
 observed candidates and their witnesses, the exact planned-input witness,
 current snapshot when available, and
 the unchanged advisory for orientation.
+
+## Candidate selection and cardinality
+
+Without `selection`, the exact-path MVP rules remain unchanged:
+
+- one exact applicable candidate: `satisfied`;
+- more than one: `ambiguous`;
+- none with complete compatible source coverage: `missing`. For the v6
+  `ObservationCoverageRecord` contract, compatible source coverage is a
+  complete record at the current snapshot and project whose selector is
+  `elements.core/source_contains` or `elements.family/source` in the source
+  semantic plane;
+- none without complete compatible source coverage: `indeterminate`.
+
+With `selection`, the supported v6 selector dimensions are element kinds,
+semantic-locator values, and `*`/`?` path patterns over observed repository
+paths. Tags are rejected because v6 observed Elements do not carry a generic
+tag authority. Cardinality uses the established mapping vocabulary:
+
+- `one`: exactly one candidate is required;
+- `one_or_more`: at least one candidate is required;
+- `zero_or_one`: zero or one candidate is permitted;
+- `any`: any non-empty candidate set is accepted.
+
+More than one candidate under `one` or `zero_or_one` is
+`ambiguous`/`selector_cardinality_exceeded`. A complete source snapshot with
+no candidates is `missing` for `one`, `one_or_more`, and `any`; it is satisfied
+as `selector_zero_or_one_absent` for `zero_or_one`. Incomplete coverage remains
+`indeterminate` even for optional cardinality. Broad selectors cannot be
+combined with move, split, or merge transitions: those contracts retain exact
+source and output anchors.
+
+The CLI authoring helper exposes this without manual JSON construction:
+
+```bash
+elements-rust correspondence planned-template \
+  --planned-correspondence-id planned-correspondence:services \
+  --planned-assertion-id plan:services \
+  --project-id project:service \
+  --path src/services.py --language python \
+  --selector-path-pattern 'src/*.py' \
+  --selector-cardinality one-or-more \
+  --revision-id planned-correspondence-revision:services:1
+```
+
+The batch operation remains bounded at the correspondence-row level and a
+selector detail row returns at most 128 candidates. When that candidate bound
+is reached, the response marks `candidates_truncated`; exact-cardinality
+claims become indeterminate, while existential cardinalities retain their
+qualified satisfied reason. A repository family can therefore be oriented
+without one planned JSON record per file or an unbounded response.
 
 ## MVP evaluation
 
@@ -203,7 +264,7 @@ and preserve typed conflicts with explicit v6 correspondence and source-plane
 placement. Bundle and checkpoint consumers accept the optional typed v7
 evidence section while continuing to treat v6 authority as independent.
 
-Identity-continuity, selector, cardinality beyond exactly one, and reviewed
-durable-retention semantics remain deferred until the exact-path transition
-contracts are further dogfooded. Advisory text may describe those
+Identity-continuity, selector tags, selector-backed transitions, and reviewed
+durable-retention semantics beyond the current append-only gate remain deferred
+until these contracts are further dogfooded. Advisory text may describe those
 possibilities but cannot substitute for their future structured contracts.

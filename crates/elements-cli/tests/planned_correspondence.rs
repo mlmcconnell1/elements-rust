@@ -30,6 +30,27 @@ fn request(root: &Path, path: &str, advisory: &str) {
     .unwrap();
 }
 
+fn selector_request(root: &Path) {
+    let value = serde_json::json!({
+        "schema_version": "elements.planned-correspondence/1.0",
+        "record_type": "planned_correspondence",
+        "planned_correspondence_id": "planned-correspondence:services",
+        "planned_assertion_id": "plan:services",
+        "applicability": {"project_id": "project:demo"},
+        "match": {"element_kind": "file", "repo_relative_path": "src/one.py", "language": "python"},
+        "selection": {
+            "selector": {"element_kinds": ["file"], "path_patterns": ["src/*.py"]},
+            "cardinality": "one_or_more"
+        },
+        "advisory": "All service files should be represented."
+    });
+    fs::write(
+        root.join("planned.json"),
+        serde_json::to_vec_pretty(&value).unwrap(),
+    )
+    .unwrap();
+}
+
 fn transition_request(
     root: &Path,
     path: &str,
@@ -249,6 +270,41 @@ fn fresh_agent_can_resolve_exact_path_without_writes_or_correspondence_review() 
     let missing: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
     assert_eq!(missing["state"], "indeterminate");
     assert_eq!(missing["reason"], "insufficient_current_coverage");
+}
+
+#[test]
+fn selector_resolution_reports_multiple_candidates_through_cli() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("src")).unwrap();
+    fs::write(root.path().join("src/one.py"), "def one(): pass\n").unwrap();
+    fs::write(root.path().join("src/two.py"), "def two(): pass\n").unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    selector_request(root.path());
+
+    let output = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resolved: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(resolved["state"], "satisfied");
+    assert_eq!(resolved["reason"], "selector_cardinality_satisfied");
+    assert_eq!(resolved["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(resolved["selection"]["cardinality"], "one_or_more");
 }
 
 #[test]
@@ -846,6 +902,60 @@ fn planned_correspondence_template_discovers_current_assertion_anchor() {
     assert_eq!(
         revision["record"]["planned_assertion_witness"],
         assertion.content_witness.as_str()
+    );
+}
+
+#[test]
+fn planned_correspondence_template_emits_selector_cardinality() {
+    let root = tempfile::tempdir().unwrap();
+    let output = run(
+        root.path(),
+        &[
+            "correspondence",
+            "planned-template",
+            "--planned-correspondence-id",
+            "planned-correspondence:services",
+            "--planned-assertion-id",
+            "plan:services",
+            "--planned-assertion-revision-id",
+            "assertion-revision:services:1",
+            "--planned-assertion-witness",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--project-id",
+            "project:demo",
+            "--path",
+            "src/services.py",
+            "--language",
+            "python",
+            "--revision-id",
+            "planned-correspondence-revision:services:1",
+            "--selector-path-pattern",
+            "src/*.py",
+            "--selector-cardinality",
+            "one-or-more",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let revision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        revision["record"]["selection"]["selector"]["path_patterns"][0],
+        "src/*.py"
+    );
+    assert_eq!(
+        revision["record"]["selection"]["cardinality"],
+        "one_or_more"
+    );
+    let planned: PlannedCorrespondence =
+        serde_json::from_value(revision["record"].clone()).unwrap();
+    assert_eq!(
+        revision["content_witness"],
+        compute_planned_correspondence_witness(&planned)
+            .unwrap()
+            .as_str()
     );
 }
 

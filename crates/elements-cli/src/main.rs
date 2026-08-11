@@ -1154,6 +1154,14 @@ enum PrimaryPlannedIdentityPolicyCli {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum PrimaryPlannedCardinalityCli {
+    One,
+    OneOrMore,
+    ZeroOrOne,
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum PrimaryPlannedLifecycleCli {
     Deferred,
     Withdrawn,
@@ -1228,6 +1236,12 @@ struct PrimaryPlannedCorrespondenceTemplateCli {
     /// Whether the transition must preserve or explicitly recreate observed identity.
     #[arg(long, value_enum)]
     identity_policy: Option<PrimaryPlannedIdentityPolicyCli>,
+    /// Path pattern used to select multiple observed candidates; repeat for conjunctive patterns.
+    #[arg(long = "selector-path-pattern")]
+    selector_path_patterns: Vec<String>,
+    /// Candidate cardinality for --selector-path-pattern.
+    #[arg(long, value_enum)]
+    selector_cardinality: Option<PrimaryPlannedCardinalityCli>,
     /// Explicit terminal lifecycle for a retained revision; omit for active/replacement intent.
     #[arg(long, value_enum)]
     lifecycle: Option<PrimaryPlannedLifecycleCli>,
@@ -3978,6 +3992,37 @@ fn build_primary_planned_correspondence_template(
             })
         }
     };
+    let selection =
+        if !options.selector_path_patterns.is_empty() || options.selector_cardinality.is_some() {
+            let path_patterns = options
+                .selector_path_patterns
+                .iter()
+                .map(|value| identity(value, "--selector-path-pattern"))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(arch_schema::PlannedCorrespondenceSelection {
+                selector: arch_schema::V6ElementSelector {
+                    element_kinds: vec![element_kind.clone()],
+                    semantic_locators: Vec::new(),
+                    path_patterns,
+                    tags: Vec::new(),
+                },
+                cardinality: match options
+                    .selector_cardinality
+                    .unwrap_or(PrimaryPlannedCardinalityCli::One)
+                {
+                    PrimaryPlannedCardinalityCli::One => arch_schema::MappingCardinality::One,
+                    PrimaryPlannedCardinalityCli::OneOrMore => {
+                        arch_schema::MappingCardinality::OneOrMore
+                    }
+                    PrimaryPlannedCardinalityCli::ZeroOrOne => {
+                        arch_schema::MappingCardinality::ZeroOrOne
+                    }
+                    PrimaryPlannedCardinalityCli::Any => arch_schema::MappingCardinality::Any,
+                },
+            })
+        } else {
+            None
+        };
     let record = arch_schema::PlannedCorrespondence {
         schema_version: arch_schema::PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
         record_type: "planned_correspondence".into(),
@@ -4006,6 +4051,7 @@ fn build_primary_planned_correspondence_template(
             repo_relative_path: target_path,
             language,
         },
+        selection,
         transition,
         advisory: options.advisory.clone(),
     };

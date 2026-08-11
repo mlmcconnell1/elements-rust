@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 
 use elements_schema::{
-    AssertionLifecycle, CoverageState, ObservedElementRecord, PlannedCorrespondence,
-    PlannedCorrespondenceIdentityPolicy, PlannedCorrespondenceLegacySourcePolicy,
-    PlannedCorrespondenceTransitionKind, PlannedSourceMatch, ProjectId,
-    RESOLVED_CORRESPONDENCE_SCHEMA_VERSION, ResolvedCorrespondence,
+    AssertionLifecycle, CoverageState, MAX_PLANNED_CORRESPONDENCE_CANDIDATES, MappingCardinality,
+    ObservedElementRecord, PlannedCorrespondence, PlannedCorrespondenceIdentityPolicy,
+    PlannedCorrespondenceLegacySourcePolicy, PlannedCorrespondenceTransitionKind,
+    PlannedSourceMatch, ProjectId, RESOLVED_CORRESPONDENCE_SCHEMA_VERSION, ResolvedCorrespondence,
     ResolvedCorrespondenceCandidate, ResolvedCorrespondenceState, SnapshotWitness, V6Identity,
     V6Record, compute_planned_correspondence_witness,
 };
@@ -48,6 +48,116 @@ fn candidates_for_path(
                 .and_then(|locator| V6Identity::new(locator.repo_relative_path.clone()).ok()),
         })
         .collect()
+}
+
+fn selector_path_matches(pattern: &str, path: &str) -> bool {
+    let (pattern, path) = (pattern.as_bytes(), path.as_bytes());
+    let (mut pattern_index, mut path_index, mut star, mut checkpoint) = (0, 0, None, 0);
+    while path_index < path.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == b'?' || pattern[pattern_index] == path[path_index])
+        {
+            pattern_index += 1;
+            path_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+                pattern_index += 1;
+            }
+            star = Some(pattern_index);
+            checkpoint = path_index;
+        } else if let Some(after_star) = star {
+            checkpoint += 1;
+            path_index = checkpoint;
+            pattern_index = after_star;
+        } else {
+            return false;
+        }
+    }
+    pattern[pattern_index..].iter().all(|byte| *byte == b'*')
+}
+
+fn matches_selector(
+    observed: &ObservedElementRecord,
+    selection: &elements_schema::PlannedCorrespondenceSelection,
+    expected_language: Option<&V6Identity>,
+) -> bool {
+    let selector = &selection.selector;
+    if !selector.element_kinds.is_empty()
+        && !selector
+            .element_kinds
+            .iter()
+            .any(|kind| kind == &observed.element_kind)
+    {
+        return false;
+    }
+    let Some(locator) = &observed.semantic_locator else {
+        return false;
+    };
+    if expected_language.is_some_and(|language| locator.language != language.as_str()) {
+        return false;
+    }
+    if !selector.semantic_locators.is_empty() {
+        let values = [
+            locator.kind.as_str(),
+            locator.language.as_str(),
+            locator.package_path.as_str(),
+            locator.qualified_name.as_str(),
+            locator.receiver_type.as_str(),
+            locator.repo_relative_path.as_str(),
+            locator.target_kind.as_str(),
+            locator.target_name.as_str(),
+            locator.module_path.as_str(),
+            locator.fingerprint.as_str(),
+        ];
+        if !selector
+            .semantic_locators
+            .iter()
+            .all(|expected| values.contains(&expected.as_str()))
+        {
+            return false;
+        }
+    }
+    if !selector.path_patterns.is_empty() {
+        let mut paths = vec![locator.repo_relative_path.as_str()];
+        paths.extend(
+            observed
+                .source_fragments
+                .iter()
+                .map(|fragment| fragment.repo_relative_path.as_str()),
+        );
+        if !selector.path_patterns.iter().all(|pattern| {
+            paths
+                .iter()
+                .any(|path| selector_path_matches(pattern.as_str(), path))
+        }) {
+            return false;
+        }
+    }
+    selector.tags.is_empty()
+}
+
+fn candidates_for_selection(
+    observed: &[&ObservedElementRecord],
+    selection: &elements_schema::PlannedCorrespondenceSelection,
+    expected_language: Option<&V6Identity>,
+) -> (Vec<ResolvedCorrespondenceCandidate>, bool) {
+    let mut candidates = observed
+        .iter()
+        .filter(|value| matches_selector(value, selection, expected_language))
+        .take(MAX_PLANNED_CORRESPONDENCE_CANDIDATES + 1)
+        .map(|value| ResolvedCorrespondenceCandidate {
+            observed_element_id: value.id.clone(),
+            observed_revision_id: value.revision_id.clone(),
+            observed_state_witness: value.content_witness.clone(),
+            observed_repo_relative_path: value
+                .semantic_locator
+                .as_ref()
+                .and_then(|locator| V6Identity::new(locator.repo_relative_path.clone()).ok()),
+        })
+        .collect::<Vec<_>>();
+    let truncated = candidates.len() > MAX_PLANNED_CORRESPONDENCE_CANDIDATES;
+    candidates.truncate(MAX_PLANNED_CORRESPONDENCE_CANDIDATES);
+    (candidates, truncated)
 }
 
 fn transition_evidence(
@@ -226,6 +336,8 @@ fn resolve_inactive_planned_correspondence(
         planned_assertion_revision_id: planned.planned_assertion_revision_id.clone(),
         planned_assertion_witness: planned.planned_assertion_witness.clone(),
         planned_correspondence_witness: compute_planned_correspondence_witness(planned)?,
+        candidates_truncated: false,
+        selection: planned.selection.clone(),
         state,
         reason: V6Identity::new(reason).map_err(|error| error.to_string())?,
         candidates: Vec::new(),
@@ -357,14 +469,25 @@ fn resolve_planned_correspondence_with_snapshot(
             .cmp(&right.id)
             .then(left.revision_id.cmp(&right.revision_id))
     });
-    let candidates = if assertion_anchor_available {
-        candidates_for_path(
-            &observed,
-            &planned.match_expectation,
-            planned.match_expectation.repo_relative_path.as_str(),
-        )
+    let (candidates, candidates_truncated) = if assertion_anchor_available {
+        if let Some(selection) = &planned.selection {
+            candidates_for_selection(
+                &observed,
+                selection,
+                planned.match_expectation.language.as_ref(),
+            )
+        } else {
+            (
+                candidates_for_path(
+                    &observed,
+                    &planned.match_expectation,
+                    planned.match_expectation.repo_relative_path.as_str(),
+                ),
+                false,
+            )
+        }
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     let (related_candidates, source_present, realized_split_output, partially_realized_merge) =
         if assertion_anchor_available {
@@ -389,82 +512,158 @@ fn resolve_planned_correspondence_with_snapshot(
         _ => true,
     };
     let (state, reason) = if assertion_anchor_available {
-        match candidates.len() {
-            1 if source_present
-                && legacy_source_policy(planned)
-                    == Some(PlannedCorrespondenceLegacySourcePolicy::MustDisappear) =>
+        if let Some(selection) = &planned.selection {
+            if candidates_truncated
+                && matches!(
+                    selection.cardinality,
+                    MappingCardinality::One | MappingCardinality::ZeroOrOne
+                )
             {
                 (
-                    ResolvedCorrespondenceState::Misplaced,
-                    "source_still_present",
+                    ResolvedCorrespondenceState::Indeterminate,
+                    "selector_candidate_limit_exceeded",
                 )
+            } else {
+                match selection.cardinality {
+                    MappingCardinality::One => match candidates.len() {
+                        1 => (
+                            ResolvedCorrespondenceState::Satisfied,
+                            "selector_exact_match",
+                        ),
+                        count if count > 1 => (
+                            ResolvedCorrespondenceState::Ambiguous,
+                            "selector_cardinality_exceeded",
+                        ),
+                        _ if complete => (
+                            ResolvedCorrespondenceState::Missing,
+                            "complete_coverage_no_selector_match",
+                        ),
+                        _ => (
+                            ResolvedCorrespondenceState::Indeterminate,
+                            "insufficient_current_coverage",
+                        ),
+                    },
+                    MappingCardinality::OneOrMore | MappingCardinality::Any => {
+                        if !candidates.is_empty() {
+                            (
+                                ResolvedCorrespondenceState::Satisfied,
+                                if candidates_truncated {
+                                    "selector_cardinality_satisfied_candidates_truncated"
+                                } else {
+                                    "selector_cardinality_satisfied"
+                                },
+                            )
+                        } else if complete {
+                            (
+                                ResolvedCorrespondenceState::Missing,
+                                "complete_coverage_no_selector_match",
+                            )
+                        } else {
+                            (
+                                ResolvedCorrespondenceState::Indeterminate,
+                                "insufficient_current_coverage",
+                            )
+                        }
+                    }
+                    MappingCardinality::ZeroOrOne => match candidates.len() {
+                        count if count > 1 => (
+                            ResolvedCorrespondenceState::Ambiguous,
+                            "selector_cardinality_exceeded",
+                        ),
+                        1 => (
+                            ResolvedCorrespondenceState::Satisfied,
+                            "selector_exact_match",
+                        ),
+                        _ if complete => (
+                            ResolvedCorrespondenceState::Satisfied,
+                            "selector_zero_or_one_absent",
+                        ),
+                        _ => (
+                            ResolvedCorrespondenceState::Indeterminate,
+                            "insufficient_current_coverage",
+                        ),
+                    },
+                }
             }
-            1 if source_present
-                && legacy_source_policy(planned)
-                    == Some(PlannedCorrespondenceLegacySourcePolicy::MayCoexist)
-                && planned.transition.as_ref().is_none_or(|transition| {
+        } else {
+            match candidates.len() {
+                1 if source_present
+                    && legacy_source_policy(planned)
+                        == Some(PlannedCorrespondenceLegacySourcePolicy::MustDisappear) =>
+                {
+                    (
+                        ResolvedCorrespondenceState::Misplaced,
+                        "source_still_present",
+                    )
+                }
+                1 if source_present
+                    && legacy_source_policy(planned)
+                        == Some(PlannedCorrespondenceLegacySourcePolicy::MayCoexist)
+                    && planned.transition.as_ref().is_none_or(|transition| {
+                        transition.identity_policy
+                            != Some(PlannedCorrespondenceIdentityPolicy::Preserve)
+                    }) =>
+                {
+                    (
+                        ResolvedCorrespondenceState::Satisfied,
+                        "exact_match_legacy_source_allowed",
+                    )
+                }
+                1 if !identity_continuity_witnessed => (
+                    ResolvedCorrespondenceState::Indeterminate,
+                    "identity_continuity_unproven",
+                ),
+                1 if source_present
+                    && legacy_source_policy(planned)
+                        == Some(PlannedCorrespondenceLegacySourcePolicy::MayCoexist) =>
+                {
+                    (
+                        ResolvedCorrespondenceState::Satisfied,
+                        "exact_match_legacy_source_allowed",
+                    )
+                }
+                1 if planned.transition.as_ref().is_some_and(|transition| {
                     transition.identity_policy
-                        != Some(PlannedCorrespondenceIdentityPolicy::Preserve)
+                        == Some(PlannedCorrespondenceIdentityPolicy::Recreate)
                 }) =>
-            {
-                (
-                    ResolvedCorrespondenceState::Satisfied,
-                    "exact_match_legacy_source_allowed",
-                )
+                {
+                    (
+                        ResolvedCorrespondenceState::Satisfied,
+                        "exact_match_identity_recreated",
+                    )
+                }
+                1 => (ResolvedCorrespondenceState::Satisfied, "exact_match"),
+                count if count > 1 => (
+                    ResolvedCorrespondenceState::Ambiguous,
+                    "multiple_exact_matches",
+                ),
+                _ if complete && partially_realized_merge => (
+                    ResolvedCorrespondenceState::PartiallyRealized,
+                    "partially_realized_merge",
+                ),
+                _ if complete && realized_split_output => (
+                    ResolvedCorrespondenceState::PartiallyRealized,
+                    "partially_realized_split",
+                ),
+                _ if complete && source_present => (
+                    ResolvedCorrespondenceState::Misplaced,
+                    if planned.transition.as_ref().is_some_and(|transition| {
+                        transition.kind == PlannedCorrespondenceTransitionKind::Merge
+                    }) {
+                        "merge_sources_still_present"
+                    } else {
+                        "source_still_present"
+                    },
+                ),
+                _ if complete => (
+                    ResolvedCorrespondenceState::Missing,
+                    "complete_coverage_no_match",
+                ),
+                _ => (
+                    ResolvedCorrespondenceState::Indeterminate,
+                    "insufficient_current_coverage",
+                ),
             }
-            1 if !identity_continuity_witnessed => (
-                ResolvedCorrespondenceState::Indeterminate,
-                "identity_continuity_unproven",
-            ),
-            1 if source_present
-                && legacy_source_policy(planned)
-                    == Some(PlannedCorrespondenceLegacySourcePolicy::MayCoexist) =>
-            {
-                (
-                    ResolvedCorrespondenceState::Satisfied,
-                    "exact_match_legacy_source_allowed",
-                )
-            }
-            1 if planned.transition.as_ref().is_some_and(|transition| {
-                transition.identity_policy == Some(PlannedCorrespondenceIdentityPolicy::Recreate)
-            }) =>
-            {
-                (
-                    ResolvedCorrespondenceState::Satisfied,
-                    "exact_match_identity_recreated",
-                )
-            }
-            1 => (ResolvedCorrespondenceState::Satisfied, "exact_match"),
-            count if count > 1 => (
-                ResolvedCorrespondenceState::Ambiguous,
-                "multiple_exact_matches",
-            ),
-            _ if complete && partially_realized_merge => (
-                ResolvedCorrespondenceState::PartiallyRealized,
-                "partially_realized_merge",
-            ),
-            _ if complete && realized_split_output => (
-                ResolvedCorrespondenceState::PartiallyRealized,
-                "partially_realized_split",
-            ),
-            _ if complete && source_present => (
-                ResolvedCorrespondenceState::Misplaced,
-                if planned.transition.as_ref().is_some_and(|transition| {
-                    transition.kind == PlannedCorrespondenceTransitionKind::Merge
-                }) {
-                    "merge_sources_still_present"
-                } else {
-                    "source_still_present"
-                },
-            ),
-            _ if complete => (
-                ResolvedCorrespondenceState::Missing,
-                "complete_coverage_no_match",
-            ),
-            _ => (
-                ResolvedCorrespondenceState::Indeterminate,
-                "insufficient_current_coverage",
-            ),
         }
     } else {
         (
@@ -481,6 +680,8 @@ fn resolve_planned_correspondence_with_snapshot(
         planned_assertion_revision_id: planned.planned_assertion_revision_id.clone(),
         planned_assertion_witness: planned.planned_assertion_witness.clone(),
         planned_correspondence_witness,
+        candidates_truncated,
+        selection: planned.selection.clone(),
         state,
         reason: elements_schema::V6Identity::new(reason).map_err(|error| error.to_string())?,
         candidates,
@@ -495,8 +696,9 @@ fn resolve_planned_correspondence_with_snapshot(
 mod tests {
     use super::*;
     use elements_schema::{
-        PlannedCorrespondenceLegacySourcePolicy, PlannedCorrespondenceTransition,
-        PlannedSourceMatch, V6Identity, compute_v6_content_witness,
+        MappingCardinality, PlannedCorrespondenceLegacySourcePolicy,
+        PlannedCorrespondenceSelection, PlannedCorrespondenceTransition, PlannedSourceMatch,
+        V6ElementSelector, V6Identity, compute_v6_content_witness,
     };
 
     const DIGEST_A: &str =
@@ -520,6 +722,7 @@ mod tests {
                 repo_relative_path: V6Identity::new("src/service.py").unwrap(),
                 language: Some(V6Identity::new("python").unwrap()),
             },
+            selection: None,
             transition: None,
             advisory: Some(advisory.into()),
         }
@@ -649,6 +852,119 @@ mod tests {
                 .unwrap()
                 .state,
             ResolvedCorrespondenceState::Missing
+        );
+    }
+
+    #[test]
+    fn selector_cardinality_is_bounded_and_coverage_honest() {
+        let mut selected = planned("all Python files under src");
+        selected.selection = Some(PlannedCorrespondenceSelection {
+            selector: V6ElementSelector {
+                element_kinds: vec![V6Identity::new("file").unwrap()],
+                semantic_locators: Vec::new(),
+                path_patterns: vec![V6Identity::new("src/*.py").unwrap()],
+                tags: Vec::new(),
+            },
+            cardinality: MappingCardinality::OneOrMore,
+        });
+        let resolved = resolve_planned_correspondence(
+            &selected,
+            &[
+                observation_at("el:one", "src/one.py", DIGEST_A),
+                observation_at("el:two", "src/two.py", DIGEST_B),
+                complete_coverage(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(resolved.state, ResolvedCorrespondenceState::Satisfied);
+        assert_eq!(resolved.reason.as_str(), "selector_cardinality_satisfied");
+        assert_eq!(resolved.candidates.len(), 2);
+        assert_eq!(resolved.selection, selected.selection);
+
+        selected.selection.as_mut().unwrap().cardinality = MappingCardinality::ZeroOrOne;
+        let ambiguous = resolve_planned_correspondence(
+            &selected,
+            &[
+                observation_at("el:one", "src/one.py", DIGEST_A),
+                observation_at("el:two", "src/two.py", DIGEST_B),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ambiguous.state, ResolvedCorrespondenceState::Ambiguous);
+        assert_eq!(ambiguous.reason.as_str(), "selector_cardinality_exceeded");
+
+        selected.selection.as_mut().unwrap().cardinality = MappingCardinality::OneOrMore;
+        let absent = resolve_planned_correspondence(
+            &selected,
+            &[
+                observation_at("el:other", "docs/readme.md", DIGEST_A),
+                complete_coverage(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(absent.state, ResolvedCorrespondenceState::Missing);
+        assert_eq!(
+            absent.reason.as_str(),
+            "complete_coverage_no_selector_match"
+        );
+
+        selected.selection.as_mut().unwrap().cardinality = MappingCardinality::ZeroOrOne;
+        let optional_absent = resolve_planned_correspondence(
+            &selected,
+            &[
+                observation_at("el:other", "docs/readme.md", DIGEST_A),
+                complete_coverage(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            optional_absent.state,
+            ResolvedCorrespondenceState::Satisfied
+        );
+        assert_eq!(
+            optional_absent.reason.as_str(),
+            "selector_zero_or_one_absent"
+        );
+        let optional_unknown = resolve_planned_correspondence(
+            &selected,
+            &[observation_at("el:other", "docs/readme.md", DIGEST_A)],
+        )
+        .unwrap();
+        assert_eq!(
+            optional_unknown.state,
+            ResolvedCorrespondenceState::Indeterminate
+        );
+
+        selected.selection.as_mut().unwrap().cardinality = MappingCardinality::OneOrMore;
+        let mut many = Vec::new();
+        for index in 0..=MAX_PLANNED_CORRESPONDENCE_CANDIDATES {
+            many.push(observation_at(
+                &format!("el:{index}"),
+                &format!("src/{index}.py"),
+                if index % 2 == 0 { DIGEST_A } else { DIGEST_B },
+            ));
+        }
+        let bounded = resolve_planned_correspondence(&selected, &many).unwrap();
+        assert_eq!(bounded.state, ResolvedCorrespondenceState::Satisfied);
+        assert_eq!(
+            bounded.reason.as_str(),
+            "selector_cardinality_satisfied_candidates_truncated"
+        );
+        assert!(bounded.candidates_truncated);
+        assert_eq!(
+            bounded.candidates.len(),
+            MAX_PLANNED_CORRESPONDENCE_CANDIDATES
+        );
+
+        selected.selection.as_mut().unwrap().cardinality = MappingCardinality::One;
+        let exact_bounded = resolve_planned_correspondence(&selected, &many).unwrap();
+        assert_eq!(
+            exact_bounded.state,
+            ResolvedCorrespondenceState::Indeterminate
+        );
+        assert_eq!(
+            exact_bounded.reason.as_str(),
+            "selector_candidate_limit_exceeded"
         );
     }
 

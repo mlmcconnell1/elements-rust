@@ -1,8 +1,8 @@
 //! Additive Specification 7 correspondence contracts.
 
 use crate::{
-    ApplicabilityContext, ArchitectureApplicationOutcome, ContentWitness, ProjectId,
-    SnapshotWitness, V6Identity,
+    ApplicabilityContext, ArchitectureApplicationOutcome, ContentWitness, MappingCardinality,
+    ProjectId, SnapshotWitness, V6ElementSelector, V6Identity,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +19,7 @@ pub const PLANNED_CORRESPONDENCE_RECEIPT_SCHEMA_VERSION: &str =
 pub const PLANNED_CORRESPONDENCE_BATCH_RESOLUTION_SCHEMA_VERSION: &str =
     "elements.planned-correspondence-batch-resolution/1.0";
 pub const MAX_PLANNED_CORRESPONDENCE_BATCH_RESOLUTIONS: usize = 128;
+pub const MAX_PLANNED_CORRESPONDENCE_CANDIDATES: usize = 128;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +84,21 @@ pub struct PlannedCorrespondenceTransition {
     pub identity_policy: Option<PlannedCorrespondenceIdentityPolicy>,
 }
 
+/// Optional broad candidate selection for a planned correspondence.
+///
+/// The legacy exact `match` remains required for byte-compatible 1.0 records
+/// and serves as the human-facing anchor; when this field is present, the
+/// selector determines the observed candidate set and cardinality evaluates
+/// that set. Transitions remain exact-path contracts and cannot use a broad
+/// selector.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCorrespondenceSelection {
+    pub selector: V6ElementSelector,
+    #[serde(default)]
+    pub cardinality: MappingCardinality,
+}
+
 /// Reviewed intent whose observed counterpart may not exist yet.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +119,8 @@ pub struct PlannedCorrespondence {
     pub applicability: ApplicabilityContext,
     #[serde(rename = "match")]
     pub match_expectation: PlannedSourceMatch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<PlannedCorrespondenceSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<PlannedCorrespondenceTransition>,
     /// Human/agent guidance which resolution never interprets.
@@ -147,9 +165,13 @@ pub struct ResolvedCorrespondence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_assertion_witness: Option<ContentWitness>,
     pub planned_correspondence_witness: ContentWitness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<PlannedCorrespondenceSelection>,
     pub state: ResolvedCorrespondenceState,
     pub reason: V6Identity,
     pub candidates: Vec<ResolvedCorrespondenceCandidate>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub candidates_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_candidates: Vec<ResolvedCorrespondenceCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +181,11 @@ pub struct ResolvedCorrespondence {
     /// Echoed for agent orientation only; it cannot affect state or candidates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires a reference predicate.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Why a retained v7 correspondence cannot be treated as an unqualified
@@ -477,6 +504,43 @@ impl PlannedCorrespondence {
             return Err("planned assertion revision and witness must be supplied together".into());
         }
         validate_repo_relative_path(self.match_expectation.repo_relative_path.as_str())?;
+        if let Some(selection) = &self.selection {
+            let selector = &selection.selector;
+            if selector.element_kinds.is_empty()
+                && selector.semantic_locators.is_empty()
+                && selector.path_patterns.is_empty()
+                && selector.tags.is_empty()
+            {
+                return Err(
+                    "planned correspondence selector must constrain at least one dimension".into(),
+                );
+            }
+            if !selector.tags.is_empty() {
+                return Err(
+                    "planned correspondence selector tags are unsupported by v6 observations"
+                        .into(),
+                );
+            }
+            if !selector.element_kinds.is_empty()
+                && !selector
+                    .element_kinds
+                    .iter()
+                    .any(|kind| kind == &self.match_expectation.element_kind)
+            {
+                return Err(
+                    "planned correspondence selector must include match.element_kind when kinds are constrained"
+                        .into(),
+                );
+            }
+            for pattern in &selector.path_patterns {
+                validate_selector_path_pattern(pattern.as_str())?;
+            }
+            if self.transition.is_some() {
+                return Err(
+                    "planned correspondence selectors cannot be combined with transitions".into(),
+                );
+            }
+        }
         if self
             .advisory
             .as_ref()
@@ -604,6 +668,23 @@ fn validate_repo_relative_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_selector_path_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() || pattern.starts_with('/') || pattern.contains('\\') {
+        return Err(
+            "planned correspondence selector path patterns must be repository-relative".into(),
+        );
+    }
+    if pattern
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(
+            "planned correspondence selector path patterns contain a non-normalized segment".into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +706,7 @@ mod tests {
                 repo_relative_path: V6Identity::new(path).unwrap(),
                 language: Some(V6Identity::new("python").unwrap()),
             },
+            selection: None,
             transition: None,
             advisory: advisory.map(str::to_owned),
         }
@@ -649,6 +731,50 @@ mod tests {
             assert!(record(path, None).validate().is_err(), "{path}");
         }
         assert!(record("src/service.py", Some("  ")).validate().is_err());
+    }
+
+    #[test]
+    fn selectors_require_supported_dimensions_and_exclude_transitions() {
+        let mut value = record("src/service.py", None);
+        value.selection = Some(PlannedCorrespondenceSelection {
+            selector: V6ElementSelector {
+                element_kinds: vec![V6Identity::new("source/file").unwrap()],
+                semantic_locators: Vec::new(),
+                path_patterns: vec![V6Identity::new("src/*.py").unwrap()],
+                tags: Vec::new(),
+            },
+            cardinality: MappingCardinality::OneOrMore,
+        });
+        assert!(value.validate().is_ok());
+
+        value.selection.as_mut().unwrap().selector.tags =
+            vec![V6Identity::new("role:service").unwrap()];
+        assert!(value.validate().is_err());
+
+        let mut transition = record("new/service.py", None);
+        transition.selection = Some(PlannedCorrespondenceSelection {
+            selector: V6ElementSelector {
+                element_kinds: vec![V6Identity::new("source/file").unwrap()],
+                semantic_locators: Vec::new(),
+                path_patterns: vec![V6Identity::new("new/*.py").unwrap()],
+                tags: Vec::new(),
+            },
+            cardinality: MappingCardinality::One,
+        });
+        transition.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Move,
+            group_id: V6Identity::new("transition:service").unwrap(),
+            source: PlannedSourceMatch {
+                element_kind: V6Identity::new("source/file").unwrap(),
+                repo_relative_path: V6Identity::new("legacy/service.py").unwrap(),
+                language: Some(V6Identity::new("python").unwrap()),
+            },
+            additional_sources: Vec::new(),
+            expected_output_paths: vec![V6Identity::new("new/service.py").unwrap()],
+            legacy_source_policy: None,
+            identity_policy: None,
+        });
+        assert!(transition.validate().is_err());
     }
 
     #[test]

@@ -3145,6 +3145,7 @@ mod tests {
                 repo_relative_path: V6Identity::new(locator.repo_relative_path).unwrap(),
                 language: Some(V6Identity::new(locator.language).unwrap()),
             },
+            selection: None,
             transition: None,
             advisory: Some("guide only".into()),
         };
