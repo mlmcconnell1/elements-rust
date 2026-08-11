@@ -380,13 +380,30 @@ fn has_complete_source_coverage(
     current: &SnapshotWitness,
     project_id: &ProjectId,
     planned: &PlannedCorrespondence,
-    observed: &[&ObservedElementRecord],
 ) -> bool {
     records.iter().any(|record| match record {
         V6Record::ObservationCoverage(coverage) => {
-            let path_scope_matches = if let Some(selection) = &planned.selection {
+            let coverage_scope_is_bounded = !coverage.applicability.scope_element_ids.is_empty()
+                || !coverage.applicability.scope_path_patterns.is_empty();
+            let element_scope_matches = if coverage.applicability.scope_element_ids.is_empty() {
+                true
+            } else {
+                !planned.applicability.scope_element_ids.is_empty()
+                    && planned
+                        .applicability
+                        .scope_element_ids
+                        .iter()
+                        .all(|scope| coverage.applicability.scope_element_ids.contains(scope))
+            };
+            let path_scope_matches = if coverage.applicability.scope_path_patterns.is_empty() {
+                element_scope_matches
+            } else if let Some(selection) = &planned.selection {
                 if selection.selector.path_patterns.is_empty() {
-                    coverage.applicability.scope_path_patterns.is_empty()
+                    coverage
+                        .applicability
+                        .scope_path_patterns
+                        .iter()
+                        .any(|scope| scope.as_str() == "**")
                 } else {
                     selection.selector.path_patterns.iter().all(|selector| {
                         coverage
@@ -415,31 +432,13 @@ fn has_complete_source_coverage(
                             .map(V6Identity::as_str),
                     );
                 }
-                coverage.applicability.scope_path_patterns.is_empty()
-                    || paths.iter().all(|path| {
-                        coverage
-                            .applicability
-                            .scope_path_patterns
-                            .iter()
-                            .any(|pattern| selector_path_matches(pattern.as_str(), path))
-                    })
-            };
-            let element_scope_matches = if coverage.applicability.scope_element_ids.is_empty() {
-                planned.applicability.scope_element_ids.is_empty()
-            } else if planned.applicability.scope_element_ids.is_empty() {
-                observed.iter().any(|value| {
-                    value
+                paths.iter().all(|path| {
+                    coverage
                         .applicability
-                        .scope_element_ids
+                        .scope_path_patterns
                         .iter()
-                        .any(|scope| coverage.applicability.scope_element_ids.contains(scope))
+                        .any(|pattern| selector_path_matches(pattern.as_str(), path))
                 })
-            } else {
-                planned
-                    .applicability
-                    .scope_element_ids
-                    .iter()
-                    .all(|scope| coverage.applicability.scope_element_ids.contains(scope))
             };
             coverage.state == CoverageState::Complete
                 && coverage.snapshot == *current
@@ -463,6 +462,7 @@ fn has_complete_source_coverage(
                     .limitations
                     .as_deref()
                     .is_none_or(|limitations| limitations.trim().is_empty())
+                && coverage_scope_is_bounded
                 && path_scope_matches
                 && element_scope_matches
         }
@@ -594,13 +594,7 @@ fn resolve_planned_correspondence_with_snapshot(
     };
     let candidates_truncated = candidates_truncated || related_candidates_truncated;
     let complete = snapshot.is_some_and(|current| {
-        has_complete_source_coverage(
-            records,
-            current,
-            &planned.applicability.project_id,
-            planned,
-            &observed,
-        )
+        has_complete_source_coverage(records, current, &planned.applicability.project_id, planned)
     });
     let identity_continuity_witnessed = match (
         planned
@@ -1081,8 +1075,48 @@ mod tests {
             value.applicability.scope_element_ids = vec![V6Identity::new("el:root").unwrap()];
         }
         let matching =
-            resolve_planned_correspondence(&planned("matching root"), &[observed, scoped]).unwrap();
-        assert_eq!(matching.state, ResolvedCorrespondenceState::Missing);
+            resolve_planned_correspondence(&planned("matching root"), &[observed, scoped.clone()])
+                .unwrap();
+        assert_eq!(matching.state, ResolvedCorrespondenceState::Indeterminate);
+
+        let mut explicitly_scoped = planned("explicit root");
+        explicitly_scoped.applicability.scope_element_ids =
+            vec![V6Identity::new("el:root").unwrap()];
+        let explicitly_proven = resolve_planned_correspondence(
+            &explicitly_scoped,
+            &[
+                observation_at("el:other", "src/other.py", DIGEST_A),
+                scoped.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            explicitly_proven.state,
+            ResolvedCorrespondenceState::Missing
+        );
+
+        let mut package_observed =
+            observation_at("el:package-a-file", "package-a/existing.py", DIGEST_A);
+        if let V6Record::ObservedElement(value) = &mut package_observed {
+            value.applicability.scope_element_ids = vec![V6Identity::new("el:package-a").unwrap()];
+        }
+        let mut package_coverage = complete_coverage();
+        if let V6Record::ObservationCoverage(value) = &mut package_coverage {
+            value.applicability.scope_path_patterns.clear();
+            value.applicability.scope_element_ids = vec![V6Identity::new("el:package-a").unwrap()];
+        }
+        let mut package_b_target = planned("package b missing");
+        package_b_target.match_expectation.repo_relative_path =
+            V6Identity::new("package-b/missing.py").unwrap();
+        let package_b_is_not_covered = resolve_planned_correspondence(
+            &package_b_target,
+            &[package_observed, package_coverage],
+        )
+        .unwrap();
+        assert_eq!(
+            package_b_is_not_covered.state,
+            ResolvedCorrespondenceState::Indeterminate
+        );
     }
 
     #[test]

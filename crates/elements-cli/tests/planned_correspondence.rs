@@ -120,6 +120,15 @@ fn make_source_coverage_complete(root: &Path) {
 fn make_source_coverage_unrelated(root: &Path) {
     let observations_path = root.join(".elements/elements.observations.jsonl");
     let input = fs::read_to_string(&observations_path).unwrap();
+    let observed_scope = input
+        .lines()
+        .find_map(|line| match decode_v6_record(line).unwrap() {
+            V6Record::ObservedElement(value) => {
+                value.applicability.scope_element_ids.first().cloned()
+            }
+            _ => None,
+        })
+        .expect("scaffold should emit an observed element scope");
     let output = input
         .lines()
         .map(|line| {
@@ -133,8 +142,7 @@ fn make_source_coverage_unrelated(root: &Path) {
             {
                 coverage.state = CoverageState::Complete;
                 coverage.limitations = None;
-                coverage.applicability.scope_element_ids =
-                    vec![elements_schema::V6Identity::new("el:unrelated").unwrap()];
+                coverage.applicability.scope_element_ids = vec![observed_scope.clone()];
                 coverage.applicability.scope_path_patterns.clear();
                 source_coverage_changed = true;
             }
@@ -177,6 +185,48 @@ fn append_duplicate_observations(root: &Path, path: &str, count: usize) {
         duplicate.revision_id =
             elements_schema::V6Identity::new(format!("observed:duplicate:{path}:{index}:1"))
                 .unwrap();
+        let mut record = V6Record::ObservedElement(duplicate);
+        let content_witness = compute_v6_content_witness(&record).unwrap();
+        if let V6Record::ObservedElement(value) = &mut record {
+            value.content_witness = content_witness;
+        }
+        lines.push(serde_json::to_string(&record).unwrap());
+    }
+    fs::write(observations_path, format!("{}\n", lines.join("\n"))).unwrap();
+}
+
+fn append_oversized_duplicate_observations(
+    root: &Path,
+    path: &str,
+    count: usize,
+    identity_bytes: usize,
+) {
+    let observations_path = root.join(".elements/elements.observations.jsonl");
+    let input = fs::read_to_string(&observations_path).unwrap();
+    let template = input
+        .lines()
+        .find_map(|line| match decode_v6_record(line).unwrap() {
+            V6Record::ObservedElement(value)
+                if value
+                    .semantic_locator
+                    .as_ref()
+                    .is_some_and(|locator| locator.repo_relative_path == path) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        });
+    let template = template.expect("scaffold should emit the requested observed path");
+    let mut lines = input.lines().map(str::to_owned).collect::<Vec<_>>();
+    for index in 0..count {
+        let mut duplicate = template.clone();
+        duplicate.id = elements_schema::V6Identity::new(format!(
+            "el:oversized-{index}-{}",
+            "x".repeat(identity_bytes)
+        ))
+        .unwrap();
+        duplicate.revision_id =
+            elements_schema::V6Identity::new(format!("observed:oversized:{index}:1")).unwrap();
         let mut record = V6Record::ObservedElement(duplicate);
         let content_witness = compute_v6_content_witness(&record).unwrap();
         if let V6Record::ObservedElement(value) = &mut record {
@@ -412,7 +462,12 @@ fn valid_complete_source_coverage_proves_missing_target() {
 #[test]
 fn unrelated_bounded_complete_source_coverage_is_indeterminate() {
     let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("src.py"), "print('source')\n").unwrap();
+    fs::create_dir_all(root.path().join("package-a")).unwrap();
+    fs::write(
+        root.path().join("package-a/existing.py"),
+        "print('source')\n",
+    )
+    .unwrap();
     assert!(
         run(root.path(), &["init", "--project-id", "project:demo"])
             .status
@@ -421,7 +476,11 @@ fn unrelated_bounded_complete_source_coverage_is_indeterminate() {
     assert!(run(root.path(), &["scaffold"]).status.success());
     make_source_coverage_unrelated(root.path());
 
-    request(root.path(), "missing.py", "Create the planned source file.");
+    request(
+        root.path(),
+        "package-b/missing.py",
+        "Create the planned source file.",
+    );
     let output = run(
         root.path(),
         &[
@@ -511,6 +570,78 @@ fn exact_and_transition_candidate_limits_are_explicit_through_cli() {
         elements_schema::MAX_PLANNED_CORRESPONDENCE_CANDIDATES
     );
     assert_eq!(transition["candidates_truncated"], true);
+}
+
+#[test]
+fn direct_exact_and_transition_responses_reject_oversized_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("src.py"), "print('source')\n").unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    append_oversized_duplicate_observations(
+        root.path(),
+        "src.py",
+        elements_schema::MAX_PLANNED_CORRESPONDENCE_CANDIDATES,
+        66_000,
+    );
+
+    request(root.path(), "src.py", "Bound the exact response.");
+    let exact = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(!exact.status.success());
+    assert!(exact.stdout.is_empty());
+    let exact_error: serde_json::Value = serde_json::from_slice(&exact.stderr).unwrap();
+    assert_eq!(exact_error["error"]["kind"], "invalid_input");
+    assert!(
+        exact_error["error"]["details"]["output_bytes"]
+            .as_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            > elements_app::operation_registry::MAX_OPERATION_OUTPUT_BYTES
+    );
+
+    transition_request(
+        root.path(),
+        "new.py",
+        "Bound the transition response.",
+        "move",
+        "transition:oversized",
+        "src.py",
+        &["new.py"],
+    );
+    let transition = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(!transition.status.success());
+    assert!(transition.stdout.is_empty());
+    let transition_error: serde_json::Value = serde_json::from_slice(&transition.stderr).unwrap();
+    assert_eq!(transition_error["error"]["kind"], "invalid_input");
+    assert!(
+        transition_error["error"]["details"]["output_bytes"]
+            .as_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            > elements_app::operation_registry::MAX_OPERATION_OUTPUT_BYTES
+    );
 }
 
 #[test]

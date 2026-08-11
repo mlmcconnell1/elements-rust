@@ -2297,6 +2297,15 @@ fn semantic_records_from_scaffold(
             ),
         };
         let coverage_id = format!("coverage:{relationship_type}:{codebase_id}");
+        let mut coverage_applicability =
+            applicability(semantic_plane_for_relationship(relationship_type));
+        if *relationship_type == "elements.core/source_contains" {
+            // A generated source-coverage claim is repository-wide only when
+            // its path population says so explicitly. An opaque codebase or
+            // package Element ID cannot safely stand in for that population.
+            coverage_applicability.scope_element_ids.clear();
+            coverage_applicability.scope_path_patterns = vec![v6_id("**")];
+        }
         let coverage = ObservationCoverageRecord {
             schema_version: V6_OBSERVATION_COVERAGE_SCHEMA_VERSION.into(),
             record_type: "observation_coverage".into(),
@@ -2307,7 +2316,7 @@ fn semantic_records_from_scaffold(
             relationship_type_id: Some(relationship_type_id(*relationship_type)),
             relationship_family_id: None,
             state,
-            applicability: applicability(semantic_plane_for_relationship(relationship_type)),
+            applicability: coverage_applicability,
             snapshot: snapshot.clone(),
             provider_id: v6_id("elements.source-extractors"),
             analyzer_id: v6_id("elements.source-extractors"),

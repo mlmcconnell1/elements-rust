@@ -3380,14 +3380,34 @@ fn write_primary_json(
     value: &impl serde::Serialize,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
-    serde_json::to_writer(&mut *stdout, value).map_err(|error| {
+    let json = serde_json::to_vec(value).map_err(|error| {
         MachineError::new(
             arch_app::ErrorKind::Internal,
             format!("serialize canonical architecture gate response: {error}"),
             false,
         )
     })?;
-    writeln!(stdout).map_err(|error| {
+    let output_bytes = json.len().saturating_add(1); // canonical responses end with one newline
+    if output_bytes > arch_app::operation_registry::MAX_OPERATION_OUTPUT_BYTES {
+        return Err(MachineError::new(
+            arch_app::ErrorKind::InvalidInput,
+            "canonical architecture gate response exceeds the operation output bound",
+            true,
+        )
+        .with_detail("output_bytes", output_bytes.to_string())
+        .with_detail(
+            "maximum_output_bytes",
+            arch_app::operation_registry::MAX_OPERATION_OUTPUT_BYTES.to_string(),
+        ));
+    }
+    io::Write::write_all(&mut *stdout, &json).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!("write canonical architecture gate response: {error}"),
+            true,
+        )
+    })?;
+    io::Write::write_all(stdout, b"\n").map_err(|error| {
         MachineError::new(
             arch_app::ErrorKind::Internal,
             format!("write canonical architecture gate response: {error}"),
@@ -6566,6 +6586,33 @@ mod tests {
         format!(
             r#"{{"schema_version":"elements.change/1.0","record_type":"element_change","change_id":"{id}","revision":1,"action":"modify","reason":"CLI fixture","element_ids":["el:api"],"provenance":"imported","producer":"test","recorded_at":"2026-07-20T00:00:00Z","applicability":{{}},"outcome":"completed"}}"#
         )
+    }
+
+    #[test]
+    fn primary_json_writer_accepts_the_boundary_and_rejects_oversize() {
+        let maximum = arch_app::operation_registry::MAX_OPERATION_OUTPUT_BYTES;
+        let empty = serde_json::to_vec(&serde_json::json!({"payload": ""})).unwrap();
+        let at_boundary_payload = "x".repeat(maximum - empty.len() - 1);
+        let at_boundary = serde_json::json!({"payload": at_boundary_payload});
+        assert_eq!(serde_json::to_vec(&at_boundary).unwrap().len() + 1, maximum);
+        let mut stdout = Vec::new();
+        write_primary_json(&at_boundary, &mut stdout).unwrap();
+        assert_eq!(stdout.len(), maximum);
+        assert_eq!(stdout.last(), Some(&b'\n'));
+
+        let oversize = serde_json::json!({"payload": "x".repeat(maximum - empty.len())});
+        let mut stdout = Vec::new();
+        let error = write_primary_json(&oversize, &mut stdout).unwrap_err();
+        assert_eq!(error.kind, arch_app::ErrorKind::InvalidInput);
+        let maximum_text = maximum.to_string();
+        assert_eq!(
+            error
+                .details
+                .get("maximum_output_bytes")
+                .map(String::as_str),
+            Some(maximum_text.as_str())
+        );
+        assert!(stdout.is_empty());
     }
 
     #[test]

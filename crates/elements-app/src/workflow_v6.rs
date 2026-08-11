@@ -2142,10 +2142,11 @@ pub fn resolve_planned_correspondence_batch(
     let output_bytes = serde_json::to_vec(&report)
         .map_err(|error| internal(format!("serialize planned correspondence batch: {error}")))?
         .len();
-    if output_bytes > crate::operation_registry::MAX_OPERATION_OUTPUT_BYTES {
+    let serialized_output_bytes = output_bytes.saturating_add(1); // primary JSON adds one newline
+    if serialized_output_bytes > crate::operation_registry::MAX_OPERATION_OUTPUT_BYTES {
         return Err(
             invalid("planned correspondence batch exceeds the operation output bound")
-                .with_detail("output_bytes", output_bytes.to_string())
+                .with_detail("output_bytes", serialized_output_bytes.to_string())
                 .with_detail(
                     "maximum_output_bytes",
                     crate::operation_registry::MAX_OPERATION_OUTPUT_BYTES.to_string(),
