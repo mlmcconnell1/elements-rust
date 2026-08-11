@@ -1,4 +1,4 @@
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, time::Instant};
 
 use elements_schema::{
     CoverageState, PlannedCorrespondence, V6Record, compute_planned_correspondence_witness,
@@ -493,6 +493,15 @@ fn retained_planned_correspondence_batch_is_bounded_and_aggregated() {
 #[allow(clippy::too_many_lines)] // One fresh-context lifecycle is intentionally tested end to end.
 fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     let root = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let mut command_count = 0;
+    let mut response_bytes = 0;
+    let mut invoke = |arguments: &[&str]| {
+        command_count += 1;
+        let output = run(root.path(), arguments);
+        response_bytes += output.stdout.len() + output.stderr.len();
+        output
+    };
     fs::create_dir_all(root.path().join("src")).unwrap();
     fs::write(
         root.path().join("src/reviewed.py"),
@@ -500,38 +509,35 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     )
     .unwrap();
     assert!(
-        run(root.path(), &["init", "--project-id", "project:demo"])
+        invoke(&["init", "--project-id", "project:demo"])
             .status
             .success()
     );
-    assert!(run(root.path(), &["scaffold"]).status.success());
+    assert!(invoke(&["scaffold"]).status.success());
     append_accepted_assertion(
         root.path(),
         "plan:reviewed",
         "assertion-revision:reviewed:1",
     );
 
-    let template = run(
-        root.path(),
-        &[
-            "correspondence",
-            "planned-template",
-            "--planned-correspondence-id",
-            "planned-correspondence:reviewed",
-            "--planned-assertion-id",
-            "plan:reviewed",
-            "--project-id",
-            "project:demo",
-            "--path",
-            "src/reviewed.py",
-            "--language",
-            "python",
-            "--revision-id",
-            "planned-correspondence-revision:reviewed:1",
-            "--advisory",
-            "reviewed exact target",
-        ],
-    );
+    let template = invoke(&[
+        "correspondence",
+        "planned-template",
+        "--planned-correspondence-id",
+        "planned-correspondence:reviewed",
+        "--planned-assertion-id",
+        "plan:reviewed",
+        "--project-id",
+        "project:demo",
+        "--path",
+        "src/reviewed.py",
+        "--language",
+        "python",
+        "--revision-id",
+        "planned-correspondence-revision:reviewed:1",
+        "--advisory",
+        "reviewed exact target",
+    ]);
     assert!(
         template.status.success(),
         "{}",
@@ -539,17 +545,14 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     );
     fs::write(root.path().join("planned.json"), &template.stdout).unwrap();
 
-    let plan = run(
-        root.path(),
-        &[
-            "correspondence",
-            "plan-planned",
-            "--repo",
-            ".",
-            "--input",
-            "planned.json",
-        ],
-    );
+    let plan = invoke(&[
+        "correspondence",
+        "plan-planned",
+        "--repo",
+        ".",
+        "--input",
+        "planned.json",
+    ]);
     assert!(
         plan.status.success(),
         "{}",
@@ -559,22 +562,19 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     assert_eq!(plan["status"], "retained");
     let digest = plan["plan"]["plan_digest"].as_str().unwrap();
 
-    let approved = run(
-        root.path(),
-        &[
-            "correspondence",
-            "approve-planned",
-            digest,
-            "--repo",
-            ".",
-            "--actor",
-            "user:reviewer",
-            "--reason",
-            "reviewed exact target",
-            "--decided-at",
-            "2026-08-11T06:00:00Z",
-        ],
-    );
+    let approved = invoke(&[
+        "correspondence",
+        "approve-planned",
+        digest,
+        "--repo",
+        ".",
+        "--actor",
+        "user:reviewer",
+        "--reason",
+        "reviewed exact target",
+        "--decided-at",
+        "2026-08-11T06:00:00Z",
+    ]);
     assert!(
         approved.status.success(),
         "{}",
@@ -583,20 +583,17 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     let approved: serde_json::Value = serde_json::from_slice(&approved.stdout).unwrap();
     assert_eq!(approved["status"], "recorded");
 
-    let applied = run(
-        root.path(),
-        &[
-            "correspondence",
-            "apply-planned",
-            digest,
-            "--repo",
-            ".",
-            "--actor",
-            "user:reviewer",
-            "--applied-at",
-            "2026-08-11T06:00:00Z",
-        ],
-    );
+    let applied = invoke(&[
+        "correspondence",
+        "apply-planned",
+        digest,
+        "--repo",
+        ".",
+        "--actor",
+        "user:reviewer",
+        "--applied-at",
+        "2026-08-11T06:00:00Z",
+    ]);
     assert!(
         applied.status.success(),
         "{}",
@@ -605,17 +602,14 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     let applied: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
     assert_eq!(applied["status"], "applied");
 
-    let batch = run(
-        root.path(),
-        &[
-            "correspondence",
-            "resolve-planned-batch",
-            "--repo",
-            ".",
-            "--limit",
-            "1",
-        ],
-    );
+    let batch = invoke(&[
+        "correspondence",
+        "resolve-planned-batch",
+        "--repo",
+        ".",
+        "--limit",
+        "1",
+    ]);
     assert!(
         batch.status.success(),
         "{}",
@@ -629,6 +623,15 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
         root.path()
             .join(".elements/elements.planned-correspondence.jsonl")
             .exists()
+    );
+    let approximate_response_tokens = response_bytes.div_ceil(4);
+    let wall_time_ms = started.elapsed().as_millis();
+    assert_eq!(command_count, 7);
+    assert!(approximate_response_tokens > 0);
+    assert!(wall_time_ms > 0);
+    eprintln!(
+        "planned correspondence dogfood measurement: commands={command_count}, \
+         approximate_response_tokens={approximate_response_tokens}, wall_time_ms={wall_time_ms}"
     );
 }
 
