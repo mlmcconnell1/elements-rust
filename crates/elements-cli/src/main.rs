@@ -1091,8 +1091,12 @@ struct PrimaryCorrespondenceCli {
 enum PrimaryCorrespondenceCommand {
     /// List bounded observed candidates without selecting a counterpart.
     Candidates(PrimaryCorrespondenceCandidatesCli),
+    /// Build a validated v7 planned-correspondence revision from exact paths and IDs.
+    PlannedTemplate(Box<PrimaryPlannedCorrespondenceTemplateCli>),
     /// Resolve one planned correspondence against current observations without writing.
     ResolvePlanned(PrimaryCorrespondenceResolvePlannedCli),
+    /// Resolve every current retained planned correspondence in one bounded batch.
+    ResolvePlannedBatch(PrimaryCorrespondenceResolvePlannedBatchCli),
     /// Build and optionally retain an exact append plan for a reviewed v7 revision.
     PlanPlanned(PrimaryPlannedCorrespondencePlanCli),
     /// Record an attributable decision for a retained reviewed v7 revision plan.
@@ -1118,6 +1122,83 @@ struct PrimaryCorrespondenceResolvePlannedCli {
     stdin: bool,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryCorrespondenceResolvePlannedBatchCli {
+    /// Repository containing the retained v7 store and current observations.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Maximum exact resolution details returned; aggregate counts cover the full batch.
+    #[arg(long, default_value_t = 32, value_parser = parse_primary_limit)]
+    limit: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum PrimaryPlannedTransitionKindCli {
+    Move,
+    Split,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryPlannedCorrespondenceTemplateCli {
+    /// Stable planned-correspondence identity.
+    #[arg(long)]
+    planned_correspondence_id: String,
+    /// Stable planned-assertion identity this correspondence explains.
+    #[arg(long)]
+    planned_assertion_id: String,
+    /// Exact retained v6 assertion revision identity, when available.
+    #[arg(long)]
+    planned_assertion_revision_id: Option<String>,
+    /// Exact content witness of --planned-assertion-revision-id.
+    #[arg(long)]
+    planned_assertion_witness: Option<String>,
+    /// Project applicability identity.
+    #[arg(long)]
+    project_id: String,
+    /// Exact normalized repository-relative target path.
+    #[arg(long)]
+    path: String,
+    /// Target Element kind.
+    #[arg(long, default_value = "file")]
+    element_kind: String,
+    /// Optional target language.
+    #[arg(long)]
+    language: Option<String>,
+    /// Optional non-normative implementation guidance.
+    #[arg(long)]
+    advisory: Option<String>,
+    /// Revision identity for the emitted v7 revision.
+    #[arg(long)]
+    revision_id: String,
+    /// Positive contiguous revision number; the gate checks predecessor continuity.
+    #[arg(long, default_value_t = 1)]
+    revision: u64,
+    /// Immediate predecessor revision identity for revisions after the first.
+    #[arg(long)]
+    previous_revision_id: Option<String>,
+    /// Immediate predecessor content witness for revisions after the first.
+    #[arg(long)]
+    previous_content_witness: Option<String>,
+    /// Optional structured move or split transition.
+    #[arg(long, value_enum)]
+    transition_kind: Option<PrimaryPlannedTransitionKindCli>,
+    /// Stable transition group identity.
+    #[arg(long)]
+    group_id: Option<String>,
+    /// Exact normalized source path for a move or split.
+    #[arg(long)]
+    source_path: Option<String>,
+    /// Source Element kind; defaults to the target kind.
+    #[arg(long)]
+    source_kind: Option<String>,
+    /// Source language; defaults to the target language.
+    #[arg(long)]
+    source_language: Option<String>,
+    /// Expected output path; repeat for every move or split output.
+    #[arg(long = "expected-output-path")]
+    expected_output_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -3697,6 +3778,149 @@ fn run_primary_apply(
 }
 
 #[allow(clippy::too_many_lines)]
+fn build_primary_planned_correspondence_template(
+    options: &PrimaryPlannedCorrespondenceTemplateCli,
+) -> Result<arch_schema::PlannedCorrespondenceRevision, MachineError> {
+    let identity = |value: &str, flag: &str| {
+        arch_schema::V6Identity::new(value)
+            .map_err(|error| invalid(&format!("invalid {flag}: {error}")))
+    };
+    let project_id = arch_schema::ProjectId::new(options.project_id.clone())
+        .map_err(|error| invalid(&format!("invalid --project-id: {error}")))?;
+    if options.planned_assertion_revision_id.is_some()
+        != options.planned_assertion_witness.is_some()
+    {
+        return Err(invalid(
+            "--planned-assertion-revision-id and --planned-assertion-witness must be supplied together",
+        ));
+    }
+    let planned_assertion_revision_id = options
+        .planned_assertion_revision_id
+        .as_deref()
+        .map(|value| identity(value, "--planned-assertion-revision-id"))
+        .transpose()?;
+    let planned_assertion_witness = options
+        .planned_assertion_witness
+        .as_deref()
+        .map(|value| {
+            arch_schema::ContentWitness::new(value)
+                .map_err(|error| invalid(&format!("invalid --planned-assertion-witness: {error}")))
+        })
+        .transpose()?;
+    let element_kind = identity(&options.element_kind, "--element-kind")?;
+    let target_path = identity(&options.path, "--path")?;
+    let language = options
+        .language
+        .as_deref()
+        .map(|value| identity(value, "--language"))
+        .transpose()?;
+    let transition = match options.transition_kind {
+        None => {
+            if options.group_id.is_some()
+                || options.source_path.is_some()
+                || options.source_kind.is_some()
+                || options.source_language.is_some()
+                || !options.expected_output_paths.is_empty()
+            {
+                return Err(invalid(
+                    "transition fields require --transition-kind move or split",
+                ));
+            }
+            None
+        }
+        Some(kind) => {
+            let group_id = options
+                .group_id
+                .as_deref()
+                .ok_or_else(|| invalid("transition requires --group-id"))
+                .and_then(|value| identity(value, "--group-id"))?;
+            let source_path = options
+                .source_path
+                .as_deref()
+                .ok_or_else(|| invalid("transition requires --source-path"))
+                .and_then(|value| identity(value, "--source-path"))?;
+            let source_kind = options.source_kind.as_deref().map_or_else(
+                || Ok(element_kind.clone()),
+                |value| identity(value, "--source-kind"),
+            )?;
+            let source_language = options.source_language.as_deref().map_or_else(
+                || Ok(language.clone()),
+                |value| identity(value, "--source-language").map(Some),
+            )?;
+            let expected_output_paths = options
+                .expected_output_paths
+                .iter()
+                .map(|value| identity(value, "--expected-output-path"))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(arch_schema::PlannedCorrespondenceTransition {
+                kind: match kind {
+                    PrimaryPlannedTransitionKindCli::Move => {
+                        arch_schema::PlannedCorrespondenceTransitionKind::Move
+                    }
+                    PrimaryPlannedTransitionKindCli::Split => {
+                        arch_schema::PlannedCorrespondenceTransitionKind::Split
+                    }
+                },
+                group_id,
+                source: arch_schema::PlannedSourceMatch {
+                    element_kind: source_kind,
+                    repo_relative_path: source_path,
+                    language: source_language,
+                },
+                expected_output_paths,
+            })
+        }
+    };
+    let record = arch_schema::PlannedCorrespondence {
+        schema_version: arch_schema::PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+        record_type: "planned_correspondence".into(),
+        planned_correspondence_id: identity(
+            &options.planned_correspondence_id,
+            "--planned-correspondence-id",
+        )?,
+        planned_assertion_id: identity(&options.planned_assertion_id, "--planned-assertion-id")?,
+        planned_assertion_revision_id,
+        planned_assertion_witness,
+        applicability: serde_json::from_value(serde_json::json!({"project_id": project_id}))
+            .map_err(|error| invalid(&format!("invalid project applicability: {error}")))?,
+        match_expectation: arch_schema::PlannedSourceMatch {
+            element_kind,
+            repo_relative_path: target_path,
+            language,
+        },
+        transition,
+        advisory: options.advisory.clone(),
+    };
+    let revision = arch_schema::PlannedCorrespondenceRevision {
+        record_type: "planned_correspondence_revision".into(),
+        schema_version: arch_schema::PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+        planned_correspondence_id: record.planned_correspondence_id.clone(),
+        revision_id: identity(&options.revision_id, "--revision-id")?,
+        revision: options.revision,
+        content_witness: arch_schema::compute_planned_correspondence_witness(&record).map_err(
+            |error| invalid(&format!("compute planned correspondence witness: {error}")),
+        )?,
+        previous_revision_id: options
+            .previous_revision_id
+            .as_deref()
+            .map(|value| identity(value, "--previous-revision-id"))
+            .transpose()?,
+        previous_content_witness: options
+            .previous_content_witness
+            .as_deref()
+            .map(|value| {
+                arch_schema::ContentWitness::new(value).map_err(|error| {
+                    invalid(&format!("invalid --previous-content-witness: {error}"))
+                })
+            })
+            .transpose()?,
+        record,
+    };
+    revision.validate().map_err(|error| invalid(&error))?;
+    Ok(revision)
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_primary_correspondence(
     options: &PrimaryCorrespondenceCli,
     working_directory: &Path,
@@ -3751,6 +3975,10 @@ fn run_primary_correspondence(
                 stdout,
             )
         }
+        PrimaryCorrespondenceCommand::PlannedTemplate(options) => {
+            let revision = build_primary_planned_correspondence_template(options)?;
+            write_primary_json(&revision, stdout)
+        }
         PrimaryCorrespondenceCommand::ResolvePlanned(options) => {
             let root = primary_gate_root(&options.repo, working_directory);
             let planned: arch_schema::PlannedCorrespondence = read_primary_gate_request(
@@ -3771,6 +3999,37 @@ fn run_primary_correspondence(
                 MachineError::new(arch_app::ErrorKind::InvalidInput, message, false)
             })?;
             write_primary_json(&resolved, stdout)
+        }
+        PrimaryCorrespondenceCommand::ResolvePlannedBatch(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let dataset = arch_app::change_provider::load_composed_v6_workflow_dataset(
+                &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+                &root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+                &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+            )?;
+            let request = default_reconcile_request(&root)?;
+            let arch_app::workflow_v6::WorkflowOperationRequest::Reconcile {
+                applicability,
+                snapshot,
+                ..
+            } = request.operation
+            else {
+                return Err(invalid(
+                    "default reconciliation request was not a reconcile operation",
+                ));
+            };
+            let planned =
+                arch_app::planned_correspondence_gate::load_planned_correspondence_revisions(
+                    &root,
+                )?;
+            let report = arch_app::workflow_v6::resolve_planned_correspondence_batch(
+                &dataset.v6_records,
+                &planned,
+                &applicability,
+                &snapshot,
+                options.limit,
+            )?;
+            write_primary_json(&report, stdout)
         }
         PrimaryCorrespondenceCommand::PlanPlanned(options) => {
             let root = primary_gate_root(&options.repo, working_directory);

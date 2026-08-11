@@ -1937,9 +1937,20 @@ fn planned_correspondence_items(
 }
 
 /// Resolves every current applicable retained v7 revision without workflow
-/// paging. Bundle construction uses this complete bounded authority set.
+/// paging. Bundle construction and the explicit batch correspondence command
+/// use this complete bounded authority set.
+///
+/// # Errors
+///
+/// Returns a typed error when a retained revision is malformed or a resolution
+/// cannot be derived from the supplied observations.
+///
+/// # Panics
+///
+/// Panics only if one of the static conflict reason identities is malformed;
+/// those identities are compile-time literals covered by the schema tests.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn resolve_planned_correspondences(
+pub fn resolve_planned_correspondences(
     records: &[V6Record],
     revisions: &[PlannedCorrespondenceRevision],
     applicability: &ApplicabilityContext,
@@ -1978,6 +1989,15 @@ pub(crate) fn resolve_planned_correspondences(
             for correspondence in records.iter().filter_map(|record| match record {
                 V6Record::Correspondence(value)
                     if value.planned_assertion_id == revision.record.planned_assertion_id
+                        && revision
+                            .record
+                            .planned_assertion_revision_id
+                            .as_ref()
+                            .is_none_or(|revision_id| {
+                                value.planned_assertion_revision_id == *revision_id
+                                    && revision.record.planned_assertion_witness.as_ref()
+                                        == Some(&value.planned_assertion_witness)
+                            })
                         && value.snapshot == *snapshot
                         && value.applicability.project_id == applicability.project_id =>
                 {
@@ -2012,6 +2032,16 @@ pub(crate) fn resolve_planned_correspondences(
                 .filter_map(|record| match record {
                     V6Record::PlannedAssertion(value)
                         if value.assertion_id == revision.record.planned_assertion_id
+                            && revision
+                                .record
+                                .planned_assertion_revision_id
+                                .as_ref()
+                                .is_none_or(|revision_id| value.id == *revision_id)
+                            && revision
+                                .record
+                                .planned_assertion_witness
+                                .as_ref()
+                                .is_none_or(|witness| value.content_witness == *witness)
                             && matches!(value.target, PlannedAssertionTarget::Placement { .. }) =>
                     {
                         Some(value.id.clone())
@@ -2055,6 +2085,30 @@ pub(crate) fn resolve_planned_correspondences(
             })
         })
         .collect()
+}
+
+/// Resolves all current retained v7 revisions and returns a bounded aggregate
+/// suitable for a fresh-context agent.
+///
+/// # Errors
+///
+/// Returns a typed error when a retained revision is malformed, a resolution
+/// cannot be derived, or the requested output bound is invalid.
+pub fn resolve_planned_correspondence_batch(
+    records: &[V6Record],
+    revisions: &[PlannedCorrespondenceRevision],
+    applicability: &ApplicabilityContext,
+    snapshot: &SnapshotWitness,
+    limit: usize,
+) -> Result<elements_schema::PlannedCorrespondenceBatchResolution, MachineError> {
+    let resolutions = resolve_planned_correspondences(records, revisions, applicability, snapshot)?;
+    elements_schema::PlannedCorrespondenceBatchResolution::from_resolutions(
+        applicability.project_id.clone(),
+        snapshot.clone(),
+        resolutions,
+        limit,
+    )
+    .map_err(|error| invalid(format!("build planned correspondence batch: {error}")))
 }
 
 fn explanation_items(
@@ -3031,6 +3085,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unified_reconcile_projects_retained_v7_resolution_ephemerally() {
         let mut records = records();
         let mut observed: ObservedElementRecord = serde_json::from_value(serde_json::json!({
@@ -3068,6 +3123,8 @@ mod tests {
             record_type: "planned_correspondence".into(),
             planned_correspondence_id: V6Identity::new("planned-correspondence:unified").unwrap(),
             planned_assertion_id: V6Identity::new("plan:unified").unwrap(),
+            planned_assertion_revision_id: None,
+            planned_assertion_witness: None,
             applicability: serde_json::from_value(serde_json::json!({
                 "project_id": "project:test"
             }))
@@ -3122,6 +3179,18 @@ mod tests {
         });
         assert!(row.is_some());
         assert!(row.unwrap().conflicts.is_empty());
+        let context = response.reconciliation_context.as_ref().unwrap();
+        let batch = resolve_planned_correspondence_batch(
+            &records,
+            std::slice::from_ref(&revision),
+            &context.applicability,
+            &context.snapshot,
+            32,
+        )
+        .unwrap();
+        assert_eq!(batch.total, 1);
+        assert_eq!(batch.returned, 1);
+        assert_eq!(batch.counts.satisfied, 1);
         assert!(response
             .items
             .iter()

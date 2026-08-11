@@ -31,7 +31,9 @@ pub enum OperationId {
     ArchitectureCorrespondenceCandidates,
     ArchitectureCorrespondenceList,
     ArchitectureCorrespondencePlan,
+    ArchitecturePlannedCorrespondenceTemplate,
     ArchitectureCorrespondenceResolvePlanned,
+    ArchitectureCorrespondenceResolvePlannedBatch,
     ArchitectureCorrespondenceSupersede,
     ArchitecturePlannedCorrespondenceApply,
     ArchitecturePlannedCorrespondenceApprove,
@@ -86,8 +88,14 @@ impl OperationId {
             Self::ArchitectureCorrespondenceCandidates => "architecture.correspondence.candidates",
             Self::ArchitectureCorrespondenceList => "architecture.correspondence.list",
             Self::ArchitectureCorrespondencePlan => "architecture.correspondence.plan",
+            Self::ArchitecturePlannedCorrespondenceTemplate => {
+                "architecture.planned_correspondence.template"
+            }
             Self::ArchitectureCorrespondenceResolvePlanned => {
                 "architecture.correspondence.resolve_planned"
+            }
+            Self::ArchitectureCorrespondenceResolvePlannedBatch => {
+                "architecture.correspondence.resolve_planned_batch"
             }
             Self::ArchitectureCorrespondenceSupersede => "architecture.correspondence.supersede",
             Self::ArchitecturePlannedCorrespondenceApply => {
@@ -149,7 +157,9 @@ impl OperationId {
             | Self::ArchitectureCorrespondenceCandidates
             | Self::ArchitectureCorrespondenceList
             | Self::ArchitectureCorrespondencePlan
+            | Self::ArchitecturePlannedCorrespondenceTemplate
             | Self::ArchitectureCorrespondenceResolvePlanned
+            | Self::ArchitectureCorrespondenceResolvePlannedBatch
             | Self::ArchitectureCorrespondenceSupersede
             | Self::ArchitectureLensList
             | Self::ArchitectureObservationCoverageList
@@ -727,6 +737,21 @@ static OPERATIONS: &[OperationDescriptor] = &[
         &[],
     ),
     descriptor(
+        OperationId::ArchitectureCorrespondenceResolvePlannedBatch,
+        "elements.planned-correspondence-batch-resolution.request/1.0",
+        "elements.planned-correspondence-batch-resolution/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("resolve-planned-batch"),
+        )],
+        &[],
+    ),
+    descriptor(
         OperationId::ArchitectureCorrespondenceSupersede,
         "elements.architecture.correspondence-supersede.request/1.0",
         "elements.architecture.correspondence-supersede.response/1.0",
@@ -998,6 +1023,21 @@ static OPERATIONS: &[OperationDescriptor] = &[
             Transport::DirectCli,
             "correspondence",
             Some("plan-planned"),
+        )],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitecturePlannedCorrespondenceTemplate,
+        "elements.planned-correspondence-template.request/1.0",
+        "elements.planned-correspondence-revision/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "correspondence",
+            Some("planned-template"),
         )],
         &[],
     ),
@@ -1673,6 +1713,57 @@ pub fn capability_document_for(
                 ],
             },
             CapabilityRecipe {
+                recipe_id: "brownfield.planned-correspondence-batch-check",
+                description: "Resolve every current accepted v7 planned-correspondence revision for the repository in one bounded read-only operation with aggregate state counts.",
+                steps: vec![CapabilityRecipeStep {
+                    sequence: 1,
+                    operation_id: "architecture.correspondence.resolve_planned_batch",
+                    purpose: "Return full-batch counts plus deterministic exact resolution details for the bounded page.",
+                    required_before: vec![],
+                }],
+                decision_boundaries: vec![
+                    "only current retained v7 revisions are included",
+                    "aggregate counts cover the full accepted batch while exact details are bounded",
+                    "ordinary resolution is read-only and ephemeral",
+                ],
+            },
+            CapabilityRecipe {
+                recipe_id: "brownfield.planned-correspondence-authoring",
+                description: "Build and review one exact planned-correspondence revision from selected IDs and paths before applying it to the separate v7 store.",
+                steps: vec![
+                    CapabilityRecipeStep {
+                        sequence: 1,
+                        operation_id: "architecture.planned_correspondence.template",
+                        purpose: "Emit a validated revision envelope and canonical witness without requiring hand-written JSON.",
+                        required_before: vec![],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 2,
+                        operation_id: "architecture.planned_correspondence.plan",
+                        purpose: "Build and retain the exact append plan pinned to the current v7 store.",
+                        required_before: vec!["architecture.planned_correspondence.template"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 3,
+                        operation_id: "architecture.planned_correspondence.approve",
+                        purpose: "Record an attributable accept, reject, or defer decision for the retained plan.",
+                        required_before: vec!["architecture.planned_correspondence.plan"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 4,
+                        operation_id: "architecture.planned_correspondence.apply",
+                        purpose: "Append the accepted revision with exact compare-and-set validation.",
+                        required_before: vec!["architecture.planned_correspondence.approve"],
+                    },
+                ],
+                decision_boundaries: vec![
+                    "template generation and planning are write-free",
+                    "advisory text remains non-normative",
+                    "review approval is separate from application",
+                    "the v7 store remains separate from v6 authority",
+                ],
+            },
+            CapabilityRecipe {
                 recipe_id: "brownfield.planned-correspondence-review",
                 description: "Review and retain one exact v7 planned-correspondence revision without writing to the v6 authority.",
                 steps: vec![
@@ -1793,6 +1884,7 @@ mod tests {
         "architecture.correspondence.list",
         "architecture.correspondence.plan",
         "architecture.correspondence.resolve_planned",
+        "architecture.correspondence.resolve_planned_batch",
         "architecture.correspondence.supersede",
         "architecture.explain",
         "architecture.intent.addition.apply",
@@ -1810,6 +1902,7 @@ mod tests {
         "architecture.planned_correspondence.apply",
         "architecture.planned_correspondence.approve",
         "architecture.planned_correspondence.plan",
+        "architecture.planned_correspondence.template",
         "architecture.reconcile",
         "architecture.reconciliation.checkpoint.list",
         "architecture.reconciliation.list",
@@ -2114,6 +2207,7 @@ mod tests {
         for operation in [
             "architecture.correspondence.candidates",
             "architecture.correspondence.plan",
+            "architecture.correspondence.resolve_planned_batch",
             "architecture.correspondence.supersede",
             "architecture.correspondence.approve",
             "architecture.correspondence.apply",
@@ -2182,6 +2276,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(recipe_ids.contains(&"atomic.proposed-intent-addition"));
         assert!(recipe_ids.contains(&"atomic.intent-withdrawal"));
+        assert!(recipe_ids.contains(&"brownfield.planned-correspondence-batch-check"));
     }
 
     #[test]

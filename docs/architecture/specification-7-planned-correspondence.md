@@ -27,6 +27,8 @@ repository-relative path, Element kind, and optional language.
   "record_type": "planned_correspondence",
   "planned_correspondence_id": "planned-correspondence:account-service",
   "planned_assertion_id": "plan:account-service",
+  "planned_assertion_revision_id": "assertion-revision:account-service:2",
+  "planned_assertion_witness": "sha256:<exact-planned-assertion-witness>",
   "applicability": {"project_id": "project:service"},
   "match": {
     "element_kind": "file",
@@ -41,6 +43,9 @@ repository-relative path, Element kind, and optional language.
 complete planned input in its resolution and returns the advisory to agents, but never consults it for
 candidate selection, state, cardinality, conformance, or fulfillment. Anything
 required for conformance must be structured.
+The assertion revision and witness fields are optional for byte-readable 1.0
+records; when supplied, resolution requires that exact accepted v6 assertion
+revision and otherwise returns typed indeterminate evidence.
 
 `resolved_correspondence` is derived evidence. Ordinary resolution is read-only
 and ephemeral. It reports the planned identities, state, typed reason, ordered
@@ -101,6 +106,12 @@ The reviewed lifecycle is:
 3. `correspondence apply-planned` appends the accepted revision and an
    immutable receipt after compare-and-set validation.
 
+For fresh-context authoring, `correspondence planned-template` emits a
+validated revision envelope and canonical witness from exact IDs and paths;
+structured move/split fields are supplied as flags rather than hand-written
+JSON. The command is write-free and its output can be passed directly to
+`plan-planned`.
+
 Exact retries are idempotent. A revision is never overwritten; later changes
 must name the immediate predecessor revision and its content witness. Resolving
 one planned record remains read-only and ephemeral by default; retention of a
@@ -122,11 +133,17 @@ revision family separate from `elements.v6.jsonl`.
 elements-rust scaffold --repo .
 elements-rust correspondence resolve-planned \
   --input docs/examples/elements-lifecycle/planned-correspondence.json
+
+# Resolve every current accepted revision in one bounded batch.
+elements-rust correspondence resolve-planned-batch --repo . --limit 32
 ```
 
 Resolution requires no approval, retention, copied snapshot witness, or manual
 candidate selection. Durable authoring and lifecycle mutation use the reviewed
 architecture gate; routine resolution remains bounded and read-only.
+The batch form reports counts for the complete current set while returning only
+the requested deterministic detail page, so agents do not need one process per
+planned record.
 
 ## Version and migration boundary
 

@@ -1,7 +1,7 @@
 //! Read-only resolution of Specification 7 planned correspondence.
 
 use elements_schema::{
-    CoverageState, ObservedElementRecord, PlannedCorrespondence,
+    AssertionLifecycle, CoverageState, ObservedElementRecord, PlannedCorrespondence,
     PlannedCorrespondenceTransitionKind, PlannedSourceMatch, ProjectId,
     RESOLVED_CORRESPONDENCE_SCHEMA_VERSION, ResolvedCorrespondence,
     ResolvedCorrespondenceCandidate, ResolvedCorrespondenceState, SnapshotWitness, V6Identity,
@@ -122,6 +122,30 @@ fn has_complete_source_coverage(
     })
 }
 
+fn has_applicable_planned_assertion_anchor(
+    planned: &PlannedCorrespondence,
+    records: &[V6Record],
+) -> bool {
+    match (
+        &planned.planned_assertion_revision_id,
+        &planned.planned_assertion_witness,
+    ) {
+        (Some(revision_id), Some(witness)) => records.iter().any(|record| {
+            matches!(
+                record,
+                V6Record::PlannedAssertion(assertion)
+                    if assertion.id == *revision_id
+                        && assertion.assertion_id == planned.planned_assertion_id
+                        && assertion.content_witness == *witness
+                        && assertion.project_id == planned.applicability.project_id
+                        && assertion.lifecycle == AssertionLifecycle::Accepted
+            )
+        }),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Resolves one exact planned source correspondence against current v6 observations.
 ///
 /// # Errors
@@ -165,6 +189,7 @@ fn resolve_planned_correspondence_with_snapshot(
     snapshot: Option<&SnapshotWitness>,
 ) -> Result<ResolvedCorrespondence, String> {
     planned.validate()?;
+    let assertion_anchor_available = has_applicable_planned_assertion_anchor(planned, records);
     let mut observed = records
         .iter()
         .filter_map(|record| match record {
@@ -182,38 +207,53 @@ fn resolve_planned_correspondence_with_snapshot(
             .cmp(&right.id)
             .then(left.revision_id.cmp(&right.revision_id))
     });
-    let candidates = candidates_for_path(
-        &observed,
-        &planned.match_expectation,
-        planned.match_expectation.repo_relative_path.as_str(),
-    );
-    let (related_candidates, source_present, realized_split_output) =
-        transition_evidence(&observed, planned);
+    let candidates = if assertion_anchor_available {
+        candidates_for_path(
+            &observed,
+            &planned.match_expectation,
+            planned.match_expectation.repo_relative_path.as_str(),
+        )
+    } else {
+        Vec::new()
+    };
+    let (related_candidates, source_present, realized_split_output) = if assertion_anchor_available
+    {
+        transition_evidence(&observed, planned)
+    } else {
+        (Vec::new(), false, false)
+    };
     let complete = snapshot.is_some_and(|current| {
         has_complete_source_coverage(records, current, &planned.applicability.project_id)
     });
-    let (state, reason) = match candidates.len() {
-        1 => (ResolvedCorrespondenceState::Satisfied, "exact_match"),
-        count if count > 1 => (
-            ResolvedCorrespondenceState::Ambiguous,
-            "multiple_exact_matches",
-        ),
-        _ if complete && realized_split_output => (
-            ResolvedCorrespondenceState::PartiallyRealized,
-            "partially_realized_split",
-        ),
-        _ if complete && source_present => (
-            ResolvedCorrespondenceState::Misplaced,
-            "source_still_present",
-        ),
-        _ if complete => (
-            ResolvedCorrespondenceState::Missing,
-            "complete_coverage_no_match",
-        ),
-        _ => (
+    let (state, reason) = if assertion_anchor_available {
+        match candidates.len() {
+            1 => (ResolvedCorrespondenceState::Satisfied, "exact_match"),
+            count if count > 1 => (
+                ResolvedCorrespondenceState::Ambiguous,
+                "multiple_exact_matches",
+            ),
+            _ if complete && realized_split_output => (
+                ResolvedCorrespondenceState::PartiallyRealized,
+                "partially_realized_split",
+            ),
+            _ if complete && source_present => (
+                ResolvedCorrespondenceState::Misplaced,
+                "source_still_present",
+            ),
+            _ if complete => (
+                ResolvedCorrespondenceState::Missing,
+                "complete_coverage_no_match",
+            ),
+            _ => (
+                ResolvedCorrespondenceState::Indeterminate,
+                "insufficient_current_coverage",
+            ),
+        }
+    } else {
+        (
             ResolvedCorrespondenceState::Indeterminate,
-            "insufficient_current_coverage",
-        ),
+            "planned_assertion_revision_unavailable",
+        )
     };
     let planned_correspondence_witness = compute_planned_correspondence_witness(planned)?;
     Ok(ResolvedCorrespondence {
@@ -221,6 +261,8 @@ fn resolve_planned_correspondence_with_snapshot(
         record_type: "resolved_correspondence".into(),
         planned_correspondence_id: planned.planned_correspondence_id.clone(),
         planned_assertion_id: planned.planned_assertion_id.clone(),
+        planned_assertion_revision_id: planned.planned_assertion_revision_id.clone(),
+        planned_assertion_witness: planned.planned_assertion_witness.clone(),
         planned_correspondence_witness,
         state,
         reason: elements_schema::V6Identity::new(reason).map_err(|error| error.to_string())?,
@@ -235,7 +277,7 @@ fn resolve_planned_correspondence_with_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elements_schema::{PlannedSourceMatch, V6Identity};
+    use elements_schema::{PlannedSourceMatch, V6Identity, compute_v6_content_witness};
 
     const DIGEST_A: &str =
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -248,6 +290,8 @@ mod tests {
             record_type: "planned_correspondence".into(),
             planned_correspondence_id: V6Identity::new("planned-correspondence:service").unwrap(),
             planned_assertion_id: V6Identity::new("plan:service").unwrap(),
+            planned_assertion_revision_id: None,
+            planned_assertion_witness: None,
             applicability: serde_json::from_value(serde_json::json!({"project_id":"project:test"}))
                 .unwrap(),
             match_expectation: PlannedSourceMatch {
@@ -284,6 +328,30 @@ mod tests {
             "relationship_definition_revision_ids":[], "input_witnesses":[DIGEST_A],
             "provenance":{"kind":"observed","actor":"elements.test"}, "recorded_at":"content-addressed"
         })).unwrap()
+    }
+
+    fn accepted_assertion() -> V6Record {
+        let mut assertion: elements_schema::PlannedArchitectureAssertion =
+            serde_json::from_value(serde_json::json!({
+                "schema_version":"elements.architecture/1.0",
+                "record_type":"planned_architecture_assertion",
+                "id":"assertion-revision:service:1",
+                "assertion_id":"plan:service",
+                "revision":1,
+                "content_witness":DIGEST_B,
+                "recorded_at":"content-addressed",
+                "project_id":"project:test",
+                "lifecycle":"accepted",
+                "applicability":{"project_id":"project:test","semantic_plane":"semantic"},
+                "provenance":{"kind":"declared","actor":"user:test"},
+                "rationale":"planned service",
+                "target":{"kind":"node","name":"service","element_kind":"file","direct_realization":"required"},
+                "realization_work_refs":[]
+            }))
+            .unwrap();
+        assertion.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(assertion.clone())).unwrap();
+        V6Record::PlannedAssertion(assertion)
     }
 
     #[test]
@@ -331,5 +399,33 @@ mod tests {
             right.planned_correspondence_witness
         );
         assert_ne!(left.advisory, right.advisory);
+    }
+
+    #[test]
+    fn exact_assertion_anchor_is_required_when_declared() {
+        let assertion = accepted_assertion();
+        let (revision_id, witness) = match &assertion {
+            V6Record::PlannedAssertion(value) => (value.id.clone(), value.content_witness.clone()),
+            _ => unreachable!(),
+        };
+        let mut anchored = planned("anchored");
+        anchored.planned_assertion_revision_id = Some(revision_id);
+        anchored.planned_assertion_witness = Some(witness);
+        let records = vec![assertion.clone(), observation("el:file-one", DIGEST_A)];
+        let resolved = resolve_planned_correspondence(&anchored, &records).unwrap();
+        assert_eq!(resolved.state, ResolvedCorrespondenceState::Satisfied);
+        assert_eq!(resolved.candidates.len(), 1);
+
+        let mut stale = anchored;
+        stale.planned_assertion_witness = Some(
+            elements_schema::ContentWitness::new(format!("sha256:{}", "c".repeat(64))).unwrap(),
+        );
+        let stale = resolve_planned_correspondence(&stale, &records).unwrap();
+        assert_eq!(stale.state, ResolvedCorrespondenceState::Indeterminate);
+        assert_eq!(
+            stale.reason.as_str(),
+            "planned_assertion_revision_unavailable"
+        );
+        assert!(stale.candidates.is_empty());
     }
 }

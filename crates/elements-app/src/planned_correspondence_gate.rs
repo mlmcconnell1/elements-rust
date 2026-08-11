@@ -556,6 +556,8 @@ mod tests {
             record_type: "planned_correspondence".into(),
             planned_correspondence_id: V6Identity::new("planned-correspondence:demo").unwrap(),
             planned_assertion_id: V6Identity::new("plan:demo").unwrap(),
+            planned_assertion_revision_id: None,
+            planned_assertion_witness: None,
             applicability: serde_json::from_value::<ApplicabilityContext>(serde_json::json!({
                 "project_id": "project:demo"
             }))

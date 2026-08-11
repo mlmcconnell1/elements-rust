@@ -1,6 +1,9 @@
 use std::{fs, path::Path, process::Command};
 
-use elements_schema::{CoverageState, V6Record, compute_v6_content_witness, decode_v6_record};
+use elements_schema::{
+    CoverageState, PlannedCorrespondence, V6Record, compute_planned_correspondence_witness,
+    compute_v6_content_witness, decode_v6_record,
+};
 
 fn run(root: &Path, arguments: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_elements-rust"))
@@ -91,6 +94,39 @@ fn make_source_coverage_complete(root: &Path) {
         "scaffold should emit source coverage"
     );
     fs::write(observations_path, format!("{output}\n")).unwrap();
+}
+
+fn write_retained_batch(root: &Path) {
+    let records = [("one", "src/one.py"), ("two", "src/two.py")]
+        .into_iter()
+        .map(|(name, path)| {
+            let value = serde_json::json!({
+                "schema_version": "elements.planned-correspondence/1.0",
+                "record_type": "planned_correspondence",
+                "planned_correspondence_id": format!("planned-correspondence:{name}"),
+                "planned_assertion_id": format!("plan:{name}"),
+                "applicability": {"project_id": "project:demo"},
+                "match": {"element_kind": "file", "repo_relative_path": path, "language": "python"}
+            });
+            let planned: PlannedCorrespondence = serde_json::from_value(value).unwrap();
+            serde_json::json!({
+                "record_type": "planned_correspondence_revision",
+                "schema_version": "elements.planned-correspondence/1.0",
+                "planned_correspondence_id": planned.planned_correspondence_id.clone(),
+                "revision_id": format!("planned-correspondence-revision:{name}:1"),
+                "revision": 1,
+                "content_witness": compute_planned_correspondence_witness(&planned).unwrap(),
+                "record": planned
+            })
+        })
+        .map(|value| serde_json::to_string(&value).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(
+        root.join(".elements/elements.planned-correspondence.jsonl"),
+        format!("{records}\n"),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -286,6 +322,124 @@ fn complete_transition_coverage_reports_misplaced_and_partial_split() {
         related
             .iter()
             .any(|candidate| { candidate["observed_repo_relative_path"] == "new/split_core.py" })
+    );
+}
+
+#[test]
+fn retained_planned_correspondence_batch_is_bounded_and_aggregated() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("src")).unwrap();
+    fs::write(root.path().join("src/one.py"), "def one(): pass\n").unwrap();
+    fs::write(root.path().join("src/two.py"), "def two(): pass\n").unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    write_retained_batch(root.path());
+
+    let output = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned-batch",
+            "--repo",
+            ".",
+            "--limit",
+            "1",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["schema_version"],
+        "elements.planned-correspondence-batch-resolution/1.0"
+    );
+    assert_eq!(
+        report["record_type"],
+        "planned_correspondence_batch_resolution"
+    );
+    assert_eq!(report["total"], 2);
+    assert_eq!(report["returned"], 1);
+    assert_eq!(report["has_more"], true);
+    assert_eq!(report["counts"]["satisfied"], 2);
+    assert_eq!(report["resolutions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn planned_correspondence_template_emits_valid_revision_and_transition() {
+    let root = tempfile::tempdir().unwrap();
+    let output = run(
+        root.path(),
+        &[
+            "correspondence",
+            "planned-template",
+            "--planned-correspondence-id",
+            "planned-correspondence:split-api",
+            "--planned-assertion-id",
+            "plan:split-api",
+            "--planned-assertion-revision-id",
+            "assertion-revision:split-api:2",
+            "--planned-assertion-witness",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--project-id",
+            "project:demo",
+            "--path",
+            "new/api.py",
+            "--language",
+            "python",
+            "--revision-id",
+            "planned-correspondence-revision:split-api:1",
+            "--transition-kind",
+            "split",
+            "--group-id",
+            "transition:split-api",
+            "--source-path",
+            "legacy/service.py",
+            "--expected-output-path",
+            "new/api.py",
+            "--expected-output-path",
+            "new/core.py",
+            "--advisory",
+            "Keep the legacy module until both outputs are ready.",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let revision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(revision["record_type"], "planned_correspondence_revision");
+    assert_eq!(revision["revision"], 1);
+    assert_eq!(
+        revision["record"]["planned_assertion_revision_id"],
+        "assertion-revision:split-api:2"
+    );
+    assert_eq!(
+        revision["record"]["match"]["repo_relative_path"],
+        "new/api.py"
+    );
+    assert_eq!(revision["record"]["transition"]["kind"], "split");
+    assert_eq!(
+        revision["record"]["transition"]["expected_output_paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let planned: PlannedCorrespondence =
+        serde_json::from_value(revision["record"].clone()).unwrap();
+    assert_eq!(
+        revision["content_witness"],
+        compute_planned_correspondence_witness(&planned)
+            .unwrap()
+            .as_str()
     );
 }
 
