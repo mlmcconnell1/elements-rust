@@ -24,6 +24,7 @@ use chrono::{SecondsFormat, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use elements_app as arch_app;
 use elements_schema as arch_schema;
+use elements_session_protocol as arch_protocol;
 use elements_session_server as arch_session_server;
 
 #[derive(Clone, Debug, Parser)]
@@ -1820,6 +1821,53 @@ struct PrimaryPlanCli {
 }
 
 #[derive(Clone, Debug, Args)]
+struct PrimaryAssertionQueryOptions {
+    /// Repository root containing the canonical native v6 authorities.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Exact stable assertion or revision identities to select.
+    #[arg(long = "assertion-id", value_delimiter = ',')]
+    assertion_ids: Vec<String>,
+    /// Return only rows whose projected intent parent has this exact ID.
+    #[arg(long)]
+    parent_id: Option<String>,
+    /// Exact applicability JSON used to exclude incompatible assertions.
+    #[arg(long)]
+    applicability: Option<String>,
+    /// Lifecycle filters such as accepted, proposed, or withdrawn.
+    #[arg(long, value_delimiter = ',')]
+    lifecycle: Vec<String>,
+    /// Relationship constraint filters such as required or unconstrained.
+    #[arg(long = "relationship-constraint", value_delimiter = ',')]
+    relationship_constraint: Vec<String>,
+    /// Direct or aggregate evidence-state filters.
+    #[arg(long = "evidence-state", value_delimiter = ',')]
+    evidence_state: Vec<String>,
+    /// Maximum rows returned in this bounded page.
+    #[arg(long, value_parser = parse_primary_limit)]
+    limit: Option<usize>,
+    /// Opaque continuation emitted by the preceding page.
+    #[arg(long)]
+    continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust plan list")]
+struct PrimaryAssertionListCli {
+    #[command(flatten)]
+    query: PrimaryAssertionQueryOptions,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust plan show")]
+struct PrimaryAssertionShowCli {
+    /// Exact stable assertion, revision, observed ID, or projected row ID.
+    id: String,
+    #[command(flatten)]
+    query: PrimaryAssertionQueryOptions,
+}
+
+#[derive(Clone, Debug, Args)]
 struct PrimaryWithdrawalPlanCli {
     /// Canonical JSON withdrawal request containing exact current revision witnesses.
     #[arg(long, value_name = "PATH", required_unless_present_any = ["stdin", "assertion_id"])]
@@ -1859,6 +1907,118 @@ struct PrimaryWithdrawalPlanCli {
     /// Emit the constructed canonical request without planning.
     #[arg(long, requires = "assertion_id")]
     emit_request: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust intent-withdrawal-candidates")]
+struct PrimaryWithdrawalCandidatesCli {
+    /// Repository root containing the canonical native v6 authority.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Lifecycle filters such as accepted, proposed, or deferred.
+    #[arg(long, value_delimiter = ',')]
+    lifecycle: Vec<String>,
+    /// Target-kind filters such as node, relationship, placement, or cardinality.
+    #[arg(long = "target-kind", value_delimiter = ',')]
+    target_kinds: Vec<String>,
+    /// Maximum candidates returned in this bounded page.
+    #[arg(long, value_parser = parse_primary_limit)]
+    limit: Option<usize>,
+    /// Opaque continuation emitted by the preceding page.
+    #[arg(long)]
+    continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PrimaryWithdrawalCandidate {
+    assertion_id: arch_schema::V6Identity,
+    expected_revision_id: arch_schema::V6Identity,
+    expected_content_witness: arch_schema::ContentWitness,
+    suggested_revision_id: arch_schema::V6Identity,
+    lifecycle: arch_schema::AssertionLifecycle,
+    target_kind: &'static str,
+    target: arch_schema::PlannedAssertionTarget,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PrimaryWithdrawalCandidatesResponse {
+    schema_version: &'static str,
+    authority: &'static str,
+    source_content_witness: arch_schema::ContentWitness,
+    candidates: Vec<PrimaryWithdrawalCandidate>,
+    next_page_token: Option<String>,
+    truncated: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryObservationCoverageQueryCli {
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[arg(long = "coverage-id", value_delimiter = ',')]
+    coverage_ids: Vec<String>,
+    #[arg(long = "relationship-type-id", value_delimiter = ',')]
+    relationship_type_ids: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    states: Vec<String>,
+    #[arg(long = "snapshot-id")]
+    snapshot_id: Option<String>,
+    #[arg(long)]
+    applicability: Option<String>,
+    #[arg(long, value_parser = parse_primary_limit)]
+    limit: Option<usize>,
+    #[arg(long)]
+    continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust query observation-coverage")]
+struct PrimaryObservationCoverageQueryCommand {
+    #[command(flatten)]
+    query: PrimaryObservationCoverageQueryCli,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryReconciliationQueryCli {
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[arg(long = "revision-id", value_delimiter = ',')]
+    revision_ids: Vec<String>,
+    #[arg(long = "planned-assertion-revision-id", value_delimiter = ',')]
+    planned_assertion_revision_ids: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    aspects: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    states: Vec<String>,
+    #[arg(long)]
+    applicability: Option<String>,
+    #[arg(long, value_parser = parse_primary_limit)]
+    limit: Option<usize>,
+    #[arg(long)]
+    continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(name = "elements-rust query reconciliation")]
+struct PrimaryReconciliationQueryCommand {
+    #[command(flatten)]
+    query: PrimaryReconciliationQueryCli,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PrimaryObservationCoverageItem {
+    record: arch_schema::ObservationCoverageRecord,
+    snapshot_state: &'static str,
+    applicability_state: &'static str,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PrimaryObservationCoverageResponse {
+    schema_version: &'static str,
+    authority: &'static str,
+    source_content_witness: arch_schema::ContentWitness,
+    items: Vec<PrimaryObservationCoverageItem>,
+    next_page_token: Option<String>,
+    truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -3413,6 +3573,682 @@ fn write_primary_json(
             format!("write canonical architecture gate response: {error}"),
             true,
         )
+    })
+}
+
+fn parse_assertion_query_applicability(
+    value: Option<&str>,
+) -> Result<Option<arch_schema::ApplicabilityContext>, MachineError> {
+    value
+        .map(|value| {
+            serde_json::from_str(value)
+                .map_err(|error| invalid(&format!("invalid applicability JSON: {error}")))
+        })
+        .transpose()
+}
+
+fn assertion_query_page_offset(
+    continuation: Option<&str>,
+    prefix: &str,
+) -> Result<usize, MachineError> {
+    let Some(value) = continuation else {
+        return Ok(0);
+    };
+    value
+        .strip_prefix(prefix)
+        .ok_or_else(|| invalid("assertion query continuation has the wrong operation prefix"))?
+        .parse::<usize>()
+        .map_err(|_| invalid("assertion query continuation offset is invalid"))
+}
+
+fn assertion_query_filter_value<T: serde::Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn assertion_query_row_matches(
+    row: &arch_app::workflow_v6::ArchitectureProjectionRow,
+    options: &PrimaryAssertionQueryOptions,
+) -> bool {
+    options
+        .parent_id
+        .as_deref()
+        .is_none_or(|parent| row.parent_id.as_deref() == Some(parent))
+        && (options.lifecycle.is_empty()
+            || row.lifecycle.is_some_and(|value| {
+                options
+                    .lifecycle
+                    .contains(&assertion_query_filter_value(value))
+            }))
+        && (options.relationship_constraint.is_empty()
+            || options
+                .relationship_constraint
+                .contains(&assertion_query_filter_value(row.relationship_constraint)))
+        && (options.evidence_state.is_empty()
+            || options
+                .evidence_state
+                .contains(&assertion_query_filter_value(
+                    row.direct_conformance.evidence_state,
+                ))
+            || options
+                .evidence_state
+                .contains(&assertion_query_filter_value(
+                    row.aggregate_conformance.evidence_state,
+                )))
+}
+
+fn run_primary_assertion_query(
+    arguments: Vec<OsString>,
+    show: bool,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let query_arguments = std::iter::once(arguments[0].clone())
+        .chain(arguments.into_iter().skip(3))
+        .collect::<Vec<_>>();
+    let query = if show {
+        let cli = match PrimaryAssertionShowCli::try_parse_from(query_arguments) {
+            Ok(cli) => cli,
+            Err(error) => return clap_status(&error, stdout, stderr),
+        };
+        (Some(cli.id), cli.query)
+    } else {
+        let cli = match PrimaryAssertionListCli::try_parse_from(query_arguments) {
+            Ok(cli) => cli,
+            Err(error) => return clap_status(&error, stdout, stderr),
+        };
+        (None, cli.query)
+    };
+    match run_primary_assertion_query_inner(query.0.as_deref(), &query.1, working_directory) {
+        Ok(response) => match write_primary_json(&response, stdout) {
+            Ok(()) => ExitStatus::Success,
+            Err(error) => machine_failure(stderr, error),
+        },
+        Err(error) => machine_failure(stderr, error),
+    }
+}
+
+fn run_primary_assertion_query_inner(
+    show_id: Option<&str>,
+    options: &PrimaryAssertionQueryOptions,
+    working_directory: &Path,
+) -> Result<arch_protocol::ArchitectureAssertionQueryResult, MachineError> {
+    let root = primary_gate_root(&options.repo, working_directory);
+    let dataset = arch_app::change_provider::load_composed_v6_workflow_dataset(
+        &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+        &root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+        &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+    )?;
+    let evaluator = arch_app::workflow_v6::V6ArchitectureEvaluator::new(
+        arch_app::workflow_v6::WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        },
+    )?;
+    let applicability = parse_assertion_query_applicability(options.applicability.as_deref())?;
+    let focus = show_id
+        .map(|id| vec![id.to_owned()])
+        .unwrap_or_else(|| options.assertion_ids.clone());
+    let rows = evaluator
+        .node(&focus, applicability.as_ref())
+        .into_iter()
+        .filter_map(|item| match item {
+            arch_app::workflow_v6::WorkflowItem::ArchitectureProjection(row) => Some(row),
+            _ => None,
+        })
+        .filter(|row| assertion_query_row_matches(row, options))
+        .collect::<Vec<_>>();
+    if let Some(id) = show_id
+        && rows.iter().any(|row| row.id == id && row.presentation_only)
+    {
+        return Err(invalid(
+            "presentation-only architecture rows cannot be focused",
+        ));
+    }
+    if show_id.is_some() && rows.is_empty() {
+        return Err(MachineError::new(
+            arch_app::ErrorKind::NotFound,
+            "native architecture assertion or observed row was not found",
+            false,
+        ));
+    }
+    let mut child_counts = BTreeMap::<String, (usize, usize, usize)>::new();
+    for row in &rows {
+        let Some(parent) = row.parent_id.as_ref() else {
+            continue;
+        };
+        let counts = child_counts.entry(parent.clone()).or_default();
+        counts.0 += 1;
+        match row.presentation_kind {
+            arch_app::workflow_v6::ArchitecturePresentationKind::PlannedConstraint => counts.2 += 1,
+            _ => counts.1 += 1,
+        }
+    }
+    let offset = assertion_query_page_offset(
+        options.continuation.as_deref(),
+        if show_id.is_some() {
+            "architecture-assertion-show-v1:"
+        } else {
+            "architecture-assertion-list-v1:"
+        },
+    )?;
+    if offset > rows.len() {
+        return Err(invalid(
+            "assertion query continuation is beyond the available rows",
+        ));
+    }
+    let page_size = options
+        .limit
+        .unwrap_or(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
+    let end = offset.saturating_add(page_size).min(rows.len());
+    let truncated = end < rows.len();
+    let page_rows = rows
+        .into_iter()
+        .skip(offset)
+        .take(end - offset)
+        .collect::<Vec<_>>();
+    let raw_assertions = dataset
+        .v6_records
+        .iter()
+        .filter_map(|record| match record {
+            arch_schema::V6Record::PlannedAssertion(value) => {
+                Some((value.id.to_string(), value.clone()))
+            }
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let raw_observed = dataset
+        .v6_records
+        .iter()
+        .filter_map(|record| match record {
+            arch_schema::V6Record::ObservedElement(value) => {
+                Some((value.revision_id.to_string(), value.clone()))
+            }
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let items = page_rows
+        .into_iter()
+        .map(|row| {
+            let raw_assertion = row
+                .assertion
+                .as_ref()
+                .and_then(|reference| raw_assertions.get(&reference.revision_id))
+                .cloned();
+            let raw_observed = row
+                .observed
+                .as_ref()
+                .and_then(|reference| raw_observed.get(&reference.revision_id))
+                .cloned();
+            let mut projection = serde_json::from_value::<
+                arch_protocol::ArchitectureAssertionProjection,
+            >(serde_json::to_value(&row).map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("serialize assertion projection: {error}"),
+                    false,
+                )
+            })?)
+            .map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("decode assertion projection: {error}"),
+                    false,
+                )
+            })?;
+            if let Some(assertion) = projection.assertion.as_ref() {
+                if let Some((total, constituent, constraint)) =
+                    child_counts.get(&assertion.assertion_id)
+                {
+                    projection.total_children = *total;
+                    projection.constituent_children = *constituent;
+                    projection.constraint_children = *constraint;
+                    projection.children_truncated = *total > 0;
+                }
+            }
+            Ok(arch_protocol::ArchitectureAssertionItem {
+                raw_assertion,
+                raw_observed,
+                projection,
+            })
+        })
+        .collect::<Result<Vec<_>, MachineError>>()?;
+    Ok(arch_protocol::ArchitectureAssertionQueryResult {
+        revision: 0,
+        data: arch_protocol::ArchitectureAssertionQuery {
+            schema_version: arch_protocol::ARCHITECTURE_ASSERTION_QUERY_SCHEMA_VERSION.into(),
+            authority: "native_v6".into(),
+            source_content_witness: evaluator.source_content_witness().into(),
+            items,
+        },
+        next_page_token: truncated.then(|| {
+            format!(
+                "{}{}",
+                if show_id.is_some() {
+                    "architecture-assertion-show-v1:"
+                } else {
+                    "architecture-assertion-list-v1:"
+                },
+                end
+            )
+        }),
+        truncated,
+    })
+}
+
+fn withdrawal_target_kind(target: &arch_schema::PlannedAssertionTarget) -> &'static str {
+    match target {
+        arch_schema::PlannedAssertionTarget::Node { .. } => "node",
+        arch_schema::PlannedAssertionTarget::Relationship { .. } => "relationship",
+        arch_schema::PlannedAssertionTarget::Placement { .. } => "placement",
+        arch_schema::PlannedAssertionTarget::Cardinality { .. } => "cardinality",
+    }
+}
+
+fn withdrawal_candidate_revision_id(
+    assertion: &arch_schema::PlannedArchitectureAssertion,
+) -> arch_schema::V6Identity {
+    let component = assertion
+        .assertion_id
+        .as_str()
+        .strip_prefix("assertion:")
+        .or_else(|| assertion.assertion_id.as_str().strip_prefix("plan:"))
+        .unwrap_or(assertion.assertion_id.as_str());
+    arch_schema::V6Identity::new(format!(
+        "assertion-revision:{component}:{}",
+        assertion.revision.saturating_add(1)
+    ))
+    .expect("candidate revision identity is valid")
+}
+
+fn run_primary_withdrawal_candidates(
+    arguments: Vec<OsString>,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let query_arguments = std::iter::once(arguments[0].clone())
+        .chain(arguments.into_iter().skip(2))
+        .collect::<Vec<_>>();
+    let options = match PrimaryWithdrawalCandidatesCli::try_parse_from(query_arguments) {
+        Ok(cli) => cli,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    match run_primary_withdrawal_candidates_inner(&options, working_directory) {
+        Ok(response) => match write_primary_json(&response, stdout) {
+            Ok(()) => ExitStatus::Success,
+            Err(error) => machine_failure(stderr, error),
+        },
+        Err(error) => machine_failure(stderr, error),
+    }
+}
+
+fn run_primary_withdrawal_candidates_inner(
+    options: &PrimaryWithdrawalCandidatesCli,
+    working_directory: &Path,
+) -> Result<PrimaryWithdrawalCandidatesResponse, MachineError> {
+    let root = primary_gate_root(&options.repo, working_directory);
+    let dataset = arch_app::change_provider::load_v6_workflow_dataset(
+        &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+        &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+    )?;
+    let evaluator = arch_app::workflow_v6::V6ArchitectureEvaluator::new(
+        arch_app::workflow_v6::WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        },
+    )?;
+    let lifecycle_filters = options
+        .lifecycle
+        .iter()
+        .map(|value| value.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let target_filters = options
+        .target_kinds
+        .iter()
+        .map(|value| value.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut assertions = evaluator
+        .plan(&[], None)
+        .into_iter()
+        .filter_map(|item| match item {
+            arch_app::workflow_v6::WorkflowItem::PlannedAssertion(assertion) => Some(assertion),
+            _ => None,
+        })
+        .filter(|assertion| {
+            (lifecycle_filters.is_empty()
+                || lifecycle_filters
+                    .contains(&format!("{:?}", assertion.lifecycle).to_ascii_lowercase()))
+                && (target_filters.is_empty()
+                    || target_filters.contains(withdrawal_target_kind(&assertion.target)))
+        })
+        .collect::<Vec<_>>();
+    assertions.sort_by(|left, right| left.assertion_id.cmp(&right.assertion_id));
+    let prefix = "elements-atomic-intent-withdrawal-candidates-v1:";
+    let offset = assertion_query_page_offset(options.continuation.as_deref(), prefix)?;
+    if offset > assertions.len() {
+        return Err(invalid(
+            "withdrawal candidate continuation is beyond the available rows",
+        ));
+    }
+    let page_size = options
+        .limit
+        .unwrap_or(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
+    let end = offset.saturating_add(page_size).min(assertions.len());
+    let truncated = end < assertions.len();
+    let source_content_witness =
+        arch_schema::ContentWitness::new(evaluator.source_content_witness())
+            .map_err(|error| invalid(&format!("invalid source content witness: {error}")))?;
+    let candidates = assertions
+        .into_iter()
+        .skip(offset)
+        .take(end - offset)
+        .map(|assertion| PrimaryWithdrawalCandidate {
+            assertion_id: assertion.assertion_id.clone(),
+            expected_revision_id: assertion.id.clone(),
+            expected_content_witness: assertion.content_witness.clone(),
+            suggested_revision_id: withdrawal_candidate_revision_id(&assertion),
+            lifecycle: assertion.lifecycle,
+            target_kind: withdrawal_target_kind(&assertion.target),
+            target: assertion.target,
+        })
+        .collect();
+    Ok(PrimaryWithdrawalCandidatesResponse {
+        schema_version: "elements.atomic-intent-withdrawal-candidates/1.0",
+        authority: "native_v6",
+        source_content_witness,
+        candidates,
+        next_page_token: truncated.then(|| format!("{prefix}{end}")),
+        truncated,
+    })
+}
+
+fn query_enum_value<T: serde::Serialize>(value: T) -> String {
+    assertion_query_filter_value(value)
+}
+
+fn query_applicability_state(
+    actual: &arch_schema::ApplicabilityContext,
+    requested: Option<&arch_schema::ApplicabilityContext>,
+) -> &'static str {
+    let Some(requested) = requested else {
+        return "not_requested";
+    };
+    if actual.project_id != requested.project_id {
+        "incompatible"
+    } else if actual == requested {
+        "current"
+    } else {
+        "indeterminate"
+    }
+}
+
+fn query_snapshot_state(
+    actual: &arch_schema::SnapshotWitness,
+    requested: Option<&str>,
+) -> &'static str {
+    let Some(requested) = requested else {
+        return "not_requested";
+    };
+    if actual.snapshot_id.as_str() == requested {
+        "current"
+    } else {
+        "stale"
+    }
+}
+
+fn run_primary_query(
+    arguments: Vec<OsString>,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    if arguments.len() < 3
+        || arguments
+            .get(2)
+            .is_some_and(|argument| argument == "--help" || argument == "-h")
+    {
+        let _ = write!(
+            stdout,
+            "Manage bounded native observation and reconciliation queries\n\nUsage: elements-rust query <COMMAND> [OPTIONS]\n\nCommands:\n  observation-coverage  Query exact observation coverage records\n  reconciliation        Query exact retained reconciliation records\n\nOptions:\n  -h, --help  Print this help\n"
+        );
+        return ExitStatus::Success;
+    }
+    let Some(kind) = arguments
+        .get(2)
+        .and_then(|argument| argument.to_str())
+        .map(str::to_owned)
+    else {
+        return mutation_error(
+            stderr,
+            "query requires observation-coverage or reconciliation",
+        );
+    };
+    let query_arguments = std::iter::once(arguments[0].clone())
+        .chain(arguments.into_iter().skip(3))
+        .collect::<Vec<_>>();
+    match kind.as_str() {
+        "observation-coverage" => {
+            let cli = match PrimaryObservationCoverageQueryCommand::try_parse_from(query_arguments)
+            {
+                Ok(cli) => cli,
+                Err(error) => return clap_status(&error, stdout, stderr),
+            };
+            match run_primary_observation_coverage_query_inner(&cli.query, working_directory) {
+                Ok(response) => match write_primary_json(&response, stdout) {
+                    Ok(()) => ExitStatus::Success,
+                    Err(error) => machine_failure(stderr, error),
+                },
+                Err(error) => machine_failure(stderr, error),
+            }
+        }
+        "reconciliation" => {
+            let cli = match PrimaryReconciliationQueryCommand::try_parse_from(query_arguments) {
+                Ok(cli) => cli,
+                Err(error) => return clap_status(&error, stdout, stderr),
+            };
+            match run_primary_reconciliation_query_inner(&cli.query, working_directory) {
+                Ok(response) => match write_primary_json(&response, stdout) {
+                    Ok(()) => ExitStatus::Success,
+                    Err(error) => machine_failure(stderr, error),
+                },
+                Err(error) => machine_failure(stderr, error),
+            }
+        }
+        _ => mutation_error(stderr, &format!("unknown query command {kind:?}")),
+    }
+}
+
+fn run_primary_observation_coverage_query_inner(
+    options: &PrimaryObservationCoverageQueryCli,
+    working_directory: &Path,
+) -> Result<PrimaryObservationCoverageResponse, MachineError> {
+    let root = primary_gate_root(&options.repo, working_directory);
+    let dataset = arch_app::change_provider::load_composed_v6_workflow_dataset(
+        &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+        &root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+        &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+    )?;
+    let evaluator = arch_app::workflow_v6::V6ArchitectureEvaluator::new(
+        arch_app::workflow_v6::WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        },
+    )?;
+    let requested_applicability =
+        parse_assertion_query_applicability(options.applicability.as_deref())?;
+    let coverage_ids = options
+        .coverage_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let relationship_type_ids = options
+        .relationship_type_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let state_filters = options
+        .states
+        .iter()
+        .map(|value| value.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut items = dataset
+        .v6_records
+        .iter()
+        .filter_map(|record| match record {
+            arch_schema::V6Record::ObservationCoverage(value) => Some(value),
+            _ => None,
+        })
+        .filter(|record| {
+            (coverage_ids.is_empty() || coverage_ids.contains(record.coverage_id.as_str()))
+                && (relationship_type_ids.is_empty()
+                    || record
+                        .relationship_type_id
+                        .as_ref()
+                        .is_some_and(|id| relationship_type_ids.contains(id.as_str())))
+                && (state_filters.is_empty()
+                    || state_filters.contains(&query_enum_value(record.state)))
+                && (options
+                    .snapshot_id
+                    .as_deref()
+                    .is_none_or(|snapshot| record.snapshot.snapshot_id.as_str() == snapshot))
+                && query_applicability_state(
+                    &record.applicability,
+                    requested_applicability.as_ref(),
+                ) != "incompatible"
+        })
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| left.revision_id.cmp(&right.revision_id));
+    let prefix = "elements-observation-coverage-query-v1:";
+    let offset = assertion_query_page_offset(options.continuation.as_deref(), prefix)?;
+    if offset > items.len() {
+        return Err(invalid(
+            "observation coverage continuation is beyond the available rows",
+        ));
+    }
+    let page_size = options
+        .limit
+        .unwrap_or(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
+    let end = offset.saturating_add(page_size).min(items.len());
+    let truncated = end < items.len();
+    let result = items
+        .into_iter()
+        .skip(offset)
+        .take(end - offset)
+        .map(|record| PrimaryObservationCoverageItem {
+            snapshot_state: query_snapshot_state(&record.snapshot, options.snapshot_id.as_deref()),
+            applicability_state: query_applicability_state(
+                &record.applicability,
+                requested_applicability.as_ref(),
+            ),
+            record: record.clone(),
+        })
+        .collect();
+    Ok(PrimaryObservationCoverageResponse {
+        schema_version: "elements.architecture.observation-coverage-list.response/1.0",
+        authority: "native_v6_observations",
+        source_content_witness: arch_schema::ContentWitness::new(
+            evaluator.source_content_witness(),
+        )
+        .map_err(|error| invalid(&format!("invalid source content witness: {error}")))?,
+        items: result,
+        next_page_token: truncated.then(|| format!("{prefix}{end}")),
+        truncated,
+    })
+}
+
+fn run_primary_reconciliation_query_inner(
+    options: &PrimaryReconciliationQueryCli,
+    working_directory: &Path,
+) -> Result<arch_protocol::ArchitectureReconciliationListResult, MachineError> {
+    let root = primary_gate_root(&options.repo, working_directory);
+    let dataset = arch_app::change_provider::load_composed_v6_workflow_dataset(
+        &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+        &root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+        &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+    )?;
+    let evaluator = arch_app::workflow_v6::V6ArchitectureEvaluator::new(
+        arch_app::workflow_v6::WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        },
+    )?;
+    let requested_applicability =
+        parse_assertion_query_applicability(options.applicability.as_deref())?;
+    let revision_ids = options
+        .revision_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let planned_ids = options
+        .planned_assertion_revision_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let aspect_filters = options
+        .aspects
+        .iter()
+        .map(|value| value.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let state_filters = options
+        .states
+        .iter()
+        .map(|value| value.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut items = dataset
+        .v6_records
+        .iter()
+        .filter_map(|record| match record {
+            arch_schema::V6Record::Reconciliation(value) => Some(value),
+            _ => None,
+        })
+        .filter(|record| {
+            (revision_ids.is_empty() || revision_ids.contains(record.revision_id.as_str()))
+                && (planned_ids.is_empty()
+                    || planned_ids.contains(record.planned_assertion_revision_id.as_str()))
+                && (aspect_filters.is_empty()
+                    || aspect_filters.contains(&query_enum_value(record.aspect)))
+                && (state_filters.is_empty()
+                    || state_filters.contains(&query_enum_value(record.state)))
+                && query_applicability_state(
+                    &record.applicability,
+                    requested_applicability.as_ref(),
+                ) != "incompatible"
+        })
+        .map(|record| arch_protocol::ArchitectureReconciliationItem {
+            record: record.clone(),
+            hard_gate: matches!(
+                record.state,
+                arch_schema::ReconciliationState::Satisfied
+                    | arch_schema::ReconciliationState::Missing
+                    | arch_schema::ReconciliationState::Violated
+                    | arch_schema::ReconciliationState::Ambiguous
+            ),
+        })
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| left.record.revision_id.cmp(&right.record.revision_id));
+    let prefix = "elements-reconciliation-query-v1:";
+    let offset = assertion_query_page_offset(options.continuation.as_deref(), prefix)?;
+    if offset > items.len() {
+        return Err(invalid(
+            "reconciliation continuation is beyond the available rows",
+        ));
+    }
+    let page_size = options
+        .limit
+        .unwrap_or(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
+    let end = offset.saturating_add(page_size).min(items.len());
+    let truncated = end < items.len();
+    Ok(arch_protocol::ArchitectureReconciliationListResult {
+        revision: 0,
+        authority: "native_v6".into(),
+        source_content_witness: evaluator.source_content_witness().into(),
+        items: items.into_iter().skip(offset).take(end - offset).collect(),
+        next_page_token: truncated.then(|| format!("{prefix}{end}")),
+        truncated,
     })
 }
 
@@ -5010,6 +5846,18 @@ where
         Some("merge") => run_merge(arguments, working_directory, stdout, stderr),
         Some("change") => run_change(arguments, working_directory, stdout, stderr),
         Some("intent") => run_intent(arguments, working_directory, stdout, stderr),
+        Some("intent-withdrawal-candidates") => {
+            run_primary_withdrawal_candidates(arguments, working_directory, stdout, stderr)
+        }
+        Some("query") => run_primary_query(arguments, working_directory, stdout, stderr),
+        Some("plan")
+            if arguments
+                .get(2)
+                .is_some_and(|argument| argument == "list" || argument == "show") =>
+        {
+            let show = arguments.get(2).is_some_and(|argument| argument == "show");
+            run_primary_assertion_query(arguments, show, working_directory, stdout, stderr)
+        }
         Some(_) | None => run_primary(arguments, working_directory, stdout, stderr),
     }
 }
@@ -8194,6 +9042,128 @@ mod tests {
             PrimaryCli::try_parse_from(["elements-rust", "search", "literal", "--limit", "129"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn native_query_routes_are_bounded_typed_and_filterable() {
+        let root = v6_workflow_fixture();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "plan", "list", "--repo", ".", "--limit", "1"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let list: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            list["data"]["schema_version"],
+            "elements.architecture.assertion-query/1.0"
+        );
+        assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1);
+        assert!(list["next_page_token"].as_str().is_some());
+        assert!(
+            list["data"]["items"][0]["raw_assertion"]["content_witness"]
+                .as_str()
+                .is_some()
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "plan", "show", "plan:api", "--repo", "."],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let show: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert!(!show["data"]["items"].as_array().unwrap().is_empty());
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent-withdrawal-candidates",
+                    "--repo",
+                    ".",
+                    "--lifecycle",
+                    "accepted",
+                    "--target-kind",
+                    "placement",
+                    "--limit",
+                    "1",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let candidates: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            candidates["schema_version"],
+            "elements.atomic-intent-withdrawal-candidates/1.0"
+        );
+        assert_eq!(candidates["candidates"].as_array().unwrap().len(), 1);
+        assert!(candidates["source_content_witness"].as_str().is_some());
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "query",
+                    "observation-coverage",
+                    "--repo",
+                    ".",
+                    "--limit",
+                    "1",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let coverage: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            coverage["schema_version"],
+            "elements.architecture.observation-coverage-list.response/1.0"
+        );
+        assert_eq!(coverage["items"].as_array().unwrap().len(), 1);
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "query",
+                    "reconciliation",
+                    "--repo",
+                    ".",
+                    "--limit",
+                    "1",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let reconciliation: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(reconciliation["authority"], "native_v6");
+        assert!(reconciliation["items"].is_array());
+        assert!(stderr.is_empty());
     }
 
     fn v6_workflow_fixture() -> tempfile::TempDir {

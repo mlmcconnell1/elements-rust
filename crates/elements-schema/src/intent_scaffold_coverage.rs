@@ -11,6 +11,9 @@ use crate::{ContentWitness, CoverageState, SnapshotWitness, V6Identity};
 
 /// Version of the bounded intent/scaffold coverage report.
 pub const INTENT_SCAFFOLD_COVERAGE_SCHEMA_VERSION: &str = "elements.intent_scaffold_coverage/1.0";
+/// Version of the nested containment-shape advisory projection.
+pub const INTENT_SCAFFOLD_CONTAINMENT_SHAPE_SCHEMA_VERSION: &str =
+    "elements.intent_scaffold_containment_shape/1.0";
 /// Maximum findings retained by the default evaluator.
 pub const INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS: u32 = 128;
 
@@ -119,6 +122,59 @@ pub enum IntentScaffoldCoverageReason {
     IntentCorrespondenceStale,
     IntentCorrespondenceIndeterminate,
     ScaffoldObservationIncomplete,
+}
+
+/// Advisory comparison of the retained intent hierarchy with observed source
+/// containment.  This is deliberately separate from coverage status: a
+/// physical file or directory layer may be omitted from intent without being
+/// a conformance violation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentScaffoldContainmentShapeStatus {
+    Matched,
+    ExtraScaffoldDepth,
+    ShallowerScaffoldDepth,
+    Unmatched,
+    Indeterminate,
+    NotEvaluated,
+}
+
+/// One bounded advisory containment-depth comparison.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentScaffoldContainmentShapeFinding {
+    pub status: IntentScaffoldContainmentShapeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_revision_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaffold_unit_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_element_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_witnesses: Vec<ContentWitness>,
+    pub rationale: V6Identity,
+}
+
+/// Bounded advisory aggregate for intent/scaffold containment shape.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentScaffoldContainmentShapeReport {
+    pub schema_version: String,
+    pub status: IntentScaffoldContainmentShapeStatus,
+    pub evaluated_count: u32,
+    pub matched_count: u32,
+    pub extra_scaffold_depth_count: u32,
+    pub shallower_scaffold_depth_count: u32,
+    pub unmatched_count: u32,
+    pub indeterminate_count: u32,
+    pub findings: Vec<IntentScaffoldContainmentShapeFinding>,
+    pub omitted_finding_count: u32,
 }
 
 /// One accepted current intent head supplied to the evaluator.
@@ -260,6 +316,9 @@ pub struct IntentScaffoldCoverageReport {
     pub coverage_revision_ids: Vec<V6Identity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotWitness>,
+    /// Optional advisory comparison of intent and observed containment shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_shape: Option<IntentScaffoldContainmentShapeReport>,
 }
 
 /// Convert the legacy coverage state only where its meaning is exact enough.

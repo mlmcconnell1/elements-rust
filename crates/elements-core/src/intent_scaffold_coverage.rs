@@ -190,6 +190,7 @@ pub fn evaluate_intent_scaffold_coverage(
         observation_state: input.observation_coverage.state,
         coverage_revision_ids: sorted_identities(&input.observation_coverage.coverage_revision_ids),
         snapshot: input.observation_coverage.snapshot.clone(),
+        containment_shape: None,
     }
 }
 

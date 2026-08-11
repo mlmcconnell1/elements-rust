@@ -42,6 +42,7 @@ pub enum OperationId {
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
     ArchitectureIntentWithdrawalApply,
+    ArchitectureIntentWithdrawalCandidates,
     ArchitectureIntentWithdrawalPlan,
     ArchitectureLensList,
     ArchitectureMutationApply,
@@ -111,6 +112,9 @@ impl OperationId {
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
             Self::ArchitectureIntentWithdrawalApply => "architecture.intent.withdrawal.apply",
+            Self::ArchitectureIntentWithdrawalCandidates => {
+                "architecture.intent.withdrawal.candidates"
+            }
             Self::ArchitectureIntentWithdrawalPlan => "architecture.intent.withdrawal.plan",
             Self::ArchitectureLensList => "architecture.lens.list",
             Self::ArchitectureMutationApply => "architecture.mutation.apply",
@@ -184,6 +188,7 @@ impl OperationId {
             Self::ArchitectureIntentAdditionApply
             | Self::ArchitectureIntentAdditionPlan
             | Self::ArchitectureIntentWithdrawalApply
+            | Self::ArchitectureIntentWithdrawalCandidates
             | Self::ArchitectureIntentWithdrawalPlan => {
                 ApplicationService::ArchitectureDecisionGate
             }
@@ -836,6 +841,21 @@ static OPERATIONS: &[OperationDescriptor] = &[
         &[],
     ),
     descriptor(
+        OperationId::ArchitectureIntentWithdrawalCandidates,
+        "elements.atomic-intent-withdrawal-candidates.request/1.0",
+        "elements.atomic-intent-withdrawal-candidates.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[binding(
+            Transport::DirectCli,
+            "intent-withdrawal-candidates",
+            None,
+        )],
+        &[],
+    ),
+    descriptor(
         OperationId::ArchitectureIntentWithdrawalPlan,
         "elements.atomic-intent-withdrawal.plan.request/1.0",
         "elements.atomic-intent-withdrawal.plan.response/1.0",
@@ -977,6 +997,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
                 "architecture.observation_coverage.list",
                 None,
             ),
+            binding(Transport::DirectCli, "query", Some("observation-coverage")),
             binding(Transport::Provider, "observation_coverage.records", None),
         ],
         &[],
@@ -1093,6 +1114,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         EvidenceCapability::Intrinsic,
         &[
             binding(Transport::Session, "architecture.reconciliation.list", None),
+            binding(Transport::DirectCli, "query", Some("reconciliation")),
             binding(Transport::Provider, "reconciliation.records", None),
         ],
         &[],
@@ -1891,6 +1913,7 @@ mod tests {
         "architecture.intent.addition.apply",
         "architecture.intent.addition.plan",
         "architecture.intent.withdrawal.apply",
+        "architecture.intent.withdrawal.candidates",
         "architecture.intent.withdrawal.plan",
         "architecture.lens.list",
         "architecture.mutation.apply",

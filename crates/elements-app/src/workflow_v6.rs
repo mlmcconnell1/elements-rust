@@ -1846,7 +1846,7 @@ fn intent_scaffold_coverage_report(
         .collect::<Vec<_>>();
 
     let mut correspondence_evidence = Vec::new();
-    for (intent_revision_id, correspondence) in correspondences {
+    for (&intent_revision_id, &correspondence) in &correspondences {
         let mut evidence = IntentScaffoldCorrespondenceEvidence {
             correspondence_revision_id: correspondence.revision_id.clone(),
             intent_revision_id: V6Identity::new(intent_revision_id)
@@ -1919,7 +1919,17 @@ fn intent_scaffold_coverage_report(
         },
         max_findings: elements_schema::INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS,
     };
-    elements_core::evaluate_intent_scaffold_coverage(&input)
+    let mut report = elements_core::evaluate_intent_scaffold_coverage(&input);
+    report.containment_shape = Some(containment_shape_report(
+        records,
+        &assertions,
+        &correspondences,
+        &observed_by_id,
+        &observed_to_unit,
+        applicability,
+        snapshot,
+    ));
+    report
 }
 
 fn planned_correspondence_items(
@@ -2864,6 +2874,282 @@ fn current_observed_elements(records: &[V6Record]) -> Vec<&ObservedElementRecord
             .or_insert(value);
     }
     by_id.into_values().collect()
+}
+
+fn current_observed_relationships(records: &[V6Record]) -> Vec<&ObservedRelationshipRecord> {
+    let mut by_id = BTreeMap::<&str, &ObservedRelationshipRecord>::new();
+    for value in records.iter().filter_map(|record| match record {
+        V6Record::ObservedRelationship(value) => Some(value),
+        _ => None,
+    }) {
+        by_id
+            .entry(value.id.as_str())
+            .and_modify(|current| {
+                if (
+                    value.recorded_at.as_str(),
+                    value.revision_id.as_str(),
+                    value.content_witness.as_str(),
+                ) > (
+                    current.recorded_at.as_str(),
+                    current.revision_id.as_str(),
+                    current.content_witness.as_str(),
+                ) {
+                    *current = value;
+                }
+            })
+            .or_insert(value);
+    }
+    by_id.into_values().collect()
+}
+
+fn containment_depth(
+    id: &str,
+    parents: &BTreeMap<String, BTreeSet<String>>,
+    memo: &mut BTreeMap<String, Option<u32>>,
+    visiting: &mut BTreeSet<String>,
+) -> Option<u32> {
+    if let Some(depth) = memo.get(id) {
+        return *depth;
+    }
+    if !visiting.insert(id.to_owned()) {
+        memo.insert(id.to_owned(), None);
+        return None;
+    }
+    let result = match parents.get(id) {
+        None => Some(0),
+        Some(candidates) if candidates.len() == 1 => candidates
+            .first()
+            .and_then(|parent| containment_depth(parent, parents, memo, visiting))
+            .map(|depth| depth.saturating_add(1)),
+        Some(_) => None,
+    };
+    visiting.remove(id);
+    memo.insert(id.to_owned(), result);
+    result
+}
+
+fn intent_containment_depths(
+    assertions: &[&PlannedArchitectureAssertion],
+) -> BTreeMap<String, Option<u32>> {
+    let parent_ids = projection_parent_ids(assertions)
+        .into_iter()
+        .map(|(child, parent)| (child, BTreeSet::from([parent])))
+        .collect::<BTreeMap<_, _>>();
+    let mut depths = BTreeMap::new();
+    for assertion in assertions {
+        let id = assertion.assertion_id.to_string();
+        let depth = containment_depth(&id, &parent_ids, &mut depths, &mut BTreeSet::new());
+        depths.insert(id, depth);
+    }
+    depths
+}
+
+fn observed_source_containment_depths(
+    records: &[V6Record],
+    snapshot: &SnapshotWitness,
+    applicability: &ApplicabilityContext,
+) -> BTreeMap<String, Option<u32>> {
+    let mut parents = BTreeMap::<String, BTreeSet<String>>::new();
+    for relationship in current_observed_relationships(records)
+        .into_iter()
+        .filter(|relationship| {
+            relationship.relationship_type_id.as_str() == "elements.core/source_contains"
+                && relationship.snapshot == *snapshot
+                && applicability_match(&relationship.applicability, applicability)
+                    != ApplicabilityMatch::Incompatible
+        })
+    {
+        parents
+            .entry(relationship.target_element_id.to_string())
+            .or_default()
+            .insert(relationship.source_element_id.to_string());
+    }
+    let mut depths = BTreeMap::new();
+    let ids = current_observed_elements(records)
+        .into_iter()
+        .map(|element| element.id.to_string())
+        .collect::<BTreeSet<_>>();
+    for id in ids {
+        let depth = containment_depth(&id, &parents, &mut depths, &mut BTreeSet::new());
+        depths.insert(id, depth);
+    }
+    depths
+}
+
+fn containment_shape_report(
+    records: &[V6Record],
+    assertions: &[&PlannedArchitectureAssertion],
+    correspondences: &BTreeMap<&str, &CorrespondenceRevision>,
+    observed_by_id: &BTreeMap<&str, &ObservedElementRecord>,
+    observed_to_unit: &BTreeMap<&str, V6Identity>,
+    applicability: &ApplicabilityContext,
+    snapshot: &SnapshotWitness,
+) -> elements_schema::IntentScaffoldContainmentShapeReport {
+    let intent_depths = intent_containment_depths(assertions);
+    let observed_depths = observed_source_containment_depths(records, snapshot, applicability);
+    if observed_depths.is_empty() {
+        return elements_schema::IntentScaffoldContainmentShapeReport {
+            schema_version: elements_schema::INTENT_SCAFFOLD_CONTAINMENT_SHAPE_SCHEMA_VERSION
+                .into(),
+            status: elements_schema::IntentScaffoldContainmentShapeStatus::NotEvaluated,
+            evaluated_count: 0,
+            matched_count: 0,
+            extra_scaffold_depth_count: 0,
+            shallower_scaffold_depth_count: 0,
+            unmatched_count: 0,
+            indeterminate_count: 0,
+            findings: Vec::new(),
+            omitted_finding_count: 0,
+        };
+    }
+    let mut findings = Vec::new();
+    let mut evaluated_count = 0_u32;
+    let mut matched_count = 0_u32;
+    let mut extra_scaffold_depth_count = 0_u32;
+    let mut shallower_scaffold_depth_count = 0_u32;
+    let mut unmatched_count = 0_u32;
+    let mut indeterminate_count = 0_u32;
+
+    for assertion in assertions
+        .iter()
+        .filter(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
+        .filter(|assertion| {
+            matches!(
+                assertion.target,
+                PlannedAssertionTarget::Node {
+                    direct_realization: elements_schema::DirectRealization::Required
+                        | elements_schema::DirectRealization::Permitted,
+                    ..
+                }
+            )
+        })
+    {
+        if applicability_match(&assertion.applicability, applicability)
+            == ApplicabilityMatch::Incompatible
+        {
+            continue;
+        }
+        evaluated_count = evaluated_count.saturating_add(1);
+        let correspondence = correspondences.get(assertion.id.as_str()).copied();
+        let selected = correspondence.and_then(|value| value.selected_primary_element_id.as_ref());
+        let observed = selected.and_then(|id| observed_by_id.get(id.as_str()).copied());
+        let scaffold_unit_id = selected
+            .and_then(|id| observed_to_unit.get(id.as_str()))
+            .cloned();
+        let mut evidence_witnesses = correspondence
+            .into_iter()
+            .map(|value| value.content_witness.clone())
+            .collect::<Vec<_>>();
+        if let Some(value) = observed {
+            evidence_witnesses.push(value.content_witness.clone());
+        }
+        evidence_witnesses.push(snapshot.content_witness.clone());
+        evidence_witnesses.sort();
+        evidence_witnesses.dedup();
+
+        let intent_depth = intent_depths
+            .get(assertion.assertion_id.as_str())
+            .copied()
+            .flatten();
+        let observed_depth = selected
+            .and_then(|id| observed_depths.get(id.as_str()))
+            .copied()
+            .flatten();
+        let (status, rationale) = match (
+            correspondence,
+            selected,
+            observed,
+            intent_depth,
+            observed_depth,
+        ) {
+            (None, _, _, _, _) => (
+                elements_schema::IntentScaffoldContainmentShapeStatus::Unmatched,
+                "rationale:containment-shape-no-correspondence",
+            ),
+            (Some(value), _, _, _, _) if value.snapshot != *snapshot || value.ambiguous => (
+                elements_schema::IntentScaffoldContainmentShapeStatus::Indeterminate,
+                "rationale:containment-shape-stale-or-ambiguous",
+            ),
+            (Some(_), None, _, _, _) | (Some(_), _, None, _, _) => (
+                elements_schema::IntentScaffoldContainmentShapeStatus::Unmatched,
+                "rationale:containment-shape-no-selected-observed-node",
+            ),
+            (Some(_), Some(_), Some(_), None, _) | (Some(_), Some(_), Some(_), _, None) => (
+                elements_schema::IntentScaffoldContainmentShapeStatus::Indeterminate,
+                "rationale:containment-shape-depth-unavailable",
+            ),
+            (Some(_), Some(_), Some(_), Some(intent), Some(observed)) if intent == observed => (
+                elements_schema::IntentScaffoldContainmentShapeStatus::Matched,
+                "rationale:containment-shape-depth-equal",
+            ),
+            (Some(_), Some(_), Some(_), Some(intent), Some(observed)) if observed > intent => (
+                elements_schema::IntentScaffoldContainmentShapeStatus::ExtraScaffoldDepth,
+                "rationale:containment-shape-extra-scaffold-levels",
+            ),
+            (Some(_), Some(_), Some(_), Some(_), Some(_)) => (
+                elements_schema::IntentScaffoldContainmentShapeStatus::ShallowerScaffoldDepth,
+                "rationale:containment-shape-shallower-scaffold-levels",
+            ),
+        };
+        match status {
+            elements_schema::IntentScaffoldContainmentShapeStatus::Matched => {
+                matched_count = matched_count.saturating_add(1)
+            }
+            elements_schema::IntentScaffoldContainmentShapeStatus::ExtraScaffoldDepth => {
+                extra_scaffold_depth_count = extra_scaffold_depth_count.saturating_add(1)
+            }
+            elements_schema::IntentScaffoldContainmentShapeStatus::ShallowerScaffoldDepth => {
+                shallower_scaffold_depth_count = shallower_scaffold_depth_count.saturating_add(1)
+            }
+            elements_schema::IntentScaffoldContainmentShapeStatus::Unmatched => {
+                unmatched_count = unmatched_count.saturating_add(1)
+            }
+            elements_schema::IntentScaffoldContainmentShapeStatus::Indeterminate => {
+                indeterminate_count = indeterminate_count.saturating_add(1)
+            }
+            elements_schema::IntentScaffoldContainmentShapeStatus::NotEvaluated => {}
+        }
+        if findings.len() < elements_schema::INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS as usize {
+            findings.push(elements_schema::IntentScaffoldContainmentShapeFinding {
+                status,
+                intent_id: Some(assertion.assertion_id.clone()),
+                intent_revision_id: Some(assertion.id.clone()),
+                scaffold_unit_id,
+                observed_element_id: selected.cloned(),
+                intent_depth,
+                observed_depth,
+                evidence_witnesses,
+                rationale: V6Identity::new(rationale).expect("static rationale is valid"),
+            });
+        }
+    }
+
+    let omitted_finding_count = evaluated_count.saturating_sub(findings.len() as u32);
+    let status = if evaluated_count == 0 {
+        elements_schema::IntentScaffoldContainmentShapeStatus::NotEvaluated
+    } else if indeterminate_count > 0 {
+        elements_schema::IntentScaffoldContainmentShapeStatus::Indeterminate
+    } else if extra_scaffold_depth_count > 0 {
+        elements_schema::IntentScaffoldContainmentShapeStatus::ExtraScaffoldDepth
+    } else if shallower_scaffold_depth_count > 0 {
+        elements_schema::IntentScaffoldContainmentShapeStatus::ShallowerScaffoldDepth
+    } else if unmatched_count > 0 {
+        elements_schema::IntentScaffoldContainmentShapeStatus::Unmatched
+    } else {
+        elements_schema::IntentScaffoldContainmentShapeStatus::Matched
+    };
+    elements_schema::IntentScaffoldContainmentShapeReport {
+        schema_version: elements_schema::INTENT_SCAFFOLD_CONTAINMENT_SHAPE_SCHEMA_VERSION.into(),
+        status,
+        evaluated_count,
+        matched_count,
+        extra_scaffold_depth_count,
+        shallower_scaffold_depth_count,
+        unmatched_count,
+        indeterminate_count,
+        findings,
+        omitted_finding_count,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4069,6 +4355,13 @@ mod tests {
             .intent_scaffold_coverage
             .clone()
             .expect("ordinary reconcile always returns coverage summary");
+        assert_eq!(
+            concise_coverage
+                .containment_shape
+                .as_ref()
+                .map(|report| report.schema_version.as_str()),
+            Some(elements_schema::INTENT_SCAFFOLD_CONTAINMENT_SHAPE_SCHEMA_VERSION)
+        );
         assert!(
             response
                 .items
