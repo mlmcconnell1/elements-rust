@@ -173,6 +173,11 @@ The batch form reports counts for the complete current set while returning only
 the requested deterministic detail page, so agents do not need one process per
 planned record.
 
+The CLI regression `reviewed_planned_correspondence_round_trips_into_batch_reconciliation`
+also proves the fresh-context durable path: `planned-template` output is
+planned, approved, and applied through the separate v7 gate, then discovered
+by `resolve-planned-batch` with a satisfied aggregate result.
+
 The CLI regression `complete_transition_coverage_reports_misplaced_and_partial_split`
 dogfoods the incremental path in a temporary Python-shaped repository: a move
 progresses from legacy-source evidence to a satisfied target, a split progresses

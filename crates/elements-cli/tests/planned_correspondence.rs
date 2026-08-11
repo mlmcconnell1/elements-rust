@@ -96,6 +96,43 @@ fn make_source_coverage_complete(root: &Path) {
     fs::write(observations_path, format!("{output}\n")).unwrap();
 }
 
+fn append_accepted_assertion(root: &Path, assertion_id: &str, revision_id: &str) {
+    let mut assertion: elements_schema::PlannedArchitectureAssertion =
+        serde_json::from_value(serde_json::json!({
+            "schema_version":"elements.intent/4.0",
+            "record_type":"planned_architecture_assertion",
+            "id":revision_id,
+            "assertion_id":assertion_id,
+            "revision":1,
+            "content_witness":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "recorded_at":"content-addressed",
+            "project_id":"project:demo",
+            "lifecycle":"accepted",
+            "applicability":{"project_id":"project:demo","semantic_plane":"semantic"},
+            "provenance":{"kind":"declared","actor":"user:test"},
+            "rationale":"reviewed planned correspondence",
+            "lifecycle_decision": {
+                "kind": "acceptance",
+                "actor": "user:test",
+                "authority_witness": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "decided_at": "content-addressed",
+                "rationale": "reviewed-plan"
+            },
+            "target":{"kind":"node","name":"reviewed","element_kind":"file","direct_realization":"required"},
+            "realization_work_refs":[]
+        }))
+        .unwrap();
+    assertion.content_witness =
+        compute_v6_content_witness(&V6Record::PlannedAssertion(assertion.clone())).unwrap();
+    let authority = root.join(".elements/elements.v6.jsonl");
+    let existing = fs::read_to_string(&authority).unwrap();
+    fs::write(
+        authority,
+        format!("{existing}{}\n", serde_json::to_string(&assertion).unwrap()),
+    )
+    .unwrap();
+}
+
 fn write_retained_batch(root: &Path) {
     let records = [("one", "src/one.py"), ("two", "src/two.py")]
         .into_iter()
@@ -450,6 +487,149 @@ fn retained_planned_correspondence_batch_is_bounded_and_aggregated() {
     assert_eq!(report["has_more"], true);
     assert_eq!(report["counts"]["satisfied"], 2);
     assert_eq!(report["resolutions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One fresh-context lifecycle is intentionally tested end to end.
+fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("src")).unwrap();
+    fs::write(
+        root.path().join("src/reviewed.py"),
+        "def reviewed(): pass\n",
+    )
+    .unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    append_accepted_assertion(
+        root.path(),
+        "plan:reviewed",
+        "assertion-revision:reviewed:1",
+    );
+
+    let template = run(
+        root.path(),
+        &[
+            "correspondence",
+            "planned-template",
+            "--planned-correspondence-id",
+            "planned-correspondence:reviewed",
+            "--planned-assertion-id",
+            "plan:reviewed",
+            "--project-id",
+            "project:demo",
+            "--path",
+            "src/reviewed.py",
+            "--language",
+            "python",
+            "--revision-id",
+            "planned-correspondence-revision:reviewed:1",
+            "--advisory",
+            "reviewed exact target",
+        ],
+    );
+    assert!(
+        template.status.success(),
+        "{}",
+        String::from_utf8_lossy(&template.stderr)
+    );
+    fs::write(root.path().join("planned.json"), &template.stdout).unwrap();
+
+    let plan = run(
+        root.path(),
+        &[
+            "correspondence",
+            "plan-planned",
+            "--repo",
+            ".",
+            "--input",
+            "planned.json",
+        ],
+    );
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["status"], "retained");
+    let digest = plan["plan"]["plan_digest"].as_str().unwrap();
+
+    let approved = run(
+        root.path(),
+        &[
+            "correspondence",
+            "approve-planned",
+            digest,
+            "--repo",
+            ".",
+            "--actor",
+            "user:reviewer",
+            "--reason",
+            "reviewed exact target",
+            "--decided-at",
+            "2026-08-11T06:00:00Z",
+        ],
+    );
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let approved: serde_json::Value = serde_json::from_slice(&approved.stdout).unwrap();
+    assert_eq!(approved["status"], "recorded");
+
+    let applied = run(
+        root.path(),
+        &[
+            "correspondence",
+            "apply-planned",
+            digest,
+            "--repo",
+            ".",
+            "--actor",
+            "user:reviewer",
+            "--applied-at",
+            "2026-08-11T06:00:00Z",
+        ],
+    );
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(applied["status"], "applied");
+
+    let batch = run(
+        root.path(),
+        &[
+            "correspondence",
+            "resolve-planned-batch",
+            "--repo",
+            ".",
+            "--limit",
+            "1",
+        ],
+    );
+    assert!(
+        batch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
+    let batch: serde_json::Value = serde_json::from_slice(&batch.stdout).unwrap();
+    assert_eq!(batch["total"], 1);
+    assert_eq!(batch["counts"]["satisfied"], 1);
+    assert_eq!(batch["resolutions"][0]["resolved"]["state"], "satisfied");
+    assert!(
+        root.path()
+            .join(".elements/elements.planned-correspondence.jsonl")
+            .exists()
+    );
 }
 
 #[test]
