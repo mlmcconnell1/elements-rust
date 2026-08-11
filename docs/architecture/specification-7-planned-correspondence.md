@@ -109,8 +109,10 @@ The reviewed lifecycle is:
 For fresh-context authoring, `correspondence planned-template` emits a
 validated revision envelope and canonical witness from exact IDs and paths;
 structured move/split fields are supplied as flags rather than hand-written
-JSON. The command is write-free and its output can be passed directly to
-`plan-planned`.
+JSON. By default it discovers the current accepted assertion revision from the
+selected repository; explicit revision and witness flags are available when a
+caller is working from an already selected authority. The command is
+write-free and its output can be passed directly to `plan-planned`.
 
 Exact retries are idempotent. A revision is never overwritten; later changes
 must name the immediate predecessor revision and its content witness. Resolving

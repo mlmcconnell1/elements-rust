@@ -1157,6 +1157,9 @@ struct PrimaryPlannedCorrespondenceTemplateCli {
     /// Project applicability identity.
     #[arg(long)]
     project_id: String,
+    /// Repository used to discover the current accepted assertion anchor.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
     /// Exact normalized repository-relative target path.
     #[arg(long)]
     path: String,
@@ -3780,6 +3783,7 @@ fn run_primary_apply(
 #[allow(clippy::too_many_lines)]
 fn build_primary_planned_correspondence_template(
     options: &PrimaryPlannedCorrespondenceTemplateCli,
+    working_directory: &Path,
 ) -> Result<arch_schema::PlannedCorrespondenceRevision, MachineError> {
     let identity = |value: &str, flag: &str| {
         arch_schema::V6Identity::new(value)
@@ -3794,19 +3798,54 @@ fn build_primary_planned_correspondence_template(
             "--planned-assertion-revision-id and --planned-assertion-witness must be supplied together",
         ));
     }
-    let planned_assertion_revision_id = options
-        .planned_assertion_revision_id
-        .as_deref()
-        .map(|value| identity(value, "--planned-assertion-revision-id"))
-        .transpose()?;
-    let planned_assertion_witness = options
-        .planned_assertion_witness
-        .as_deref()
-        .map(|value| {
-            arch_schema::ContentWitness::new(value)
-                .map_err(|error| invalid(&format!("invalid --planned-assertion-witness: {error}")))
-        })
-        .transpose()?;
+    let (planned_assertion_revision_id, planned_assertion_witness) = match (
+        options.planned_assertion_revision_id.as_deref(),
+        options.planned_assertion_witness.as_deref(),
+    ) {
+        (Some(revision_id), Some(witness)) => (
+            Some(identity(revision_id, "--planned-assertion-revision-id")?),
+            Some(arch_schema::ContentWitness::new(witness).map_err(|error| {
+                invalid(&format!("invalid --planned-assertion-witness: {error}"))
+            })?),
+        ),
+        (None, None) => {
+            let root = resolve_cli_path(&options.repo, working_directory);
+            let loaded = arch_app::change_provider::load_v6_workflow_dataset(
+                &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+                &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+            )?;
+            let histories =
+                elements_core::planned_assertions::RetainedAssertions::try_from_records(
+                    loaded
+                        .v6_records
+                        .into_iter()
+                        .filter_map(|record| match record {
+                            arch_schema::V6Record::PlannedAssertion(value) => Some(value),
+                            _ => None,
+                        }),
+                )
+                .map_err(|error| invalid(&format!("load planned assertion history: {error}")))?;
+            let assertion_id = identity(&options.planned_assertion_id, "--planned-assertion-id")?;
+            let assertion = histories.current(assertion_id.as_str()).ok_or_else(|| {
+                invalid(&format!(
+                    "no current planned assertion found for {}",
+                    assertion_id.as_str()
+                ))
+            })?;
+            if assertion.project_id != project_id
+                || assertion.lifecycle != arch_schema::AssertionLifecycle::Accepted
+            {
+                return Err(invalid(
+                    "planned correspondence template requires a current accepted assertion in the requested project",
+                ));
+            }
+            (
+                Some(assertion.id.clone()),
+                Some(assertion.content_witness.clone()),
+            )
+        }
+        _ => unreachable!("paired assertion anchor options were checked above"),
+    };
     let element_kind = identity(&options.element_kind, "--element-kind")?;
     let target_path = identity(&options.path, "--path")?;
     let language = options
@@ -3976,7 +4015,8 @@ fn run_primary_correspondence(
             )
         }
         PrimaryCorrespondenceCommand::PlannedTemplate(options) => {
-            let revision = build_primary_planned_correspondence_template(options)?;
+            let revision =
+                build_primary_planned_correspondence_template(options, working_directory)?;
             write_primary_json(&revision, stdout)
         }
         PrimaryCorrespondenceCommand::ResolvePlanned(options) => {

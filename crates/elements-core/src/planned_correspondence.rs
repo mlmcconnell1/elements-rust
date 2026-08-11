@@ -333,7 +333,7 @@ mod tests {
     fn accepted_assertion() -> V6Record {
         let mut assertion: elements_schema::PlannedArchitectureAssertion =
             serde_json::from_value(serde_json::json!({
-                "schema_version":"elements.architecture/1.0",
+                "schema_version":"elements.intent/4.0",
                 "record_type":"planned_architecture_assertion",
                 "id":"assertion-revision:service:1",
                 "assertion_id":"plan:service",

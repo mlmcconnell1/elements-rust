@@ -444,6 +444,84 @@ fn planned_correspondence_template_emits_valid_revision_and_transition() {
 }
 
 #[test]
+fn planned_correspondence_template_discovers_current_assertion_anchor() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(
+        run(root.path(), &["init", "--project-id", "project:demo"])
+            .status
+            .success()
+    );
+    let mut assertion: elements_schema::PlannedArchitectureAssertion =
+        serde_json::from_value(serde_json::json!({
+            "schema_version":"elements.intent/4.0",
+            "record_type":"planned_architecture_assertion",
+            "id":"assertion-revision:service:1",
+            "assertion_id":"plan:service",
+            "revision":1,
+            "content_witness":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "recorded_at":"content-addressed",
+            "project_id":"project:demo",
+            "lifecycle":"accepted",
+            "applicability":{"project_id":"project:demo","semantic_plane":"semantic"},
+            "provenance":{"kind":"declared","actor":"user:test"},
+            "rationale":"planned service",
+            "lifecycle_decision": {
+                "kind": "acceptance",
+                "actor": "user:test",
+                "authority_witness": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "decided_at": "content-addressed",
+                "rationale": "reviewed-service-plan"
+            },
+            "target":{"kind":"node","name":"service","element_kind":"file","direct_realization":"required"},
+            "realization_work_refs":[]
+        }))
+        .unwrap();
+    assertion.content_witness =
+        compute_v6_content_witness(&V6Record::PlannedAssertion(assertion.clone())).unwrap();
+    let authority = root.path().join(".elements/elements.v6.jsonl");
+    let existing = fs::read_to_string(&authority).unwrap();
+    fs::write(
+        authority,
+        format!("{existing}{}\n", serde_json::to_string(&assertion).unwrap()),
+    )
+    .unwrap();
+
+    let output = run(
+        root.path(),
+        &[
+            "correspondence",
+            "planned-template",
+            "--repo",
+            ".",
+            "--planned-correspondence-id",
+            "planned-correspondence:service",
+            "--planned-assertion-id",
+            "plan:service",
+            "--project-id",
+            "project:demo",
+            "--path",
+            "src/service.py",
+            "--revision-id",
+            "planned-correspondence-revision:service:1",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let revision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        revision["record"]["planned_assertion_revision_id"],
+        "assertion-revision:service:1"
+    );
+    assert_eq!(
+        revision["record"]["planned_assertion_witness"],
+        assertion.content_witness.as_str()
+    );
+}
+
+#[test]
 fn invalid_expected_paths_fail_before_resolution() {
     let root = tempfile::tempdir().unwrap();
     request(root.path(), "src/../service.py", "Invalid path test.");
