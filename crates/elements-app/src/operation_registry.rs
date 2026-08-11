@@ -1699,7 +1699,7 @@ pub fn capability_document_for(
             },
             CapabilityRecipe {
                 recipe_id: "brownfield.planned-correspondence-check",
-                description: "Check one structured exact-path or brownfield transition expectation against current observations without retaining evidence or requiring review; accepted retained v7 revisions also appear on ordinary reconcile.",
+                description: "Check one structured exact-path, bounded selector/cardinality, or brownfield transition expectation against current observations without retaining evidence or requiring review; accepted retained v7 revisions also appear on ordinary reconcile.",
                 steps: vec![CapabilityRecipeStep {
                     sequence: 1,
                     operation_id: "architecture.correspondence.resolve_planned",
@@ -1729,7 +1729,7 @@ pub fn capability_document_for(
             },
             CapabilityRecipe {
                 recipe_id: "brownfield.planned-correspondence-authoring",
-                description: "Build and review one exact planned-correspondence revision from selected IDs and paths before applying it to the separate v7 store.",
+                description: "Build and review one exact, bounded-selector, or brownfield-transition planned-correspondence revision from selected IDs and paths before applying it to the separate v7 store.",
                 steps: vec![
                     CapabilityRecipeStep {
                         sequence: 1,

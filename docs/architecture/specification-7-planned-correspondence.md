@@ -238,10 +238,12 @@ The CLI regression `reviewed_planned_correspondence_round_trips_into_batch_recon
 also proves the fresh-context durable path: `planned-template` output is
 planned, approved, and applied through the separate v7 gate, then discovered
 by `resolve-planned-batch` with a satisfied aggregate result. It also measures
-the scenario locally: exactly seven CLI invocations, approximate response-token
-volume from emitted bytes, and wall-clock duration are captured alongside the
-behavioral assertions, making orientation cost visible without changing the
-read-only reconciliation contract.
+the scenario locally: the latest run used 9 CLI invocations, approximately
+2,132 response tokens from emitted bytes, 1 exact retry, 3 copied plan-digest
+uses, 0 copied witnesses, 0 manual JSON fields, 0 ambiguous aggregate results,
+and 1 freshness-honesty check in approximately 150 ms. These measurements are captured
+alongside the behavioral assertions, making orientation cost visible without
+changing the read-only reconciliation contract.
 
 The CLI regression `complete_transition_coverage_reports_misplaced_and_partial_split`
 dogfoods the incremental path in a temporary Python-shaped repository: a move

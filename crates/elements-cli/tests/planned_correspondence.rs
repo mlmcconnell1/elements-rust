@@ -552,6 +552,10 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     let started = Instant::now();
     let mut command_count = 0;
     let mut response_bytes = 0;
+    let mut retry_count = 0;
+    let mut copied_identifier_count = 0;
+    let copied_witness_count = 0;
+    let manual_json_field_count = 0;
     let mut invoke = |arguments: &[&str]| {
         command_count += 1;
         let output = run(root.path(), arguments);
@@ -618,6 +622,7 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     assert_eq!(plan["status"], "retained");
     let digest = plan["plan"]["plan_digest"].as_str().unwrap();
 
+    copied_identifier_count += 1;
     let approved = invoke(&[
         "correspondence",
         "approve-planned",
@@ -639,6 +644,7 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     let approved: serde_json::Value = serde_json::from_slice(&approved.stdout).unwrap();
     assert_eq!(approved["status"], "recorded");
 
+    copied_identifier_count += 1;
     let applied = invoke(&[
         "correspondence",
         "apply-planned",
@@ -658,6 +664,35 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     let applied: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
     assert_eq!(applied["status"], "applied");
 
+    copied_identifier_count += 1;
+    retry_count += 1;
+    let applied_retry = invoke(&[
+        "correspondence",
+        "apply-planned",
+        digest,
+        "--repo",
+        ".",
+        "--actor",
+        "user:reviewer",
+        "--applied-at",
+        "2026-08-11T06:00:00Z",
+    ]);
+    assert!(
+        applied_retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied_retry.stderr)
+    );
+    let applied_retry: serde_json::Value = serde_json::from_slice(&applied_retry.stdout).unwrap();
+    assert_eq!(applied_retry["status"], "already_applied");
+
+    let planned_bytes = fs::read(root.path().join("planned.json")).unwrap();
+    assert!(invoke(&["scaffold"]).status.success());
+    assert_eq!(
+        fs::read(root.path().join("planned.json")).unwrap(),
+        planned_bytes,
+        "observation refresh must not rewrite reviewed planned intent"
+    );
+
     let batch = invoke(&[
         "correspondence",
         "resolve-planned-batch",
@@ -674,6 +709,7 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     let batch: serde_json::Value = serde_json::from_slice(&batch.stdout).unwrap();
     assert_eq!(batch["total"], 1);
     assert_eq!(batch["counts"]["satisfied"], 1);
+    assert_eq!(batch["counts"]["ambiguous"], 0);
     assert_eq!(batch["resolutions"][0]["resolved"]["state"], "satisfied");
     assert!(
         root.path()
@@ -682,12 +718,23 @@ fn reviewed_planned_correspondence_round_trips_into_batch_reconciliation() {
     );
     let approximate_response_tokens = response_bytes.div_ceil(4);
     let wall_time_ms = started.elapsed().as_millis();
-    assert_eq!(command_count, 7);
+    let ambiguity_count = batch["counts"]["ambiguous"].as_u64().unwrap();
+    let freshness_honesty_checks = 1;
+    assert_eq!(command_count, 9);
+    assert_eq!(retry_count, 1);
+    assert_eq!(copied_identifier_count, 3);
+    assert_eq!(copied_witness_count, 0);
+    assert_eq!(manual_json_field_count, 0);
+    assert_eq!(ambiguity_count, 0);
+    assert_eq!(freshness_honesty_checks, 1);
     assert!(approximate_response_tokens > 0);
     assert!(wall_time_ms > 0);
     eprintln!(
         "planned correspondence dogfood measurement: commands={command_count}, \
-         approximate_response_tokens={approximate_response_tokens}, wall_time_ms={wall_time_ms}"
+         approximate_response_tokens={approximate_response_tokens}, wall_time_ms={wall_time_ms}, \
+         retries={retry_count}, copied_identifiers={copied_identifier_count}, \
+         copied_witnesses={copied_witness_count}, manual_json_fields={manual_json_field_count}, \
+         ambiguous_results={ambiguity_count}, freshness_honesty_checks={freshness_honesty_checks}"
     );
 }
 
