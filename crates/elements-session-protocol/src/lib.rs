@@ -594,6 +594,14 @@ pub struct ArchitectureReconciliationListParams {
 pub struct ArchitectureReconciliationItem {
     pub record: ReconciliationRecord,
     pub hard_gate: bool,
+    /// Derived freshness of the retained record's source snapshot relative to
+    /// the current native observation authority.
+    #[serde(default)]
+    pub snapshot_state: String,
+    /// Applicability comparison against the query context. `not_requested`
+    /// is explicit when the caller did not supply one.
+    #[serde(default)]
+    pub applicability_state: String,
 }
 
 /// Bounded native reconciliation-history result.

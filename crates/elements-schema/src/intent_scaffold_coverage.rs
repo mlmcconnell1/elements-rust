@@ -156,6 +156,16 @@ pub struct IntentScaffoldContainmentShapeFinding {
     pub intent_depth: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_depth: Option<u32>,
+    /// Normalized intent path from the corresponding ancestor to the node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intent_context: Vec<V6Identity>,
+    /// Normalized observed path from the corresponding ancestor to the node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_context: Vec<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_anchor_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_anchor_id: Option<V6Identity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_witnesses: Vec<ContentWitness>,
     pub rationale: V6Identity,

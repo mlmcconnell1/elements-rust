@@ -35,7 +35,7 @@ use elements_app::{
 };
 use elements_schema::{
     ELEMENT_CHANGE_V2_SCHEMA_VERSION, ELEMENT_CHANGE_V3_SCHEMA_VERSION, ElementChangeId,
-    ElementKind, IntentRecord, ReconciliationState, V6Record,
+    ElementKind, IntentRecord, ReconciliationState, SnapshotWitness, V6Record,
 };
 use elements_session_protocol::{
     self as protocol, AnalysisParams, ArchitectureAssertionAuthority, ArchitectureAssertionItem,
@@ -2253,6 +2253,11 @@ impl<W: Write, P: Write> Server<W, P> {
                         | ReconciliationState::Violated
                         | ReconciliationState::Ambiguous
                 ),
+                snapshot_state: native_reconciliation_snapshot_state(
+                    &dataset.v6_records,
+                    &record.snapshot,
+                ),
+                applicability_state: "not_requested".into(),
             })
             .collect::<Vec<_>>();
         items.sort_by(|left, right| {
@@ -3478,6 +3483,59 @@ fn decode_offset_token(prefix: &str, token: Option<&str>) -> Result<usize, Machi
             )
             .with_detail("page_token", token)
         })
+}
+
+fn native_reconciliation_snapshot_state(
+    records: &[V6Record],
+    requested: &SnapshotWitness,
+) -> String {
+    let mut current_snapshots =
+        BTreeMap::<String, (&str, &str, &str, &str, &SnapshotWitness)>::new();
+    for (id, revision, recorded_at, witness, snapshot) in
+        records.iter().filter_map(|record| match record {
+            V6Record::ObservedElement(value) => Some((
+                value.id.as_str(),
+                value.revision_id.as_str(),
+                value.recorded_at.as_str(),
+                value.content_witness.as_str(),
+                &value.snapshot,
+            )),
+            V6Record::ObservedRelationship(value) => Some((
+                value.id.as_str(),
+                value.revision_id.as_str(),
+                value.recorded_at.as_str(),
+                value.content_witness.as_str(),
+                &value.snapshot,
+            )),
+            V6Record::ObservationCoverage(value) => Some((
+                value.coverage_id.as_str(),
+                value.revision_id.as_str(),
+                value.recorded_at.as_str(),
+                value.content_witness.as_str(),
+                &value.snapshot,
+            )),
+            _ => None,
+        })
+    {
+        current_snapshots
+            .entry(id.to_owned())
+            .and_modify(|current| {
+                if (recorded_at, revision, witness) > (current.2, current.1, current.3) {
+                    *current = (id, revision, recorded_at, witness, snapshot);
+                }
+            })
+            .or_insert((id, revision, recorded_at, witness, snapshot));
+    }
+    if current_snapshots.is_empty() {
+        "indeterminate".into()
+    } else if current_snapshots
+        .values()
+        .all(|(_, _, _, _, snapshot)| *snapshot == requested)
+    {
+        "current".into()
+    } else {
+        "stale".into()
+    }
 }
 fn filter(p: &ViewParams) -> RobotFilter {
     RobotFilter {

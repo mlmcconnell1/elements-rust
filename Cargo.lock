@@ -226,6 +226,7 @@ dependencies = [
  "elements-session-server",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

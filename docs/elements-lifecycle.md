@@ -128,6 +128,25 @@ and the existing `plan --input`/`plan --stdin` route. Every example is decoded
 by the same production request type used by `plan`; capability discovery is
 read-only and does not retain a plan.
 
+Native architecture queries are also available directly to agents; they read
+the canonical v6 authorities without requiring JSONL extraction:
+
+```bash
+elements-rust plan list --repo . --lifecycle accepted --limit 32
+elements-rust plan show assertion:api --repo .
+elements-rust intent-withdrawal-candidates --repo . --lifecycle accepted --limit 32
+elements-rust query observation-coverage --repo . --states complete --limit 32
+elements-rust query reconciliation --repo . --states violated --limit 32
+```
+
+These routes return typed bounded responses, exact raw-record witnesses where
+applicable, and opaque continuations. A continuation is valid only with the
+same authority snapshot, focus, filters, applicability, and effective page
+size; a changed authority or request is reported as stale instead of silently
+skipping or duplicating rows. Query enum filters are rejected when invalid.
+Reconciliation rows include derived `snapshot_state` and
+`applicability_state` fields for conservative current/stale review.
+
 Applying a proposal retains a `proposed`, non-normative assertion. Assertion
 acceptance is a second explicit transition, also reviewed through the same
 digest-bound gate. The demo fixture binds its acceptance to the exact proposed
