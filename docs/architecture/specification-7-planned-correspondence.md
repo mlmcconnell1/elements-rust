@@ -1,7 +1,9 @@
-# Specification 7: planned and resolved correspondence
+# Specification 7.1: intent roots and planned correspondence
 
-Status: implemented additive v7 surface. Specification 6 remains the retained
-compatibility baseline; reviewed v7 revisions are integrated through the
+Status: normative v7.1 specification. The planned-correspondence surface is
+implemented; enforcement and reconciliation of the intent-root rules below
+remain implementation work. Specification 6 remains the retained compatibility
+baseline. Reviewed v7.1 correspondence revisions are integrated through the
 unified read-only reconciliation projection without being decoded as v6.
 
 ## Problem
@@ -13,6 +15,82 @@ Agents rationalizing brownfield repositories need to state where a planned
 Element should appear, repeatedly compare that expectation with current source,
 and retain useful implementation guidance without turning prose into a
 conformance rule.
+
+Specification 6 also permits a retained set of planned node assertions to have
+no common containment anchor. A viewer then presents those nodes as unrelated
+roots, and a containment evaluator can accidentally compare each node with
+itself rather than compare intent placement with scaffold placement.
+
+## Intent-set codebase roots
+
+Every concrete intent set MUST contain at least one accepted root codebase
+intent. A root codebase intent is a planned node assertion whose element kind is
+`semantic/codebase`. It is a structural anchor owned by the intent authority,
+not advisory text and not an observed scaffold record.
+
+The Specification 7.1 repository-scoped MVP profile requires exactly one root
+codebase intent. The general at-least-one rule deliberately leaves room for a
+future intent set to represent multiple codebases without changing the record
+model. Supporting more than one root requires a separately advertised profile;
+until then, multiple root codebase intents are unsupported rather than silently
+collapsed into one repository.
+
+For every concrete intent set:
+
+- a root codebase intent MUST NOT have an intent containment parent;
+- every accepted non-root constituent intent MUST be reachable from exactly one
+  root codebase intent through accepted direct placement or required direct
+  `elements.core/semantic_member_of` assertions;
+- a constituent MUST NOT be contained by, or have containment paths to, more
+  than one root;
+- constraints are owned by their subject or endpoint and do not independently
+  count as roots or constituents;
+- dependencies and other non-containment relationships MAY cross codebase-root
+  boundaries in a future multi-codebase profile, but containment MUST NOT; and
+- draft fragments and authoring templates are not concrete intent sets until
+  retained or evaluated as an intent authority.
+
+The root is first-class and explicit so its identity can anchor retained
+containment, viewer hierarchy, reconciliation evidence, and later
+multi-codebase partitioning. Implementations MUST NOT repair a missing root by
+silently inserting an accepted user-intent record during a read operation.
+Authoring or migration tooling MAY propose a deterministic root assertion for
+review through the ordinary intent gate.
+
+### Root binding and containment comparison
+
+Each intent codebase root MUST bind unambiguously to one observed scaffold
+element of kind `codebase` in the same applicable project and repository scope.
+Under the current profile, reconciliation therefore requires one intent root
+and one observed codebase root. A missing, ambiguous, stale, or unsupported root
+binding is invalid or indeterminate evidence; it MUST NOT produce a successful
+self-to-self containment comparison.
+
+Containment-shape evaluation starts both paths at these bound roots. A top-level
+constituent directly contained by the intent root has intent depth one, while
+its observed realization has the depth established by the applicable
+`elements.core/source_contains` path from the observed codebase root. Explicit
+intent containment extends the intent-side path. A descendant-path placement
+remains depth-flexible only where that accepted assertion explicitly grants the
+flexibility.
+
+Detailed results MUST identify both roots, both compared paths, and whether the
+reported depth is raw or normalized. Summary counts MUST distinguish evaluated
+root-relative comparisons from unconstrained, unbound, or indeterminate cases.
+An implementation MUST NOT count a node as `matched` merely because it selected
+that same node as both descendant and comparison anchor.
+
+Observed extractors may introduce language-specific package levels. The
+scaffold `codebase` anchor is language-neutral, but any normalized-depth policy
+MUST be explicit and preserve the raw `source_contains` path as evidence. Adding
+a language cannot implicitly change the meaning of an existing normalized
+level.
+
+Specification 7.1 is the architecture-specification version. It does not rename
+the existing `elements.planned-correspondence/1.0` wire schema, the v6 intent
+record schema, or their append-only authorities. A future wire change needed to
+encode or enforce these rules MUST receive its own independently advertised
+schema version.
 
 ## Records
 
@@ -169,19 +247,19 @@ complete coverage, the result remains `indeterminate`.
 
 ## Reviewed retention
 
-Reviewed v7 revisions use a distinct append-only authority:
+Reviewed v7.1 correspondence revisions use a distinct append-only authority:
 `.elements/elements.planned-correspondence.jsonl`. Review plans, decisions,
 and application receipts live in the separate
 `.elements/elements.planned-correspondence-decisions.jsonl` ledger. Neither
-file is a v6 record stream, and applying a v7 revision never appends to
-`.elements/elements.v6.jsonl`.
+file is a v6 record stream, and applying a v7.1 correspondence revision never
+appends to `.elements/elements.v6.jsonl`.
 
 The reviewed lifecycle is:
 
-1. `correspondence plan-planned` creates a write-free plan pinned to the v7
+1. `correspondence plan-planned` creates a write-free plan pinned to the v7.1
    store witness and exact next revision.
 2. `correspondence approve-planned` appends an attributable accept, reject, or
-   defer decision to the v7 review ledger.
+   defer decision to the v7.1 correspondence review ledger.
 3. `correspondence apply-planned` appends the accepted revision and an
    immutable receipt after compare-and-set validation.
 
@@ -204,19 +282,19 @@ write-free and its output can be passed directly to `plan-planned`.
 Exact retries are idempotent. A revision is never overwritten; later changes
 must name the immediate predecessor revision and its content witness. Resolving
 one planned record remains read-only and ephemeral by default; retention of a
-resolved result is a separate explicit workflow concern. Once an accepted v7
+resolved result is a separate explicit workflow concern. Once an accepted v7.1
 revision is applied, ordinary `reconcile` discovers every applicable current
 revision in one bounded operation and emits a
 `planned_correspondence_resolution` row alongside v6 reconciliation rows.
-The row carries the exact v7 revision witness and any typed
+The row carries the exact v7.1 correspondence revision witness and any typed
 `v6_correspondence` or `physical_placement` conflict; consumers branch on the
 conflict kind and reason identity rather than parsing explanatory text.
 
-Bare `reconcile` does not write either the v7 store or a resolved result. An
-explicit `--explainable`, `--bundle`, or `--retain` workflow includes the v7
-revision and derived resolution in the selected evidence bundle. Checkpoint
-promotion preserves that evidence as part of the bundle while keeping the v7
-revision family separate from `elements.v6.jsonl`.
+Bare `reconcile` does not write either the v7.1 correspondence store or a
+resolved result. An explicit `--explainable`, `--bundle`, or `--retain` workflow
+includes the v7.1 revision and derived resolution in the selected evidence
+bundle. Checkpoint promotion preserves that evidence as part of the bundle
+while keeping the v7.1 revision family separate from `elements.v6.jsonl`.
 
 ```bash
 elements-rust scaffold --repo .
@@ -236,8 +314,8 @@ planned record.
 
 The CLI regression `reviewed_planned_correspondence_round_trips_into_batch_reconciliation`
 also proves the fresh-context durable path: `planned-template` output is
-planned, approved, and applied through the separate v7 gate, then discovered
-by `resolve-planned-batch` with a satisfied aggregate result. It also measures
+planned, approved, and applied through the separate v7.1 correspondence gate,
+then discovered by `resolve-planned-batch` with a satisfied aggregate result. It also measures
 the scenario locally: the latest run used 9 CLI invocations, approximately
 2,132 response tokens from emitted bytes, 1 exact retry, 3 copied plan-digest
 uses, 0 copied witnesses, 0 manual JSON fields, 0 ambiguous aggregate results,
@@ -255,7 +333,7 @@ needed merely because the observed snapshot advanced.
 
 ## Version and migration boundary
 
-These contracts are an additive Specification 7 surface. Applied v7 planned
+These contracts are an additive Specification 7.1 surface. Applied v7.1 planned
 inputs are canonically retained in their own append-only store and are
 discovered by the ordinary reconciliation surface. Existing v6 records
 and content witnesses remain byte-identical and readable. A v6 correspondence
@@ -263,7 +341,7 @@ is not reinterpreted as planned correspondence, and a planned correspondence is
 not incomplete v6 evidence. Future canonical retention must advertise the new
 record schemas independently, append revisions rather than rewrite history,
 and preserve typed conflicts with explicit v6 correspondence and source-plane
-placement. Bundle and checkpoint consumers accept the optional typed v7
+placement. Bundle and checkpoint consumers accept the optional typed v7.1
 evidence section while continuing to treat v6 authority as independent.
 
 Identity-continuity, selector tags, selector-backed transitions, and reviewed
