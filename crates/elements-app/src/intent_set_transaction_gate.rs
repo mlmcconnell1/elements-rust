@@ -1,0 +1,1321 @@
+//! Human-reviewed compare-and-set gate for rooted intent-set transactions.
+//!
+//! Operation-specific planners (such as add-root and replace) build a complete
+//! [`IntentSetTransactionPlan`]. This module owns the shared review ledger and
+//! the only durable application path: one exact plan, one attributable
+//! decision, one authority transition, and one immutable receipt.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use elements_core::correspondence::RetainedCorrespondences;
+use elements_schema::{
+    ContentWitness, INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION,
+    INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS, INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS,
+    INTENT_SET_TRANSACTION_MAX_CORRESPONDENCE_EFFECTS,
+    INTENT_SET_TRANSACTION_MAX_DECISION_REASON_BYTES,
+    INTENT_SET_TRANSACTION_MAX_ENCODED_APPEND_BYTES, INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES,
+    INTENT_SET_TRANSACTION_MAX_LEDGER_RECORD_BYTES, IntentSetApplicationOutcome,
+    IntentSetDecisionDisposition, IntentSetEffectOperation, IntentSetTransactionDecision,
+    IntentSetTransactionLedgerRecord, IntentSetTransactionOperation, IntentSetTransactionPlan,
+    IntentSetTransactionReceipt, V6Record, decode_v6_record, validate_v6_records,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::{ErrorKind, MachineError};
+
+pub const DEFAULT_V6_AUTHORITY: &str = ".elements/elements.v6.jsonl";
+pub const DEFAULT_V6_OBSERVATIONS: &str = ".elements/elements.observations.jsonl";
+pub const DEFAULT_INTENT_SET_TRANSACTION_LEDGER: &str =
+    ".elements/elements.intent-set-transactions.jsonl";
+pub const INTENT_SET_TRANSACTION_SCHEMA_VERSION: &str =
+    elements_schema::INTENT_SET_TRANSACTION_PLAN_SCHEMA_VERSION;
+
+#[cfg(test)]
+static SIMULATE_RECEIPT_WRITE_FAILURE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentSetTransactionContract {
+    pub schema_version: &'static str,
+    pub ledger_schema_version: &'static str,
+    pub description: &'static str,
+    pub authority: IntentSetTransactionAuthority,
+    pub bounds: IntentSetTransactionBounds,
+    pub authorization: IntentSetTransactionAuthorization,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentSetTransactionAuthority {
+    pub canonical_authority: &'static str,
+    pub review_ledger: &'static str,
+    pub planning_is_read_only: bool,
+    pub apply_is_single_compare_and_set: bool,
+    pub history_is_append_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentSetTransactionBounds {
+    pub maximum_assertion_effects: usize,
+    pub maximum_correspondence_effects: usize,
+    pub maximum_affected_revisions: usize,
+    pub maximum_encoded_plan_bytes: usize,
+    pub maximum_encoded_append_bytes: usize,
+    pub maximum_encoded_ledger_record_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct IntentSetTransactionAuthorization {
+    pub apply_requires_retained_exact_plan: bool,
+    pub apply_requires_retained_accept_decision: bool,
+    pub rejected_or_deferred_plan_writes_authority: bool,
+    pub exact_retry_is_idempotent: bool,
+    pub missing_receipt_is_recoverable: bool,
+}
+
+#[must_use]
+pub const fn contract() -> IntentSetTransactionContract {
+    IntentSetTransactionContract {
+        schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION,
+        ledger_schema_version: INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION,
+        description: "Human-reviewed atomic add-root or replace transaction over one exact v6 intent authority.",
+        authority: IntentSetTransactionAuthority {
+            canonical_authority: DEFAULT_V6_AUTHORITY,
+            review_ledger: DEFAULT_INTENT_SET_TRANSACTION_LEDGER,
+            planning_is_read_only: true,
+            apply_is_single_compare_and_set: true,
+            history_is_append_only: true,
+        },
+        bounds: IntentSetTransactionBounds {
+            maximum_assertion_effects: INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS,
+            maximum_correspondence_effects: INTENT_SET_TRANSACTION_MAX_CORRESPONDENCE_EFFECTS,
+            maximum_affected_revisions: INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS,
+            maximum_encoded_plan_bytes: INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES,
+            maximum_encoded_append_bytes: INTENT_SET_TRANSACTION_MAX_ENCODED_APPEND_BYTES,
+            maximum_encoded_ledger_record_bytes: INTENT_SET_TRANSACTION_MAX_LEDGER_RECORD_BYTES,
+        },
+        authorization: IntentSetTransactionAuthorization {
+            apply_requires_retained_exact_plan: true,
+            apply_requires_retained_accept_decision: true,
+            rejected_or_deferred_plan_writes_authority: false,
+            exact_retry_is_idempotent: true,
+            missing_receipt_is_recoverable: true,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IntentSetDecisionInput {
+    pub decision: IntentSetDecisionDisposition,
+    pub actor: elements_schema::V6Identity,
+    pub reason: String,
+    pub decided_at: elements_schema::V6Identity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentSetDecisionResponse {
+    pub status: &'static str,
+    pub decision: IntentSetTransactionDecision,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IntentSetApplyInput {
+    pub actor: elements_schema::V6Identity,
+    pub applied_at: elements_schema::V6Identity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentSetApplyResponse {
+    pub status: &'static str,
+    pub receipt: IntentSetTransactionReceipt,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentSetTransactionAudit {
+    pub records: Vec<IntentSetTransactionLedgerRecord>,
+    pub plan_count: usize,
+    pub decision_count: usize,
+    pub receipt_count: usize,
+}
+
+/// Finalize a planner-created plan by computing its digest and validating all
+/// effect/append correspondence. This does not read or write repository state.
+///
+/// # Errors
+/// Returns an error when the effect manifest, append bytes, or encoded plan is
+/// malformed or exceeds a published bound.
+pub fn finalize_plan(
+    mut plan: IntentSetTransactionPlan,
+) -> Result<IntentSetTransactionPlan, MachineError> {
+    plan.plan_digest = zero_witness();
+    plan.plan_digest = plan_digest(&plan)?;
+    validate_plan(&plan)?;
+    Ok(plan)
+}
+
+/// Validate an exact plan without retaining it or authorizing its application.
+///
+/// # Errors
+/// Returns an error for an altered digest, incomplete effect manifest,
+/// malformed append bytes, or an oversized plan.
+pub fn validate_plan(plan: &IntentSetTransactionPlan) -> Result<(), MachineError> {
+    if plan.schema_version != INTENT_SET_TRANSACTION_SCHEMA_VERSION {
+        return Err(invalid("unsupported intent-set transaction plan schema"));
+    }
+    if !matches!(
+        plan.operation,
+        IntentSetTransactionOperation::AddRoot | IntentSetTransactionOperation::Replace
+    ) {
+        return Err(invalid("unsupported intent-set transaction operation"));
+    }
+    if plan.assertion_effects.is_empty()
+        || plan.assertion_effects.len() > INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS
+        || plan.correspondence_effects.len() > INTENT_SET_TRANSACTION_MAX_CORRESPONDENCE_EFFECTS
+    {
+        return Err(invalid("intent-set transaction effect bounds exceeded"));
+    }
+    if plan.append_jsonl.is_empty()
+        || !plan.append_jsonl.ends_with('\n')
+        || plan.append_jsonl.len() > INTENT_SET_TRANSACTION_MAX_ENCODED_APPEND_BYTES
+    {
+        return Err(invalid(
+            "intent-set transaction append bytes are invalid or oversized",
+        ));
+    }
+    if plan.affected_revision_ids.len() > INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS {
+        return Err(invalid(
+            "intent-set transaction affected revision bound exceeded",
+        ));
+    }
+    if plan.plan_digest != plan_digest(plan)? {
+        return Err(invalid(
+            "intent-set transaction plan digest does not match content",
+        ));
+    }
+    validate_effects_and_append(plan)?;
+    let encoded = serde_json::to_vec(plan).map_err(|error| internal(error.to_string()))?;
+    if encoded.len() > INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES {
+        return Err(invalid(
+            "intent-set transaction plan exceeds encoded-byte bound",
+        ));
+    }
+    Ok(())
+}
+
+/// Retain one complete plan in the separate append-only review ledger.
+///
+/// # Errors
+/// Returns an error for a malformed, stale, colliding, or invalid prospective
+/// plan, or for a ledger/authority I/O failure.
+pub fn retain_plan(
+    repository_root: &Path,
+    plan: &IntentSetTransactionPlan,
+) -> Result<&'static str, MachineError> {
+    validate_plan(plan)?;
+    let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let source = read_optional(&authority)?;
+    if bytes_witness(&source) != plan.source_content_witness {
+        return Err(stale(
+            "intent-set transaction source changed before retention",
+        ));
+    }
+    validate_prospective(repository_root, &source, plan.append_jsonl.as_bytes())?;
+    validate_effect_predecessors(&source, &authority, plan)?;
+    let path = ledger_path(repository_root);
+    let _lock = acquire_lock(&path)?;
+    let records = load_ledger(&path)?;
+    if let Some(existing) = records.iter().find_map(|record| match record {
+        IntentSetTransactionLedgerRecord::Plan(existing)
+            if existing.plan_digest == plan.plan_digest =>
+        {
+            Some(existing)
+        }
+        _ => None,
+    }) {
+        return if existing.as_ref() == plan {
+            Ok("already_retained")
+        } else {
+            Err(conflict("intent-set transaction plan digest collision"))
+        };
+    }
+    append_record(
+        &path,
+        &IntentSetTransactionLedgerRecord::Plan(Box::new(plan.clone())),
+    )?;
+    Ok("retained")
+}
+
+/// Load one exact retained plan by digest.
+///
+/// # Errors
+/// Returns an error when the ledger is malformed or the digest is not found.
+pub fn retained_plan(
+    repository_root: &Path,
+    digest: &ContentWitness,
+) -> Result<IntentSetTransactionPlan, MachineError> {
+    load_ledger(&ledger_path(repository_root))?
+        .into_iter()
+        .find_map(|record| match record {
+            IntentSetTransactionLedgerRecord::Plan(plan) if plan.plan_digest == *digest => {
+                Some(*plan)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::NotFound,
+                "intent-set transaction plan digest is not retained",
+                false,
+            )
+            .with_detail("plan_digest", digest.to_string())
+        })
+}
+
+/// Append one human decision. The authority is checked under the same lock
+/// order used by apply, so stale/rejected/deferred decisions never mutate it.
+///
+/// # Errors
+/// Returns an error for invalid attribution, stale authority, an unretained or
+/// already-applied plan, or a ledger/authority I/O failure.
+pub fn record_decision(
+    repository_root: &Path,
+    plan: &IntentSetTransactionPlan,
+    input: IntentSetDecisionInput,
+) -> Result<IntentSetDecisionResponse, MachineError> {
+    validate_plan(plan)?;
+    validate_decision_input(&input)?;
+    let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let _authority_lock = acquire_lock(&authority)?;
+    let source = read_optional(&authority)?;
+    if bytes_witness(&source) != plan.source_content_witness {
+        return Err(stale(
+            "intent-set transaction source changed before decision",
+        ));
+    }
+    validate_prospective(repository_root, &source, plan.append_jsonl.as_bytes())?;
+    validate_effect_predecessors(&source, &authority, plan)?;
+    let path = ledger_path(repository_root);
+    let _ledger_lock = acquire_lock(&path)?;
+    let records = load_ledger(&path)?;
+    require_retained_plan(&records, plan)?;
+    if records.iter().any(|record| {
+        matches!(record, IntentSetTransactionLedgerRecord::Receipt(receipt)
+            if receipt.plan_digest == plan.plan_digest)
+    }) {
+        return Err(conflict("intent-set transaction was already applied"));
+    }
+    let mut decision = IntentSetTransactionDecision {
+        schema_version: INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION.into(),
+        decision: input.decision,
+        actor: input.actor,
+        reason: input.reason,
+        decided_at: input.decided_at,
+        plan_digest: plan.plan_digest.clone(),
+        source_content_witness: plan.source_content_witness.clone(),
+        record_witness: zero_witness(),
+    };
+    decision.record_witness = decision_witness(&decision)?;
+    validate_decision(&decision)?;
+    if let Some(existing) = records.iter().find_map(|record| match record {
+        IntentSetTransactionLedgerRecord::Decision(existing)
+            if existing.record_witness == decision.record_witness =>
+        {
+            Some(existing)
+        }
+        _ => None,
+    }) {
+        return if existing == &decision {
+            Ok(IntentSetDecisionResponse {
+                status: "already_recorded",
+                decision: existing.clone(),
+            })
+        } else {
+            Err(conflict("intent-set decision witness collision"))
+        };
+    }
+    append_record(
+        &path,
+        &IntentSetTransactionLedgerRecord::Decision(decision.clone()),
+    )?;
+    Ok(IntentSetDecisionResponse {
+        status: "recorded",
+        decision,
+    })
+}
+
+/// Apply the exact retained plan after an exact retained acceptance.
+///
+/// # Errors
+/// Returns an error when the plan or acceptance is absent or altered, the
+/// authority is stale/partial, validation fails, or persistence fails.
+pub fn apply_approved(
+    repository_root: &Path,
+    plan: &IntentSetTransactionPlan,
+    input: &IntentSetApplyInput,
+) -> Result<IntentSetApplyResponse, MachineError> {
+    validate_plan(plan)?;
+    validate_actor_time(&input.actor, &input.applied_at)?;
+    let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let _authority_lock = acquire_lock(&authority)?;
+    let path = ledger_path(repository_root);
+    let _ledger_lock = acquire_lock(&path)?;
+    let records = load_ledger(&path)?;
+    require_retained_plan(&records, plan)?;
+    let decision = records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            IntentSetTransactionLedgerRecord::Decision(decision)
+                if decision.plan_digest == plan.plan_digest
+                    && decision.source_content_witness == plan.source_content_witness =>
+            {
+                Some(decision)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| conflict("intent-set transaction has no retained decision"))?;
+    if decision.decision != IntentSetDecisionDisposition::Accept {
+        return Err(conflict(
+            "intent-set transaction decision is not acceptance",
+        ));
+    }
+    if decision.actor != input.actor {
+        return Err(conflict(
+            "intent-set transaction must be applied by accepting actor",
+        ));
+    }
+    if let Some(receipt) = records.iter().find_map(|record| match record {
+        IntentSetTransactionLedgerRecord::Receipt(receipt)
+            if receipt.plan_digest == plan.plan_digest =>
+        {
+            Some(receipt)
+        }
+        _ => None,
+    }) {
+        if receipt.decision_witness == decision.record_witness
+            && receipt.actor == input.actor
+            && receipt.applied_at == input.applied_at
+        {
+            return Ok(IntentSetApplyResponse {
+                status: "already_applied",
+                receipt: receipt.clone(),
+            });
+        }
+        return Err(conflict("intent-set transaction plan was already consumed"));
+    }
+
+    let source = read_optional(&authority)?;
+    let actual = bytes_witness(&source);
+    let expected_after = append_to_source(&source, plan.append_jsonl.as_bytes());
+    if actual == plan.source_content_witness {
+        validate_prospective(repository_root, &source, plan.append_jsonl.as_bytes())?;
+        validate_effect_predecessors(&source, &authority, plan)?;
+        crate::merge::write_file(&authority, &expected_after)?;
+        let receipt = build_receipt(
+            decision,
+            plan,
+            input,
+            &expected_after,
+            IntentSetApplicationOutcome::Applied,
+        )?;
+        append_receipt(&path, &receipt)?;
+        return Ok(IntentSetApplyResponse {
+            status: "applied",
+            receipt,
+        });
+    }
+
+    if let Some(recovered_after) = find_committed_append(&source, plan) {
+        let receipt = build_receipt(
+            decision,
+            plan,
+            input,
+            &recovered_after,
+            IntentSetApplicationOutcome::RecoveredReceipt,
+        )?;
+        append_receipt(&path, &receipt)?;
+        return Ok(IntentSetApplyResponse {
+            status: "recovered_receipt",
+            receipt,
+        });
+    }
+    let retained = decode_records(&source, &authority)?;
+    if retained.iter().any(|record| {
+        record.revision_id().is_some_and(|id| {
+            plan.affected_revision_ids
+                .iter()
+                .any(|wanted| wanted.as_str() == id)
+        })
+    }) {
+        return Err(conflict(
+            "intent-set transaction has a partial retained history",
+        ));
+    }
+    Err(stale(
+        "intent-set transaction source changed after planning",
+    ))
+}
+
+/// Validate and summarize the append-only transaction ledger.
+///
+/// # Errors
+/// Returns an error when a ledger record, plan, decision, receipt, or lineage
+/// relationship is malformed.
+pub fn audit(repository_root: &Path) -> Result<IntentSetTransactionAudit, MachineError> {
+    let records = load_ledger(&ledger_path(repository_root))?;
+    let plans = records
+        .iter()
+        .filter(|record| matches!(record, IntentSetTransactionLedgerRecord::Plan(_)))
+        .count();
+    let decisions = records
+        .iter()
+        .filter(|record| matches!(record, IntentSetTransactionLedgerRecord::Decision(_)))
+        .count();
+    let receipts = records
+        .iter()
+        .filter(|record| matches!(record, IntentSetTransactionLedgerRecord::Receipt(_)))
+        .count();
+    for receipt in records.iter().filter_map(|record| match record {
+        IntentSetTransactionLedgerRecord::Receipt(receipt) => Some(receipt),
+        _ => None,
+    }) {
+        let plan = records.iter().find_map(|record| match record {
+            IntentSetTransactionLedgerRecord::Plan(plan)
+                if plan.plan_digest == receipt.plan_digest =>
+            {
+                Some(plan)
+            }
+            _ => None,
+        });
+        let decision = records.iter().find_map(|record| match record {
+            IntentSetTransactionLedgerRecord::Decision(decision)
+                if decision.record_witness == receipt.decision_witness =>
+            {
+                Some(decision)
+            }
+            _ => None,
+        });
+        if plan.is_none() || decision.is_none() {
+            return Err(conflict("intent-set receipt lacks exact plan or decision"));
+        }
+        let Some(plan) = plan else {
+            return Err(conflict("intent-set receipt lacks its retained plan"));
+        };
+        let Some(decision) = decision else {
+            return Err(conflict("intent-set receipt lacks its retained decision"));
+        };
+        if receipt.affected_revision_ids != plan.affected_revision_ids
+            || receipt.source_content_witness_before != plan.source_content_witness
+            || receipt.assertion_revision_ids
+                != plan
+                    .assertion_effects
+                    .iter()
+                    .map(|effect| effect.revision_id.clone())
+                    .collect::<Vec<_>>()
+            || receipt.correspondence_revision_ids
+                != plan
+                    .correspondence_effects
+                    .iter()
+                    .map(|effect| effect.revision_id.clone())
+                    .collect::<Vec<_>>()
+            || decision.decision != IntentSetDecisionDisposition::Accept
+            || decision.actor != receipt.actor
+            || decision.plan_digest != receipt.plan_digest
+            || decision.source_content_witness != receipt.source_content_witness_before
+        {
+            return Err(conflict("intent-set receipt does not match its plan"));
+        }
+    }
+    Ok(IntentSetTransactionAudit {
+        records,
+        plan_count: plans,
+        decision_count: decisions,
+        receipt_count: receipts,
+    })
+}
+
+fn validate_effects_and_append(plan: &IntentSetTransactionPlan) -> Result<(), MachineError> {
+    let mut assertion_ids = BTreeSet::new();
+    let mut correspondence_ids = BTreeSet::new();
+    let mut affected = BTreeSet::new();
+    for effect in &plan.assertion_effects {
+        validate_effect_common(
+            effect.operation,
+            effect.previous_revision_id.as_ref(),
+            effect.previous_content_witness.as_ref(),
+            &effect.revision_id,
+            &effect.revision_content_witness,
+        )?;
+        if !assertion_ids.insert(effect.assertion_id.clone()) {
+            return Err(invalid("duplicate intent-set assertion effect"));
+        }
+        if !affected.insert(effect.revision_id.clone()) {
+            return Err(invalid("duplicate intent-set affected revision"));
+        }
+    }
+    for effect in &plan.correspondence_effects {
+        validate_effect_common(
+            effect.operation,
+            effect.previous_revision_id.as_ref(),
+            effect.previous_content_witness.as_ref(),
+            &effect.revision_id,
+            &effect.revision_content_witness,
+        )?;
+        if !correspondence_ids.insert(effect.correspondence_id.clone()) {
+            return Err(invalid("duplicate intent-set correspondence effect"));
+        }
+        if !affected.insert(effect.revision_id.clone()) {
+            return Err(invalid("duplicate intent-set affected revision"));
+        }
+    }
+    let expected_affected = affected.into_iter().collect::<Vec<_>>();
+    if plan.affected_revision_ids != expected_affected {
+        return Err(invalid(
+            "intent-set affected revision IDs are not the canonical complete set",
+        ));
+    }
+
+    let appended = plan
+        .append_jsonl
+        .lines()
+        .map(|line| {
+            decode_v6_record(line).map_err(|error| invalid(format!("decode append: {error}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if appended.len() != plan.assertion_effects.len() + plan.correspondence_effects.len() {
+        return Err(invalid("intent-set append and effect counts differ"));
+    }
+    let assertion_by_revision = plan
+        .assertion_effects
+        .iter()
+        .map(|effect| (effect.revision_id.as_str(), effect))
+        .collect::<BTreeMap<_, _>>();
+    let correspondence_by_revision = plan
+        .correspondence_effects
+        .iter()
+        .map(|effect| (effect.revision_id.as_str(), effect))
+        .collect::<BTreeMap<_, _>>();
+    let mut seen = BTreeSet::new();
+    for record in appended {
+        let revision = record
+            .revision_id()
+            .ok_or_else(|| invalid("intent-set append record lacks revision identity"))?
+            .to_owned();
+        if !seen.insert(revision.clone()) {
+            return Err(invalid(
+                "intent-set append contains duplicate revision identity",
+            ));
+        }
+        match &record {
+            V6Record::PlannedAssertion(_) => {
+                let effect = assertion_by_revision
+                    .get(revision.as_str())
+                    .ok_or_else(|| invalid("assertion append lacks manifest effect"))?;
+                if effect.revision_content_witness != *record.content_witness() {
+                    return Err(invalid("assertion effect witness does not match append"));
+                }
+            }
+            V6Record::Correspondence(value) => {
+                let effect = correspondence_by_revision
+                    .get(revision.as_str())
+                    .ok_or_else(|| invalid("correspondence append lacks manifest effect"))?;
+                if effect.revision_content_witness != *record.content_witness()
+                    || effect.planned_assertion_id != value.planned_assertion_id
+                {
+                    return Err(invalid("correspondence effect does not match append"));
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "intent-set transaction may only append intent records",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_effect_common(
+    operation: IntentSetEffectOperation,
+    previous_revision_id: Option<&elements_schema::V6Identity>,
+    previous_content_witness: Option<&ContentWitness>,
+    revision_id: &elements_schema::V6Identity,
+    revision_content_witness: &ContentWitness,
+) -> Result<(), MachineError> {
+    if revision_id.as_str().is_empty() || revision_content_witness.as_str().is_empty() {
+        return Err(invalid(
+            "intent-set effect revision identity or witness is empty",
+        ));
+    }
+    match operation {
+        IntentSetEffectOperation::Append
+            if previous_revision_id.is_none() && previous_content_witness.is_none() =>
+        {
+            Ok(())
+        }
+        IntentSetEffectOperation::Append => {
+            Err(invalid("append effect must not have a previous revision"))
+        }
+        IntentSetEffectOperation::Retire
+        | IntentSetEffectOperation::Supersede
+        | IntentSetEffectOperation::Clear
+            if previous_revision_id.is_some() && previous_content_witness.is_some() =>
+        {
+            Ok(())
+        }
+        IntentSetEffectOperation::Retire
+        | IntentSetEffectOperation::Supersede
+        | IntentSetEffectOperation::Clear => {
+            Err(invalid("terminal effect lacks complete previous witness"))
+        }
+    }
+}
+
+fn validate_prospective(
+    repository_root: &Path,
+    source: &[u8],
+    append: &[u8],
+) -> Result<(), MachineError> {
+    let after = append_to_source(source, append);
+    let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let mut records = decode_records(&after, &authority)?;
+    let observations = repository_root.join(DEFAULT_V6_OBSERVATIONS);
+    if observations.is_file() {
+        records.extend(decode_records(
+            &fs::read(&observations)
+                .map_err(|error| io_error("read intent-set observations", &observations, &error))?,
+            &observations,
+        )?);
+    }
+    if let Some(issue) = validate_v6_records(&records).issues.first() {
+        return Err(invalid(format!("{}: {}", issue.field, issue.message)));
+    }
+    RetainedCorrespondences::try_from_records(records)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(())
+}
+
+fn validate_effect_predecessors(
+    source: &[u8],
+    authority: &Path,
+    plan: &IntentSetTransactionPlan,
+) -> Result<(), MachineError> {
+    let records = decode_records(source, authority)?;
+    let mut assertions = BTreeMap::new();
+    let mut correspondences = BTreeMap::new();
+    for record in records {
+        match record {
+            V6Record::PlannedAssertion(value) => {
+                let entry = assertions
+                    .entry(value.assertion_id.to_string())
+                    .or_insert_with(|| {
+                        (
+                            value.revision,
+                            value.id.clone(),
+                            value.content_witness.clone(),
+                        )
+                    });
+                if value.revision > entry.0 {
+                    *entry = (value.revision, value.id, value.content_witness);
+                }
+            }
+            V6Record::Correspondence(value) => {
+                let entry = correspondences
+                    .entry(value.correspondence_id.to_string())
+                    .or_insert_with(|| {
+                        (
+                            value.revision,
+                            value.revision_id.clone(),
+                            value.content_witness.clone(),
+                            value.planned_assertion_id.clone(),
+                        )
+                    });
+                if value.revision > entry.0 {
+                    *entry = (
+                        value.revision,
+                        value.revision_id,
+                        value.content_witness,
+                        value.planned_assertion_id,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    for effect in &plan.assertion_effects {
+        let Some(previous_revision_id) = effect.previous_revision_id.as_ref() else {
+            continue;
+        };
+        let Some((_, revision_id, witness)) = assertions.get(effect.assertion_id.as_str()) else {
+            return Err(stale("intent-set assertion predecessor is not retained"));
+        };
+        if revision_id != previous_revision_id
+            || effect.previous_content_witness.as_ref() != Some(witness)
+        {
+            return Err(stale("intent-set assertion predecessor witness is stale"));
+        }
+    }
+    for effect in &plan.correspondence_effects {
+        let Some(previous_revision_id) = effect.previous_revision_id.as_ref() else {
+            continue;
+        };
+        let Some((_, revision_id, witness, planned_assertion_id)) =
+            correspondences.get(effect.correspondence_id.as_str())
+        else {
+            return Err(stale(
+                "intent-set correspondence predecessor is not retained",
+            ));
+        };
+        if revision_id != previous_revision_id
+            || effect.previous_content_witness.as_ref() != Some(witness)
+            || planned_assertion_id != &effect.planned_assertion_id
+        {
+            return Err(stale(
+                "intent-set correspondence predecessor witness is stale",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_retained_plan(
+    records: &[IntentSetTransactionLedgerRecord],
+    plan: &IntentSetTransactionPlan,
+) -> Result<(), MachineError> {
+    match records.iter().find_map(|record| match record {
+        IntentSetTransactionLedgerRecord::Plan(candidate)
+            if candidate.plan_digest == plan.plan_digest =>
+        {
+            Some(candidate)
+        }
+        _ => None,
+    }) {
+        Some(candidate) if candidate.as_ref() == plan => Ok(()),
+        Some(_) => Err(conflict(
+            "retained intent-set plan differs from supplied bytes",
+        )),
+        None => Err(conflict("exact intent-set plan is not retained")),
+    }
+}
+
+fn validate_decision_input(input: &IntentSetDecisionInput) -> Result<(), MachineError> {
+    validate_actor_time(&input.actor, &input.decided_at)?;
+    if input.reason.trim().is_empty()
+        || input.reason.len() > INTENT_SET_TRANSACTION_MAX_DECISION_REASON_BYTES
+    {
+        return Err(invalid("intent-set decision reason is blank or oversized"));
+    }
+    Ok(())
+}
+
+fn validate_decision(decision: &IntentSetTransactionDecision) -> Result<(), MachineError> {
+    if decision.schema_version != INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION
+        || decision_witness(decision)? != decision.record_witness
+    {
+        return Err(invalid("invalid intent-set transaction decision"));
+    }
+    validate_decision_input(&IntentSetDecisionInput {
+        decision: decision.decision,
+        actor: decision.actor.clone(),
+        reason: decision.reason.clone(),
+        decided_at: decision.decided_at.clone(),
+    })?;
+    validate_record_bound(&IntentSetTransactionLedgerRecord::Decision(
+        decision.clone(),
+    ))
+}
+
+fn validate_actor_time(
+    actor: &elements_schema::V6Identity,
+    timestamp: &elements_schema::V6Identity,
+) -> Result<(), MachineError> {
+    if actor.as_str().is_empty()
+        || actor.as_str().len() > 256
+        || !elements_schema::is_canonical_whole_second_utc_timestamp(timestamp.as_str())
+    {
+        return Err(invalid("intent-set actor or timestamp is invalid"));
+    }
+    Ok(())
+}
+
+fn build_receipt(
+    decision: &IntentSetTransactionDecision,
+    plan: &IntentSetTransactionPlan,
+    input: &IntentSetApplyInput,
+    after: &[u8],
+    outcome: IntentSetApplicationOutcome,
+) -> Result<IntentSetTransactionReceipt, MachineError> {
+    let mut receipt = IntentSetTransactionReceipt {
+        schema_version: INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION.into(),
+        decision_witness: decision.record_witness.clone(),
+        actor: input.actor.clone(),
+        applied_at: input.applied_at.clone(),
+        plan_digest: plan.plan_digest.clone(),
+        source_content_witness_before: plan.source_content_witness.clone(),
+        source_content_witness_after: bytes_witness(after),
+        assertion_revision_ids: plan
+            .assertion_effects
+            .iter()
+            .map(|effect| effect.revision_id.clone())
+            .collect(),
+        correspondence_revision_ids: plan
+            .correspondence_effects
+            .iter()
+            .map(|effect| effect.revision_id.clone())
+            .collect(),
+        affected_revision_ids: plan.affected_revision_ids.clone(),
+        byte_count: after.len(),
+        outcome,
+        record_witness: zero_witness(),
+    };
+    receipt.record_witness = receipt_witness(&receipt)?;
+    validate_record_bound(&IntentSetTransactionLedgerRecord::Receipt(receipt.clone()))?;
+    Ok(receipt)
+}
+
+fn append_receipt(path: &Path, receipt: &IntentSetTransactionReceipt) -> Result<(), MachineError> {
+    #[cfg(test)]
+    if SIMULATE_RECEIPT_WRITE_FAILURE.swap(false, Ordering::AcqRel) {
+        return Err(internal("simulated intent-set receipt failure"));
+    }
+    append_record(
+        path,
+        &IntentSetTransactionLedgerRecord::Receipt(receipt.clone()),
+    )
+}
+
+fn validate_record_bound(record: &IntentSetTransactionLedgerRecord) -> Result<(), MachineError> {
+    let bytes = serde_json::to_vec(record).map_err(|error| internal(error.to_string()))?;
+    if bytes.len() > INTENT_SET_TRANSACTION_MAX_LEDGER_RECORD_BYTES {
+        return Err(invalid("intent-set transaction ledger record is oversized"));
+    }
+    Ok(())
+}
+
+fn decision_witness(
+    decision: &IntentSetTransactionDecision,
+) -> Result<ContentWitness, MachineError> {
+    let mut value = serde_json::to_value(decision).map_err(|error| internal(error.to_string()))?;
+    value
+        .as_object_mut()
+        .expect("decision serializes as object")
+        .remove("record_witness");
+    hash_canonical(b"elements.intent-set-transaction-decision/1\0", &value)
+}
+
+fn receipt_witness(receipt: &IntentSetTransactionReceipt) -> Result<ContentWitness, MachineError> {
+    let mut value = serde_json::to_value(receipt).map_err(|error| internal(error.to_string()))?;
+    value
+        .as_object_mut()
+        .expect("receipt serializes as object")
+        .remove("record_witness");
+    hash_canonical(b"elements.intent-set-transaction-receipt/1\0", &value)
+}
+
+fn plan_digest(plan: &IntentSetTransactionPlan) -> Result<ContentWitness, MachineError> {
+    let mut value = serde_json::to_value(plan).map_err(|error| internal(error.to_string()))?;
+    value
+        .as_object_mut()
+        .expect("plan serializes as object")
+        .insert("plan_digest".into(), serde_json::json!(zero_witness()));
+    hash_canonical(b"elements.intent-set-transaction-plan/1\0", &value)
+}
+
+fn hash_canonical(domain: &[u8], value: &impl Serialize) -> Result<ContentWitness, MachineError> {
+    let bytes = serde_json::to_vec(value).map_err(|error| internal(error.to_string()))?;
+    let mut digest = Sha256::new();
+    digest.update(domain);
+    digest.update(bytes);
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+        .map_err(|error| invalid(error.to_string()))
+}
+
+fn load_ledger(path: &Path) -> Result<Vec<IntentSetTransactionLedgerRecord>, MachineError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error("read intent-set transaction ledger", path, &error)),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|error| {
+        invalid(format!(
+            "intent-set transaction ledger is not UTF-8: {error}"
+        ))
+    })?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let record = serde_json::from_str::<IntentSetTransactionLedgerRecord>(line).map_err(
+                |error| invalid(format!("decode intent-set transaction ledger: {error}")),
+            )?;
+            validate_record_bound(&record)?;
+            match &record {
+                IntentSetTransactionLedgerRecord::Plan(plan) => validate_plan(plan)?,
+                IntentSetTransactionLedgerRecord::Decision(decision) => {
+                    validate_decision(decision)?;
+                }
+                IntentSetTransactionLedgerRecord::Receipt(receipt) => {
+                    validate_receipt(receipt)?;
+                }
+            }
+            Ok(record)
+        })
+        .collect()
+}
+
+fn validate_receipt(receipt: &IntentSetTransactionReceipt) -> Result<(), MachineError> {
+    if receipt.schema_version != INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION
+        || receipt_witness(receipt)? != receipt.record_witness
+        || receipt.assertion_revision_ids.is_empty()
+            && receipt.correspondence_revision_ids.is_empty()
+        || receipt.affected_revision_ids.len()
+            != receipt.assertion_revision_ids.len() + receipt.correspondence_revision_ids.len()
+    {
+        return Err(invalid("invalid intent-set transaction receipt"));
+    }
+    validate_actor_time(&receipt.actor, &receipt.applied_at)?;
+    validate_record_bound(&IntentSetTransactionLedgerRecord::Receipt(receipt.clone()))
+}
+
+fn append_record(
+    path: &Path,
+    record: &IntentSetTransactionLedgerRecord,
+) -> Result<(), MachineError> {
+    validate_record_bound(record)?;
+    let mut bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(io_error("read intent-set transaction ledger", path, &error)),
+    };
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    serde_json::to_writer(&mut bytes, record).map_err(|error| internal(error.to_string()))?;
+    bytes.push(b'\n');
+    crate::merge::write_file(path, &bytes)
+}
+
+fn find_committed_append(authority: &[u8], plan: &IntentSetTransactionPlan) -> Option<Vec<u8>> {
+    let append = plan.append_jsonl.as_bytes();
+    let start = authority
+        .windows(append.len())
+        .position(|window| window == append)?;
+    if start > 0 && authority[start - 1] != b'\n' {
+        return None;
+    }
+    let prefix = &authority[..start];
+    let source = if bytes_witness(prefix) == plan.source_content_witness {
+        prefix
+    } else if prefix.ends_with(b"\n")
+        && bytes_witness(&prefix[..prefix.len() - 1]) == plan.source_content_witness
+    {
+        &prefix[..prefix.len() - 1]
+    } else {
+        return None;
+    };
+    Some(append_to_source(source, append))
+}
+
+fn read_optional(path: &Path) -> Result<Vec<u8>, MachineError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(io_error("read intent-set authority", path, &error)),
+    }
+}
+
+fn decode_records(bytes: &[u8], path: &Path) -> Result<Vec<V6Record>, MachineError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| invalid(format!("{} is not UTF-8: {error}", path.display())))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            decode_v6_record(line)
+                .map_err(|error| invalid(format!("decode {}: {error}", path.display())))
+        })
+        .collect()
+}
+
+fn append_to_source(source: &[u8], append: &[u8]) -> Vec<u8> {
+    let mut after = source.to_vec();
+    if !after.is_empty() && !after.ends_with(b"\n") {
+        after.push(b'\n');
+    }
+    after.extend_from_slice(append);
+    after
+}
+
+fn bytes_witness(bytes: &[u8]) -> ContentWitness {
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize())).expect("sha256 witness")
+}
+
+fn zero_witness() -> ContentWitness {
+    ContentWitness::new(format!("sha256:{}", "0".repeat(64))).expect("zero witness")
+}
+
+fn acquire_lock(path: &Path) -> Result<File, MachineError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| io_error("create intent-set lock directory", parent, &error))?;
+    let mut name = path.file_name().map_or_else(
+        || "elements.lock".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    name.push_str(".lock");
+    let lock_path = parent.join(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| io_error("open intent-set transaction lock", &lock_path, &error))?;
+    file.lock()
+        .map_err(|error| io_error("lock intent-set transaction", &lock_path, &error))?;
+    Ok(file)
+}
+
+fn ledger_path(repository_root: &Path) -> PathBuf {
+    repository_root.join(DEFAULT_INTENT_SET_TRANSACTION_LEDGER)
+}
+
+fn io_error(operation: &str, path: &Path, error: &io::Error) -> MachineError {
+    MachineError::new(
+        if error.kind() == io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::Internal
+        },
+        format!("{operation} {}: {error}", path.display()),
+        true,
+    )
+}
+
+fn invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message, false)
+}
+
+fn stale(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::StaleState, message, true)
+}
+
+fn conflict(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::Conflict, message, false)
+}
+
+fn internal(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::Internal, message, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, OnceLock};
+
+    use super::*;
+    use elements_schema::{
+        ApplicabilityContext, AssertionLifecycle, ContentWitness, IntentSetAssertionEffect,
+        PlannedArchitectureAssertion, PlannedAssertionTarget, ProjectId, V6Identity, V6Provenance,
+        V6ProvenanceKind, compute_v6_content_witness,
+    };
+
+    fn id(value: &str) -> V6Identity {
+        V6Identity::new(value).unwrap()
+    }
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    fn plan(root: &Path) -> IntentSetTransactionPlan {
+        let mut assertion = PlannedArchitectureAssertion {
+            schema_version: "elements.intent/4.0".into(),
+            record_type: "planned_architecture_assertion".into(),
+            id: id("revision:root"),
+            assertion_id: id("assertion:root"),
+            revision: 1,
+            content_witness: ContentWitness::new(format!("sha256:{}", "0".repeat(64))).unwrap(),
+            recorded_at: id("2026-08-12T12:00:00Z"),
+            project_id: ProjectId::new("project:test").unwrap(),
+            lifecycle: AssertionLifecycle::Proposed,
+            applicability: serde_json::from_value::<ApplicabilityContext>(serde_json::json!({"project_id":"project:test","semantic_plane":"semantic"})).unwrap(),
+            provenance: V6Provenance { kind: V6ProvenanceKind::Declared, actor: id("user:architect"), authority_witness: None },
+            rationale: "root".into(),
+            target: serde_json::from_value::<PlannedAssertionTarget>(serde_json::json!({"kind":"node","name":"root","element_kind":"semantic/package","direct_realization":"required"})).unwrap(),
+            realization_work_refs: Vec::new(),
+            lifecycle_decision: None,
+        };
+        assertion.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(assertion.clone())).unwrap();
+        let append = format!("{}\n", serde_json::to_string(&assertion).unwrap());
+        let mut value = IntentSetTransactionPlan {
+            schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
+            operation: IntentSetTransactionOperation::AddRoot,
+            source_content_witness: bytes_witness(b""),
+            plan_digest: zero_witness(),
+            assertion_effects: vec![IntentSetAssertionEffect {
+                operation: IntentSetEffectOperation::Append,
+                assertion_id: assertion.assertion_id,
+                previous_revision_id: None,
+                previous_content_witness: None,
+                revision_id: assertion.id,
+                revision_content_witness: assertion.content_witness,
+            }],
+            correspondence_effects: Vec::new(),
+            affected_revision_ids: vec![id("revision:root")],
+            append_jsonl: append,
+        };
+        value = finalize_plan(value).unwrap();
+        assert!(
+            root.join(DEFAULT_V6_AUTHORITY)
+                .to_string_lossy()
+                .ends_with("elements.v6.jsonl")
+        );
+        value
+    }
+
+    #[test]
+    fn requires_review_and_applies_one_exact_authority_transition() {
+        let _lock = test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        retain_plan(root.path(), &plan).unwrap();
+        let actor = id("user:architect");
+        let accepted = record_decision(
+            root.path(),
+            &plan,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Accept,
+                actor: actor.clone(),
+                reason: "reviewed complete effect manifest".into(),
+                decided_at: id("2026-08-12T12:01:00Z"),
+            },
+        )
+        .unwrap();
+        let applied = apply_approved(
+            root.path(),
+            &plan,
+            &IntentSetApplyInput {
+                actor,
+                applied_at: id("2026-08-12T12:02:00Z"),
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted.status, "recorded");
+        assert_eq!(applied.status, "applied");
+        let retry = apply_approved(
+            root.path(),
+            &plan,
+            &IntentSetApplyInput {
+                actor: id("user:architect"),
+                applied_at: id("2026-08-12T12:02:00Z"),
+            },
+        )
+        .unwrap();
+        assert_eq!(retry.status, "already_applied");
+        assert_eq!(retry.receipt, applied.receipt);
+        assert_eq!(audit(root.path()).unwrap().receipt_count, 1);
+    }
+
+    #[test]
+    fn rejected_and_stale_plans_leave_authority_and_ledger_unchanged() {
+        let _lock = test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        retain_plan(root.path(), &plan).unwrap();
+        let before = fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap_or_default();
+        let response = record_decision(
+            root.path(),
+            &plan,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Reject,
+                actor: id("user:architect"),
+                reason: "not ready".into(),
+                decided_at: id("2026-08-12T12:01:00Z"),
+            },
+        )
+        .unwrap();
+        assert_eq!(response.status, "recorded");
+        let error = apply_approved(
+            root.path(),
+            &plan,
+            &IntentSetApplyInput {
+                actor: id("user:architect"),
+                applied_at: id("2026-08-12T12:02:00Z"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(
+            fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap_or_default(),
+            before
+        );
+        assert!(
+            fs::read_to_string(root.path().join(DEFAULT_INTENT_SET_TRANSACTION_LEDGER))
+                .unwrap()
+                .lines()
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    fn recovers_a_receipt_after_authority_commit() {
+        let _lock = test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        retain_plan(root.path(), &plan).unwrap();
+        record_decision(
+            root.path(),
+            &plan,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Accept,
+                actor: id("user:architect"),
+                reason: "reviewed".into(),
+                decided_at: id("2026-08-12T12:01:00Z"),
+            },
+        )
+        .unwrap();
+        SIMULATE_RECEIPT_WRITE_FAILURE.store(true, Ordering::Release);
+        assert!(
+            apply_approved(
+                root.path(),
+                &plan,
+                &IntentSetApplyInput {
+                    actor: id("user:architect"),
+                    applied_at: id("2026-08-12T12:02:00Z")
+                }
+            )
+            .is_err()
+        );
+        let recovered = apply_approved(
+            root.path(),
+            &plan,
+            &IntentSetApplyInput {
+                actor: id("user:architect"),
+                applied_at: id("2026-08-12T12:02:00Z"),
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered.status, "recovered_receipt");
+        let retry = apply_approved(
+            root.path(),
+            &plan,
+            &IntentSetApplyInput {
+                actor: id("user:architect"),
+                applied_at: id("2026-08-12T12:02:00Z"),
+            },
+        )
+        .unwrap();
+        assert_eq!(retry.receipt, recovered.receipt);
+    }
+}

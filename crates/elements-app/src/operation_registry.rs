@@ -41,6 +41,9 @@ pub enum OperationId {
     ArchitectureExplain,
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
+    ArchitectureIntentSetTransactionApply,
+    ArchitectureIntentSetTransactionApprove,
+    ArchitectureIntentSetTransactionPlan,
     ArchitectureIntentWithdrawalApply,
     ArchitectureIntentWithdrawalCandidates,
     ArchitectureIntentWithdrawalPlan,
@@ -111,6 +114,15 @@ impl OperationId {
             Self::ArchitectureExplain => "architecture.explain",
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
+            Self::ArchitectureIntentSetTransactionApply => {
+                "architecture.intent_set.transaction.apply"
+            }
+            Self::ArchitectureIntentSetTransactionApprove => {
+                "architecture.intent_set.transaction.approve"
+            }
+            Self::ArchitectureIntentSetTransactionPlan => {
+                "architecture.intent_set.transaction.plan"
+            }
             Self::ArchitectureIntentWithdrawalApply => "architecture.intent.withdrawal.apply",
             Self::ArchitectureIntentWithdrawalCandidates => {
                 "architecture.intent.withdrawal.candidates"
@@ -192,6 +204,11 @@ impl OperationId {
             | Self::ArchitectureIntentWithdrawalPlan => {
                 ApplicationService::ArchitectureDecisionGate
             }
+            Self::ArchitectureIntentSetTransactionApply
+            | Self::ArchitectureIntentSetTransactionApprove
+            | Self::ArchitectureIntentSetTransactionPlan => {
+                ApplicationService::IntentSetTransactionGate
+            }
             Self::ChangeAnchorList | Self::ChangeResolve => ApplicationService::ChangeProvider,
             Self::ChangeAppend
             | Self::ChangeCorrect
@@ -263,6 +280,7 @@ pub enum MutabilityClass {
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationService {
     ArchitectureDecisionGate,
+    IntentSetTransactionGate,
     ChangeLedger,
     ChangeProvider,
     Freshness,
@@ -282,6 +300,7 @@ impl ApplicationService {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ArchitectureDecisionGate => "architecture_decision_gate",
+            Self::IntentSetTransactionGate => "intent_set_transaction_gate",
             Self::ChangeLedger => "change_ledger",
             Self::ChangeProvider => "change_provider",
             Self::Freshness => "freshness",
@@ -359,6 +378,16 @@ impl OperationBounds {
             default_items: 1,
             maximum_items: 256,
             maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: false,
+        }
+    }
+
+    const fn intent_set_transaction() -> Self {
+        Self {
+            default_items: 1,
+            maximum_items: elements_schema::INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS,
+            maximum_input_bytes: elements_schema::INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES,
             maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
             supports_continuation: false,
         }
@@ -509,6 +538,7 @@ pub enum CapabilityContract {
     Architecture(crate::architecture_request::MutationPlanContract),
     AtomicIntentAddition(crate::atomic_intent_addition::AtomicIntentAdditionContract),
     AtomicIntentWithdrawal(crate::atomic_intent_withdrawal::AtomicIntentWithdrawalContract),
+    IntentSetTransaction(crate::intent_set_transaction_gate::IntentSetTransactionContract),
     Correspondence(crate::correspondence_request::CorrespondenceContract),
 }
 
@@ -868,6 +898,60 @@ static OPERATIONS: &[OperationDescriptor] = &[
             binding(
                 Transport::Session,
                 "architecture.intent.withdrawal.plan",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentSetTransactionApply,
+        "elements.intent-set-transaction.apply.request/1.0",
+        "elements.intent-set-transaction.apply.response/1.0",
+        MutabilityClass::GuardedMutation,
+        OperationBounds::intent_set_transaction(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-set-transaction-apply", None),
+            binding(
+                Transport::Session,
+                "architecture.intent_set.transaction.apply",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentSetTransactionApprove,
+        "elements.intent-set-transaction.approve.request/1.0",
+        "elements.intent-set-transaction.approve.response/1.0",
+        MutabilityClass::AppendOnly,
+        OperationBounds::intent_set_transaction(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-set-transaction-approve", None),
+            binding(
+                Transport::Session,
+                "architecture.intent_set.transaction.approve",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentSetTransactionPlan,
+        "elements.intent-set-transaction.plan.request/1.0",
+        "elements.intent-set-transaction.plan.response/1.0",
+        MutabilityClass::Preview,
+        OperationBounds::intent_set_transaction(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-set-transaction-plan", None),
+            binding(
+                Transport::Session,
+                "architecture.intent_set.transaction.plan",
                 None,
             ),
         ],
@@ -1543,6 +1627,13 @@ pub fn capability_document_for(
                             ),
                         ))
                     }
+                    OperationId::ArchitectureIntentSetTransactionPlan
+                    | OperationId::ArchitectureIntentSetTransactionApprove
+                    | OperationId::ArchitectureIntentSetTransactionApply => {
+                        Some(CapabilityContract::IntentSetTransaction(
+                            crate::intent_set_transaction_gate::contract(),
+                        ))
+                    }
                     OperationId::ArchitectureCorrespondencePlan
                     | OperationId::ArchitectureCorrespondenceSupersede => {
                         Some(CapabilityContract::Correspondence(
@@ -1717,6 +1808,36 @@ pub fn capability_document_for(
                     "the caller is responsible for any external authorization before apply",
                     "only withdrawals and explicit expansion selections are traversed",
                     "selected primary correspondence clearing is mandatory and atomic with withdrawal",
+                ],
+            },
+            CapabilityRecipe {
+                recipe_id: "atomic.intent-set-transaction-review",
+                description: "Plan, human-review, and atomically apply one complete rooted intent-set add-root or replacement transaction.",
+                steps: vec![
+                    CapabilityRecipeStep {
+                        sequence: 1,
+                        operation_id: "architecture.intent_set.transaction.plan",
+                        purpose: "Build and retain the complete effect manifest and exact append bytes; planning is not authorization.",
+                        required_before: vec![],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 2,
+                        operation_id: "architecture.intent_set.transaction.approve",
+                        purpose: "Record an attributable accept, reject, or defer decision for the exact retained plan digest.",
+                        required_before: vec!["architecture.intent_set.transaction.plan"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 3,
+                        operation_id: "architecture.intent_set.transaction.apply",
+                        purpose: "Apply the accepted plan with one source compare-and-set and retain an immutable receipt.",
+                        required_before: vec!["architecture.intent_set.transaction.approve"],
+                    },
+                ],
+                decision_boundaries: vec![
+                    "the plan enumerates every assertion and correspondence effect",
+                    "planning and ledger retention do not authorize authority mutation",
+                    "rejected, deferred, stale, tampered, or partial plans write no authority bytes",
+                    "receipt loss is recovered from the exact retained authority append",
                 ],
             },
             CapabilityRecipe {
@@ -1915,6 +2036,9 @@ mod tests {
         "architecture.intent.withdrawal.apply",
         "architecture.intent.withdrawal.candidates",
         "architecture.intent.withdrawal.plan",
+        "architecture.intent_set.transaction.apply",
+        "architecture.intent_set.transaction.approve",
+        "architecture.intent_set.transaction.plan",
         "architecture.lens.list",
         "architecture.mutation.apply",
         "architecture.mutation.approve",
@@ -2300,6 +2424,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(recipe_ids.contains(&"atomic.proposed-intent-addition"));
         assert!(recipe_ids.contains(&"atomic.intent-withdrawal"));
+        assert!(recipe_ids.contains(&"atomic.intent-set-transaction-review"));
         assert!(recipe_ids.contains(&"brownfield.planned-correspondence-batch-check"));
     }
 

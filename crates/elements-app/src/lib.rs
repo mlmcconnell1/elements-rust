@@ -33,6 +33,7 @@ pub mod enrich_views;
 pub mod freshness;
 pub mod intent_migration;
 pub mod intent_mutation;
+pub mod intent_set_transaction_gate;
 pub mod merge;
 pub mod operation_registry;
 pub mod planned_assertion_workflow;
