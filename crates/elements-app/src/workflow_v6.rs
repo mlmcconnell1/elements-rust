@@ -130,8 +130,8 @@ impl Default for WorkflowPageRequest {
         Self {
             continuation: None,
             limit: MAX_WORKFLOW_PAGE_SIZE,
-            max_bytes: 64 * 1024,
-            max_tokens: 16 * 1024,
+            max_bytes: MAX_WORKFLOW_PAGE_BYTES,
+            max_tokens: MAX_WORKFLOW_PAGE_TOKENS,
         }
     }
 }
@@ -4706,6 +4706,14 @@ mod tests {
             assert!(!projection.hard_gate);
         }
         assert_eq!(WorkflowPageRequest::default().limit, MAX_WORKFLOW_PAGE_SIZE);
+        assert_eq!(
+            WorkflowPageRequest::default().max_bytes,
+            MAX_WORKFLOW_PAGE_BYTES
+        );
+        assert_eq!(
+            WorkflowPageRequest::default().max_tokens,
+            MAX_WORKFLOW_PAGE_TOKENS
+        );
     }
 
     #[test]
