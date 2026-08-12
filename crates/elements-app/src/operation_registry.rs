@@ -41,6 +41,7 @@ pub enum OperationId {
     ArchitectureExplain,
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
+    ArchitectureIntentSetAddRootPlan,
     ArchitectureIntentSetTransactionApply,
     ArchitectureIntentSetTransactionApprove,
     ArchitectureIntentSetTransactionPlan,
@@ -114,6 +115,7 @@ impl OperationId {
             Self::ArchitectureExplain => "architecture.explain",
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
+            Self::ArchitectureIntentSetAddRootPlan => "architecture.intent_set.add_root.plan",
             Self::ArchitectureIntentSetTransactionApply => {
                 "architecture.intent_set.transaction.apply"
             }
@@ -204,7 +206,8 @@ impl OperationId {
             | Self::ArchitectureIntentWithdrawalPlan => {
                 ApplicationService::ArchitectureDecisionGate
             }
-            Self::ArchitectureIntentSetTransactionApply
+            Self::ArchitectureIntentSetAddRootPlan
+            | Self::ArchitectureIntentSetTransactionApply
             | Self::ArchitectureIntentSetTransactionApprove
             | Self::ArchitectureIntentSetTransactionPlan => {
                 ApplicationService::IntentSetTransactionGate
@@ -898,6 +901,24 @@ static OPERATIONS: &[OperationDescriptor] = &[
             binding(
                 Transport::Session,
                 "architecture.intent.withdrawal.plan",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentSetAddRootPlan,
+        "elements.intent_set_add_root.plan.request/1.0",
+        "elements.intent-set-transaction.plan.response/1.0",
+        MutabilityClass::Preview,
+        OperationBounds::intent_set_transaction(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-set-add-root-plan", None),
+            binding(
+                Transport::Session,
+                "architecture.intent_set.add_root.plan",
                 None,
             ),
         ],
@@ -1627,7 +1648,8 @@ pub fn capability_document_for(
                             ),
                         ))
                     }
-                    OperationId::ArchitectureIntentSetTransactionPlan
+                    OperationId::ArchitectureIntentSetAddRootPlan
+                    | OperationId::ArchitectureIntentSetTransactionPlan
                     | OperationId::ArchitectureIntentSetTransactionApprove
                     | OperationId::ArchitectureIntentSetTransactionApply => {
                         Some(CapabilityContract::IntentSetTransaction(
@@ -2036,6 +2058,7 @@ mod tests {
         "architecture.intent.withdrawal.apply",
         "architecture.intent.withdrawal.candidates",
         "architecture.intent.withdrawal.plan",
+        "architecture.intent_set.add_root.plan",
         "architecture.intent_set.transaction.apply",
         "architecture.intent_set.transaction.approve",
         "architecture.intent_set.transaction.plan",
