@@ -17,12 +17,12 @@ pub const ARCHITECTURE_MUTATION_PLAN_SCHEMA_VERSION: &str =
 pub const ARCHITECTURE_BATCH_ACCEPTANCE_PLAN_SCHEMA_VERSION: &str =
     "elements.architecture_batch_acceptance_plan/1.0";
 /// Maximum number of assertions reviewed in one atomic decision.
-pub const ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS: usize = 32;
+pub const ARCHITECTURE_BATCH_ACCEPTANCE_MAX_ITEMS: usize = 256;
 /// Version of append-only architecture plan, decision, and application records.
 pub const ARCHITECTURE_DECISION_LEDGER_SCHEMA_VERSION: &str =
     "elements.architecture_decision_ledger/1.0";
 /// Maximum encoded size of one complete reviewable mutation plan.
-pub const ARCHITECTURE_MUTATION_PLAN_MAX_BYTES: usize = 256 * 1024;
+pub const ARCHITECTURE_MUTATION_PLAN_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum encoded size of one append-only decision-ledger record.
 pub const ARCHITECTURE_DECISION_RECORD_MAX_BYTES: usize = ARCHITECTURE_MUTATION_PLAN_MAX_BYTES;
 /// Maximum UTF-8 byte length of an attributable decision reason.

@@ -347,7 +347,7 @@ impl OperationBounds {
     const fn atomic_intent_addition() -> Self {
         Self {
             default_items: 1,
-            maximum_items: 32,
+            maximum_items: crate::atomic_intent_addition::ATOMIC_INTENT_ADDITION_MAX_ITEMS,
             maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
             maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
             supports_continuation: false,
@@ -2279,7 +2279,7 @@ mod tests {
             let expected_items = if operation_id.contains("withdrawal") {
                 256
             } else {
-                32
+                crate::atomic_intent_addition::ATOMIC_INTENT_ADDITION_MAX_ITEMS
             };
             assert_eq!(operation["bounds"]["maximum_items"], expected_items);
             assert_eq!(operation["bounds"]["supports_continuation"], false);

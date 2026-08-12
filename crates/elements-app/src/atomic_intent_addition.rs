@@ -36,9 +36,12 @@ pub const ATOMIC_INTENT_ADDITION_PLAN_SCHEMA_VERSION: &str =
     "elements.atomic_intent_addition_plan/1.0";
 pub const ATOMIC_INTENT_ADDITION_RECEIPT_SCHEMA_VERSION: &str =
     "elements.atomic_intent_addition_receipt/1.0";
-pub const ATOMIC_INTENT_ADDITION_MAX_ITEMS: usize = 32;
-pub const ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS: usize = 64;
-pub const ATOMIC_INTENT_ADDITION_MAX_BYTES: usize = 256 * 1024;
+pub const ATOMIC_INTENT_ADDITION_MAX_ITEMS: usize = 256;
+pub const ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS: usize = 512;
+pub const ATOMIC_INTENT_ADDITION_MAX_ENCODED_INPUT_BYTES: usize = 4 * 1024 * 1024;
+pub const ATOMIC_INTENT_ADDITION_MAX_ENCODED_PLAN_BYTES: usize = 4 * 1024 * 1024;
+pub const ATOMIC_INTENT_ADDITION_MAX_ENCODED_APPEND_BYTES: usize = 4 * 1024 * 1024;
+pub const ATOMIC_INTENT_ADDITION_MAX_BYTES: usize = ATOMIC_INTENT_ADDITION_MAX_ENCODED_PLAN_BYTES;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AtomicIntentAdditionContract {
@@ -65,7 +68,9 @@ pub struct AtomicIntentAdditionAuthorization {
 pub struct AtomicIntentAdditionContractBounds {
     pub maximum_items: usize,
     pub maximum_derived_records: usize,
-    pub maximum_encoded_bytes: usize,
+    pub maximum_encoded_input_bytes: usize,
+    pub maximum_encoded_plan_bytes: usize,
+    pub maximum_encoded_append_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -87,7 +92,9 @@ pub fn contract(include_examples: bool) -> AtomicIntentAdditionContract {
         bounds: AtomicIntentAdditionContractBounds {
             maximum_items: ATOMIC_INTENT_ADDITION_MAX_ITEMS,
             maximum_derived_records: ATOMIC_INTENT_ADDITION_MAX_DERIVED_RECORDS,
-            maximum_encoded_bytes: ATOMIC_INTENT_ADDITION_MAX_BYTES,
+            maximum_encoded_input_bytes: ATOMIC_INTENT_ADDITION_MAX_ENCODED_INPUT_BYTES,
+            maximum_encoded_plan_bytes: ATOMIC_INTENT_ADDITION_MAX_ENCODED_PLAN_BYTES,
+            maximum_encoded_append_bytes: ATOMIC_INTENT_ADDITION_MAX_ENCODED_APPEND_BYTES,
         },
         request_schema: addition_request_schema(),
         examples: if include_examples {
@@ -563,7 +570,7 @@ fn validate_request(request: &AtomicIntentAdditionRequest) -> Result<(), Machine
         )));
     }
     let encoded = serde_json::to_vec(request).map_err(|error| internal(error.to_string()))?;
-    if encoded.len() > ATOMIC_INTENT_ADDITION_MAX_BYTES {
+    if encoded.len() > ATOMIC_INTENT_ADDITION_MAX_ENCODED_INPUT_BYTES {
         return Err(invalid(
             "atomic intent addition request exceeds encoded-byte bound",
         ));
@@ -649,14 +656,35 @@ fn canonical_append(
 ) -> Result<String, MachineError> {
     let mut bytes = Vec::new();
     for record in assertions {
-        serde_json::to_writer(&mut bytes, record).map_err(|error| internal(error.to_string()))?;
-        bytes.push(b'\n');
+        append_record_bytes(&mut bytes, record)?;
     }
     for record in correspondences {
-        serde_json::to_writer(&mut bytes, record).map_err(|error| internal(error.to_string()))?;
-        bytes.push(b'\n');
+        append_record_bytes(&mut bytes, record)?;
     }
     String::from_utf8(bytes).map_err(|error| internal(error.to_string()))
+}
+
+fn append_record_bytes<T: Serialize>(bytes: &mut Vec<u8>, record: &T) -> Result<(), MachineError> {
+    let encoded = serde_json::to_vec(record).map_err(|error| internal(error.to_string()))?;
+    let required = encoded
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| invalid("atomic intent addition append size overflow"))?;
+    let total = bytes
+        .len()
+        .checked_add(required)
+        .ok_or_else(|| invalid("atomic intent addition append size overflow"))?;
+    if total > ATOMIC_INTENT_ADDITION_MAX_ENCODED_APPEND_BYTES {
+        return Err(invalid(
+            "atomic intent addition append exceeds encoded-byte bound",
+        ));
+    }
+    bytes
+        .try_reserve(required)
+        .map_err(|_| internal("reserve atomic intent addition append bytes"))?;
+    bytes.extend_from_slice(&encoded);
+    bytes.push(b'\n');
+    Ok(())
 }
 
 fn plan_digest(plan: &AtomicIntentAdditionPlan) -> Result<ContentWitness, MachineError> {
@@ -693,10 +721,15 @@ fn validate_plan_bound(plan: &AtomicIntentAdditionPlan) -> Result<(), MachineErr
     {
         return Err(invalid("invalid atomic intent addition plan bounds"));
     }
+    if plan.append_jsonl.len() > ATOMIC_INTENT_ADDITION_MAX_ENCODED_APPEND_BYTES {
+        return Err(invalid(
+            "atomic intent addition append exceeds encoded-byte bound",
+        ));
+    }
     if serde_json::to_vec(plan)
         .map_err(|error| internal(error.to_string()))?
         .len()
-        > ATOMIC_INTENT_ADDITION_MAX_BYTES
+        > ATOMIC_INTENT_ADDITION_MAX_ENCODED_PLAN_BYTES
     {
         return Err(invalid(
             "atomic intent addition plan exceeds encoded-byte bound",
@@ -838,7 +871,7 @@ fn load_receipts(path: &Path) -> Result<Vec<AtomicIntentAdditionApplicationRecei
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(index, line)| {
-            if line.len() > ATOMIC_INTENT_ADDITION_MAX_BYTES {
+            if line.len() > ATOMIC_INTENT_ADDITION_MAX_ENCODED_PLAN_BYTES {
                 return Err(invalid(format!(
                     "{}:{}: atomic intent addition receipt exceeds byte bound",
                     path.display(),
@@ -1062,7 +1095,10 @@ mod tests {
     #[test]
     fn expert_contract_example_is_a_complete_production_plan_request() {
         let contract = contract(true);
-        assert_eq!(contract.bounds.maximum_items, 32);
+        assert_eq!(
+            contract.bounds.maximum_items,
+            ATOMIC_INTENT_ADDITION_MAX_ITEMS
+        );
         assert_eq!(contract.examples.len(), 1);
         assert!(
             contract.request_schema["properties"]["proposals"]["items"]
