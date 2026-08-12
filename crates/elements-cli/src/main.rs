@@ -9247,6 +9247,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn native_query_routes_are_bounded_typed_and_filterable() {
         let root = v6_workflow_fixture();
+        extend_native_query_fixture(root.path());
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
@@ -9335,6 +9336,34 @@ mod tests {
                     "list",
                     "--repo",
                     ".",
+                    "--limit",
+                    "1",
+                    "--lifecycle",
+                    "accepted",
+                    "--continuation",
+                    continuation.as_str(),
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stderr).unwrap()["error"]["kind"],
+            "stale_state"
+        );
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "plan",
+                    "list",
+                    "--repo",
+                    ".",
                     "--lifecycle",
                     "not-a-lifecycle",
                 ],
@@ -9395,33 +9424,94 @@ mod tests {
                 .as_str()
                 .is_some()
         );
-        if let Some(token) = candidates["next_page_token"].as_str() {
-            stdout.clear();
-            stderr.clear();
-            assert_eq!(
-                run_from(
-                    [
-                        "x",
-                        "intent-withdrawal-candidates",
-                        "--repo",
-                        ".",
-                        "--lifecycle",
-                        "accepted",
-                        "--target-kind",
-                        "placement",
-                        "--limit",
-                        "2",
-                        "--continuation",
-                        token,
-                    ],
-                    root.path(),
-                    &mut stdout,
-                    &mut stderr,
-                ),
-                ExitStatus::Failure
-            );
-            assert!(String::from_utf8_lossy(&stderr).contains("does not match"));
-        }
+        let withdrawal_token = candidates["next_page_token"]
+            .as_str()
+            .expect("fixture has multiple accepted placement candidates")
+            .to_owned();
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent-withdrawal-candidates",
+                    "--repo",
+                    ".",
+                    "--lifecycle",
+                    "accepted",
+                    "--target-kind",
+                    "placement",
+                    "--limit",
+                    "1",
+                    "--continuation",
+                    withdrawal_token.as_str(),
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let second_candidates: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_ne!(
+            candidates["candidates"][0]["assertion_id"],
+            second_candidates["candidates"][0]["assertion_id"]
+        );
+
+        append_native_assertion(root.path(), "stale-head");
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent-withdrawal-candidates",
+                    "--repo",
+                    ".",
+                    "--lifecycle",
+                    "accepted",
+                    "--target-kind",
+                    "placement",
+                    "--limit",
+                    "1",
+                    "--continuation",
+                    withdrawal_token.as_str(),
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stderr).unwrap()["error"]["kind"],
+            "stale_state"
+        );
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "plan",
+                    "list",
+                    "--repo",
+                    ".",
+                    "--limit",
+                    "1",
+                    "--continuation",
+                    continuation.as_str(),
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stderr).unwrap()["error"]["kind"],
+            "stale_state"
+        );
 
         stdout.clear();
         stderr.clear();
@@ -9449,6 +9539,35 @@ mod tests {
         );
         assert_eq!(coverage["items"].as_array().unwrap().len(), 1);
         assert!(coverage["items"][0]["applicability_state"].is_string());
+        let coverage_token = coverage["next_page_token"]
+            .as_str()
+            .expect("fixture has multiple coverage records");
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "query",
+                    "observation-coverage",
+                    "--repo",
+                    ".",
+                    "--limit",
+                    "1",
+                    "--continuation",
+                    coverage_token,
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let coverage_second: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_ne!(
+            coverage["items"][0]["record"]["revision_id"],
+            coverage_second["items"][0]["record"]["revision_id"]
+        );
 
         stdout.clear();
         stderr.clear();
@@ -9473,10 +9592,148 @@ mod tests {
         assert_eq!(reconciliation["authority"], "native_v6");
         assert!(reconciliation["items"].is_array());
         if let Some(item) = reconciliation["items"].as_array().unwrap().first() {
-            assert!(item["snapshot_state"].is_string());
-            assert!(item["applicability_state"].is_string());
+            assert_eq!(item["snapshot_state"], "current");
+            assert_eq!(item["applicability_state"], "not_requested");
         }
-        assert!(stderr.is_empty());
+        let reconciliation_token = reconciliation["next_page_token"]
+            .as_str()
+            .expect("fixture has multiple reconciliation records");
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "query",
+                    "reconciliation",
+                    "--repo",
+                    ".",
+                    "--limit",
+                    "1",
+                    "--states",
+                    "missing",
+                    "--continuation",
+                    reconciliation_token,
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stderr).unwrap()["error"]["kind"],
+            "stale_state"
+        );
+
+        append_native_assertion(root.path(), "query-authority-change");
+        for arguments in [
+            vec![
+                "x",
+                "query",
+                "observation-coverage",
+                "--repo",
+                ".",
+                "--limit",
+                "1",
+                "--continuation",
+                coverage_token,
+            ],
+            vec![
+                "x",
+                "query",
+                "reconciliation",
+                "--repo",
+                ".",
+                "--limit",
+                "1",
+                "--continuation",
+                reconciliation_token,
+            ],
+        ] {
+            stdout.clear();
+            stderr.clear();
+            assert_eq!(
+                run_from(arguments, root.path(), &mut stdout, &mut stderr),
+                ExitStatus::Failure
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&stderr).unwrap()["error"]["kind"],
+                "stale_state"
+            );
+        }
+    }
+
+    fn append_v6_record(root: &Path, mut record: arch_schema::V6Record) {
+        use std::io::Write as _;
+
+        let witness = arch_schema::compute_v6_content_witness(&record).unwrap();
+        match &mut record {
+            arch_schema::V6Record::PlannedAssertion(value) => value.content_witness = witness,
+            arch_schema::V6Record::ObservationCoverage(value) => value.content_witness = witness,
+            arch_schema::V6Record::Reconciliation(value) => value.content_witness = witness,
+            _ => panic!("unsupported query fixture record"),
+        }
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".elements/elements.v6.jsonl"))
+            .unwrap();
+        writeln!(file, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+    }
+
+    fn append_native_assertion(root: &Path, suffix: &str) {
+        let records = fs::read_to_string(root.join(".elements/elements.v6.jsonl")).unwrap();
+        let mut assertion = records
+            .lines()
+            .filter_map(|line| serde_json::from_str::<arch_schema::V6Record>(line).ok())
+            .find_map(|record| match record {
+                arch_schema::V6Record::PlannedAssertion(value)
+                    if matches!(
+                        value.target,
+                        arch_schema::PlannedAssertionTarget::Placement { .. }
+                    ) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assertion.id =
+            arch_schema::V6Identity::new(format!("assertion-revision:{suffix}:1")).unwrap();
+        assertion.assertion_id =
+            arch_schema::V6Identity::new(format!("assertion:{suffix}")).unwrap();
+        append_v6_record(root, arch_schema::V6Record::PlannedAssertion(assertion));
+    }
+
+    fn extend_native_query_fixture(root: &Path) {
+        let records = fs::read_to_string(root.join(".elements/elements.v6.jsonl")).unwrap();
+        let parsed = records
+            .lines()
+            .map(|line| serde_json::from_str::<arch_schema::V6Record>(line).unwrap())
+            .collect::<Vec<_>>();
+        append_native_assertion(root, "second-placement");
+        let mut coverage = parsed
+            .iter()
+            .find_map(|record| match record {
+                arch_schema::V6Record::ObservationCoverage(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        coverage.coverage_id = arch_schema::V6Identity::new("coverage:second").unwrap();
+        coverage.revision_id = arch_schema::V6Identity::new("coverage-revision:second:1").unwrap();
+        append_v6_record(root, arch_schema::V6Record::ObservationCoverage(coverage));
+        let mut reconciliation = parsed
+            .iter()
+            .find_map(|record| match record {
+                arch_schema::V6Record::Reconciliation(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        reconciliation.reconciliation_id =
+            arch_schema::V6Identity::new("reconciliation:second").unwrap();
+        reconciliation.revision_id =
+            arch_schema::V6Identity::new("reconciliation-revision:second:1").unwrap();
+        append_v6_record(root, arch_schema::V6Record::Reconciliation(reconciliation));
     }
 
     fn v6_workflow_fixture() -> tempfile::TempDir {

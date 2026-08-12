@@ -2953,23 +2953,35 @@ fn containment_path(
 
 fn intent_containment_parents(
     assertions: &[&PlannedArchitectureAssertion],
-) -> BTreeMap<String, BTreeSet<String>> {
+    applicability: &ApplicabilityContext,
+) -> (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<String>>,
+) {
     let mut parents = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut descendant_ancestors = BTreeMap::<String, BTreeSet<String>>::new();
     for assertion in assertions {
         if let PlannedAssertionTarget::Placement {
             ancestor,
             descendant,
+            match_semantics,
             ..
         } = &assertion.target
+            && assertion.lifecycle == AssertionLifecycle::Accepted
+            && applicability_match(&assertion.applicability, applicability)
+                == ApplicabilityMatch::Applicable
             && let (Some(child), Some(parent)) = (
                 endpoint_planned_id(descendant),
                 endpoint_planned_id(ancestor),
             )
         {
-            parents
-                .entry(child.to_owned())
-                .or_default()
-                .insert(parent.to_owned());
+            match match_semantics {
+                PlacementMatch::Direct => &mut parents,
+                PlacementMatch::DescendantPath => &mut descendant_ancestors,
+            }
+            .entry(child.to_owned())
+            .or_default()
+            .insert(parent.to_owned());
         }
     }
     for assertion in assertions {
@@ -2984,12 +2996,15 @@ fn intent_containment_parents(
         else {
             continue;
         };
-        if !matches!(
-            assertion.lifecycle,
-            AssertionLifecycle::Proposed | AssertionLifecycle::Accepted
-        ) || relationship_type_id
-            .as_ref()
-            .is_none_or(|value| value.as_str() != "elements.core/semantic_member_of")
+        if !matches!(assertion.lifecycle, AssertionLifecycle::Accepted)
+            || relationship_type_id
+                .as_ref()
+                .is_none_or(|value| value.as_str() != "elements.core/semantic_member_of")
+        {
+            continue;
+        }
+        if applicability_match(&assertion.applicability, applicability)
+            != ApplicabilityMatch::Applicable
         {
             continue;
         }
@@ -3002,7 +3017,7 @@ fn intent_containment_parents(
                 .insert(parent.to_owned());
         }
     }
-    parents
+    (parents, descendant_ancestors)
 }
 
 fn observed_source_containment_graph(
@@ -3067,7 +3082,8 @@ fn containment_shape_report(
     applicability: &ApplicabilityContext,
     snapshot: &SnapshotWitness,
 ) -> elements_schema::IntentScaffoldContainmentShapeReport {
-    let intent_parents = intent_containment_parents(assertions);
+    let (intent_parents, intent_descendant_ancestors) =
+        intent_containment_parents(assertions, applicability);
     let observed_graph = observed_source_containment_graph(records, snapshot, applicability);
     if current_observed_elements(records).is_empty() {
         return elements_schema::IntentScaffoldContainmentShapeReport {
@@ -3177,7 +3193,23 @@ fn containment_shape_report(
                 let mut anchor_intent_id = assertion.assertion_id.to_string();
                 let mut cursor = anchor_intent_id.clone();
                 let mut anchor_state = ContainmentPath::Found(vec![cursor.clone()]);
+                let flexible_ancestors = intent_descendant_ancestors.get(&cursor).cloned();
+                let mut flexible_depth = false;
                 let mut parents_to_check = intent_parents.get(&cursor).cloned();
+                if let Some(ancestors) = flexible_ancestors {
+                    if ancestors.len() == 1 {
+                        anchor_intent_id.clone_from(ancestors.first().expect("one ancestor"));
+                        anchor_state = ContainmentPath::Found(vec![
+                            anchor_intent_id.clone(),
+                            assertion.assertion_id.to_string(),
+                        ]);
+                        flexible_depth = true;
+                        parents_to_check = None;
+                    } else {
+                        anchor_state = ContainmentPath::Indeterminate;
+                        parents_to_check = None;
+                    }
+                }
                 if parents_to_check.is_some() {
                     anchor_state = ContainmentPath::Missing;
                     let mut visiting = BTreeSet::new();
@@ -3232,13 +3264,20 @@ fn containment_shape_report(
                     .and_then(|value| value.selected_primary_element_id.as_ref())
                 {
                     Some(anchor_observed_id) => (
-                        containment_path(
-                            assertion.assertion_id.as_str(),
-                            &anchor_intent_id,
-                            &intent_parents,
-                            &BTreeSet::new(),
-                            &mut BTreeSet::new(),
-                        ),
+                        if flexible_depth {
+                            ContainmentPath::Found(vec![
+                                anchor_intent_id.clone(),
+                                assertion.assertion_id.to_string(),
+                            ])
+                        } else {
+                            containment_path(
+                                assertion.assertion_id.as_str(),
+                                &anchor_intent_id,
+                                &intent_parents,
+                                &BTreeSet::new(),
+                                &mut BTreeSet::new(),
+                            )
+                        },
                         containment_path(
                             selected_id,
                             anchor_observed_id.as_str(),
@@ -3259,10 +3298,10 @@ fn containment_shape_report(
                         ContainmentPath::Found(intent_path),
                         ContainmentPath::Found(observed_path),
                     ) => {
-                        intent_depth = Some(
+                        intent_depth = (!flexible_depth).then(|| {
                             u32::try_from(intent_path.len().saturating_sub(1))
-                                .expect("containment path depth is bounded"),
-                        );
+                                .expect("containment path depth is bounded")
+                        });
                         observed_depth = Some(
                             u32::try_from(observed_path.len().saturating_sub(1))
                                 .expect("containment path depth is bounded"),
@@ -3296,10 +3335,16 @@ fn containment_shape_report(
                         }
                         evidence_witnesses.sort();
                         evidence_witnesses.dedup();
-                        match intent_depth
-                            .expect("intent depth")
-                            .cmp(&observed_depth.expect("observed depth"))
-                        {
+                        if flexible_depth {
+                            (
+                                elements_schema::IntentScaffoldContainmentShapeStatus::Matched,
+                                "rationale:containment-shape-descendant-path-satisfied",
+                            )
+                        } else {
+                            match intent_depth
+                                .expect("exact intent depth")
+                                .cmp(&observed_depth.expect("observed depth"))
+                            {
                             std::cmp::Ordering::Equal => (
                                 elements_schema::IntentScaffoldContainmentShapeStatus::Matched,
                                 "rationale:containment-shape-relative-depth-equal",
@@ -3312,6 +3357,7 @@ fn containment_shape_report(
                                 elements_schema::IntentScaffoldContainmentShapeStatus::ShallowerScaffoldDepth,
                                 "rationale:containment-shape-relative-shallower-scaffold-levels",
                             ),
+                            }
                         }
                     }
                     (ContainmentPath::Indeterminate, _) | (_, ContainmentPath::Indeterminate) => (
@@ -4702,6 +4748,64 @@ mod tests {
             ),
             ContainmentPath::Indeterminate
         );
+
+        let mut placement = records()
+            .into_iter()
+            .find_map(|record| match record {
+                V6Record::PlannedAssertion(value)
+                    if matches!(
+                        value.target,
+                        PlannedAssertionTarget::Placement {
+                            match_semantics: PlacementMatch::DescendantPath,
+                            ..
+                        }
+                    ) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .expect("descendant-path fixture");
+        let (exact, flexible) = intent_containment_parents(&[&placement], &context());
+        assert!(!exact.contains_key("plan:function"));
+        assert_eq!(
+            flexible.get("plan:function"),
+            Some(&BTreeSet::from(["plan:system".into()]))
+        );
+        assert_eq!(
+            containment_path(
+                "el:function",
+                "el:system",
+                &BTreeMap::from([
+                    ("el:package".into(), BTreeSet::from(["el:system".into()])),
+                    ("el:function".into(), BTreeSet::from(["el:package".into()]),),
+                ]),
+                &BTreeSet::new(),
+                &mut BTreeSet::new(),
+            ),
+            ContainmentPath::Found(vec![
+                "el:system".into(),
+                "el:package".into(),
+                "el:function".into(),
+            ])
+        );
+
+        placement.lifecycle = AssertionLifecycle::Withdrawn;
+        let (withdrawn_exact, withdrawn_flexible) =
+            intent_containment_parents(&[&placement], &context());
+        assert!(withdrawn_exact.is_empty());
+        assert!(withdrawn_flexible.is_empty());
+
+        placement.lifecycle = AssertionLifecycle::Accepted;
+        let incompatible: ApplicabilityContext = serde_json::from_value(serde_json::json!({
+            "project_id": "project:other",
+            "semantic_plane": "semantic"
+        }))
+        .unwrap();
+        let (incompatible_exact, incompatible_flexible) =
+            intent_containment_parents(&[&placement], &incompatible);
+        assert!(incompatible_exact.is_empty());
+        assert!(incompatible_flexible.is_empty());
     }
 
     #[test]
