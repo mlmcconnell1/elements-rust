@@ -74,6 +74,7 @@ impl RootedIntentSetReport {
 
 /// Analyze one applicable rooted intent set from current retained assertion heads.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn analyze_rooted_intent_set(
     assertions: &RetainedAssertions,
     context: &ApplicabilityContext,
@@ -224,30 +225,21 @@ pub fn analyze_rooted_intent_set(
             ));
         }
     }
+    report.cycles = containment_cycles(&parents, nodes.keys().map(String::as_str));
     for node in nodes.keys() {
-        let mut pending = vec![(node.as_str(), Vec::<String>::new())];
+        let mut pending = vec![node.as_str()];
+        let mut visited = BTreeSet::new();
         let mut reached = BTreeSet::new();
-        while let Some((current, path)) = pending.pop() {
-            if path.iter().any(|item| item == current) {
-                let mut cycle = path;
-                cycle.push(current.to_owned());
-                cycle.sort();
-                cycle.dedup();
-                report.cycles.push(cycle);
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current) {
                 continue;
             }
-            let mut next_path = path;
-            next_path.push(current.to_owned());
             if report.roots.iter().any(|root| root == current) {
                 reached.insert(current.to_owned());
                 continue;
             }
             if let Some(parent_set) = parents.get(current) {
-                pending.extend(
-                    parent_set
-                        .iter()
-                        .map(|parent| (parent.as_str(), next_path.clone())),
-                );
+                pending.extend(parent_set.iter().map(String::as_str));
             }
         }
         if reached.len() == 1 {
@@ -286,7 +278,10 @@ pub fn analyze_rooted_intent_set(
                     .filter(|id| node_ids.contains(*id))
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
-                if endpoint_id(ancestor).is_none() || endpoint_id(descendant).is_none() {
+                if [endpoint_id(ancestor), endpoint_id(descendant)]
+                    .into_iter()
+                    .any(|endpoint| endpoint.is_none_or(|id| !node_ids.contains(id)))
+                {
                     report
                         .external_or_dangling_references
                         .push(assertion.assertion_id.to_string());
@@ -332,7 +327,7 @@ pub fn analyze_rooted_intent_set(
                     owners,
                 });
             }
-            _ => {}
+            PlannedAssertionTarget::Node { .. } => {}
         }
     }
     report.external_or_dangling_references.sort();
@@ -371,6 +366,44 @@ pub fn analyze_rooted_intent_set(
         && report.external_or_dangling_references.is_empty()
         && report.node_closure.len() == node_ids.len();
     report
+}
+
+fn containment_cycles<'a>(
+    parents: &BTreeMap<String, BTreeSet<String>>,
+    nodes: impl Iterator<Item = &'a str>,
+) -> Vec<Vec<String>> {
+    fn visit(
+        node: &str,
+        parents: &BTreeMap<String, BTreeSet<String>>,
+        visiting: &mut Vec<String>,
+        visited: &mut BTreeSet<String>,
+        cycles: &mut BTreeSet<Vec<String>>,
+    ) {
+        if let Some(start) = visiting.iter().position(|item| item == node) {
+            let mut cycle = visiting[start..].to_vec();
+            cycle.sort();
+            cycle.dedup();
+            cycles.insert(cycle);
+            return;
+        }
+        if !visited.insert(node.to_owned()) {
+            return;
+        }
+        visiting.push(node.to_owned());
+        if let Some(parent_set) = parents.get(node) {
+            for parent in parent_set {
+                visit(parent, parents, visiting, visited, cycles);
+            }
+        }
+        visiting.pop();
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut cycles = BTreeSet::new();
+    for node in nodes {
+        visit(node, parents, &mut Vec::new(), &mut visited, &mut cycles);
+    }
+    cycles.into_iter().collect()
 }
 
 fn endpoint_id(endpoint: &AssertionEndpoint) -> Option<&str> {
@@ -522,5 +555,50 @@ mod tests {
         let result = analyze_rooted_intent_set(&mismatched, &context(None));
         assert_eq!(result.applicability, IntentSetApplicability::Indeterminate);
         assert!(!result.is_valid());
+    }
+
+    #[test]
+    fn dangling_non_containment_placement_endpoint_is_invalid() {
+        let mut records = node("plan:root", SEMANTIC_CODEBASE_KIND);
+        records.extend(accepted(
+            "place:missing",
+            serde_json::json!({
+                "kind":"placement",
+                "ancestor":{"planned_element_id":"plan:root"},
+                "descendant":{"planned_element_id":"plan:missing"},
+                "match":"descendant_path",
+                "composition_type_ids":[SEMANTIC_MEMBER_OF],
+                "allowed_intermediate_kinds":["semantic/package"]
+            }),
+        ));
+        let result = report(records);
+        assert_eq!(result.lifecycle, IntentSetLifecycle::Concrete);
+        assert_eq!(
+            result.external_or_dangling_references,
+            vec!["place:missing"]
+        );
+        assert!(!result.is_valid());
+    }
+
+    #[test]
+    fn layered_multiple_parent_graph_is_bounded_and_deterministic() {
+        let mut records = node("plan:root", SEMANTIC_CODEBASE_KIND);
+        let mut previous = vec!["plan:root".to_owned()];
+        for level in 0..12 {
+            let current = [format!("plan:{level}:a"), format!("plan:{level}:b")];
+            for child in &current {
+                records.extend(node(child, "semantic/package"));
+                for parent in &previous {
+                    records.extend(placement(&format!("place:{parent}:{child}"), parent, child));
+                }
+            }
+            previous = current.into_iter().collect();
+        }
+        let first = report(records.clone());
+        let second = report(records);
+        assert_eq!(first, second);
+        assert_eq!(first.node_closure.len(), 25);
+        assert_eq!(first.multiple_parents.len(), 22);
+        assert!(!first.is_valid());
     }
 }

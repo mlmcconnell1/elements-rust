@@ -27,6 +27,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{ErrorKind, MachineError};
 
+#[cfg(test)]
+static SIMULATE_AUTHORITY_WRITE_FAILURE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static SIMULATE_RECEIPT_WRITE_FAILURE: AtomicBool = AtomicBool::new(false);
+
 pub const DEFAULT_V6_AUTHORITY: &str = ".elements/elements.v6.jsonl";
 pub const DEFAULT_V6_OBSERVATIONS: &str = ".elements/elements.observations.jsonl";
 pub const DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS: &str =
@@ -519,10 +524,11 @@ pub fn apply_addition(
         return Err(stale("atomic addition source changed after planning"));
     }
     let mut after = source;
-    if !after.is_empty() && !after.ends_with(b"\n") {
-        after.push(b'\n');
-    }
-    after.extend_from_slice(plan.append_jsonl.as_bytes());
+    append_bytes_checked(
+        &mut after,
+        plan.append_jsonl.as_bytes(),
+        "atomic intent addition authority",
+    )?;
     let mut validation_records = decode_records(&after, &authority_path)?;
     let observations_path = repository_root.join(DEFAULT_V6_OBSERVATIONS);
     if observations_path.is_file() {
@@ -535,6 +541,12 @@ pub fn apply_addition(
     let validation = validate_v6_records(&validation_records);
     if let Some(issue) = validation.issues.first() {
         return Err(invalid(format!("{}: {}", issue.field, issue.message)));
+    }
+    #[cfg(test)]
+    if SIMULATE_AUTHORITY_WRITE_FAILURE.swap(false, Ordering::AcqRel) {
+        return Err(internal(
+            "simulated atomic intent addition authority failure",
+        ));
     }
     crate::merge::write_file(&authority_path, &after)?;
     let receipt = application_receipt(
@@ -685,6 +697,35 @@ fn append_record_bytes<T: Serialize>(bytes: &mut Vec<u8>, record: &T) -> Result<
     bytes.extend_from_slice(&encoded);
     bytes.push(b'\n');
     Ok(())
+}
+
+fn append_bytes_checked(
+    bytes: &mut Vec<u8>,
+    append: &[u8],
+    description: &str,
+) -> Result<(), MachineError> {
+    let separator = usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+    let required = checked_append_size(bytes.len(), append.len(), separator, description)?;
+    bytes
+        .try_reserve(required)
+        .map_err(|_| internal(format!("reserve {description} bytes")))?;
+    if separator == 1 {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(append);
+    Ok(())
+}
+
+fn checked_append_size(
+    current: usize,
+    append: usize,
+    separator: usize,
+    description: &str,
+) -> Result<usize, MachineError> {
+    separator
+        .checked_add(append)
+        .and_then(|required| current.checked_add(required).map(|_| required))
+        .ok_or_else(|| invalid(format!("{description} size overflow")))
 }
 
 fn plan_digest(plan: &AtomicIntentAdditionPlan) -> Result<ContentWitness, MachineError> {
@@ -909,11 +950,13 @@ fn append_receipt(
             ));
         }
     };
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        bytes.push(b'\n');
-    }
-    serde_json::to_writer(&mut bytes, receipt).map_err(|error| internal(error.to_string()))?;
-    bytes.push(b'\n');
+    let mut encoded = serde_json::to_vec(receipt).map_err(|error| internal(error.to_string()))?;
+    encoded.push(b'\n');
+    append_bytes_checked(
+        &mut bytes,
+        &encoded,
+        "atomic intent addition receipt ledger",
+    )?;
     crate::merge::write_file(path, &bytes)
 }
 
@@ -947,6 +990,10 @@ fn acquire_receipt_lock(path: &Path) -> Result<File, MachineError> {
 
 fn should_simulate_receipt_failure() -> bool {
     static FAILED_ONCE: AtomicBool = AtomicBool::new(false);
+    #[cfg(test)]
+    if SIMULATE_RECEIPT_WRITE_FAILURE.swap(false, Ordering::AcqRel) {
+        return true;
+    }
     match std::env::var("ELEMENTS_ATOMIC_INTENT_ADDITION_RECEIPT_FAILURE").as_deref() {
         Ok("always") => true,
         Ok("once") => !FAILED_ONCE.swap(true, Ordering::AcqRel),
@@ -1337,6 +1384,151 @@ mod tests {
         fs::write(&authority, &plan.append_jsonl.as_bytes()[..first_line_end]).unwrap();
         let error = apply_addition(root.path(), &plan).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Conflict);
+    }
+
+    #[test]
+    fn maximum_item_transaction_is_accepted_and_checked_arithmetic_rejects_overflow() {
+        let root = tempdir().unwrap();
+        let proposals = (0..ATOMIC_INTENT_ADDITION_MAX_ITEMS)
+            .map(|index| {
+                proposal(
+                    &format!("plan:max:{index}"),
+                    &format!("assertion-revision:max:{index}:1"),
+                    node(&format!("Node {index}")),
+                )
+            })
+            .collect();
+        let plan = plan_addition(root.path(), request(proposals)).unwrap();
+        assert_eq!(
+            plan.requested_assertions.len(),
+            ATOMIC_INTENT_ADDITION_MAX_ITEMS
+        );
+        assert!(plan.append_jsonl.len() <= ATOMIC_INTENT_ADDITION_MAX_ENCODED_APPEND_BYTES);
+        assert_eq!(
+            checked_append_size(usize::MAX, 1, 0, "test")
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            checked_append_size(0, usize::MAX, 1, "test")
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn transaction_plans_more_than_eighty_seven_correspondence_effects() {
+        const EFFECTS: usize = 88;
+        let root = tempdir().unwrap();
+        let proposals = (0..EFFECTS)
+            .map(|index| {
+                proposal(
+                    &format!("plan:effect:{index}"),
+                    &format!("assertion-revision:effect:{index}:1"),
+                    node(&format!("Effect {index}")),
+                )
+            })
+            .collect::<Vec<_>>();
+        let preview = plan_addition(root.path(), request(proposals.clone())).unwrap();
+        let fixture = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl")
+            .lines()
+            .find_map(|line| match decode_v6_record(line).unwrap() {
+                V6Record::Correspondence(record) => Some(record),
+                _ => None,
+            })
+            .unwrap();
+        let correspondences = preview
+            .requested_assertions
+            .iter()
+            .enumerate()
+            .map(|(index, assertion)| {
+                let mut record = fixture.clone();
+                record.correspondence_id = identity(&format!("correspondence:effect:{index}"));
+                record.revision_id = identity(&format!("correspondence-revision:effect:{index}:1"));
+                record.planned_assertion_id = assertion.assertion_id.clone();
+                record.planned_assertion_revision_id = assertion.id.clone();
+                record.planned_assertion_witness = assertion.content_witness.clone();
+                record.candidates.clear();
+                record.supporting_evidence.clear();
+                record.selected_primary_element_id = None;
+                record.ambiguous = false;
+                record.confidence = None;
+                record.input_witnesses = vec![assertion.content_witness.clone()];
+                record.applicability = assertion.applicability.clone();
+                AtomicIntentCorrespondenceDeclaration { record }
+            })
+            .collect();
+        let plan = plan_addition(
+            root.path(),
+            AtomicIntentAdditionRequest {
+                schema_version: ATOMIC_INTENT_ADDITION_SCHEMA_VERSION.into(),
+                proposals,
+                correspondences,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.derived_correspondences.len(), EFFECTS);
+    }
+
+    #[test]
+    fn malformed_authority_and_simulated_writes_preserve_or_recover_bytes() {
+        let root = tempdir().unwrap();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        let malformed = b"{truncated".to_vec();
+        fs::write(&authority, &malformed).unwrap();
+        let request_a = request(vec![proposal(
+            "plan:a",
+            "assertion-revision:a:1",
+            node("A"),
+        )]);
+        assert_eq!(
+            plan_addition(root.path(), request_a).unwrap_err().kind,
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(&authority).unwrap(), malformed);
+
+        fs::write(&authority, b"").unwrap();
+        let plan = plan_addition(
+            root.path(),
+            request(vec![proposal(
+                "plan:a",
+                "assertion-revision:a:1",
+                node("A"),
+            )]),
+        )
+        .unwrap();
+        SIMULATE_AUTHORITY_WRITE_FAILURE.store(true, Ordering::Release);
+        assert_eq!(
+            apply_addition(root.path(), &plan).unwrap_err().kind,
+            ErrorKind::Internal
+        );
+        assert_eq!(fs::read(&authority).unwrap(), b"");
+        assert!(
+            !root
+                .path()
+                .join(DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS)
+                .exists()
+        );
+
+        SIMULATE_RECEIPT_WRITE_FAILURE.store(true, Ordering::Release);
+        assert_eq!(
+            apply_addition(root.path(), &plan).unwrap_err().kind,
+            ErrorKind::Internal
+        );
+        assert_eq!(fs::read(&authority).unwrap(), plan.append_jsonl.as_bytes());
+        assert!(
+            !root
+                .path()
+                .join(DEFAULT_ATOMIC_INTENT_ADDITION_RECEIPTS)
+                .exists()
+        );
+        assert_eq!(
+            apply_addition(root.path(), &plan).unwrap().status,
+            "recovered_receipt"
+        );
     }
 
     #[test]
