@@ -42,6 +42,7 @@ pub enum OperationId {
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
     ArchitectureIntentSetAddRootPlan,
+    ArchitectureIntentSetReplacePlan,
     ArchitectureIntentSetTransactionApply,
     ArchitectureIntentSetTransactionApprove,
     ArchitectureIntentSetTransactionPlan,
@@ -116,6 +117,7 @@ impl OperationId {
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
             Self::ArchitectureIntentSetAddRootPlan => "architecture.intent_set.add_root.plan",
+            Self::ArchitectureIntentSetReplacePlan => "architecture.intent_set.replace.plan",
             Self::ArchitectureIntentSetTransactionApply => {
                 "architecture.intent_set.transaction.apply"
             }
@@ -207,6 +209,7 @@ impl OperationId {
                 ApplicationService::ArchitectureDecisionGate
             }
             Self::ArchitectureIntentSetAddRootPlan
+            | Self::ArchitectureIntentSetReplacePlan
             | Self::ArchitectureIntentSetTransactionApply
             | Self::ArchitectureIntentSetTransactionApprove
             | Self::ArchitectureIntentSetTransactionPlan => {
@@ -919,6 +922,24 @@ static OPERATIONS: &[OperationDescriptor] = &[
             binding(
                 Transport::Session,
                 "architecture.intent_set.add_root.plan",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentSetReplacePlan,
+        "elements.intent_set_replace.plan.request/1.0",
+        "elements.intent-set-transaction.plan.response/1.0",
+        MutabilityClass::Preview,
+        OperationBounds::intent_set_transaction(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent-set-replace-plan", None),
+            binding(
+                Transport::Session,
+                "architecture.intent_set.replace.plan",
                 None,
             ),
         ],
@@ -1649,6 +1670,7 @@ pub fn capability_document_for(
                         ))
                     }
                     OperationId::ArchitectureIntentSetAddRootPlan
+                    | OperationId::ArchitectureIntentSetReplacePlan
                     | OperationId::ArchitectureIntentSetTransactionPlan
                     | OperationId::ArchitectureIntentSetTransactionApprove
                     | OperationId::ArchitectureIntentSetTransactionApply => {
@@ -2059,6 +2081,7 @@ mod tests {
         "architecture.intent.withdrawal.candidates",
         "architecture.intent.withdrawal.plan",
         "architecture.intent_set.add_root.plan",
+        "architecture.intent_set.replace.plan",
         "architecture.intent_set.transaction.apply",
         "architecture.intent_set.transaction.approve",
         "architecture.intent_set.transaction.plan",
