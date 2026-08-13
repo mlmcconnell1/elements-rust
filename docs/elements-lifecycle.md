@@ -139,6 +139,20 @@ when the placement can use multiple explicit composition types. Use canonical
 JSON input for path intermediate-kind constraints, a composition family, or a
 multi-assertion graph.
 
+To discover candidate direct placements from current reviewed
+planned-to-observed correspondences and current scaffold `source_contains`
+facts, use the read-only advisory planner:
+
+```bash
+elements-rust correspondence containment-plan --repo . --limit 32
+```
+
+Its candidates are never normative intent and it never writes, synchronizes,
+or applies anything. Each result carries the exact correspondence and observed
+containment witnesses. Stale, ambiguous, unmapped, or already-asserted cases
+are excluded and counted. Review a candidate, then copy its `target` into a
+canonical `intent-addition-plan` request for the normal review gate.
+
 Agents can discover the strict request contract and parser-validated examples
 without reading source or submitting an intentionally invalid request:
 

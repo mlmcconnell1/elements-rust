@@ -1107,6 +1107,8 @@ struct PrimaryCorrespondenceCli {
 enum PrimaryCorrespondenceCommand {
     /// List bounded observed candidates without selecting a counterpart.
     Candidates(PrimaryCorrespondenceCandidatesCli),
+    /// Propose read-only intent placement candidates from current reviewed correspondences.
+    ContainmentPlan(PrimaryContainmentPlanCli),
     /// Build a validated v7 planned-correspondence revision from exact paths and IDs.
     PlannedTemplate(Box<PrimaryPlannedCorrespondenceTemplateCli>),
     /// Resolve one planned correspondence against current observations without writing.
@@ -1127,6 +1129,16 @@ enum PrimaryCorrespondenceCommand {
     Approve(PrimaryCorrespondenceApproveCli),
     /// Apply an accepted retained plan with exact compare-and-set validation.
     Apply(PrimaryCorrespondenceApplyCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryContainmentPlanCli {
+    /// Repository containing canonical intent, correspondence, and observation authorities.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Maximum candidate placements returned; omitted and blocked counts remain explicit.
+    #[arg(long, default_value_t = 32, value_parser = parse_primary_limit)]
+    limit: usize,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -5604,6 +5616,34 @@ fn run_primary_correspondence(
                 stdout,
             )
         }
+        PrimaryCorrespondenceCommand::ContainmentPlan(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let dataset = arch_app::change_provider::load_composed_v6_workflow_dataset(
+                &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+                &root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+                &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+            )?;
+            let request = default_reconcile_request(&root)?;
+            let arch_app::workflow_v6::WorkflowOperationRequest::Reconcile {
+                applicability,
+                snapshot,
+                ..
+            } = request.operation
+            else {
+                return Err(invalid(
+                    "default reconciliation request was not a reconcile operation",
+                ));
+            };
+            write_primary_json(
+                &containment_placement_candidates(
+                    &dataset.v6_records,
+                    &applicability,
+                    &snapshot,
+                    options.limit,
+                ),
+                stdout,
+            )
+        }
         PrimaryCorrespondenceCommand::PlannedTemplate(options) => {
             let revision =
                 build_primary_planned_correspondence_template(options, working_directory)?;
@@ -5840,6 +5880,254 @@ fn run_primary_correspondence(
                 stdout,
             )
         }
+    }
+}
+
+fn containment_placement_candidates(
+    records: &[arch_schema::V6Record],
+    applicability: &arch_schema::ApplicabilityContext,
+    snapshot: &arch_schema::SnapshotWitness,
+    limit: usize,
+) -> serde_json::Value {
+    let mut assertions = BTreeMap::new();
+    let mut observed = BTreeMap::new();
+    let mut relationships = BTreeMap::new();
+    for record in records {
+        match record {
+            arch_schema::V6Record::PlannedAssertion(value) => {
+                let replace = assertions.get(value.assertion_id.as_str()).is_none_or(
+                    |current: &&arch_schema::PlannedArchitectureAssertion| {
+                        (value.revision, value.id.as_str())
+                            > (current.revision, current.id.as_str())
+                    },
+                );
+                if replace {
+                    assertions.insert(value.assertion_id.as_str(), value);
+                }
+            }
+            arch_schema::V6Record::ObservedElement(value) => {
+                let replace = observed.get(value.id.as_str()).is_none_or(
+                    |current: &&arch_schema::ObservedElementRecord| {
+                        (value.recorded_at.as_str(), value.revision_id.as_str())
+                            > (current.recorded_at.as_str(), current.revision_id.as_str())
+                    },
+                );
+                if replace {
+                    observed.insert(value.id.as_str(), value);
+                }
+            }
+            arch_schema::V6Record::ObservedRelationship(value) => {
+                let replace = relationships.get(value.id.as_str()).is_none_or(
+                    |current: &&arch_schema::ObservedRelationshipRecord| {
+                        (value.recorded_at.as_str(), value.revision_id.as_str())
+                            > (current.recorded_at.as_str(), current.revision_id.as_str())
+                    },
+                );
+                if replace {
+                    relationships.insert(value.id.as_str(), value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let assertion_by_revision = assertions
+        .values()
+        .map(|value| (value.id.as_str(), *value))
+        .collect::<BTreeMap<_, _>>();
+    let intent_roots = assertions
+        .values()
+        .filter(|value| {
+            value.lifecycle == arch_schema::AssertionLifecycle::Accepted
+                && matches!(
+                    &value.target,
+                    arch_schema::PlannedAssertionTarget::Node { element_kind, .. }
+                        if element_kind.as_str() == "semantic/codebase"
+                )
+        })
+        .map(|value| value.assertion_id.as_str())
+        .collect::<Vec<_>>();
+    let mut correspondences = BTreeMap::new();
+    for value in records.iter().filter_map(|record| match record {
+        arch_schema::V6Record::Correspondence(value) => Some(value),
+        _ => None,
+    }) {
+        if assertion_by_revision.contains_key(value.planned_assertion_revision_id.as_str()) {
+            let replace = correspondences
+                .get(value.planned_assertion_revision_id.as_str())
+                .is_none_or(|current: &&arch_schema::CorrespondenceRevision| {
+                    (
+                        value.revision,
+                        value.recorded_at.as_str(),
+                        value.revision_id.as_str(),
+                    ) > (
+                        current.revision,
+                        current.recorded_at.as_str(),
+                        current.revision_id.as_str(),
+                    )
+                });
+            if replace {
+                correspondences.insert(value.planned_assertion_revision_id.as_str(), value);
+            }
+        }
+    }
+    let existing = assertions
+        .values()
+        .filter_map(|value| match &value.target {
+            arch_schema::PlannedAssertionTarget::Placement {
+                ancestor,
+                descendant,
+                ..
+            } if value.lifecycle == arch_schema::AssertionLifecycle::Accepted => {
+                match (
+                    endpoint_planned_element_id(ancestor),
+                    endpoint_planned_element_id(descendant),
+                ) {
+                    (Some(ancestor), Some(descendant)) => Some((ancestor, descendant)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let reviewed = correspondences
+        .values()
+        .filter_map(|value| {
+            let assertion =
+                assertion_by_revision.get(value.planned_assertion_revision_id.as_str())?;
+            let selected = value.selected_primary_element_id.as_ref()?;
+            let observed = observed.get(selected.as_str())?;
+            let selected_is_current_compatible = value.candidates.iter().any(|candidate| {
+                candidate.observed_element_id == *selected
+                    && candidate.observed_state_witness == observed.content_witness
+                    && candidate.disposition
+                        == arch_schema::CorrespondenceCandidateDisposition::Compatible
+            });
+            (assertion.lifecycle == arch_schema::AssertionLifecycle::Accepted
+                && value.snapshot == *snapshot
+                && observed.snapshot == *snapshot
+                && !value.ambiguous
+                && selected_is_current_compatible
+                && value.applicability.project_id == applicability.project_id
+                && observed.applicability.project_id == applicability.project_id)
+                .then_some((
+                    assertion.assertion_id.as_str(),
+                    selected.clone(),
+                    *value,
+                    *observed,
+                ))
+        })
+        .collect::<Vec<_>>();
+    let planned_by_observed = reviewed.iter().fold(
+        BTreeMap::<&str, Vec<&str>>::new(),
+        |mut result, (planned, observed, _, _)| {
+            result.entry(observed.as_str()).or_default().push(*planned);
+            result
+        },
+    );
+    let mut candidates = Vec::new();
+    let mut skipped_existing = 0_u32;
+    let mut skipped_unmapped = 0_u32;
+    let root_binding_status = match intent_roots.len() {
+        0 => "rootless_intent",
+        1 => "bound",
+        _ => "multiple_intent_roots",
+    };
+    if root_binding_status != "bound" {
+        return serde_json::json!({
+            "schema_version": "elements.intent_containment_candidates/1.0",
+            "status": "no_candidates_unbound_intent_root",
+            "requires_human_review": true,
+            "source_is_observed_advisory_not_normative_intent": true,
+            "root_binding_status": root_binding_status,
+            "candidates": []
+        });
+    }
+    for relationship in relationships.values().filter(|value| {
+        value.relationship_type_id.as_str() == "elements.core/source_contains"
+            && value.snapshot == *snapshot
+            && value.applicability.project_id == applicability.project_id
+    }) {
+        let (Some(ancestor_candidates), Some(descendant_candidates)) = (
+            planned_by_observed.get(relationship.source_element_id.as_str()),
+            planned_by_observed.get(relationship.target_element_id.as_str()),
+        ) else {
+            skipped_unmapped = skipped_unmapped.saturating_add(1);
+            continue;
+        };
+        if ancestor_candidates.len() != 1 || descendant_candidates.len() != 1 {
+            skipped_unmapped = skipped_unmapped.saturating_add(1);
+            continue;
+        }
+        let ancestor = ancestor_candidates[0];
+        let descendant = descendant_candidates[0];
+        if ancestor == descendant || existing.contains(&(ancestor, descendant)) {
+            skipped_existing = skipped_existing.saturating_add(1);
+            continue;
+        }
+        let ancestor_evidence = reviewed
+            .iter()
+            .find(|(id, _, _, _)| *id == ancestor)
+            .expect("mapped ancestor");
+        let descendant_evidence = reviewed
+            .iter()
+            .find(|(id, _, _, _)| *id == descendant)
+            .expect("mapped descendant");
+        candidates.push(serde_json::json!({
+            "target": {
+                "kind": "placement",
+                "ancestor": {"planned_element_id": ancestor},
+                "descendant": {"planned_element_id": descendant},
+                "match": "direct",
+                "composition_type_ids": ["elements.core/semantic_member_of"]
+            },
+            "observed_source_contains": {
+                "relationship_id": relationship.id,
+                "relationship_revision_id": relationship.revision_id,
+                "content_witness": relationship.content_witness,
+                "source_element_id": relationship.source_element_id,
+                "target_element_id": relationship.target_element_id
+            },
+            "correspondence_evidence": [
+                {"planned_assertion_id": ancestor, "correspondence_revision_id": ancestor_evidence.2.revision_id, "content_witness": ancestor_evidence.2.content_witness},
+                {"planned_assertion_id": descendant, "correspondence_revision_id": descendant_evidence.2.revision_id, "content_witness": descendant_evidence.2.content_witness}
+            ],
+            "requires_human_review": true,
+            "next_step": "Copy this target into canonical intent-addition-plan JSON and submit it to the existing architecture review gate."
+        }));
+    }
+    candidates.sort_by(|left, right| {
+        left["target"]["ancestor"]["planned_element_id"]
+            .as_str()
+            .cmp(&right["target"]["ancestor"]["planned_element_id"].as_str())
+            .then_with(|| {
+                left["target"]["descendant"]["planned_element_id"]
+                    .as_str()
+                    .cmp(&right["target"]["descendant"]["planned_element_id"].as_str())
+            })
+    });
+    let total_candidate_count = candidates.len();
+    candidates.truncate(limit);
+    serde_json::json!({
+        "schema_version": "elements.intent_containment_candidates/1.0",
+        "status": "candidates_only_no_intent_mutation",
+        "requires_human_review": true,
+        "source_is_observed_advisory_not_normative_intent": true,
+        "root_binding_status": root_binding_status,
+        "snapshot": snapshot,
+        "returned_candidate_count": candidates.len(),
+        "omitted_candidate_count": total_candidate_count.saturating_sub(candidates.len()),
+        "skipped_existing_placement_count": skipped_existing,
+        "skipped_unmapped_or_ineligible_source_contains_count": skipped_unmapped,
+        "candidates": candidates
+    })
+}
+
+fn endpoint_planned_element_id(endpoint: &arch_schema::AssertionEndpoint) -> Option<&str> {
+    match endpoint {
+        arch_schema::AssertionEndpoint::PlannedElement(value) => {
+            Some(value.planned_element_id.as_str())
+        }
+        arch_schema::AssertionEndpoint::Selector(_) => None,
     }
 }
 
@@ -9731,6 +10019,36 @@ mod tests {
         assert!(
             PrimaryCli::try_parse_from(["elements-rust", "summary", "data.jsonl"]).is_err(),
             "canonical commands must not accept a positional scaffold"
+        );
+    }
+
+    #[test]
+    fn containment_candidate_planner_is_a_bounded_correspondence_subcommand() {
+        assert!(matches!(
+            PrimaryCli::try_parse_from([
+                "elements-rust",
+                "correspondence",
+                "containment-plan",
+                "--repo",
+                "fixture",
+                "--limit",
+                "2",
+            ])
+            .unwrap()
+            .command,
+            PrimaryCommand::Correspondence(PrimaryCorrespondenceCli {
+                command: PrimaryCorrespondenceCommand::ContainmentPlan(_)
+            })
+        ));
+        assert!(
+            PrimaryCli::try_parse_from([
+                "elements-rust",
+                "correspondence",
+                "containment-plan",
+                "--limit",
+                "0",
+            ])
+            .is_err()
         );
     }
 
