@@ -394,6 +394,25 @@ fn validate_replacement_assertions(
     let mut assertion_ids = BTreeSet::new();
     let mut revision_ids = BTreeSet::new();
     for assertion in &assertions {
+        let record = V6Record::PlannedAssertion(assertion.clone());
+        if let Some(issue) = record.validate().issues.first() {
+            return Err(invalid(format!(
+                "replacement assertion {} {}: {}",
+                issue.record_id, issue.field, issue.message
+            )));
+        }
+        let computed_witness = compute_v6_content_witness(&record).map_err(|error| {
+            invalid(format!(
+                "compute replacement assertion {} witness: {error}",
+                assertion.id
+            ))
+        })?;
+        if assertion.content_witness != computed_witness {
+            return Err(invalid(format!(
+                "replacement assertion {} content witness does not match canonical content",
+                assertion.id
+            )));
+        }
         if assertion.revision != 1
             || !assertion_ids.insert(assertion.assertion_id.to_string())
             || existing_assertion_ids.contains(assertion.assertion_id.as_str())
@@ -842,6 +861,37 @@ mod tests {
         assert_eq!(report.roots, vec!["plan:new-root"]);
         assert!(report.node_closure.contains(&"plan:new-node".to_owned()));
         assert!(!report.node_closure.contains(&"plan:old-node".to_owned()));
+    }
+
+    #[test]
+    fn replacement_rejects_tampered_assertion_witness_during_planning() {
+        let root = tempfile::tempdir().unwrap();
+        write_records(&root, &old_set());
+        let mut replacement = request();
+        let mut replacement_node = node("plan:new-node", "revision:new-node:1", "semantic:package");
+        replacement_node.content_witness = witness('f');
+        replacement.replacement_assertions = vec![replacement_node];
+
+        let error = plan_replace(root.path(), &replacement).unwrap_err();
+
+        assert!(error.message.contains("content_witness"));
+    }
+
+    #[test]
+    fn replacement_rejects_malformed_assertion_during_planning() {
+        let root = tempfile::tempdir().unwrap();
+        write_records(&root, &old_set());
+        let mut replacement = request();
+        let mut replacement_node = node("plan:new-node", "revision:new-node:1", "semantic:package");
+        replacement_node.schema_version = "elements.planned-assertion/unsupported".into();
+        replacement_node.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(replacement_node.clone()))
+                .unwrap();
+        replacement.replacement_assertions = vec![replacement_node];
+
+        let error = plan_replace(root.path(), &replacement).unwrap_err();
+
+        assert!(error.message.contains("schema_version"));
     }
 
     #[test]
