@@ -1,0 +1,480 @@
+//! Read-only derivation of a proposed Specification 7.2 as-built baseline.
+
+use std::{fs, path::Path};
+
+use elements_schema::{
+    ASSERTION_BASIS_SCHEMA_VERSION, ApplicabilityContext, AsBuiltAssertionBasis, AssertionBasis,
+    AssertionBasisRecord, AssertionBasisScope, AssertionEndpoint, AssertionLifecycle,
+    ContentWitness, DirectRealization, PlacementMatch, PlannedArchitectureAssertion,
+    PlannedAssertionTarget, PlannedElementEndpoint, RelationshipTypeId, SnapshotWitness,
+    V6_PLANNED_ASSERTION_SCHEMA_VERSION, V6Identity, V6Provenance, V6ProvenanceKind, V6Record,
+    compute_assertion_basis_witness, compute_v6_content_witness, decode_v6_record,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{ErrorKind, MachineError, scaffold::DEFAULT_OBSERVATIONS_OUTPUT};
+
+pub const AS_BUILT_BASELINE_PLAN_SCHEMA_VERSION: &str = "elements.as-built-baseline-plan/1.0";
+pub const MAX_AS_BUILT_BASELINE_ASSERTIONS: usize = 256;
+
+/// Versioned derivation policy. Every source category is explicit rather than
+/// inferred from a missing field.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsBuiltDerivationPolicy {
+    pub policy_id: V6Identity,
+    pub policy_version: V6Identity,
+    pub source_scope: AssertionBasisScope,
+}
+
+/// Exact caller-selected identities for one no-write baseline plan.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsBuiltBaselineRequest {
+    pub schema_version: String,
+    pub plan_id: V6Identity,
+    pub root_assertion_id: V6Identity,
+    pub root_revision_id: V6Identity,
+    pub recorded_at: V6Identity,
+    pub policy: AsBuiltDerivationPolicy,
+}
+
+/// One deliberate omission from the bounded structural baseline.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AsBuiltBaselineOmission {
+    pub observed_element_id: String,
+    pub reason: &'static str,
+}
+
+/// Complete, source-bound, read-only proposal for a future reviewed bootstrap.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AsBuiltBaselinePlan {
+    pub schema_version: &'static str,
+    pub record_type: &'static str,
+    pub plan_id: V6Identity,
+    pub source_snapshot: SnapshotWitness,
+    pub source_content_witness: ContentWitness,
+    pub policy: AsBuiltDerivationPolicy,
+    pub assertions: Vec<PlannedArchitectureAssertion>,
+    pub basis_records: Vec<AssertionBasisRecord>,
+    pub omissions: Vec<AsBuiltBaselineOmission>,
+    pub effect_manifest: Vec<V6Identity>,
+    pub plan_digest: ContentWitness,
+}
+
+/// Plans a deterministic as-built rooted intent graph from current persisted
+/// observations without writing any authority or ledger.
+///
+/// # Errors
+///
+/// Returns a machine error for missing, malformed, mixed-snapshot, ambiguous,
+/// unsupported, or oversized observations, or invalid request metadata.
+pub fn plan_as_built_baseline(
+    repository_root: &Path,
+    request: &AsBuiltBaselineRequest,
+) -> Result<AsBuiltBaselinePlan, MachineError> {
+    validate_request(request)?;
+    let path = repository_root.join(DEFAULT_OBSERVATIONS_OUTPUT);
+    let bytes = fs::read(&path)
+        .map_err(|error| crate::io_machine_error("read as-built observations", &path, &error))?;
+    let records = decode_records(&bytes, &path)?;
+    plan_from_observations(records, request)
+}
+
+#[allow(clippy::too_many_lines)] // Proposal construction keeps all deterministic effects visible together.
+fn plan_from_observations(
+    records: Vec<V6Record>,
+    request: &AsBuiltBaselineRequest,
+) -> Result<AsBuiltBaselinePlan, MachineError> {
+    let mut elements = records
+        .into_iter()
+        .filter_map(|record| match record {
+            V6Record::ObservedElement(value) => Some(value),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    elements.sort_by(|left, right| left.id.cmp(&right.id));
+    if elements.is_empty() {
+        return Err(invalid("as-built planning requires observed elements"));
+    }
+    let snapshot = elements[0].snapshot.clone();
+    if elements.iter().any(|element| element.snapshot != snapshot) {
+        return Err(invalid(
+            "as-built planning requires one exact observation snapshot",
+        ));
+    }
+    let roots = elements
+        .iter()
+        .filter(|element| element.element_kind.as_str() == "codebase")
+        .collect::<Vec<_>>();
+    if roots.len() != 1 {
+        return Err(invalid(
+            "as-built planning requires exactly one observed codebase root",
+        ));
+    }
+    if elements.len().saturating_mul(2).saturating_sub(1) > MAX_AS_BUILT_BASELINE_ASSERTIONS {
+        return Err(invalid(
+            "as-built observation population exceeds assertion bound",
+        ));
+    }
+    let project_id = roots[0].applicability.project_id.clone();
+    if elements
+        .iter()
+        .any(|element| element.applicability.project_id != project_id)
+    {
+        return Err(invalid(
+            "as-built observations disagree on project identity",
+        ));
+    }
+
+    let suffix = &snapshot.content_witness.as_str()[7..19];
+    let mut assertions = Vec::with_capacity(elements.len());
+    let mut bases = Vec::with_capacity(elements.len());
+    let mut manifest = Vec::with_capacity(elements.len());
+    let observed_root_id = roots[0].id.clone();
+    let root = planned_node(
+        request.root_assertion_id.clone(),
+        request.root_revision_id.clone(),
+        request,
+        roots[0].applicability.clone(),
+        "Observed codebase",
+        V6Identity::new("semantic/codebase").expect("static identity"),
+    )?;
+    manifest.push(root.id.clone());
+    bases.push(as_built_basis(
+        &root,
+        observed_root_id.clone(),
+        request,
+        &snapshot,
+    )?);
+    assertions.push(root);
+    for element in elements
+        .into_iter()
+        .filter(|element| element.id != observed_root_id)
+    {
+        let assertion_id = V6Identity::new(format!(
+            "{}:observed:{}:{suffix}",
+            request.plan_id, element.id
+        ))
+        .map_err(|error| invalid(format!("derive assertion identity: {error}")))?;
+        let revision_id = V6Identity::new(format!("{assertion_id}:revision:1"))
+            .map_err(|error| invalid(format!("derive assertion revision identity: {error}")))?;
+        let name = element
+            .name
+            .clone()
+            .unwrap_or_else(|| element.id.to_string());
+        let assertion = planned_node(
+            assertion_id,
+            revision_id,
+            request,
+            element.applicability.clone(),
+            &name,
+            element.element_kind.clone(),
+        )?;
+        manifest.push(assertion.id.clone());
+        bases.push(as_built_basis(
+            &assertion,
+            element.id.clone(),
+            request,
+            &snapshot,
+        )?);
+        let placement = planned_placement(
+            &request.root_assertion_id,
+            assertion.assertion_id.clone(),
+            request,
+            element.applicability.clone(),
+        )?;
+        manifest.push(placement.id.clone());
+        bases.push(as_built_basis(&placement, element.id, request, &snapshot)?);
+        assertions.push(assertion);
+        assertions.push(placement);
+    }
+    let mut plan = AsBuiltBaselinePlan {
+        schema_version: AS_BUILT_BASELINE_PLAN_SCHEMA_VERSION,
+        record_type: "as_built_baseline_plan",
+        plan_id: request.plan_id.clone(),
+        source_snapshot: snapshot.clone(),
+        source_content_witness: snapshot.content_witness.clone(),
+        policy: request.policy.clone(),
+        assertions,
+        basis_records: bases,
+        omissions: Vec::new(),
+        effect_manifest: manifest,
+        plan_digest: zero_witness(),
+    };
+    plan.plan_digest = plan_witness(&plan)?;
+    Ok(plan)
+}
+
+fn planned_node(
+    assertion_id: V6Identity,
+    revision_id: V6Identity,
+    request: &AsBuiltBaselineRequest,
+    applicability: ApplicabilityContext,
+    name: &str,
+    kind: V6Identity,
+) -> Result<PlannedArchitectureAssertion, MachineError> {
+    let mut record = PlannedArchitectureAssertion {
+        schema_version: V6_PLANNED_ASSERTION_SCHEMA_VERSION.into(),
+        record_type: "planned_architecture_assertion".into(),
+        id: revision_id,
+        assertion_id,
+        revision: 1,
+        content_witness: zero_witness(),
+        recorded_at: request.recorded_at.clone(),
+        project_id: applicability.project_id.clone(),
+        lifecycle: AssertionLifecycle::Proposed,
+        applicability,
+        provenance: V6Provenance {
+            kind: V6ProvenanceKind::Derived,
+            actor: V6Identity::new("elements:as-built-planner").expect("static identity"),
+            authority_witness: None,
+        },
+        rationale: "structurally derived from the selected scaffold snapshot".into(),
+        target: PlannedAssertionTarget::Node {
+            name: V6Identity::new(name)
+                .map_err(|error| invalid(format!("observed name: {error}")))?,
+            description: None,
+            element_kind: kind,
+            direct_realization: DirectRealization::Permitted,
+        },
+        realization_work_refs: vec![],
+        lifecycle_decision: None,
+    };
+    record.content_witness =
+        compute_v6_content_witness(&V6Record::PlannedAssertion(record.clone()))
+            .map_err(|error| invalid(error.to_string()))?;
+    Ok(record)
+}
+
+fn planned_placement(
+    root_assertion_id: &V6Identity,
+    child_assertion_id: V6Identity,
+    request: &AsBuiltBaselineRequest,
+    applicability: ApplicabilityContext,
+) -> Result<PlannedArchitectureAssertion, MachineError> {
+    let assertion_id = V6Identity::new(format!("{child_assertion_id}:membership"))
+        .map_err(|error| invalid(format!("derive placement identity: {error}")))?;
+    let mut record = PlannedArchitectureAssertion {
+        schema_version: V6_PLANNED_ASSERTION_SCHEMA_VERSION.into(),
+        record_type: "planned_architecture_assertion".into(),
+        id: V6Identity::new(format!("{assertion_id}:revision:1"))
+            .map_err(|error| invalid(format!("derive placement revision identity: {error}")))?,
+        assertion_id,
+        revision: 1,
+        content_witness: zero_witness(),
+        recorded_at: request.recorded_at.clone(),
+        project_id: applicability.project_id.clone(),
+        lifecycle: AssertionLifecycle::Proposed,
+        applicability,
+        provenance: V6Provenance {
+            kind: V6ProvenanceKind::Derived,
+            actor: V6Identity::new("elements:as-built-planner").expect("static identity"),
+            authority_witness: None,
+        },
+        rationale: "structurally derived containment under the observed codebase root".into(),
+        target: PlannedAssertionTarget::Placement {
+            ancestor: AssertionEndpoint::PlannedElement(PlannedElementEndpoint {
+                planned_element_id: root_assertion_id.clone(),
+            }),
+            descendant: AssertionEndpoint::PlannedElement(PlannedElementEndpoint {
+                planned_element_id: child_assertion_id,
+            }),
+            match_semantics: PlacementMatch::Direct,
+            composition_type_ids: vec![
+                RelationshipTypeId::new("elements.core/semantic_member_of")
+                    .expect("static relationship"),
+            ],
+            composition_family_id: None,
+            allowed_intermediate_kinds: vec![],
+            prohibited_intermediate_kinds: vec![],
+        },
+        realization_work_refs: vec![],
+        lifecycle_decision: None,
+    };
+    record.content_witness =
+        compute_v6_content_witness(&V6Record::PlannedAssertion(record.clone()))
+            .map_err(|error| invalid(error.to_string()))?;
+    Ok(record)
+}
+
+fn as_built_basis(
+    assertion: &PlannedArchitectureAssertion,
+    observed_element_id: V6Identity,
+    request: &AsBuiltBaselineRequest,
+    snapshot: &SnapshotWitness,
+) -> Result<AssertionBasisRecord, MachineError> {
+    let mut record = AssertionBasisRecord {
+        schema_version: ASSERTION_BASIS_SCHEMA_VERSION.into(),
+        record_type: "assertion_basis".into(),
+        id: V6Identity::new(format!("basis:{}", assertion.id))
+            .map_err(|error| invalid(error.to_string()))?,
+        assertion_id: assertion.assertion_id.clone(),
+        assertion_revision_id: assertion.id.clone(),
+        content_witness: zero_witness(),
+        recorded_at: request.recorded_at.clone(),
+        basis: AssertionBasis::AsBuilt(Box::new(AsBuiltAssertionBasis {
+            scaffold_snapshot: snapshot.clone(),
+            derivation_policy_id: request.policy.policy_id.clone(),
+            derivation_policy_version: request.policy.policy_version.clone(),
+            source_scope: request.policy.source_scope.clone(),
+            observed_element_ids: vec![observed_element_id],
+        })),
+    };
+    record.content_witness = compute_assertion_basis_witness(&record).map_err(invalid)?;
+    Ok(record)
+}
+
+fn validate_request(request: &AsBuiltBaselineRequest) -> Result<(), MachineError> {
+    if request.schema_version != AS_BUILT_BASELINE_PLAN_SCHEMA_VERSION {
+        return Err(invalid("unsupported as-built baseline request schema"));
+    }
+    Ok(())
+}
+
+fn decode_records(bytes: &[u8], path: &Path) -> Result<Vec<V6Record>, MachineError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| invalid(format!("{} is not UTF-8: {error}", path.display())))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            decode_v6_record(line)
+                .map_err(|error| invalid(format!("decode {}: {error}", path.display())))
+        })
+        .collect()
+}
+
+fn plan_witness(plan: &AsBuiltBaselinePlan) -> Result<ContentWitness, MachineError> {
+    let mut value = serde_json::to_value(plan).map_err(|error| invalid(error.to_string()))?;
+    if let serde_json::Value::Object(object) = &mut value {
+        object.remove("plan_digest");
+    }
+    let bytes = serde_json::to_vec(&value).map_err(|error| invalid(error.to_string()))?;
+    ContentWitness::new(format!(
+        "sha256:{:x}",
+        Sha256::digest(
+            [
+                b"elements.as-built-baseline-plan/1\0".as_slice(),
+                bytes.as_slice()
+            ]
+            .concat()
+        )
+    ))
+    .map_err(|error| invalid(error.to_string()))
+}
+
+fn zero_witness() -> ContentWitness {
+    ContentWitness::new(format!("sha256:{}", "0".repeat(64))).expect("valid witness")
+}
+fn invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message.into(), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(value: &str) -> V6Identity {
+        V6Identity::new(value).unwrap()
+    }
+    fn request() -> AsBuiltBaselineRequest {
+        AsBuiltBaselineRequest {
+            schema_version: AS_BUILT_BASELINE_PLAN_SCHEMA_VERSION.into(),
+            plan_id: id("baseline:demo"),
+            root_assertion_id: id("assertion:root"),
+            root_revision_id: id("assertion-revision:root:1"),
+            recorded_at: id("2026-08-13T00:00:00Z"),
+            policy: AsBuiltDerivationPolicy {
+                policy_id: id("policy:structural"),
+                policy_version: id("1.0"),
+                source_scope: AssertionBasisScope {
+                    scope_id: id("scope:repo"),
+                    production_sources: id("include"),
+                    tests: id("exclude"),
+                    generated_code: id("exclude"),
+                    third_party_code: id("exclude"),
+                    unsupported_languages: id("omit"),
+                    path_patterns: vec![id("src/**")],
+                },
+            },
+        }
+    }
+
+    fn observations() -> Vec<V6Record> {
+        let mut api = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl")
+            .lines()
+            .filter_map(|line| decode_v6_record(line).ok())
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        let mut root = api.clone();
+        root.id = id("el:codebase");
+        root.revision_id = id("observed-element:codebase:1");
+        root.element_kind = id("codebase");
+        root.name = Some("Codebase".into());
+        root.content_witness =
+            compute_v6_content_witness(&V6Record::ObservedElement(root.clone())).unwrap();
+        api.content_witness =
+            compute_v6_content_witness(&V6Record::ObservedElement(api.clone())).unwrap();
+        vec![
+            V6Record::ObservedElement(root),
+            V6Record::ObservedElement(api),
+        ]
+    }
+
+    #[test]
+    fn plan_is_deterministic_rooted_and_does_not_require_authority_bytes() {
+        let first = plan_from_observations(observations(), &request()).unwrap();
+        let second = plan_from_observations(observations(), &request()).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.assertions.len(), 3);
+        assert_eq!(first.basis_records.len(), 3);
+        assert!(
+            first
+                .assertions
+                .iter()
+                .all(|value| value.lifecycle == AssertionLifecycle::Proposed)
+        );
+        assert!(
+            first
+                .assertions
+                .iter()
+                .any(|value| matches!(value.target, PlannedAssertionTarget::Placement { .. }))
+        );
+        assert!(
+            first
+                .basis_records
+                .iter()
+                .all(|value| matches!(value.basis, AssertionBasis::AsBuilt(_)))
+        );
+    }
+
+    #[test]
+    fn mixed_snapshots_are_rejected_before_a_plan_exists() {
+        let mut values = observations();
+        let V6Record::ObservedElement(value) = &mut values[1] else {
+            unreachable!()
+        };
+        value.snapshot.snapshot_id = id("snapshot:other");
+        value.content_witness =
+            compute_v6_content_witness(&V6Record::ObservedElement(value.clone())).unwrap();
+        assert!(
+            plan_from_observations(values, &request())
+                .unwrap_err()
+                .message
+                .contains("one exact observation snapshot")
+        );
+    }
+
+    #[test]
+    fn policy_bytes_are_part_of_the_source_bound_plan_digest() {
+        let original = plan_from_observations(observations(), &request()).unwrap();
+        let mut changed_request = request();
+        changed_request.policy.policy_version = id("2.0");
+        let changed = plan_from_observations(observations(), &changed_request).unwrap();
+        assert_ne!(original.plan_digest, changed.plan_digest);
+    }
+}
