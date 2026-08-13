@@ -374,6 +374,15 @@ fn invalid(message: impl Into<String>) -> MachineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        as_built_bootstrap::{AsBuiltBootstrapAttribution, plan_as_built_bootstrap},
+        assertion_basis_store::DEFAULT_ASSERTION_BASIS_STORE,
+        intent_set_transaction_gate::{
+            DEFAULT_V6_AUTHORITY, IntentSetApplyInput, IntentSetDecisionInput, apply_approved,
+            record_decision, retain_plan,
+        },
+    };
+    use elements_schema::IntentSetDecisionDisposition;
 
     fn id(value: &str) -> V6Identity {
         V6Identity::new(value).unwrap()
@@ -476,5 +485,64 @@ mod tests {
         changed_request.policy.policy_version = id("2.0");
         let changed = plan_from_observations(observations(), &changed_request).unwrap();
         assert_ne!(original.plan_digest, changed.plan_digest);
+    }
+
+    #[test]
+    fn bootstrap_package_is_reviewed_and_applied_with_matching_basis_records() {
+        let root = tempfile::tempdir().unwrap();
+        let baseline = plan_from_observations(observations(), &request()).unwrap();
+        let actor = id("user:architect");
+        let package = plan_as_built_bootstrap(
+            root.path(),
+            &baseline,
+            &AsBuiltBootstrapAttribution {
+                actor: actor.clone(),
+                authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64)))
+                    .unwrap(),
+                decided_at: id("2026-08-13T12:00:00Z"),
+                rationale: id("review:as-built-baseline"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            package.v6_transaction.operation,
+            elements_schema::IntentSetTransactionOperation::Bootstrap
+        );
+        assert_eq!(package.basis_records.len(), baseline.assertions.len());
+        retain_plan(root.path(), &package.v6_transaction).unwrap();
+        record_decision(
+            root.path(),
+            &package.v6_transaction,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Accept,
+                actor: actor.clone(),
+                reason: "reviewed complete as-built baseline".into(),
+                decided_at: id("2026-08-13T12:01:00Z"),
+            },
+        )
+        .unwrap();
+        apply_approved(
+            root.path(),
+            &package.v6_transaction,
+            &IntentSetApplyInput {
+                actor,
+                applied_at: id("2026-08-13T12:02:00Z"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.path().join(DEFAULT_V6_AUTHORITY))
+                .unwrap()
+                .lines()
+                .count(),
+            baseline.assertions.len()
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join(DEFAULT_ASSERTION_BASIS_STORE))
+                .unwrap()
+                .lines()
+                .count(),
+            baseline.basis_records.len()
+        );
     }
 }

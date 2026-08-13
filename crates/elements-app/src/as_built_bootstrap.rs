@@ -8,7 +8,7 @@ use elements_schema::{
     IntentSetEffectOperation, IntentSetTransactionOperation, IntentSetTransactionPlan, V6Identity,
     V6Record, compute_assertion_basis_witness, compute_v6_content_witness, decode_v6_record,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -24,12 +24,23 @@ pub const AS_BUILT_BOOTSTRAP_PLAN_SCHEMA_VERSION: &str = "elements.as-built-boot
 
 /// Review attribution fixed into the accepted assertion revisions before the
 /// normal intent-set transaction is retained.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AsBuiltBootstrapAttribution {
     pub actor: V6Identity,
     pub authority_witness: ContentWitness,
     pub decided_at: V6Identity,
     pub rationale: V6Identity,
+}
+
+/// Inputs for a fully repository-derived bootstrap package. Keeping the
+/// baseline request here makes the CLI and session operation self-contained:
+/// callers cannot substitute an unverified serialized baseline proposal.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AsBuiltBootstrapRequest {
+    pub baseline: crate::as_built_baseline::AsBuiltBaselineRequest,
+    pub attribution: AsBuiltBootstrapAttribution,
 }
 
 /// Complete no-write bootstrap package. The basis records are deliberately
@@ -43,6 +54,22 @@ pub struct AsBuiltBootstrapPlan {
     pub basis_source_content_witness: ContentWitness,
     pub basis_records: Vec<AssertionBasisRecord>,
     pub bootstrap_digest: ContentWitness,
+}
+
+/// Derive a current baseline and translate it immediately into its exact
+/// reviewed bootstrap package without writing either authority.
+///
+/// # Errors
+///
+/// Returns an error when observations, request metadata, or either bootstrap
+/// authority cannot support one complete current package.
+pub fn plan_as_built_bootstrap_request(
+    repository_root: &Path,
+    request: &AsBuiltBootstrapRequest,
+) -> Result<AsBuiltBootstrapPlan, MachineError> {
+    let baseline =
+        crate::as_built_baseline::plan_as_built_baseline(repository_root, &request.baseline)?;
+    plan_as_built_bootstrap(repository_root, &baseline, &request.attribution)
 }
 
 /// Builds the exact accepted v6 append and matching immutable basis records.
@@ -132,10 +159,14 @@ pub fn plan_as_built_bootstrap(
             })
             .collect(),
         correspondence_effects: vec![],
-        affected_revision_ids: accepted
-            .iter()
-            .map(|assertion| assertion.id.clone())
-            .collect(),
+        affected_revision_ids: {
+            let mut ids = accepted
+                .iter()
+                .map(|assertion| assertion.id.clone())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        },
         append_jsonl,
         basis_append_jsonl: canonical_basis_append(&bases)?,
     })?;

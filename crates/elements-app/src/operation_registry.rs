@@ -41,6 +41,7 @@ pub enum OperationId {
     ArchitectureExplain,
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
+    ArchitectureAsBuiltBootstrapPlan,
     ArchitectureIntentSetAddRootPlan,
     ArchitectureIntentSetReplacePlan,
     ArchitectureIntentSetTransactionApply,
@@ -116,6 +117,7 @@ impl OperationId {
             Self::ArchitectureExplain => "architecture.explain",
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
+            Self::ArchitectureAsBuiltBootstrapPlan => "architecture.as_built.bootstrap.plan",
             Self::ArchitectureIntentSetAddRootPlan => "architecture.intent_set.add_root.plan",
             Self::ArchitectureIntentSetReplacePlan => "architecture.intent_set.replace.plan",
             Self::ArchitectureIntentSetTransactionApply => {
@@ -208,7 +210,8 @@ impl OperationId {
             | Self::ArchitectureIntentWithdrawalPlan => {
                 ApplicationService::ArchitectureDecisionGate
             }
-            Self::ArchitectureIntentSetAddRootPlan
+            Self::ArchitectureAsBuiltBootstrapPlan
+            | Self::ArchitectureIntentSetAddRootPlan
             | Self::ArchitectureIntentSetReplacePlan
             | Self::ArchitectureIntentSetTransactionApply
             | Self::ArchitectureIntentSetTransactionApprove
@@ -652,6 +655,24 @@ const fn descriptor(
 
 /// Canonical retained operations in stable operation-ID order.
 static OPERATIONS: &[OperationDescriptor] = &[
+    descriptor(
+        OperationId::ArchitectureAsBuiltBootstrapPlan,
+        "elements.as-built-bootstrap.plan.request/1.0",
+        "elements.as-built-bootstrap.plan.response/1.0",
+        MutabilityClass::Preview,
+        OperationBounds::intent_set_transaction(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "as-built-bootstrap-plan", None),
+            binding(
+                Transport::Session,
+                "architecture.as_built.bootstrap.plan",
+                None,
+            ),
+        ],
+        &[],
+    ),
     descriptor(
         OperationId::ArchitectureAssertionList,
         "elements.architecture.assertion-list.request/1.0",
@@ -1670,7 +1691,8 @@ pub fn capability_document_for(
                             ),
                         ))
                     }
-                    OperationId::ArchitectureIntentSetAddRootPlan
+                    OperationId::ArchitectureAsBuiltBootstrapPlan
+                    | OperationId::ArchitectureIntentSetAddRootPlan
                     | OperationId::ArchitectureIntentSetReplacePlan
                     | OperationId::ArchitectureIntentSetTransactionPlan
                     | OperationId::ArchitectureIntentSetTransactionApprove
@@ -1857,12 +1879,12 @@ pub fn capability_document_for(
             },
             CapabilityRecipe {
                 recipe_id: "atomic.intent-set-transaction-review",
-                description: "Plan, human-review, and atomically apply one complete rooted intent-set add-root or replacement transaction.",
+                description: "Plan, human-review, and atomically apply one complete rooted intent-set add-root, replacement, or as-built bootstrap transaction.",
                 steps: vec![
                     CapabilityRecipeStep {
                         sequence: 1,
                         operation_id: "architecture.intent_set.transaction.plan",
-                        purpose: "Build and retain the complete effect manifest and exact append bytes; planning is not authorization.",
+                        purpose: "Build (including a source-bound as-built baseline when requested) and retain the complete effect manifest and exact append bytes; planning is not authorization.",
                         required_before: vec![],
                     },
                     CapabilityRecipeStep {
@@ -1879,10 +1901,10 @@ pub fn capability_document_for(
                     },
                 ],
                 decision_boundaries: vec![
-                    "the plan enumerates every assertion and correspondence effect",
+                    "a bootstrap plan enumerates its graph, assertion bases, omissions, correspondence effects, source witnesses, and both authority appends",
                     "planning and ledger retention do not authorize authority mutation",
                     "rejected, deferred, stale, tampered, or partial plans write no authority bytes",
-                    "receipt loss is recovered from the exact retained authority append",
+                    "receipt loss is recovered from the exact retained authority append; bootstrap recovery also requires the exact basis append",
                 ],
             },
             CapabilityRecipe {
@@ -2065,6 +2087,7 @@ mod tests {
     use super::*;
 
     const EXPECTED_IDS: &[&str] = &[
+        "architecture.as_built.bootstrap.plan",
         "architecture.assertion.list",
         "architecture.assertion.show",
         "architecture.correspondence.apply",

@@ -879,6 +879,8 @@ enum PrimaryCommand {
     IntentSetAddRootPlan(PrimaryAtomicApplyCli),
     /// Preview replacing the complete active rooted intent set.
     IntentSetReplacePlan(PrimaryAtomicApplyCli),
+    /// Derive and package a complete as-built baseline for reviewed atomic bootstrap.
+    AsBuiltBootstrapPlan(PrimaryAtomicApplyCli),
     /// Retain an exact intent-set transaction plan for review.
     IntentSetTransactionPlan(PrimaryAtomicApplyCli),
     /// Record an attributable decision for a retained intent-set transaction.
@@ -4987,6 +4989,7 @@ fn run_primary_intent_addition_apply(
 enum PrimaryIntentSetOperation {
     AddRootPlan,
     ReplacePlan,
+    AsBuiltBootstrapPlan,
     RetainPlan,
     Approve,
     Apply,
@@ -5019,6 +5022,17 @@ fn run_primary_intent_set_command(
             )?;
             write_primary_json(
                 &arch_app::intent_set_replace::plan_replace(&root, &request)?,
+                stdout,
+            )
+        }
+        PrimaryIntentSetOperation::AsBuiltBootstrapPlan => {
+            let request = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            write_primary_json(
+                &arch_app::as_built_bootstrap::plan_as_built_bootstrap_request(&root, &request)?,
                 stdout,
             )
         }
@@ -6534,6 +6548,17 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::AsBuiltBootstrapPlan(options) => {
+            return match run_primary_intent_set_command(
+                PrimaryIntentSetOperation::AsBuiltBootstrapPlan,
+                options,
+                working_directory,
+                stdout,
+            ) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::IntentSetTransactionPlan(options) => {
             return match run_primary_intent_set_command(
                 PrimaryIntentSetOperation::RetainPlan,
@@ -6724,6 +6749,7 @@ fn run_primary(
         | PrimaryCommand::IntentAdditionApply(_)
         | PrimaryCommand::IntentWithdrawalPlan(_)
         | PrimaryCommand::IntentWithdrawalApply(_)
+        | PrimaryCommand::AsBuiltBootstrapPlan(_)
         | PrimaryCommand::IntentSetAddRootPlan(_)
         | PrimaryCommand::IntentSetReplacePlan(_)
         | PrimaryCommand::IntentSetTransactionPlan(_)
@@ -10045,6 +10071,7 @@ mod tests {
         for command in [
             "intent-set-add-root-plan",
             "intent-set-replace-plan",
+            "as-built-bootstrap-plan",
             "intent-set-transaction-plan",
             "intent-set-transaction-approve",
             "intent-set-transaction-apply",

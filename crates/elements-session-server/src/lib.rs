@@ -93,6 +93,7 @@ fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
         OperationId::ArchitectureExplain => Some(canonical_method::ARCHITECTURE_EXPLAIN),
         OperationId::ArchitectureIntentSetAddRootPlan
         | OperationId::ArchitectureIntentSetReplacePlan
+        | OperationId::ArchitectureAsBuiltBootstrapPlan
         | OperationId::ArchitectureIntentSetTransactionApply
         | OperationId::ArchitectureIntentSetTransactionApprove
         | OperationId::ArchitectureIntentSetTransactionPlan => Some(operation.as_str()),
@@ -712,6 +713,7 @@ impl<W: Write, P: Write> Server<W, P> {
             }
             "architecture.intent_set.add_root.plan"
             | "architecture.intent_set.replace.plan"
+            | "architecture.as_built.bootstrap.plan"
             | "architecture.intent_set.transaction.apply"
             | "architecture.intent_set.transaction.approve"
             | "architecture.intent_set.transaction.plan" => {
@@ -2469,6 +2471,15 @@ impl<W: Write, P: Write> Server<W, P> {
                         .map_err(machine_io)?,
                 )
             }
+            "architecture.as_built.bootstrap.plan" => {
+                let request = parse(message.params)?;
+                serde_json::to_value(
+                    elements_app::as_built_bootstrap::plan_as_built_bootstrap_request(
+                        &root, &request,
+                    )
+                    .map_err(machine_io)?,
+                )
+            }
             "architecture.intent_set.transaction.plan" => {
                 let plan: elements_schema::IntentSetTransactionPlan = parse(message.params)?;
                 elements_app::intent_set_transaction_gate::retain_plan(&root, &plan)
@@ -4117,6 +4128,7 @@ mod tests {
         for operation_id in [
             "architecture.intent_set.add_root.plan",
             "architecture.intent_set.replace.plan",
+            "architecture.as_built.bootstrap.plan",
             "architecture.intent_set.transaction.plan",
             "architecture.intent_set.transaction.approve",
             "architecture.intent_set.transaction.apply",
