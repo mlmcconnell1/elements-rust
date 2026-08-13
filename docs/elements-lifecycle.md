@@ -110,6 +110,35 @@ strict planner. Use `--recorded-at` when comparing digests; if omitted, the
 builder uses the current canonical UTC second. Complex proposals and all
 transitions continue to use `--input` or `--stdin`.
 
+For one proposed v6 placement between already planned nodes,
+`intent-addition-plan` has an equivalent direct builder. It uses
+planned-element endpoints, defaults to direct containment, and emits the same
+canonical request accepted by `--input`:
+
+```bash
+elements-rust intent-addition-plan \
+  --placement-id assertion:system-service-placement \
+  --placement-ancestor-id plan:system \
+  --placement-descendant-id plan:service \
+  --project-id project:service --actor user:architect \
+  --recorded-at 2026-07-30T12:04:00Z --emit-request
+
+# Allow package levels between the two endpoints instead.
+elements-rust intent-addition-plan \
+  --placement-id assertion:system-service-placement \
+  --placement-ancestor-id plan:system \
+  --placement-descendant-id plan:service \
+  --placement-match descendant-path \
+  --project-id project:service --actor user:architect \
+  --recorded-at 2026-07-30T12:04:00Z
+```
+
+The builder defaults its composition type to
+`elements.core/semantic_member_of`; repeat `--placement-composition-type-id`
+when the placement can use multiple explicit composition types. Use canonical
+JSON input for path intermediate-kind constraints, a composition family, or a
+multi-assertion graph.
+
 Agents can discover the strict request contract and parser-validated examples
 without reading source or submitting an intentionally invalid request:
 

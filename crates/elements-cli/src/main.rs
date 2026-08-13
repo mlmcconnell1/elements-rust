@@ -1787,14 +1787,14 @@ struct PrimaryPlanCli {
     #[arg(
         long,
         value_name = "PATH",
-        required_unless_present_any = ["stdin", "node_id"]
+        required_unless_present_any = ["stdin", "node_id", "placement_id"]
     )]
     input: Option<PathBuf>,
     /// Read the canonical JSON request from standard input.
     #[arg(
         long,
-        required_unless_present_any = ["input", "node_id"],
-        conflicts_with_all = ["input", "node_id"]
+        required_unless_present_any = ["input", "node_id", "placement_id"],
+        conflicts_with_all = ["input", "node_id", "placement_id"]
     )]
     stdin: bool,
     #[arg(long, default_value = ".")]
@@ -1806,14 +1806,21 @@ struct PrimaryPlanCli {
     #[arg(
         long,
         value_name = "ID",
-        conflicts_with_all = ["input", "stdin"]
+        conflicts_with_all = ["input", "stdin", "placement_id"]
     )]
     node_id: Option<String>,
+    /// Stable assertion identity for the single-placement builder.
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["input", "stdin", "node_id"]
+    )]
+    placement_id: Option<String>,
     /// Human-facing node name; defaults to the assertion ID.
     #[arg(long, requires = "node_id")]
     node_name: Option<String>,
     /// Project identity for the constructed proposal.
-    #[arg(long, default_value = "project:local", requires = "node_id")]
+    #[arg(long, default_value = "project:local", conflicts_with_all = ["input", "stdin"])]
     project_id: String,
     /// Semantic Element kind for the constructed node.
     #[arg(long, default_value = "semantic/package", requires = "node_id")]
@@ -1822,17 +1829,33 @@ struct PrimaryPlanCli {
     #[arg(long, value_enum, default_value_t, requires = "node_id")]
     direct_realization: PrimaryDirectRealizationCli,
     /// Accountable actor for the constructed proposal.
-    #[arg(long, default_value = "user:local", requires = "node_id")]
+    #[arg(long, default_value = "user:local", conflicts_with_all = ["input", "stdin"])]
     actor: String,
     /// Canonical whole-second UTC timestamp; defaults to the current UTC second.
-    #[arg(long, requires = "node_id")]
+    #[arg(long, conflicts_with_all = ["input", "stdin"])]
     recorded_at: Option<String>,
     /// Rationale for the constructed proposal.
-    #[arg(long, requires = "node_id")]
+    #[arg(long, conflicts_with_all = ["input", "stdin"])]
     rationale: Option<String>,
     /// Emit the constructed canonical request without planning or retaining it.
-    #[arg(long, requires = "node_id")]
+    #[arg(long, conflicts_with_all = ["input", "stdin"])]
     emit_request: bool,
+    /// Planned node assertion ID for the containing endpoint.
+    #[arg(long, requires = "placement_id")]
+    placement_ancestor_id: Option<String>,
+    /// Planned node assertion ID for the contained endpoint.
+    #[arg(long, requires = "placement_id")]
+    placement_descendant_id: Option<String>,
+    /// Whether the endpoints must be directly adjacent or may have a descendant path.
+    #[arg(long, value_enum, default_value_t, requires = "placement_id")]
+    placement_match: PrimaryPlacementMatchCli,
+    /// Composition relationship type for the placement; repeat for multiple types.
+    #[arg(
+        long = "placement-composition-type-id",
+        default_value = "elements.core/semantic_member_of",
+        requires = "placement_id"
+    )]
+    placement_composition_type_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -2123,6 +2146,22 @@ enum PrimaryDirectRealizationCli {
     Permitted,
     #[default]
     Required,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum PrimaryPlacementMatchCli {
+    #[default]
+    Direct,
+    DescendantPath,
+}
+
+impl PrimaryPlacementMatchCli {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::DescendantPath => "descendant_path",
+        }
+    }
 }
 
 impl PrimaryDirectRealizationCli {
@@ -4912,6 +4951,8 @@ fn run_primary_intent_addition_plan(
 ) -> Result<(), MachineError> {
     let request = if options.node_id.is_some() {
         build_primary_atomic_addition_request(options)?
+    } else if options.placement_id.is_some() {
+        build_primary_atomic_placement_addition_request(options)?
     } else {
         read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?
     };
@@ -5074,6 +5115,49 @@ fn build_primary_atomic_addition_request(
         }],
         "correspondences": []
     })).map_err(|error| invalid(&format!("invalid atomic addition builder request: {error}")))
+}
+
+fn build_primary_atomic_placement_addition_request(
+    options: &PrimaryPlanCli,
+) -> Result<arch_app::atomic_intent_addition::AtomicIntentAdditionRequest, MachineError> {
+    let placement_id = options
+        .placement_id
+        .as_deref()
+        .ok_or_else(|| invalid("placement builder requires --placement-id"))?;
+    let ancestor_id = options
+        .placement_ancestor_id
+        .as_deref()
+        .ok_or_else(|| invalid("placement builder requires --placement-ancestor-id"))?;
+    let descendant_id = options
+        .placement_descendant_id
+        .as_deref()
+        .ok_or_else(|| invalid("placement builder requires --placement-descendant-id"))?;
+    let recorded_at = options
+        .recorded_at
+        .clone()
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+    serde_json::from_value(serde_json::json!({
+        "schema_version": arch_app::atomic_intent_addition::ATOMIC_INTENT_ADDITION_SCHEMA_VERSION,
+        "proposals": [{
+            "assertion_id": placement_id,
+            "revision_id": initial_assertion_revision_id(placement_id),
+            "recorded_at": recorded_at,
+            "project_id": options.project_id,
+            "applicability": {"project_id": options.project_id, "semantic_plane": "semantic"},
+            "provenance": {"kind": "declared", "actor": options.actor},
+            "rationale": options.rationale.clone().unwrap_or_else(|| format!("Propose placement {ancestor_id} -> {descendant_id}")),
+            "target": {
+                "kind": "placement",
+                "ancestor": {"planned_element_id": ancestor_id},
+                "descendant": {"planned_element_id": descendant_id},
+                "match": options.placement_match.as_str(),
+                "composition_type_ids": options.placement_composition_type_ids,
+            },
+            "realization_work_refs": []
+        }],
+        "correspondences": []
+    }))
+    .map_err(|error| invalid(&format!("invalid atomic placement builder request: {error}")))
 }
 
 fn initial_assertion_revision_id(assertion_id: &str) -> String {
@@ -8863,6 +8947,152 @@ mod tests {
                 .path()
                 .join(".elements/elements.architecture-decisions.jsonl")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn placement_builder_emits_canonical_request_and_preserves_plan_digest_parity() {
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir_all(&elements).unwrap();
+        fs::write(
+            elements.join("elements.v6.jsonl"),
+            include_bytes!("../../../testdata/specification-v6/wire-contracts.jsonl"),
+        )
+        .unwrap();
+        let direct = [
+            "x",
+            "intent-addition-plan",
+            "--placement-id",
+            "assertion:cli-placement",
+            "--placement-ancestor-id",
+            "plan:system",
+            "--placement-descendant-id",
+            "plan:system",
+            "--project-id",
+            "project:cli",
+            "--actor",
+            "user:architect",
+            "--recorded-at",
+            "2026-08-05T12:00:00Z",
+            "--rationale",
+            "Keep the service directly contained",
+            "--emit-request",
+        ];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(direct, root.path(), &mut stdout, &mut stderr),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+        let request: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let expected = serde_json::json!({
+            "schema_version": "elements.atomic_intent_addition/1.0",
+            "proposals": [{
+                "assertion_id": "assertion:cli-placement",
+                "revision_id": "assertion-revision:assertion:cli-placement:1",
+                "recorded_at": "2026-08-05T12:00:00Z",
+                "project_id": "project:cli",
+                "applicability": {"project_id": "project:cli", "semantic_plane": "semantic"},
+                "provenance": {"kind": "declared", "actor": "user:architect"},
+                "rationale": "Keep the service directly contained",
+                "target": {
+                    "kind": "placement",
+                    "ancestor": {"planned_element_id": "plan:system"},
+                    "descendant": {"planned_element_id": "plan:system"},
+                    "match": "direct",
+                    "composition_type_ids": ["elements.core/semantic_member_of"]
+                },
+                "realization_work_refs": []
+            }],
+            "correspondences": []
+        });
+        assert_eq!(request, expected);
+        fs::write(
+            root.path().join("placement-request.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent-addition-plan",
+                    "--placement-id",
+                    "assertion:cli-placement",
+                    "--placement-ancestor-id",
+                    "plan:system",
+                    "--placement-descendant-id",
+                    "plan:system",
+                    "--project-id",
+                    "project:cli",
+                    "--actor",
+                    "user:architect",
+                    "--recorded-at",
+                    "2026-08-05T12:00:00Z",
+                    "--rationale",
+                    "Keep the service directly contained",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let convenience_plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent-addition-plan",
+                    "--input",
+                    "placement-request.json",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let canonical_plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            convenience_plan["plan_digest"],
+            canonical_plan["plan_digest"]
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent-addition-plan",
+                    "--placement-id",
+                    "assertion:cli-descendant-placement",
+                    "--placement-ancestor-id",
+                    "plan:system",
+                    "--placement-descendant-id",
+                    "plan:system",
+                    "--placement-match",
+                    "descendant-path",
+                    "--recorded-at",
+                    "2026-08-05T12:00:00Z",
+                    "--emit-request",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let descendant: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            descendant["proposals"][0]["target"]["match"],
+            "descendant_path"
         );
     }
 
