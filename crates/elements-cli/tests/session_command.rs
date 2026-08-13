@@ -42,7 +42,7 @@ fn session_subcommand_runs_framed_lifecycle_with_clean_stdout() {
     for message in [&init, &shutdown, &exit] {
         write_frame(&mut input, message).unwrap();
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elr"))
         .arg("session")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -67,7 +67,7 @@ fn session_subcommand_runs_framed_lifecycle_with_clean_stdout() {
 
 #[test]
 fn malformed_session_transport_keeps_stdout_empty() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elr"))
         .arg("session")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -83,7 +83,7 @@ fn malformed_session_transport_keeps_stdout_empty() {
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("elements-rust session:"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("elr session:"));
 }
 
 fn request(id: i64, method: &str, params: serde_json::Value) -> Message {
@@ -121,7 +121,7 @@ fn retained_fixture() -> tempfile::TempDir {
         .output()
         .unwrap();
     assert!(initialized.status.success());
-    let retained = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let retained = Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(root.path())
         .args(["reconcile", "--retain"])
         .output()
@@ -135,7 +135,7 @@ fn retained_fixture() -> tempfile::TempDir {
 }
 
 fn cli_records(root: &Path) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(root)
         .args(["checkpoint", "list", "--records", "--limit", "1"])
         .output()
@@ -270,7 +270,7 @@ fn canonical_session_checkpoint_list_and_explain_use_only_retained_authority() {
     ] {
         write_frame(&mut input, message).unwrap();
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elr"))
         .arg("session")
         .current_dir(root.path())
         .stdin(Stdio::piped())

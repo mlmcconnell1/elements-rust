@@ -53,7 +53,7 @@ pub fn contract(include_examples: bool) -> CorrespondenceContract {
         schema_version: V6_CORRESPONDENCE_SCHEMA_VERSION,
         record_type: "correspondence_revision",
         description: "Evidence-backed planned-to-observed correspondence. Candidate ranking never selects a primary counterpart.",
-        discovery_route: "elements-rust capabilities --detail expert --operation architecture.correspondence.plan",
+        discovery_route: "elr capabilities --detail expert --operation architecture.correspondence.plan",
         semantics: CorrespondenceSemantics {
             evidence_only_until_intent_acceptance: true,
             intent_acceptance_is_separate: true,

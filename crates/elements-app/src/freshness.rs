@@ -364,7 +364,7 @@ fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
             ),
             vec![action(
                 RefreshActionCode::Scaffold,
-                "elements-rust scaffold --repo .",
+                "elr scaffold --repo .",
                 FreshnessReasonCode::SourceSnapshotChanged,
             )],
         ),
@@ -375,7 +375,7 @@ fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
             ),
             vec![action(
                 RefreshActionCode::Scaffold,
-                "elements-rust scaffold --repo .",
+                "elr scaffold --repo .",
                 FreshnessReasonCode::SourceSnapshotInvalid,
             )],
         ),
@@ -386,7 +386,7 @@ fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
             ),
             vec![action(
                 RefreshActionCode::Scaffold,
-                "elements-rust scaffold --repo .",
+                "elr scaffold --repo .",
                 FreshnessReasonCode::ArtifactMissing,
             )],
         ),
@@ -397,7 +397,7 @@ fn scaffold_assessment(context: &DatasetContext) -> ArtifactAssessment {
             ),
             vec![action(
                 RefreshActionCode::Scaffold,
-                "elements-rust scaffold --repo .",
+                "elr scaffold --repo .",
                 FreshnessReasonCode::NoFreshnessEvidence,
             )],
         ),
@@ -449,7 +449,7 @@ fn annotation_assessment(context: &DatasetContext, scaffold: FreshnessState) -> 
             )],
             vec![action(
                 RefreshActionCode::Scaffold,
-                "elements-rust scaffold --repo .",
+                "elr scaffold --repo .",
                 FreshnessReasonCode::UpstreamStale,
             )],
         )

@@ -53,7 +53,7 @@ impl Scenario {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+        Command::new(env!("CARGO_BIN_EXE_elr"))
             .current_dir(self.root())
             .env("TMPDIR", self.temporary.path())
             .args(arguments)

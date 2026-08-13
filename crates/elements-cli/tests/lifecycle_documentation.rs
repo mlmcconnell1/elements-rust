@@ -12,11 +12,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(root)
         .args(arguments)
         .output()
-        .expect("run documented elements-rust command")
+        .expect("run documented elr command")
 }
 
 fn success<I, S>(root: &Path, arguments: I) -> serde_json::Value
@@ -81,22 +81,22 @@ fn guide_keeps_the_six_scenarios_boundaries_and_current_commands_visible() {
         );
     }
     for command in [
-        "elements-rust init",
-        "elements-rust scaffold",
-        "elements-rust node",
-        "elements-rust graph",
-        "elements-rust plan",
-        "elements-rust approve",
-        "elements-rust apply",
-        "elements-rust impact",
-        "elements-rust reconcile --explainable",
-        "elements-rust reconcile --bundle",
-        "elements-rust reconcile --retain",
-        "elements-rust checkpoint list",
-        "elements-rust explain \"$REVISION_ID\" --from",
-        "elements-rust change append",
-        "elements-rust change inspect",
-        "elements-rust change resolve",
+        "elr init",
+        "elr scaffold",
+        "elr node",
+        "elr graph",
+        "elr plan",
+        "elr approve",
+        "elr apply",
+        "elr impact",
+        "elr reconcile --explainable",
+        "elr reconcile --bundle",
+        "elr reconcile --retain",
+        "elr checkpoint list",
+        "elr explain \"$REVISION_ID\" --from",
+        "elr change append",
+        "elr change inspect",
+        "elr change resolve",
     ] {
         assert!(GUIDE.contains(command), "missing primary command {command}");
     }
@@ -115,7 +115,7 @@ fn guide_keeps_the_six_scenarios_boundaries_and_current_commands_visible() {
         assert!(GUIDE.contains(policy), "missing lifecycle policy {policy}");
     }
     assert!(GUIDE.contains(
-        "elements-rust change append --input change.json >change-result.json\nCHANGE_ID=$(jq"
+        "elr change append --input change.json >change-result.json\nCHANGE_ID=$(jq"
     ));
 }
 

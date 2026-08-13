@@ -27,7 +27,7 @@ use elements_session_server as arch_session_server;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust scaffold")]
+#[command(name = "elr scaffold")]
 struct ScaffoldCli {
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -43,7 +43,7 @@ struct ScaffoldCli {
 
 #[derive(Clone, Debug, Parser)]
 #[command(
-    name = "elements-rust merge",
+    name = "elr merge",
     about = "Export presentation-only JSONL from a CCSM scaffold and annotations"
 )]
 struct MergeCli {
@@ -430,7 +430,7 @@ enum EnrichCommand {
 const DEFAULT_INTENT: &str = ".elements/elements.intent.jsonl";
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust change inspect")]
+#[command(name = "elr change inspect")]
 struct ChangeInspectCli {
     #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
     file: PathBuf,
@@ -441,7 +441,7 @@ struct ChangeInspectCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust change mutation")]
+#[command(name = "elr change mutation")]
 struct ChangeMutationCli {
     #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
     file: PathBuf,
@@ -462,7 +462,7 @@ enum ChangeFreshnessCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust change resolve")]
+#[command(name = "elr change resolve")]
 struct ChangeResolveCli {
     #[arg(long, default_value = arch_app::change_ledger::DEFAULT_CHANGE_LEDGER)]
     file: PathBuf,
@@ -494,14 +494,14 @@ struct MigrationV6InputsCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent migration-v6-audit")]
+#[command(name = "elr intent migration-v6-audit")]
 struct MigrationV6AuditCli {
     #[command(flatten)]
     inputs: MigrationV6InputsCli,
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent migration-v6-apply")]
+#[command(name = "elr intent migration-v6-apply")]
 struct MigrationV6ApplyCli {
     #[command(flatten)]
     inputs: MigrationV6InputsCli,
@@ -512,7 +512,7 @@ struct MigrationV6ApplyCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent validate")]
+#[command(name = "elr intent validate")]
 struct IntentValidateCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -523,7 +523,7 @@ struct IntentValidateCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent resolve")]
+#[command(name = "elr intent resolve")]
 struct IntentResolveCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
@@ -549,7 +549,7 @@ struct IntentResolveCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent view")]
+#[command(name = "elr intent view")]
 struct IntentViewCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -562,7 +562,7 @@ struct IntentViewCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent import")]
+#[command(name = "elr intent import")]
 struct IntentImportCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -575,7 +575,7 @@ struct IntentImportCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent upsert")]
+#[command(name = "elr intent upsert")]
 struct IntentUpsertCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -588,7 +588,7 @@ struct IntentUpsertCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent mapping")]
+#[command(name = "elr intent mapping")]
 struct IntentMappingCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
     scaffold: PathBuf,
@@ -599,7 +599,7 @@ struct IntentMappingCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent promotion")]
+#[command(name = "elr intent promotion")]
 struct IntentPromotionCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -617,7 +617,7 @@ struct IntentPromotionCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent promote")]
+#[command(name = "elr intent promote")]
 struct IntentPromoteCli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     file: PathBuf,
@@ -639,7 +639,7 @@ struct IntentPromoteCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent migrate-v4")]
+#[command(name = "elr intent migrate-v4")]
 struct IntentMigrateV4Cli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     source: PathBuf,
@@ -669,7 +669,7 @@ struct IntentMigrateV4Cli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent migration-check")]
+#[command(name = "elr intent migration-check")]
 struct IntentMigrationCheckCli {
     #[arg(
         long,
@@ -700,7 +700,7 @@ struct IntentMigrationCheckCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent migration-audit-v5")]
+#[command(name = "elr intent migration-audit-v5")]
 struct IntentMigrationAuditV5Cli {
     #[arg(long, default_value = DEFAULT_INTENT)]
     source: PathBuf,
@@ -780,7 +780,7 @@ impl std::str::FromStr for KindSet {
 
 #[derive(Clone, Debug, Parser)]
 #[command(
-    name = "elements-rust",
+    name = "elr",
     version,
     about = "Inspect and govern canonical repository architecture",
     subcommand_required = true,
@@ -2038,7 +2038,7 @@ struct PrimaryWithdrawalPlanCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust intent-withdrawal-candidates")]
+#[command(name = "elr intent-withdrawal-candidates")]
 struct PrimaryWithdrawalCandidatesCli {
     /// Repository root containing the canonical native v6 authority.
     #[arg(long, default_value = ".")]
@@ -2100,7 +2100,7 @@ struct PrimaryObservationCoverageQueryCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust query observation-coverage")]
+#[command(name = "elr query observation-coverage")]
 struct PrimaryObservationCoverageQueryCommand {
     #[command(flatten)]
     query: PrimaryObservationCoverageQueryCli,
@@ -2127,7 +2127,7 @@ struct PrimaryReconciliationQueryCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust query reconciliation")]
+#[command(name = "elr query reconciliation")]
 struct PrimaryReconciliationQueryCommand {
     #[command(flatten)]
     query: PrimaryReconciliationQueryCli,
@@ -2204,7 +2204,7 @@ impl From<PrimaryDecisionCli> for arch_schema::ArchitectureDecisionDisposition {
 
 #[derive(Clone, Debug, Args)]
 struct PrimaryApproveCli {
-    /// Digest of a plan retained by `elements-rust plan`.
+    /// Digest of a plan retained by `elr plan`.
     #[arg(
         value_name = "PLAN_DIGEST",
         required_unless_present_any = ["input", "stdin"],
@@ -2244,7 +2244,7 @@ struct PrimaryApproveCli {
 
 #[derive(Clone, Debug, Args)]
 struct PrimaryApplyCli {
-    /// Digest of a plan retained by `elements-rust plan`.
+    /// Digest of a plan retained by `elr plan`.
     #[arg(
         value_name = "PLAN_DIGEST",
         required_unless_present_any = ["input", "stdin"],
@@ -2638,12 +2638,12 @@ fn write_output(
                 }
                 writeln!(
                     stderr,
-                    "elements-rust: tru encoding failed; falling back to JSON"
+                    "elr: tru encoding failed; falling back to JSON"
                 )
                 .map_err(|e| output_error(&e))?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                writeln!(stderr, "elements-rust: tru not found; falling back to JSON")
+                writeln!(stderr, "elr: tru not found; falling back to JSON")
                     .map_err(|e| output_error(&e))?;
             }
             Err(error) => {
@@ -4442,7 +4442,7 @@ fn run_primary_query(
     {
         let _ = write!(
             stdout,
-            "Manage bounded native observation and reconciliation queries\n\nUsage: elements-rust query <COMMAND> [OPTIONS]\n\nCommands:\n  observation-coverage  Query exact observation coverage records\n  reconciliation        Query exact retained reconciliation records\n\nOptions:\n  -h, --help  Print this help\n"
+            "Manage bounded native observation and reconciliation queries\n\nUsage: elr query <COMMAND> [OPTIONS]\n\nCommands:\n  observation-coverage  Query exact observation coverage records\n  reconciliation        Query exact retained reconciliation records\n\nOptions:\n  -h, --help  Print this help\n"
         );
         return ExitStatus::Success;
     }
@@ -6598,7 +6598,7 @@ fn run_primary(
     }
     let command = match cli.command {
         PrimaryCommand::Scaffold(cli) => {
-            let mut scaffold_arguments = vec![OsString::from("elements-rust")];
+            let mut scaffold_arguments = vec![OsString::from("elr")];
             scaffold_arguments.extend([
                 OsString::from("--repo"),
                 cli.repo.into_os_string(),
@@ -6915,7 +6915,7 @@ fn run_intent(
 }
 
 const fn change_help() -> &'static str {
-    "Manage the append-only Element change ledger\n\nUsage: elements-rust change <COMMAND> [OPTIONS]\n\nCommands:\n  inspect     Inspect immutable and effective change history\n  resolve     Emit a read-only elements.change-resolution/1.0 snapshot\n  append      Append one immutable element_change record\n  correct     Append a correction amendment\n  invalidate  Append an invalidation amendment\n  supersede   Append a supersession amendment\n\nMutation input is one canonical JSON object supplied with --input or --stdin.\nLocal writes validate v4 bead_refs without contacting Beads.\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage the append-only Element change ledger\n\nUsage: elr change <COMMAND> [OPTIONS]\n\nCommands:\n  inspect     Inspect immutable and effective change history\n  resolve     Emit a read-only elements.change-resolution/1.0 snapshot\n  append      Append one immutable element_change record\n  correct     Append a correction amendment\n  invalidate  Append an invalidation amendment\n  supersede   Append a supersession amendment\n\nMutation input is one canonical JSON object supplied with --input or --stdin.\nLocal writes validate v4 bead_refs without contacting Beads.\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn run_change(
@@ -7093,7 +7093,7 @@ fn write_change_mutation_response(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: elements-rust intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate an intent file or input stream\n  resolve              Resolve one stable planned Element through the read-only provider contract\n  view                 Inspect filtered intent records\n  import               Atomically merge an intent batch\n  upsert               Atomically insert or replace one intent record\n  mapping              Suggest a deterministic mapping from an observed element\n  promotion            Generate a read-only proposed-to-accepted review proposal\n  promote              Apply an explicitly approved, digest-bound proposal\n  migrate-v4           Validate and migrate legacy intent with retained recovery bytes\n  migration-check      Verify the deterministic v4 migration and report\n  migration-audit-v5   Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n  migration-v6-audit   Audit exact retained v5 sources against explicit v6 destinations\n  migration-v6-apply   Apply one exact reviewed audit to append-only v6 destinations\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage canonical planned architecture intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate an intent file or input stream\n  resolve              Resolve one stable planned Element through the read-only provider contract\n  view                 Inspect filtered intent records\n  import               Atomically merge an intent batch\n  upsert               Atomically insert or replace one intent record\n  mapping              Suggest a deterministic mapping from an observed element\n  promotion            Generate a read-only proposed-to-accepted review proposal\n  promote              Apply an explicitly approved, digest-bound proposal\n  migrate-v4           Validate and migrate legacy intent with retained recovery bytes\n  migration-check      Verify the deterministic v4 migration and report\n  migration-audit-v5   Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n  migration-v6-audit   Audit exact retained v5 sources against explicit v6 destinations\n  migration-v6-apply   Apply one exact reviewed audit to append-only v6 destinations\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn run_intent_resolve(
@@ -7813,7 +7813,7 @@ fn run_enrich_request(
     ) {
         Ok(context) => context,
         Err(error) => {
-            let _ = writeln!(stderr, "elements-rust: {}", error.message);
+            let _ = writeln!(stderr, "elr: {}", error.message);
             return ExitStatus::Failure;
         }
     };
@@ -7869,7 +7869,7 @@ fn run_enrich_request(
     if let Err(error) = result {
         let _ = writeln!(
             stderr,
-            "elements-rust: serialize enrichment request: {error}"
+            "elr: serialize enrichment request: {error}"
         );
         ExitStatus::Failure
     } else {
@@ -8036,7 +8036,7 @@ fn run_enrich_upsert(
 }
 
 fn mutation_error(stderr: &mut impl io::Write, message: &str) -> ExitStatus {
-    let _ = writeln!(stderr, "elements-rust: {message}");
+    let _ = writeln!(stderr, "elr: {message}");
     ExitStatus::Failure
 }
 
@@ -8206,7 +8206,7 @@ fn run_scaffold(
         Err(error) => {
             let _ = writeln!(
                 stderr,
-                "elements-rust: scaffold refresh requires initialized project metadata: {}",
+                "elr: scaffold refresh requires initialized project metadata: {}",
                 error.message
             );
             return ExitStatus::Failure;
@@ -8218,12 +8218,12 @@ fn run_scaffold(
     let output = match generate_scaffold_for_command(&repo, &options, &registry, cli.check) {
         Ok(output) => output,
         Err(error) => {
-            let _ = writeln!(stderr, "elements-rust: {error}");
+            let _ = writeln!(stderr, "elr: {error}");
             return ExitStatus::Failure;
         }
     };
     if let Err(error) = output.validate_project_id(metadata.project_id()) {
-        let _ = writeln!(stderr, "elements-rust: {error}");
+        let _ = writeln!(stderr, "elr: {error}");
         return ExitStatus::Failure;
     }
     if cli.check {
@@ -8238,7 +8238,7 @@ fn run_scaffold(
             (Ok(false), _) => {
                 let _ = writeln!(
                     stderr,
-                    "elements-rust: scaffold is stale: {}",
+                    "elr: scaffold is stale: {}",
                     out.display()
                 );
                 ExitStatus::Failure
@@ -8246,13 +8246,13 @@ fn run_scaffold(
             (_, Ok(false)) => {
                 let _ = writeln!(
                     stderr,
-                    "elements-rust: observations are stale: {}",
+                    "elr: observations are stale: {}",
                     observations.display()
                 );
                 ExitStatus::Failure
             }
             (Err(error), _) | (_, Err(error)) => {
-                let _ = writeln!(stderr, "elements-rust: {error}");
+                let _ = writeln!(stderr, "elr: {error}");
                 ExitStatus::Failure
             }
         }
@@ -8266,7 +8266,7 @@ fn run_scaffold(
                 ExitStatus::Success
             }
             (Err(error), _) | (_, Err(error)) => {
-                let _ = writeln!(stderr, "elements-rust: {error}");
+                let _ = writeln!(stderr, "elr: {error}");
                 ExitStatus::Failure
             }
         }
@@ -8309,12 +8309,12 @@ fn run_merge(
     let output = (!output_is_stdout).then(|| resolve(cli.out));
     let _ = writeln!(
         stderr,
-        "elements-rust: warning: `elements-rust merge` exports a presentation artifact only; it is not a canonical dataset"
+        "elr: warning: `elr merge` exports a presentation artifact only; it is not a canonical dataset"
     );
     let (bytes, result) = match arch_app::merge::export(&scaffold, annotations.as_deref()) {
         Ok(value) => value,
         Err(error) => {
-            let _ = writeln!(stderr, "elements-rust merge: {}", error.message);
+            let _ = writeln!(stderr, "elr merge: {}", error.message);
             return ExitStatus::Failure;
         }
     };
@@ -8330,11 +8330,11 @@ fn run_merge(
         })
     };
     if let Err(error) = write_result {
-        let _ = writeln!(stderr, "elements-rust merge: {}", error.message);
+        let _ = writeln!(stderr, "elr merge: {}", error.message);
         return ExitStatus::Failure;
     }
     for warning in result.warnings {
-        let _ = writeln!(stderr, "elements-rust merge: warning: {warning}");
+        let _ = writeln!(stderr, "elr merge: warning: {warning}");
     }
     if let Some(path) = output {
         let _ = writeln!(
@@ -8355,7 +8355,7 @@ pub fn main() -> ExitCode {
         let working_directory = match std::env::current_dir() {
             Ok(path) => path,
             Err(error) => {
-                eprintln!("elements-rust: determine current directory: {error}");
+                eprintln!("elr: determine current directory: {error}");
                 return ExitCode::FAILURE;
             }
         };
@@ -8376,7 +8376,7 @@ pub fn main() -> ExitCode {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("elements-rust session: {error}");
+                eprintln!("elr session: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -8384,7 +8384,7 @@ pub fn main() -> ExitCode {
     let working_directory = match std::env::current_dir() {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("elements-rust: determine current directory: {error}");
+            eprintln!("elr: determine current directory: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -8674,7 +8674,7 @@ mod tests {
         assert_eq!(
             run_from(
                 [
-                    "elements-rust",
+                    "elr",
                     "intent",
                     "migration-audit-v5",
                     "--source",
@@ -8933,7 +8933,7 @@ mod tests {
         assert!(targeted_contract["examples"].as_array().unwrap().is_empty());
         assert_eq!(
             targeted_contract["discovery_route"],
-            "elements-rust capabilities --detail expert --operation architecture.mutation.plan"
+            "elr capabilities --detail expert --operation architecture.mutation.plan"
         );
 
         stdout.clear();
@@ -9945,7 +9945,7 @@ mod tests {
         assert_eq!(
             run_from(
                 [
-                    "elements-rust",
+                    "elr",
                     "merge",
                     "--scaffold",
                     "data/scaffold.jsonl",
@@ -9971,7 +9971,7 @@ mod tests {
         assert_eq!(
             run_from(
                 [
-                    "elements-rust",
+                    "elr",
                     "merge",
                     "--scaffold",
                     "data/scaffold.jsonl",
@@ -9997,7 +9997,7 @@ mod tests {
     fn canonical_commands_use_subcommands_and_named_dataset_input() {
         assert!(matches!(
             PrimaryCli::try_parse_from([
-                "elements-rust",
+                "elr",
                 "node",
                 "file:src/lib.rs",
                 "--dataset",
@@ -10009,13 +10009,13 @@ mod tests {
                 if id_or_path == "file:src/lib.rs"
         ));
         assert!(matches!(
-            PrimaryCli::try_parse_from(["elements-rust", "search", "literal"])
+            PrimaryCli::try_parse_from(["elr", "search", "literal"])
                 .unwrap()
                 .command,
             PrimaryCommand::Search(_)
         ));
         assert!(
-            PrimaryCli::try_parse_from(["elements-rust", "summary", "data.jsonl"]).is_err(),
+            PrimaryCli::try_parse_from(["elr", "summary", "data.jsonl"]).is_err(),
             "canonical commands must not accept a positional scaffold"
         );
     }
@@ -10024,7 +10024,7 @@ mod tests {
     fn containment_candidate_planner_is_a_bounded_correspondence_subcommand() {
         assert!(matches!(
             PrimaryCli::try_parse_from([
-                "elements-rust",
+                "elr",
                 "correspondence",
                 "containment-plan",
                 "--repo",
@@ -10040,7 +10040,7 @@ mod tests {
         ));
         assert!(
             PrimaryCli::try_parse_from([
-                "elements-rust",
+                "elr",
                 "correspondence",
                 "containment-plan",
                 "--limit",
@@ -10060,7 +10060,7 @@ mod tests {
             "intent-set-transaction-apply",
         ] {
             assert!(
-                PrimaryCli::try_parse_from(["elements-rust", command, "--stdin"]).is_ok(),
+                PrimaryCli::try_parse_from(["elr", command, "--stdin"]).is_ok(),
                 "missing intent-set command {command}"
             );
         }
@@ -10069,7 +10069,7 @@ mod tests {
     #[test]
     fn review_packet_cli_exposes_bounded_lifecycle_subcommands() {
         assert!(matches!(
-            PrimaryCli::try_parse_from(["elements-rust", "review-packet", "propose", "--stdin"])
+            PrimaryCli::try_parse_from(["elr", "review-packet", "propose", "--stdin"])
                 .unwrap()
                 .command,
             PrimaryCommand::ReviewPacket(PrimaryReviewPacketCli {
@@ -10078,7 +10078,7 @@ mod tests {
         ));
         assert!(matches!(
             PrimaryCli::try_parse_from([
-                "elements-rust",
+                "elr",
                 "review-packet",
                 "accept",
                 "packet:demo",
@@ -10099,7 +10099,7 @@ mod tests {
         ));
         assert!(
             PrimaryCli::try_parse_from([
-                "elements-rust",
+                "elr",
                 "review-packet",
                 "show",
                 "packet:demo",
@@ -10175,7 +10175,7 @@ mod tests {
         assert_eq!(
             run_from(
                 [
-                    "elements-rust",
+                    "elr",
                     "review-packet",
                     "propose",
                     "--input",
@@ -10200,11 +10200,11 @@ mod tests {
     #[test]
     fn canonical_collection_bounds_are_enforced_by_clap() {
         assert!(
-            PrimaryCli::try_parse_from(["elements-rust", "search", "literal", "--limit", "0"])
+            PrimaryCli::try_parse_from(["elr", "search", "literal", "--limit", "0"])
                 .is_err()
         );
         assert!(
-            PrimaryCli::try_parse_from(["elements-rust", "search", "literal", "--limit", "129"])
+            PrimaryCli::try_parse_from(["elr", "search", "literal", "--limit", "129"])
                 .is_err()
         );
     }

@@ -8,12 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "elements-rust"
-path = "src/main.rs"
-
-[[bin]]
 name = "elr"
-path = "src/elr.rs"
+path = "src/main.rs"
 
 [dependencies]
 elements-app = { path = "../elements-app" }

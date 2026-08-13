@@ -36,8 +36,8 @@ Bootstrap is explicit and creates only canonical project metadata, an empty
 native architecture stream, and an empty change ledger:
 
 ```bash
-elements-rust init --project-id project:my-project
-elements-rust scaffold --repo .
+elr init --project-id project:my-project
+elr scaffold --repo .
 elements-rust scaffold --repo . --check
 ```
 
@@ -58,7 +58,7 @@ They use the illustrative identity `project:demo`. From an
 
 ```bash
 for request in docs/examples/elements-lifecycle/*-proposal.json; do
-  elements-rust plan --repo /tmp/elements-demo \
+  elr plan --repo /tmp/elements-demo \
     --input "$request" --ephemeral >/dev/null
 done
 ```
@@ -82,13 +82,13 @@ one relationship type never closes the rest of the graph.
 review decision over that digest, and `apply` applies only the accepted digest:
 
 ```bash
-elements-rust plan \
+elr plan \
   --input docs/examples/elements-lifecycle/node-proposal.json >plan.json
 PLAN_DIGEST=$(jq -r '.plan_digest' plan.json)
-elements-rust approve "$PLAN_DIGEST" --actor user:architect \
+elr approve "$PLAN_DIGEST" --actor user:architect \
   --reason "reviewed the complete exact plan" \
   --decided-at 2026-07-30T12:04:00Z
-elements-rust apply "$PLAN_DIGEST" --actor user:architect \
+elr apply "$PLAN_DIGEST" --actor user:architect \
   --applied-at 2026-07-30T12:05:00Z
 ```
 
@@ -218,11 +218,11 @@ show the Goal, accepted assertions, and ready Beads together, but changes none
 of them.
 
 ```bash
-elements-rust init --project-id project:new-service
-elements-rust scaffold --repo .
+elr init --project-id project:new-service
+elr scaffold --repo .
 rg -n "public_api|storage" src crates
-elements-rust node src/lib.rs
-elements-rust graph src/lib.rs
+elr node src/lib.rs
+elr graph src/lib.rs
 ```
 
 Start with conservative node assertions; add relationship, placement, or
@@ -237,8 +237,8 @@ for precedence, strict-request behavior, and controlled-time policy.
 
 ```bash
 elements-rust scaffold --repo .
-elements-rust reconcile
-elements-rust impact
+elr reconcile
+elr impact
 ```
 
 The initial scaffold is observation, not a source of desired behavior. It may
@@ -342,13 +342,13 @@ assertion, pause that part, submit the smallest exact strict proposal, and use
 and record exact implementation provenance:
 
 ```bash
-elements-rust scaffold --repo .
-elements-rust reconcile --retain >checkpoint-receipt.json
-elements-rust change append --input change.json --dry-run
-elements-rust change append --input change.json >change-result.json
+elr scaffold --repo .
+elr reconcile --retain >checkpoint-receipt.json
+elr change append --input change.json --dry-run
+elr change append --input change.json >change-result.json
 CHANGE_ID=$(jq -r '.change_id // .record.change_id' change-result.json)
-elements-rust change inspect --id "$CHANGE_ID"
-elements-rust change resolve
+elr change inspect --id "$CHANGE_ID"
+elr change resolve
 ```
 
 `change.json` is a strict `elements.change/3.0` record using exact observed
@@ -412,12 +412,12 @@ without promoting routine code motion into new intent.
 elements-rust scaffold --repo . --check
 elements-rust impact
 elements-rust scaffold --repo .
-elements-rust reconcile --explainable >reconcile.json
+elr reconcile --explainable >reconcile.json
 BUNDLE_PATH=$(jq -r '.bundle.path' reconcile.json)
 REVISION_ID=$(jq -r \
   '.items[] | select(.kind == "reconciliation_projection") |
    .value.record.revision_id' reconcile.json | head -n 1)
-elements-rust explain "$REVISION_ID" --from "$BUNDLE_PATH"
+elr explain "$REVISION_ID" --from "$BUNDLE_PATH"
 ```
 
 Use current observations and impact to distinguish a move/rename from deletion
@@ -487,7 +487,7 @@ elements-rust explain "$REVISION_ID" --from "$BUNDLE_PATH"
 For automation-controlled placement:
 
 ```bash
-elements-rust reconcile --bundle /tmp/project-reconcile.bundle.json \
+elr reconcile --bundle /tmp/project-reconcile.bundle.json \
   >reconcile.json
 elements-rust explain "$REVISION_ID" \
   --from /tmp/project-reconcile.bundle.json
@@ -510,8 +510,8 @@ already holds a checkpoint-source witness may additionally supply
 `--expected-checkpoint-source-witness` for compare-and-set protection.
 
 ```bash
-elements-rust reconcile --retain >checkpoint-receipt.json
-elements-rust checkpoint list
+elr reconcile --retain >checkpoint-receipt.json
+elr checkpoint list
 elements-rust checkpoint list --records
 RETAINED_REVISION_ID=$(jq -r \
   '.reconciliation_mappings[0].retained_revision_id' checkpoint-receipt.json)

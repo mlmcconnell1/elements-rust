@@ -33,7 +33,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(working_directory)
         .args(arguments)
         .output()

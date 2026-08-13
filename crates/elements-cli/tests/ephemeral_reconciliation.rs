@@ -29,7 +29,7 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn command(working_directory: &Path, temporary_directory: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_elements-rust"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_elr"));
     command
         .current_dir(working_directory)
         .env("TMPDIR", temporary_directory);
@@ -44,7 +44,7 @@ where
     command(working_directory, temporary_directory)
         .args(arguments)
         .output()
-        .expect("run elements-rust")
+        .expect("run elr")
 }
 
 fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {

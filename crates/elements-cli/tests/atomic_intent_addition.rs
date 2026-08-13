@@ -7,7 +7,7 @@ fn write_json(path: &Path, value: &Value) {
 }
 
 fn run(root: &Path, arguments: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(root)
         .args(arguments)
         .output()

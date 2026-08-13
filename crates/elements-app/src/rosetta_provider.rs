@@ -807,7 +807,7 @@ fn freshness_degradation(
                 code: structural_freshness_code(context.structural_freshness.code).into(),
                 message: "structural source contents differ from the scaffold witness".into(),
                 recoverable: true,
-                resolution: Some("run elements-rust scaffold --repo .".into()),
+                resolution: Some("run elr scaffold --repo .".into()),
             }),
         ),
         StructuralFreshnessState::Unknown => (

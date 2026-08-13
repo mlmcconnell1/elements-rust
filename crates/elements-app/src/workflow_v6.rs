@@ -870,7 +870,7 @@ fn execute_dataset_with_planned(
             record_type: "correspondence_revision",
             count: missing_correspondence_count,
             follow_up: Some(
-                "elements-rust correspondence candidates <ASSERTION_ID> --repo .".into(),
+                "elr correspondence candidates <ASSERTION_ID> --repo .".into(),
             ),
         });
     }
@@ -2350,7 +2350,7 @@ fn explanation_items(
             .with_detail("bare_reconcile_retains_results", "false")
             .with_detail(
                 "supported_follow_up",
-                "elements-rust reconcile --explainable; elements-rust explain <RECONCILIATION_REVISION_ID> --from <BUNDLE>",
+                "elr reconcile --explainable; elr explain <RECONCILIATION_REVISION_ID> --from <BUNDLE>",
             )
         })?;
     let mut items = vec![

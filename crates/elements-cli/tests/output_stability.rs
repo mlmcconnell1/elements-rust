@@ -1,10 +1,10 @@
 use std::{path::PathBuf, process::Command};
 
 fn run(arguments: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    Command::new(env!("CARGO_BIN_EXE_elr"))
         .args(arguments)
         .output()
-        .expect("run elements-rust")
+        .expect("run elr")
 }
 
 fn run_elr(arguments: &[&str]) -> std::process::Output {
@@ -289,7 +289,7 @@ fn enrich_is_a_first_class_command_with_complete_help() {
         );
         assert!(output.stderr.is_empty(), "{command}");
         let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains(&format!("Usage: elements-rust enrich {command}")));
+        assert!(help.contains(&format!("Usage: elr enrich {command}")));
         for switch in *switches {
             assert!(help.contains(switch), "{command} help omitted {switch}");
         }

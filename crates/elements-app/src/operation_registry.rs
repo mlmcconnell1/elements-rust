@@ -1618,7 +1618,7 @@ pub fn capability_document_for(
     ];
     let selected_operations = match operation_id {
         Some(operation_id) => vec![operation(operation_id).ok_or_else(|| {
-            format!("unknown canonical operation {operation_id:?}; use elements-rust capabilities")
+            format!("unknown canonical operation {operation_id:?}; use elr capabilities")
         })?],
         None => OPERATIONS.iter().collect::<Vec<_>>(),
     };
@@ -1998,7 +1998,7 @@ pub fn capability_document_for(
             .retain(|recipe| recipe.recipe_id == recipe_id);
         if document.recipes.is_empty() {
             return Err(format!(
-                "unknown canonical recipe {recipe_id:?}; use elements-rust capabilities"
+                "unknown canonical recipe {recipe_id:?}; use elr capabilities"
             ));
         }
     }

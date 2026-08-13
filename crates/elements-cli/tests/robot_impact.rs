@@ -20,7 +20,7 @@ fn canonical_impact_reports_a_typed_error_without_a_repository() {
         .join("../../testdata/ccsm/minimal.jsonl");
     let working_directory = tempfile::tempdir().unwrap();
     fs::copy(&dataset, working_directory.path().join("dataset.jsonl")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(working_directory.path())
         .args(["impact", "--dataset", "dataset.jsonl"])
         .output()
@@ -55,7 +55,7 @@ fn canonical_current_exposes_a_deterministic_read_only_overlay() {
     fs::write(root.path().join("new.rs"), "pub fn new() {}\n").unwrap();
 
     let run = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+        let output = Command::new(env!("CARGO_BIN_EXE_elr"))
             .current_dir(root.path())
             .args(["current", "--repo", "."])
             .output()
@@ -106,7 +106,7 @@ fn canonical_impact_uses_the_primary_structural_envelope() {
     .unwrap();
     fs::write(root.path().join("tracked.rs"), "pub fn after() {}\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(root.path())
         .args(["impact", "--repo", "."])
         .output()
@@ -135,7 +135,7 @@ fn canonical_impact_uses_the_primary_structural_envelope() {
         "unavailable"
     );
 
-    let required = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let required = Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(root.path())
         .args(["impact", "--repo", ".", "--require-current"])
         .output()
@@ -146,7 +146,7 @@ fn canonical_impact_uses_the_primary_structural_envelope() {
     assert_eq!(error["error"]["details"]["code"], "IMPACT_REQUIRES_CURRENT");
 
     git(root.path(), &["add", "tracked.rs"]);
-    let staged = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let staged = Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(root.path())
         .args(["impact", "--repo", ".", "--staged"])
         .output()
@@ -160,7 +160,7 @@ fn canonical_impact_uses_the_primary_structural_envelope() {
     );
 
     git(root.path(), &["commit", "-qm", "second"]);
-    let ref_pair = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let ref_pair = Command::new(env!("CARGO_BIN_EXE_elr"))
         .current_dir(root.path())
         .args([
             "impact",

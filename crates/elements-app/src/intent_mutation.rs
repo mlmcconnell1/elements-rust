@@ -466,7 +466,7 @@ fn build_promotion_proposal(
         warnings,
         mutation_preview,
         apply: PromotionApplyInstruction {
-            command: "elements-rust intent promote <same selection> --confirm-proposal <proposal_digest>",
+            command: "elr intent promote <same selection> --confirm-proposal <proposal_digest>",
             proposal_digest,
             selected_ids,
             requires_explicit_human_approval: true,

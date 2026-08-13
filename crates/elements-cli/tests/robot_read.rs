@@ -5,10 +5,10 @@ fn fixture() -> PathBuf {
 }
 
 fn run(arguments: &[&str]) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elr"))
         .args(arguments)
         .output()
-        .expect("run elements-rust");
+        .expect("run elr");
     assert!(
         output.status.success(),
         "{}",
@@ -48,7 +48,7 @@ fn canonical_summary_search_and_node_are_exact_and_enveloped() {
 #[test]
 fn search_is_literal_and_does_not_expose_task_context_resolution() {
     let dataset = fixture();
-    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elr"))
         .args([
             "search",
             "implement the loader",

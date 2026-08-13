@@ -5,10 +5,10 @@ fn fixture() -> PathBuf {
 }
 
 fn run(arguments: &[&str]) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_elements-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_elr"))
         .args(arguments)
         .output()
-        .expect("run elements-rust");
+        .expect("run elr");
     assert!(
         output.status.success(),
         "{}",

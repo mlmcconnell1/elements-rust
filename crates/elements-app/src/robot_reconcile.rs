@@ -137,7 +137,7 @@ pub fn reconciliation(
                     }],
                     actions: vec![EvaluationAction {
                         code: "use_primary_v6_reconciliation",
-                        command: "elements-rust reconcile --repo .",
+                        command: "elr reconcile --repo .",
                         requires_human_approval: false,
                     }],
                     result: ReconciliationResult::default(),
@@ -254,7 +254,7 @@ pub(crate) fn evaluation_guidance(
         }],
         vec![EvaluationAction {
             code: "review_lifecycle_promotion",
-            command: "elements-rust intent promotion --all-proposed",
+            command: "elr intent promotion --all-proposed",
             requires_human_approval: true,
         }],
     )
@@ -344,7 +344,7 @@ mod tests {
         );
         assert_eq!(
             native.actions[0].command,
-            "elements-rust reconcile --repo ."
+            "elr reconcile --repo ."
         );
         fs::write(intent_path(&context), "{broken\n").unwrap();
         let error = reconciliation(&context, &IntentEvaluationOptions::default()).unwrap_err();
