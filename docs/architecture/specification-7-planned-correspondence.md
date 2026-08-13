@@ -97,6 +97,13 @@ as-built baseline refers to them. A later scaffold refresh may show divergence,
 but it cannot refresh, accept, retire, or supersede an intent assertion without
 an explicit reviewed operation.
 
+The `as-built-projection` operation reports this evidence boundary directly:
+each row identifies the accepted assertion lifecycle, immutable basis witness,
+baseline snapshot, observed identities, and a `current`, `diverged`, or
+`indeterminate` comparison against the selected scaffold. It is read-only;
+the same projection is available to session clients as
+`architecture.as_built.projection`.
+
 ## Intent-set codebase roots
 
 Every concrete intent set MUST contain at least one accepted root codebase

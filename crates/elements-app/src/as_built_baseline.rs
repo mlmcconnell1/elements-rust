@@ -376,6 +376,7 @@ mod tests {
     use super::*;
     use crate::{
         as_built_bootstrap::{AsBuiltBootstrapAttribution, plan_as_built_bootstrap},
+        as_built_projection::{AsBuiltDivergence, project_as_built_baselines},
         assertion_basis_store::DEFAULT_ASSERTION_BASIS_STORE,
         intent_set_transaction_gate::{
             DEFAULT_V6_AUTHORITY, IntentSetApplyInput, IntentSetDecisionInput, apply_approved,
@@ -543,6 +544,40 @@ mod tests {
                 .lines()
                 .count(),
             baseline.basis_records.len()
+        );
+
+        let observations_path = root.path().join(DEFAULT_OBSERVATIONS_OUTPUT);
+        fs::create_dir_all(observations_path.parent().unwrap()).unwrap();
+        let initial_observations = observations()
+            .into_iter()
+            .map(|record| serde_json::to_string(&record).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&observations_path, format!("{initial_observations}\n")).unwrap();
+        let authority_before = fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap();
+        assert!(
+            project_as_built_baselines(root.path())
+                .unwrap()
+                .iter()
+                .all(|row| row.divergence == AsBuiltDivergence::Current)
+        );
+
+        let reduced_observations = observations()
+            .into_iter()
+            .take(1)
+            .map(|record| serde_json::to_string(&record).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&observations_path, format!("{reduced_observations}\n")).unwrap();
+        assert!(
+            project_as_built_baselines(root.path())
+                .unwrap()
+                .iter()
+                .any(|row| row.divergence == AsBuiltDivergence::Diverged)
+        );
+        assert_eq!(
+            fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap(),
+            authority_before
         );
     }
 }

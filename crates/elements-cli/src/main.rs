@@ -881,6 +881,8 @@ enum PrimaryCommand {
     IntentSetReplacePlan(PrimaryAtomicApplyCli),
     /// Derive and package a complete as-built baseline for reviewed atomic bootstrap.
     AsBuiltBootstrapPlan(PrimaryAtomicApplyCli),
+    /// Project accepted as-built basis provenance against current observations.
+    AsBuiltProjection(PrimaryReadCli),
     /// Retain an exact intent-set transaction plan for review.
     IntentSetTransactionPlan(PrimaryAtomicApplyCli),
     /// Record an attributable decision for a retained intent-set transaction.
@@ -6443,6 +6445,24 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::AsBuiltProjection(options) => {
+            let result = arch_app::DatasetContext::load_with_repository(
+                options.dataset.as_deref(),
+                working_directory,
+                options.repo.as_deref(),
+            )
+            .and_then(|context| {
+                context.repository_root.ok_or_else(|| {
+                    invalid("as-built projection requires a repository-backed dataset")
+                })
+            })
+            .and_then(|root| arch_app::as_built_projection::project_as_built_baselines(&root))
+            .and_then(|rows| write_primary_json(&rows, stdout));
+            return match result {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Relationship(options) => {
             let result = match &options.command {
                 PrimaryRelationshipCommand::List(options) => {
@@ -6750,6 +6770,7 @@ fn run_primary(
         | PrimaryCommand::IntentWithdrawalPlan(_)
         | PrimaryCommand::IntentWithdrawalApply(_)
         | PrimaryCommand::AsBuiltBootstrapPlan(_)
+        | PrimaryCommand::AsBuiltProjection(_)
         | PrimaryCommand::IntentSetAddRootPlan(_)
         | PrimaryCommand::IntentSetReplacePlan(_)
         | PrimaryCommand::IntentSetTransactionPlan(_)
@@ -10081,6 +10102,7 @@ mod tests {
                 "missing intent-set command {command}"
             );
         }
+        assert!(PrimaryCli::try_parse_from(["elr", "as-built-projection"]).is_ok());
     }
 
     #[test]

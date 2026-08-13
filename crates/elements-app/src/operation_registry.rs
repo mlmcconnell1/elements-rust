@@ -42,6 +42,7 @@ pub enum OperationId {
     ArchitectureIntentAdditionApply,
     ArchitectureIntentAdditionPlan,
     ArchitectureAsBuiltBootstrapPlan,
+    ArchitectureAsBuiltProjection,
     ArchitectureIntentSetAddRootPlan,
     ArchitectureIntentSetReplacePlan,
     ArchitectureIntentSetTransactionApply,
@@ -118,6 +119,7 @@ impl OperationId {
             Self::ArchitectureIntentAdditionApply => "architecture.intent.addition.apply",
             Self::ArchitectureIntentAdditionPlan => "architecture.intent.addition.plan",
             Self::ArchitectureAsBuiltBootstrapPlan => "architecture.as_built.bootstrap.plan",
+            Self::ArchitectureAsBuiltProjection => "architecture.as_built.projection",
             Self::ArchitectureIntentSetAddRootPlan => "architecture.intent_set.add_root.plan",
             Self::ArchitectureIntentSetReplacePlan => "architecture.intent_set.replace.plan",
             Self::ArchitectureIntentSetTransactionApply => {
@@ -211,6 +213,7 @@ impl OperationId {
                 ApplicationService::ArchitectureDecisionGate
             }
             Self::ArchitectureAsBuiltBootstrapPlan
+            | Self::ArchitectureAsBuiltProjection
             | Self::ArchitectureIntentSetAddRootPlan
             | Self::ArchitectureIntentSetReplacePlan
             | Self::ArchitectureIntentSetTransactionApply
@@ -670,6 +673,20 @@ static OPERATIONS: &[OperationDescriptor] = &[
                 "architecture.as_built.bootstrap.plan",
                 None,
             ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureAsBuiltProjection,
+        "elements.as-built-projection.request/1.0",
+        "elements.as-built-projection.response/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "as-built-projection", None),
+            binding(Transport::Session, "architecture.as_built.projection", None),
         ],
         &[],
     ),
@@ -2088,6 +2105,7 @@ mod tests {
 
     const EXPECTED_IDS: &[&str] = &[
         "architecture.as_built.bootstrap.plan",
+        "architecture.as_built.projection",
         "architecture.assertion.list",
         "architecture.assertion.show",
         "architecture.correspondence.apply",

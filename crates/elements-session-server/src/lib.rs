@@ -94,6 +94,7 @@ fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
         OperationId::ArchitectureIntentSetAddRootPlan
         | OperationId::ArchitectureIntentSetReplacePlan
         | OperationId::ArchitectureAsBuiltBootstrapPlan
+        | OperationId::ArchitectureAsBuiltProjection
         | OperationId::ArchitectureIntentSetTransactionApply
         | OperationId::ArchitectureIntentSetTransactionApprove
         | OperationId::ArchitectureIntentSetTransactionPlan => Some(operation.as_str()),
@@ -714,6 +715,7 @@ impl<W: Write, P: Write> Server<W, P> {
             "architecture.intent_set.add_root.plan"
             | "architecture.intent_set.replace.plan"
             | "architecture.as_built.bootstrap.plan"
+            | "architecture.as_built.projection"
             | "architecture.intent_set.transaction.apply"
             | "architecture.intent_set.transaction.approve"
             | "architecture.intent_set.transaction.plan" => {
@@ -2480,6 +2482,10 @@ impl<W: Write, P: Write> Server<W, P> {
                     .map_err(machine_io)?,
                 )
             }
+            "architecture.as_built.projection" => serde_json::to_value(
+                elements_app::as_built_projection::project_as_built_baselines(&root)
+                    .map_err(machine_io)?,
+            ),
             "architecture.intent_set.transaction.plan" => {
                 let plan: elements_schema::IntentSetTransactionPlan = parse(message.params)?;
                 elements_app::intent_set_transaction_gate::retain_plan(&root, &plan)
@@ -4129,6 +4135,7 @@ mod tests {
             "architecture.intent_set.add_root.plan",
             "architecture.intent_set.replace.plan",
             "architecture.as_built.bootstrap.plan",
+            "architecture.as_built.projection",
             "architecture.intent_set.transaction.plan",
             "architecture.intent_set.transaction.approve",
             "architecture.intent_set.transaction.apply",
