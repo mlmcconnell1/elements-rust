@@ -1,11 +1,11 @@
-# Specification 7.1: intent roots and planned correspondence
+# Specification 7.2: intent roots, as-built baselines, and planned correspondence
 
-Status: normative v7.1 specification. The planned-correspondence surface is
-implemented. Rooted-set validation, root-bound reconciliation, and atomic
-rooted-set transactions are implemented; repository-scale migration remains
-tracked separately. Specification 6 remains the retained compatibility baseline.
-Reviewed v7.1 correspondence revisions are integrated through the unified
-read-only reconciliation projection without being decoded as v6.
+Status: normative v7.2 specification. The Specification 7.1
+planned-correspondence and rooted-intent-set surface is implemented. The v7.2
+as-built baseline and assertion-basis requirements define follow-on work;
+Specification 6 remains the retained compatibility baseline. Reviewed v7.1
+correspondence revisions are integrated through the unified read-only
+reconciliation projection without being decoded as v6.
 
 ## Problem
 
@@ -22,6 +22,81 @@ no common containment anchor. A viewer then presents those nodes as unrelated
 roots, and a containment evaluator can accidentally compare each node with
 itself rather than compare intent placement with scaffold placement.
 
+Brownfield repositories introduce a prior problem: they may have no trustworthy
+intent authority at all. Requiring authors to recreate the existing codebase
+manually before they can express a desired change is impractical, while treating
+a scaffold as accepted architecture silently makes every accidental, obsolete,
+generated, or otherwise incidental code shape normative.
+
+## Brownfield as-built baselines
+
+An **as-built baseline** is a complete proposed intent set mechanically derived
+from one exact observed scaffold snapshot. It is the reviewable starting point
+for a brownfield repository whose current architecture is not already represented
+by a trustworthy intent set. It describes what the selected source scope contains;
+it does not by itself assert that every observed fact is desired.
+
+The as-built bootstrap workflow is:
+
+1. Explicitly refresh or select a current scaffold snapshot.
+2. Derive one bounded, deterministic proposed rooted intent graph from that
+   snapshot under a declared derivation policy.
+3. Review the exact graph, policy, scope, and snapshot witness.
+4. Accept the complete graph as the active current-state baseline only through
+   the ordinary reviewed intent-set transaction.
+5. Use later Goals and reviewed, granular intent revisions to express the
+   desired evolution away from that baseline.
+
+Bootstrap planning MUST be read-only. Acceptance MUST be explicit and atomic:
+it MUST NOT silently materialize accepted intent during scaffold refresh,
+reconciliation, or ordinary reads. A rejected, deferred, stale, incomplete, or
+tampered bootstrap plan MUST write no intent authority bytes.
+
+The derivation policy MUST be versioned, retained with the plan, and state at
+least the source scope and inclusion treatment for production source, tests,
+generated code, vendored or third-party code, and unsupported languages. It
+MUST identify the exact source scaffold snapshot and witness, each source
+Element identity used for a derived assertion, and every deliberate omission.
+The policy MUST NOT invent behavioral, ownership, layering, or other semantic
+claims that cannot be supported by the selected structural observations.
+
+An as-built baseline MAY intentionally be less detailed than the complete
+scaffold when its declared policy groups or omits observations. Its closure and
+omissions MUST nevertheless be deterministic and reviewable. Re-running the
+same policy against the same scaffold snapshot MUST produce byte-identical
+proposed records and effect manifest. A new scaffold snapshot or policy version
+MUST produce a new proposal; it MUST NOT rewrite an accepted baseline.
+
+### Assertion lifecycle and basis
+
+`proposed`, `accepted`, `retired`, and `superseded` remain lifecycle states:
+they answer whether an assertion is normative and current. `as_built`,
+`authored`, and `imported` are assertion bases: they answer how the assertion
+entered the authority. Basis is retained provenance, not a competing lifecycle
+state, so an assertion can be both `accepted` and `as_built`.
+
+An assertion basis MUST include sufficient immutable provenance to reproduce
+its claim's origin:
+
+- `as_built` records the scaffold snapshot and witness, derivation-policy
+  identity and version, source scope, and observed Element identities.
+- `authored` records the attributable reviewed architectural decision that
+  introduced the assertion. It MAY name an `as_built` or `imported`
+  predecessor when deliberately adapting it.
+- `imported` records the upstream repository identity, upstream revision,
+  upstream assertion or Element identity where available, and the import policy
+  and time. It is intended for an upstream-derived assertion in a local fork;
+  locally adapting it creates a new authored revision rather than overwriting
+  its imported provenance.
+
+Lifecycle transitions MUST preserve basis provenance. In particular, accepting
+an `as_built` proposal produces an `accepted` assertion whose basis remains
+`as_built`; retiring or superseding it likewise preserves its historical source.
+Observed scaffold facts remain separate evidence even when an accepted
+as-built baseline refers to them. A later scaffold refresh may show divergence,
+but it cannot refresh, accept, retire, or supersede an intent assertion without
+an explicit reviewed operation.
+
 ## Intent-set codebase roots
 
 Every concrete intent set MUST contain at least one accepted root codebase
@@ -29,7 +104,7 @@ intent. A root codebase intent is a planned node assertion whose element kind is
 `semantic/codebase`. It is a structural anchor owned by the intent authority,
 not advisory text and not an observed scaffold record.
 
-The Specification 7.1 repository-scoped MVP profile requires exactly one root
+The Specification 7.2 repository-scoped MVP profile requires exactly one root
 codebase intent. The general at-least-one rule deliberately leaves room for a
 future intent set to represent multiple codebases without changing the record
 model. Supporting more than one root requires a separately advertised profile;
@@ -55,8 +130,11 @@ The root is first-class and explicit so its identity can anchor retained
 containment, viewer hierarchy, reconciliation evidence, and later
 multi-codebase partitioning. Implementations MUST NOT repair a missing root by
 silently inserting an accepted user-intent record during a read operation.
-Authoring or migration tooling MAY propose a deterministic root assertion for
-review through the ordinary intent gate.
+Authoring, migration, or as-built bootstrap tooling MAY propose a deterministic
+root assertion for review through the ordinary intent gate. The existing
+`add-root` operation is only a migration for a rootless, otherwise trustworthy
+intent set; it MUST NOT substitute for an as-built bootstrap by inferring a
+complete intent graph from a scaffold.
 
 ### Root binding and containment comparison
 
@@ -116,11 +194,12 @@ validated current-head snapshot and validates the prospective set once; this
 keeps repository-scale planning bounded without weakening compare-and-set
 validation.
 
-Specification 7.1 is the architecture-specification version. It does not rename
+Specification 7.2 is the architecture-specification version. It does not rename
 the existing `elements.planned-correspondence/1.0` wire schema, the v6 intent
-record schema, or their append-only authorities. A future wire change needed to
-encode or enforce these rules MUST receive its own independently advertised
-schema version.
+record schema, or their append-only authorities. The v7.2 basis and bootstrap
+requirements require independently advertised record and operation schemas
+before implementation; a future wire change MUST append revisions rather than
+rewrite v6 or v7.1 history.
 
 ## Records
 
@@ -363,13 +442,13 @@ needed merely because the observed snapshot advanced.
 
 ## Version and migration boundary
 
-These contracts are an additive Specification 7.1 surface. Applied v7.1 planned
-inputs are canonically retained in their own append-only store and are
-discovered by the ordinary reconciliation surface. Existing v6 records
-and content witnesses remain byte-identical and readable. A v6 correspondence
-is not reinterpreted as planned correspondence, and a planned correspondence is
-not incomplete v6 evidence. Future canonical retention must advertise the new
-record schemas independently, append revisions rather than rewrite history,
+These contracts are an additive Specification 7.2 surface. Applied v7.1 planned
+inputs remain canonically retained in their own append-only store and are
+discovered by the ordinary reconciliation surface. Existing v6 records and
+content witnesses remain byte-identical and readable. A v6 correspondence is
+not reinterpreted as planned correspondence, and a planned correspondence is
+not incomplete v6 evidence. The v7.2 as-built/basis model must advertise its
+new record schemas independently, append revisions rather than rewrite history,
 and preserve typed conflicts with explicit v6 correspondence and source-plane
 placement. Bundle and checkpoint consumers accept the optional typed v7.1
 evidence section while continuing to treat v6 authority as independent.
