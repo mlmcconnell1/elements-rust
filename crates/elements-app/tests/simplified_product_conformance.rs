@@ -165,11 +165,18 @@ fn anchors_projections_continuations_and_task_metadata_obey_the_product_boundary
     assert_eq!(ambiguous.kind, elements_app::ErrorKind::Conflict);
     assert_eq!(ambiguous.details["lookup"], "declaration locator");
     assert_eq!(ambiguous.details["value"], "src/a.rs#run");
+    let candidates =
+        serde_json::from_str::<Vec<serde_json::Value>>(&ambiguous.details["candidates"]).unwrap();
     assert_eq!(
-        serde_json::from_str::<Vec<String>>(&ambiguous.details["candidates"]).unwrap(),
+        candidates
+            .iter()
+            .map(|candidate| candidate["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         ["fn:alpha-run", "fn:beta-run"],
         "ambiguous candidates are structured and retain deterministic identity order"
     );
+    assert_eq!(candidates[0]["kind"], "function");
+    assert_eq!(candidates[0]["path"], "src/a.rs");
 
     let exact = provider_request(
         &json!({

@@ -13,6 +13,16 @@ use std::{
     fmt::Write as _,
 };
 
+const MAX_LOOKUP_AMBIGUITY_CANDIDATES: usize = 20;
+
+#[derive(Serialize)]
+struct LookupAmbiguityCandidate {
+    id: String,
+    kind: String,
+    path: String,
+    name: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RobotFilter {
     pub scope: String,
@@ -737,7 +747,7 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
             .element(q)
             .map_or_else(|| resolve_path(ctx, q), Ok),
     }
-    .map_err(|error| lookup_error(&error))?;
+    .map_err(|error| lookup_error(ctx, &error))?;
     if !included(ctx, e, f) {
         return Err(MachineError::new(
             ErrorKind::NotFound,
@@ -1779,7 +1789,24 @@ fn resolve_path<'a>(ctx: &'a DatasetContext, query: &str) -> Result<&'a Element,
             }),
         };
     }
-    let exact_files = ctx
+    if let Some(element) = unique_exact_repo_path(ctx, query, &[ElementKind::File])? {
+        return Ok(element);
+    }
+    if let Some(element) = unique_exact_repo_path(ctx, query, &[ElementKind::Directory])? {
+        return Ok(element);
+    }
+    if let Some(element) = unique_exact_repo_path(ctx, query, &[ElementKind::Package])? {
+        return Ok(element);
+    }
+    ctx.model.element_by_path(query)
+}
+
+fn unique_exact_repo_path<'a>(
+    ctx: &'a DatasetContext,
+    query: &str,
+    allowed_kinds: &[ElementKind],
+) -> Result<Option<&'a Element>, LookupError> {
+    let exact = ctx
         .model
         .elements()
         .filter(|element| {
@@ -1787,12 +1814,12 @@ fn resolve_path<'a>(ctx: &'a DatasetContext, query: &str) -> Result<&'a Element,
                 .semantic_locator
                 .as_ref()
                 .is_some_and(|locator| locator.repo_relative_path == query)
-                && element.kind == ElementKind::File
+                && allowed_kinds.contains(&element.kind)
         })
         .collect::<Vec<_>>();
-    match exact_files.as_slice() {
-        [element] => Ok(element),
-        [] => ctx.model.element_by_path(query),
+    match exact.as_slice() {
+        [element] => Ok(Some(element)),
+        [] => Ok(None),
         candidates => Err(LookupError::Ambiguous {
             lookup: "path",
             value: query.into(),
@@ -1956,7 +1983,7 @@ fn presentation_path(element: &Element) -> String {
             }
         })
 }
-fn lookup_error(e: &LookupError) -> MachineError {
+fn lookup_error(ctx: &DatasetContext, e: &LookupError) -> MachineError {
     match e {
         LookupError::NotFound { lookup, value } => {
             MachineError::new(ErrorKind::NotFound, e.to_string(), true)
@@ -1967,13 +1994,54 @@ fn lookup_error(e: &LookupError) -> MachineError {
             lookup,
             value,
             candidates,
-        } => MachineError::new(ErrorKind::Conflict, e.to_string(), true)
-            .with_detail("lookup", *lookup)
-            .with_detail("value", value)
-            .with_detail(
-                "candidates",
-                serde_json::to_string(candidates).expect("string candidates serialize"),
-            ),
+        } => {
+            let bounded_ids = candidates
+                .iter()
+                .take(MAX_LOOKUP_AMBIGUITY_CANDIDATES)
+                .cloned()
+                .collect::<Vec<_>>();
+            let structured = bounded_ids
+                .iter()
+                .map(|id| {
+                    ctx.model.element(id).map_or_else(
+                        || LookupAmbiguityCandidate {
+                            id: id.clone(),
+                            kind: String::new(),
+                            path: String::new(),
+                            name: String::new(),
+                        },
+                        |element| LookupAmbiguityCandidate {
+                            id: id.clone(),
+                            kind: kind(element.kind),
+                            path: path(element),
+                            name: name(element),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let truncated = candidates.len() > bounded_ids.len();
+            let message = if truncated {
+                format!(
+                    "{lookup} {value:?} is ambiguous; showing {} of {} candidates",
+                    bounded_ids.len(),
+                    candidates.len()
+                )
+            } else {
+                format!(
+                    "{lookup} {value:?} is ambiguous; candidates: {}",
+                    bounded_ids.join(", ")
+                )
+            };
+            MachineError::new(ErrorKind::Conflict, message, true)
+                .with_detail("lookup", *lookup)
+                .with_detail("value", value)
+                .with_detail("candidate_count", candidates.len().to_string())
+                .with_detail("candidates_truncated", truncated.to_string())
+                .with_detail(
+                    "candidates",
+                    serde_json::to_string(&structured).expect("lookup candidates serialize"),
+                )
+        }
     }
 }
 fn weak_components(g: &ArchitectureGraph) -> usize {
@@ -2559,6 +2627,12 @@ mod hierarchy_tests {
         assert!(directory.language.is_empty());
         assert_eq!(directory.primary_parent_id, "repo");
         assert_eq!(directory.total_children, 1);
+        let package_path_directory = node(&context, "src/app", &RobotFilter::default()).unwrap();
+        assert_eq!(package_path_directory.id, "dir-app");
+        assert_eq!(package_path_directory.kind, "directory");
+        let source_file = node(&context, "src/app/src/lib.rs", &RobotFilter::default()).unwrap();
+        assert_eq!(source_file.id, "file-lib");
+        assert_eq!(source_file.kind, "file");
         let bounded = node(
             &context,
             "dir-src",
@@ -2950,6 +3024,35 @@ mod hierarchy_tests {
                 .id,
             "one"
         );
+    }
+
+    #[test]
+    fn node_ambiguity_details_are_bounded_and_structured() {
+        let root = tempfile::tempdir().unwrap();
+        let mut records = String::new();
+        for index in 0..25 {
+            writeln!(
+                records,
+                r#"{{"record_type":"element","id":"file-{index:02}","kind":"file","name":"duplicate-{index:02}.rs","language":"rust","semantic_locator":{{"kind":"file","language":"rust","repo_relative_path":"src/duplicate.rs"}}}}"#
+            )
+            .unwrap();
+        }
+        fs::write(root.path().join("data.jsonl"), records).unwrap();
+        let context = DatasetContext::load(Some(Path::new("data.jsonl")), root.path()).unwrap();
+        let error = node(&context, "src/duplicate.rs", &RobotFilter::default()).unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(error.details["lookup"], "path");
+        assert_eq!(error.details["candidate_count"], "25");
+        assert_eq!(error.details["candidates_truncated"], "true");
+        assert!(error.message.contains("showing 20 of 25 candidates"));
+        assert!(!error.message.contains("file-24"));
+        let candidates: Vec<serde_json::Value> =
+            serde_json::from_str(&error.details["candidates"]).unwrap();
+        assert_eq!(candidates.len(), MAX_LOOKUP_AMBIGUITY_CANDIDATES);
+        assert_eq!(candidates[0]["id"], "file-00");
+        assert_eq!(candidates[0]["kind"], "file");
+        assert_eq!(candidates[0]["path"], "src/duplicate.rs");
     }
 
     #[test]
