@@ -873,6 +873,16 @@ enum PrimaryCommand {
     /// Applies only the exact digest-bound plan, including mandatory derived
     /// clearing of selected primary correspondences.
     IntentWithdrawalApply(PrimaryAtomicApplyCli),
+    /// Preview adding a semantic root to a rootless intent set.
+    IntentSetAddRootPlan(PrimaryAtomicApplyCli),
+    /// Preview replacing the complete active rooted intent set.
+    IntentSetReplacePlan(PrimaryAtomicApplyCli),
+    /// Retain an exact intent-set transaction plan for review.
+    IntentSetTransactionPlan(PrimaryAtomicApplyCli),
+    /// Record an attributable decision for a retained intent-set transaction.
+    IntentSetTransactionApprove(PrimaryAtomicApplyCli),
+    /// Apply an accepted retained intent-set transaction atomically.
+    IntentSetTransactionApply(PrimaryAtomicApplyCli),
     /// Discover retained reconciliation checkpoint history.
     Checkpoint(PrimaryCheckpointCli),
     /// Extract deterministic architecture facts from a repository.
@@ -2148,6 +2158,24 @@ struct PrimaryAtomicApplyCli {
     stdin: bool,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryIntentSetDecisionRequest {
+    plan: arch_schema::IntentSetTransactionPlan,
+    decision: arch_schema::IntentSetDecisionDisposition,
+    actor: arch_schema::V6Identity,
+    reason: String,
+    decided_at: arch_schema::V6Identity,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryIntentSetApplyRequest {
+    plan: arch_schema::IntentSetTransactionPlan,
+    actor: arch_schema::V6Identity,
+    applied_at: arch_schema::V6Identity,
 }
 
 use arch_app::architecture_request::{
@@ -4703,6 +4731,97 @@ fn run_primary_intent_addition_apply(
     write_primary_json(&response, stdout)
 }
 
+#[derive(Clone, Copy)]
+enum PrimaryIntentSetOperation {
+    AddRootPlan,
+    ReplacePlan,
+    RetainPlan,
+    Approve,
+    Apply,
+}
+
+fn run_primary_intent_set_command(
+    operation: PrimaryIntentSetOperation,
+    options: &PrimaryAtomicApplyCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let root = primary_gate_root(&options.repo, working_directory);
+    match operation {
+        PrimaryIntentSetOperation::AddRootPlan => {
+            let request = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            write_primary_json(
+                &arch_app::intent_set_add_root::plan_add_root(&root, &request)?,
+                stdout,
+            )
+        }
+        PrimaryIntentSetOperation::ReplacePlan => {
+            let request = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            write_primary_json(
+                &arch_app::intent_set_replace::plan_replace(&root, &request)?,
+                stdout,
+            )
+        }
+        PrimaryIntentSetOperation::RetainPlan => {
+            let plan: arch_schema::IntentSetTransactionPlan = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            arch_app::intent_set_transaction_gate::retain_plan(&root, &plan)?;
+            write_primary_json(&plan, stdout)
+        }
+        PrimaryIntentSetOperation::Approve => {
+            let request: PrimaryIntentSetDecisionRequest = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            let input = arch_app::intent_set_transaction_gate::IntentSetDecisionInput {
+                decision: request.decision,
+                actor: request.actor,
+                reason: request.reason,
+                decided_at: request.decided_at,
+            };
+            write_primary_json(
+                &arch_app::intent_set_transaction_gate::record_decision(
+                    &root,
+                    &request.plan,
+                    input,
+                )?,
+                stdout,
+            )
+        }
+        PrimaryIntentSetOperation::Apply => {
+            let request: PrimaryIntentSetApplyRequest = read_primary_gate_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+            )?;
+            let input = arch_app::intent_set_transaction_gate::IntentSetApplyInput {
+                actor: request.actor,
+                applied_at: request.applied_at,
+            };
+            write_primary_json(
+                &arch_app::intent_set_transaction_gate::apply_approved(
+                    &root,
+                    &request.plan,
+                    &input,
+                )?,
+                stdout,
+            )
+        }
+    }
+}
+
 fn run_primary_intent_withdrawal_plan(
     options: &PrimaryWithdrawalPlanCli,
     working_directory: &Path,
@@ -5795,6 +5914,61 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::IntentSetAddRootPlan(options) => {
+            return match run_primary_intent_set_command(
+                PrimaryIntentSetOperation::AddRootPlan,
+                options,
+                working_directory,
+                stdout,
+            ) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::IntentSetReplacePlan(options) => {
+            return match run_primary_intent_set_command(
+                PrimaryIntentSetOperation::ReplacePlan,
+                options,
+                working_directory,
+                stdout,
+            ) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::IntentSetTransactionPlan(options) => {
+            return match run_primary_intent_set_command(
+                PrimaryIntentSetOperation::RetainPlan,
+                options,
+                working_directory,
+                stdout,
+            ) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::IntentSetTransactionApprove(options) => {
+            return match run_primary_intent_set_command(
+                PrimaryIntentSetOperation::Approve,
+                options,
+                working_directory,
+                stdout,
+            ) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::IntentSetTransactionApply(options) => {
+            return match run_primary_intent_set_command(
+                PrimaryIntentSetOperation::Apply,
+                options,
+                working_directory,
+                stdout,
+            ) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Correspondence(options) => {
             return match run_primary_correspondence(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -5950,6 +6124,11 @@ fn run_primary(
         | PrimaryCommand::IntentAdditionApply(_)
         | PrimaryCommand::IntentWithdrawalPlan(_)
         | PrimaryCommand::IntentWithdrawalApply(_)
+        | PrimaryCommand::IntentSetAddRootPlan(_)
+        | PrimaryCommand::IntentSetReplacePlan(_)
+        | PrimaryCommand::IntentSetTransactionPlan(_)
+        | PrimaryCommand::IntentSetTransactionApprove(_)
+        | PrimaryCommand::IntentSetTransactionApply(_)
         | PrimaryCommand::Reconcile(_)
         | PrimaryCommand::Explain(_)
         | PrimaryCommand::Checkpoint(_) => {
@@ -9098,6 +9277,22 @@ mod tests {
             PrimaryCli::try_parse_from(["elements-rust", "summary", "data.jsonl"]).is_err(),
             "canonical commands must not accept a positional scaffold"
         );
+    }
+
+    #[test]
+    fn intent_set_transaction_commands_are_parseable() {
+        for command in [
+            "intent-set-add-root-plan",
+            "intent-set-replace-plan",
+            "intent-set-transaction-plan",
+            "intent-set-transaction-approve",
+            "intent-set-transaction-apply",
+        ] {
+            assert!(
+                PrimaryCli::try_parse_from(["elements-rust", command, "--stdin"]).is_ok(),
+                "missing intent-set command {command}"
+            );
+        }
     }
 
     #[test]

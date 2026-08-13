@@ -91,6 +91,11 @@ fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
             Some(canonical_method::ARCHITECTURE_ASSERTION_SHOW)
         }
         OperationId::ArchitectureExplain => Some(canonical_method::ARCHITECTURE_EXPLAIN),
+        OperationId::ArchitectureIntentSetAddRootPlan
+        | OperationId::ArchitectureIntentSetReplacePlan
+        | OperationId::ArchitectureIntentSetTransactionApply
+        | OperationId::ArchitectureIntentSetTransactionApprove
+        | OperationId::ArchitectureIntentSetTransactionPlan => Some(operation.as_str()),
         OperationId::ArchitectureLensList => Some(method::V6_SHOW_LENS),
         OperationId::ArchitectureReconcile => Some(method::RECONCILE),
         OperationId::ArchitectureReconciliationCheckpointList => {
@@ -343,6 +348,24 @@ type NativeV6QueryState = (
     bool,
     usize,
 );
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentSetDecisionParams {
+    plan: elements_schema::IntentSetTransactionPlan,
+    decision: elements_schema::IntentSetDecisionDisposition,
+    actor: elements_schema::V6Identity,
+    reason: String,
+    decided_at: elements_schema::V6Identity,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentSetApplyParams {
+    plan: elements_schema::IntentSetTransactionPlan,
+    actor: elements_schema::V6Identity,
+    applied_at: elements_schema::V6Identity,
+}
 
 #[allow(clippy::struct_excessive_bools)] // Independent lifecycle and negotiated capability flags.
 pub struct Server<W, P = io::Sink> {
@@ -685,6 +708,14 @@ impl<W: Write, P: Write> Server<W, P> {
             }
             canonical_method::ARCHITECTURE_EXPLAIN => {
                 self.retained_checkpoint_explain(message)?;
+            }
+            "architecture.intent_set.add_root.plan"
+            | "architecture.intent_set.replace.plan"
+            | "architecture.intent_set.transaction.apply"
+            | "architecture.intent_set.transaction.approve"
+            | "architecture.intent_set.transaction.plan" => {
+                let method_name = dispatch_name.to_owned();
+                self.intent_set_transaction(message, &method_name)?;
             }
             method::V6_PROPOSE_ARCHITECTURE
             | method::V6_REVIEW_ARCHITECTURE_PROPOSAL
@@ -2393,6 +2424,71 @@ impl<W: Write, P: Write> Server<W, P> {
         )
     }
 
+    fn intent_set_transaction(&mut self, message: Message, method: &str) -> io::Result<()> {
+        let root = self.context()?.repository_root.clone().ok_or_else(|| {
+            machine_io(MachineError::new(
+                elements_app::ErrorKind::Unsupported,
+                "intent-set transactions require a repository-backed session",
+                true,
+            ))
+        })?;
+        let value = match method {
+            "architecture.intent_set.add_root.plan" => {
+                let request = parse(message.params)?;
+                serde_json::to_value(
+                    elements_app::intent_set_add_root::plan_add_root(&root, &request)
+                        .map_err(machine_io)?,
+                )
+            }
+            "architecture.intent_set.replace.plan" => {
+                let request = parse(message.params)?;
+                serde_json::to_value(
+                    elements_app::intent_set_replace::plan_replace(&root, &request)
+                        .map_err(machine_io)?,
+                )
+            }
+            "architecture.intent_set.transaction.plan" => {
+                let plan: elements_schema::IntentSetTransactionPlan = parse(message.params)?;
+                elements_app::intent_set_transaction_gate::retain_plan(&root, &plan)
+                    .map_err(machine_io)?;
+                serde_json::to_value(plan)
+            }
+            "architecture.intent_set.transaction.approve" => {
+                let params: IntentSetDecisionParams = parse(message.params)?;
+                serde_json::to_value(
+                    elements_app::intent_set_transaction_gate::record_decision(
+                        &root,
+                        &params.plan,
+                        elements_app::intent_set_transaction_gate::IntentSetDecisionInput {
+                            decision: params.decision,
+                            actor: params.actor,
+                            reason: params.reason,
+                            decided_at: params.decided_at,
+                        },
+                    )
+                    .map_err(machine_io)?,
+                )
+            }
+            "architecture.intent_set.transaction.apply" => {
+                let params: IntentSetApplyParams = parse(message.params)?;
+                serde_json::to_value(
+                    elements_app::intent_set_transaction_gate::apply_approved(
+                        &root,
+                        &params.plan,
+                        &elements_app::intent_set_transaction_gate::IntentSetApplyInput {
+                            actor: params.actor,
+                            applied_at: params.applied_at,
+                        },
+                    )
+                    .map_err(machine_io)?,
+                )
+            }
+            _ => unreachable!("intent-set dispatcher received an unknown method"),
+        }
+        .map_err(io::Error::other)?;
+        self.result(message.id, value)
+    }
+
     fn retained_checkpoint_repository_root(&self) -> io::Result<PathBuf> {
         self.context()?.repository_root.clone().ok_or_else(|| {
             machine_io(
@@ -3950,6 +4046,18 @@ mod tests {
                 .iter()
                 .all(|operation| operation["operation_id"] != "architecture.mutation.apply")
         );
+        for operation_id in [
+            "architecture.intent_set.add_root.plan",
+            "architecture.intent_set.replace.plan",
+            "architecture.intent_set.transaction.plan",
+            "architecture.intent_set.transaction.approve",
+            "architecture.intent_set.transaction.apply",
+        ] {
+            assert!(structural_operations.iter().any(|operation| {
+                operation["operation_id"] == operation_id
+                    && operation["canonical_transport"] == format!("session:{operation_id}")
+            }));
+        }
 
         let request: WorkflowRequest = serde_json::from_value(workflow_request.clone()).unwrap();
         let direct =
