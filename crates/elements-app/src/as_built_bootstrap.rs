@@ -1,0 +1,204 @@
+//! Translation of a proposed as-built baseline into one reviewed v6 bootstrap transaction.
+
+use std::{fs, path::Path};
+
+use elements_schema::{
+    AssertionBasisRecord, AssertionLifecycle, AssertionLifecycleDecision,
+    AssertionLifecycleDecisionKind, ContentWitness, IntentSetAssertionEffect,
+    IntentSetEffectOperation, IntentSetTransactionOperation, IntentSetTransactionPlan, V6Identity,
+    V6Record, compute_assertion_basis_witness, compute_v6_content_witness, decode_v6_record,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    ErrorKind, MachineError,
+    as_built_baseline::AsBuiltBaselinePlan,
+    assertion_basis_store::DEFAULT_ASSERTION_BASIS_STORE,
+    intent_set_transaction_gate::{
+        DEFAULT_V6_AUTHORITY, INTENT_SET_TRANSACTION_SCHEMA_VERSION, finalize_plan,
+    },
+};
+
+pub const AS_BUILT_BOOTSTRAP_PLAN_SCHEMA_VERSION: &str = "elements.as-built-bootstrap-plan/1.0";
+
+/// Review attribution fixed into the accepted assertion revisions before the
+/// normal intent-set transaction is retained.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AsBuiltBootstrapAttribution {
+    pub actor: V6Identity,
+    pub authority_witness: ContentWitness,
+    pub decided_at: V6Identity,
+    pub rationale: V6Identity,
+}
+
+/// Complete no-write bootstrap package. The basis records are deliberately
+/// retained beside the v6 transaction rather than being folded into v6 bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AsBuiltBootstrapPlan {
+    pub schema_version: &'static str,
+    pub record_type: &'static str,
+    pub baseline_plan_digest: ContentWitness,
+    pub v6_transaction: IntentSetTransactionPlan,
+    pub basis_source_content_witness: ContentWitness,
+    pub basis_records: Vec<AssertionBasisRecord>,
+    pub bootstrap_digest: ContentWitness,
+}
+
+/// Builds the exact accepted v6 append and matching immutable basis records.
+/// It writes neither the v6 authority nor the basis authority.
+///
+/// # Errors
+///
+/// Returns an error for non-empty or malformed bootstrap authorities, altered
+/// baseline records, and any invalid accepted assertion or basis conversion.
+pub fn plan_as_built_bootstrap(
+    repository_root: &Path,
+    baseline: &AsBuiltBaselinePlan,
+    attribution: &AsBuiltBootstrapAttribution,
+) -> Result<AsBuiltBootstrapPlan, MachineError> {
+    let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
+    let source = read_optional(&authority)?;
+    let existing = decode_records(&source, &authority)?;
+    if existing
+        .iter()
+        .any(|record| matches!(record, V6Record::PlannedAssertion(_)))
+    {
+        return Err(invalid(
+            "as-built bootstrap requires an empty planned-assertion authority",
+        ));
+    }
+    let basis_path = repository_root.join(DEFAULT_ASSERTION_BASIS_STORE);
+    let basis_source = read_optional(&basis_path)?;
+    if !basis_source.is_empty() {
+        return Err(invalid(
+            "as-built bootstrap requires an empty assertion-basis authority",
+        ));
+    }
+    if baseline.assertions.len() != baseline.basis_records.len()
+        || baseline.assertions.len() != baseline.effect_manifest.len()
+        || baseline.assertions.is_empty()
+    {
+        return Err(invalid(
+            "baseline plan does not fully enumerate assertions, bases, and effects",
+        ));
+    }
+    let mut accepted = Vec::with_capacity(baseline.assertions.len());
+    let mut bases = Vec::with_capacity(baseline.basis_records.len());
+    for (proposal, basis) in baseline.assertions.iter().zip(&baseline.basis_records) {
+        if proposal.lifecycle != AssertionLifecycle::Proposed
+            || basis.assertion_id != proposal.assertion_id
+            || basis.assertion_revision_id != proposal.id
+        {
+            return Err(invalid("baseline proposal and basis records do not align"));
+        }
+        let mut assertion = proposal.clone();
+        assertion.lifecycle = AssertionLifecycle::Accepted;
+        assertion.lifecycle_decision = Some(AssertionLifecycleDecision {
+            kind: AssertionLifecycleDecisionKind::Acceptance,
+            actor: attribution.actor.clone(),
+            authority_witness: attribution.authority_witness.clone(),
+            decided_at: attribution.decided_at.clone(),
+            rationale: attribution.rationale.clone(),
+            replacement_assertion_id: None,
+        });
+        assertion.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(assertion.clone()))
+                .map_err(|error| invalid(error.to_string()))?;
+        let mut accepted_basis = basis.clone();
+        accepted_basis.assertion_revision_id = assertion.id.clone();
+        accepted_basis.assertion_id = assertion.assertion_id.clone();
+        accepted_basis.content_witness =
+            compute_assertion_basis_witness(&accepted_basis).map_err(invalid)?;
+        accepted.push(assertion);
+        bases.push(accepted_basis);
+    }
+    let append_jsonl = canonical_append(&accepted)?;
+    let transaction = finalize_plan(IntentSetTransactionPlan {
+        schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
+        operation: IntentSetTransactionOperation::Bootstrap,
+        source_content_witness: bytes_witness(&source),
+        plan_digest: zero_witness(),
+        assertion_effects: accepted
+            .iter()
+            .map(|assertion| IntentSetAssertionEffect {
+                operation: IntentSetEffectOperation::Append,
+                assertion_id: assertion.assertion_id.clone(),
+                previous_revision_id: None,
+                previous_content_witness: None,
+                revision_id: assertion.id.clone(),
+                revision_content_witness: assertion.content_witness.clone(),
+            })
+            .collect(),
+        correspondence_effects: vec![],
+        affected_revision_ids: accepted
+            .iter()
+            .map(|assertion| assertion.id.clone())
+            .collect(),
+        append_jsonl,
+    })?;
+    let mut result = AsBuiltBootstrapPlan {
+        schema_version: AS_BUILT_BOOTSTRAP_PLAN_SCHEMA_VERSION,
+        record_type: "as_built_bootstrap_plan",
+        baseline_plan_digest: baseline.plan_digest.clone(),
+        v6_transaction: transaction,
+        basis_source_content_witness: bytes_witness(&basis_source),
+        basis_records: bases,
+        bootstrap_digest: zero_witness(),
+    };
+    result.bootstrap_digest = bootstrap_witness(&result)?;
+    Ok(result)
+}
+
+fn canonical_append(
+    records: &[elements_schema::PlannedArchitectureAssertion],
+) -> Result<String, MachineError> {
+    let mut bytes = Vec::new();
+    for value in records {
+        serde_json::to_writer(&mut bytes, value).map_err(|error| invalid(error.to_string()))?;
+        bytes.push(b'\n');
+    }
+    String::from_utf8(bytes).map_err(|error| invalid(error.to_string()))
+}
+fn read_optional(path: &Path) -> Result<Vec<u8>, MachineError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(error) => Err(crate::io_machine_error(
+            "read as-built bootstrap authority",
+            path,
+            &error,
+        )),
+    }
+}
+fn decode_records(bytes: &[u8], path: &Path) -> Result<Vec<V6Record>, MachineError> {
+    std::str::from_utf8(bytes)
+        .map_err(|error| invalid(error.to_string()))?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            decode_v6_record(line)
+                .map_err(|error| invalid(format!("decode {}: {error}", path.display())))
+        })
+        .collect()
+}
+fn bytes_witness(bytes: &[u8]) -> ContentWitness {
+    ContentWitness::new(format!("sha256:{:x}", Sha256::digest(bytes))).expect("sha256 witness")
+}
+fn zero_witness() -> ContentWitness {
+    ContentWitness::new(format!("sha256:{}", "0".repeat(64))).expect("valid witness")
+}
+fn bootstrap_witness(plan: &AsBuiltBootstrapPlan) -> Result<ContentWitness, MachineError> {
+    let mut value = serde_json::to_value(plan).map_err(|error| invalid(error.to_string()))?;
+    if let serde_json::Value::Object(object) = &mut value {
+        object.remove("bootstrap_digest");
+    }
+    ContentWitness::new(format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(&value).map_err(|error| invalid(error.to_string()))?)
+    ))
+    .map_err(|error| invalid(error.to_string()))
+}
+fn invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message.into(), false)
+}

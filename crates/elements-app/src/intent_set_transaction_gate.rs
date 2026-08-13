@@ -172,7 +172,9 @@ pub fn validate_plan(plan: &IntentSetTransactionPlan) -> Result<(), MachineError
     }
     if !matches!(
         plan.operation,
-        IntentSetTransactionOperation::AddRoot | IntentSetTransactionOperation::Replace
+        IntentSetTransactionOperation::AddRoot
+            | IntentSetTransactionOperation::Replace
+            | IntentSetTransactionOperation::Bootstrap
     ) {
         return Err(invalid("unsupported intent-set transaction operation"));
     }

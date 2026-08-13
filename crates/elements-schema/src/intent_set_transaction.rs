@@ -28,6 +28,9 @@ pub const INTENT_SET_TRANSACTION_MAX_LEDGER_RECORD_BYTES: usize = 8 * 1024 * 102
 pub enum IntentSetTransactionOperation {
     AddRoot,
     Replace,
+    /// Accept a complete proposed as-built baseline through the same reviewed
+    /// compare-and-set authority transition as other intent-set mutations.
+    Bootstrap,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
