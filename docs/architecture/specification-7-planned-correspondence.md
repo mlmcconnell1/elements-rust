@@ -96,6 +96,26 @@ depths, evidence witnesses, and a typed rationale. Root codebase assertions are
 binding anchors rather than depth-zero findings, so a root or parentless node
 cannot become a successful comparison merely by anchoring to itself.
 
+### Repository-scale dogfood
+
+The Specification 7.1 transaction path is exercised by
+`hhp_lab_scale_migration_reconciliation_replacement_and_recovery_are_atomic`.
+The test uses a temporary, synthetic authority shaped from a read-only
+2026-08-13 measurement of HHP-Lab: its 1,025,292-byte v6 authority had 196
+assertion heads, 91 active node heads, 112 correspondence heads, and 87 selected
+correspondence heads. HHP-Lab itself is not mutated by this conformance test.
+
+The synthetic authority is at least one million bytes and retains those four
+population bounds. One end-to-end run proves rootless inspection, deterministic
+reviewed add-root migration, root-consistent viewer projection, root-relative
+reconciliation evidence, root-only and populated replacement, retained old
+history, concurrent exact application, stale rejection, fail-before-write
+capacity handling, receipt recovery after an authority commit, and byte-stable
+retry. Replacement previews all independent terminal revisions from the same
+validated current-head snapshot and validates the prospective set once; this
+keeps repository-scale planning bounded without weakening compare-and-set
+validation.
+
 Specification 7.1 is the architecture-specification version. It does not rename
 the existing `elements.planned-correspondence/1.0` wire schema, the v6 intent
 record schema, or their append-only authorities. A future wire change needed to

@@ -143,7 +143,6 @@ pub fn plan_replace(
 
     let root = accepted_root(request)?;
     let mut prospective_assertions = assertions.clone();
-    let mut current = retained;
     let mut terminal_assertions = Vec::with_capacity(retiring.len());
     for assertion in &retiring {
         let revision_id = V6Identity::new(format!(
@@ -158,7 +157,7 @@ pub fn plan_replace(
                 "replacement terminal revision identity is retained",
             ));
         }
-        let terminal = current
+        let terminal = retained
             .preview_transition(
                 assertion.assertion_id.as_str(),
                 RevisionAttribution {
@@ -176,8 +175,6 @@ pub fn plan_replace(
             .map_err(|error| invalid(error.to_string()))?;
         prospective_assertions.push(terminal.clone());
         terminal_assertions.push(terminal);
-        current = RetainedAssertions::try_from_records(prospective_assertions.clone())
-            .map_err(|error| invalid(error.to_string()))?;
     }
     prospective_assertions.push(root.clone());
     prospective_assertions.extend(replacement_assertions.iter().cloned());
