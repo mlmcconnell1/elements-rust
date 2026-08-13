@@ -237,6 +237,10 @@ pub fn plan_replace(
         }
         next.planned_assertion_revision_id = terminal.id.clone();
         next.planned_assertion_witness = terminal.content_witness.clone();
+        // A terminal clear deliberately ends any replacement lineage. A
+        // supersession anchor promises that its selected Element identity is
+        // retained, which is incompatible with releasing that selection.
+        next.supersedes = None;
         next.ambiguous = false;
         next.confidence = None;
         next.recorded_at = request.recorded_at.clone();
@@ -960,7 +964,28 @@ mod tests {
             current.content_witness = zero_witness();
             current.content_witness =
                 compute_v6_content_witness(&V6Record::Correspondence(current.clone())).unwrap();
-            records.push(V6Record::Correspondence(current));
+            records.push(V6Record::Correspondence(current.clone()));
+            if index == 0 {
+                let mut selected_successor = current.clone();
+                selected_successor.revision = 2;
+                selected_successor.revision_id =
+                    V6Identity::new("revision:correspondence:old-node:0:2").unwrap();
+                selected_successor.supersedes =
+                    Some(elements_schema::CorrespondenceSupersessionAnchor {
+                        predecessor_correspondence_id: current.correspondence_id.clone(),
+                        predecessor_revision_id: current.revision_id.clone(),
+                        predecessor_content_witness: current.content_witness.clone(),
+                        predecessor_selected_primary_element_id: observed.id.clone(),
+                        predecessor_observed_state_witness: observed.content_witness.clone(),
+                        predecessor_snapshot: current.snapshot.clone(),
+                    });
+                selected_successor.content_witness = zero_witness();
+                selected_successor.content_witness = compute_v6_content_witness(
+                    &V6Record::Correspondence(selected_successor.clone()),
+                )
+                .unwrap();
+                records.push(V6Record::Correspondence(selected_successor));
+            }
         }
         write_records(&root, &records);
         let observation_path = root.path().join(".elements/elements.observations.jsonl");
@@ -985,9 +1010,11 @@ mod tests {
         })
         .unwrap();
         let history = retained.history("correspondence:old-node:0");
-        assert_eq!(history.len(), 2);
+        assert_eq!(history.len(), 3);
         assert!(history[0].selected_primary_element_id.is_some());
-        assert!(history[1].selected_primary_element_id.is_none());
+        assert!(history[1].supersedes.is_some());
+        assert!(history[2].selected_primary_element_id.is_none());
+        assert!(history[2].supersedes.is_none());
     }
 
     #[test]

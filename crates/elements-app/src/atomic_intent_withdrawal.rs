@@ -342,6 +342,10 @@ pub fn plan_withdrawal(
         .map_err(|error| invalid(error.to_string()))?;
         next.planned_assertion_revision_id = withdrawn.id.clone();
         next.planned_assertion_witness = withdrawn.content_witness.clone();
+        // A terminal clear deliberately ends any replacement lineage. A
+        // supersession anchor promises that its selected Element identity is
+        // retained, which is incompatible with releasing that selection.
+        next.supersedes = None;
         if let Some(selected) = next.selected_primary_element_id.take() {
             released.insert(selected.clone());
             for candidate in &mut next.candidates {
@@ -1234,6 +1238,7 @@ mod tests {
             plan.derived_correspondences[0].candidates[0].disposition,
             CorrespondenceCandidateDisposition::Stale
         );
+        assert!(plan.derived_correspondences[0].supersedes.is_none());
         assert_eq!(
             apply_withdrawal(root.path(), &plan).unwrap().status,
             "applied"
@@ -1257,6 +1262,77 @@ mod tests {
             .unwrap();
         assert_eq!(current.lifecycle, AssertionLifecycle::Withdrawn);
         RetainedCorrespondences::try_from_records(retained).unwrap();
+    }
+
+    #[test]
+    fn withdrawal_clears_a_selected_superseding_correspondence() {
+        let root = tempdir().unwrap();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        let mut records = fixture_records();
+        let predecessor = records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::Correspondence(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let selected = predecessor.selected_primary_element_id.clone().unwrap();
+        let selected_witness = predecessor
+            .candidates
+            .iter()
+            .find(|candidate| candidate.observed_element_id == selected)
+            .unwrap()
+            .observed_state_witness
+            .clone();
+        let mut successor = predecessor.clone();
+        successor.revision = 2;
+        successor.revision_id = V6Identity::new("correspondence-revision:system:2").unwrap();
+        successor.supersedes = Some(elements_schema::CorrespondenceSupersessionAnchor {
+            predecessor_correspondence_id: predecessor.correspondence_id.clone(),
+            predecessor_revision_id: predecessor.revision_id.clone(),
+            predecessor_content_witness: predecessor.content_witness.clone(),
+            predecessor_selected_primary_element_id: selected,
+            predecessor_observed_state_witness: selected_witness,
+            predecessor_snapshot: predecessor.snapshot.clone(),
+        });
+        successor.content_witness = zero_witness();
+        successor.content_witness =
+            compute_v6_content_witness(&V6Record::Correspondence(successor.clone())).unwrap();
+        records.push(V6Record::Correspondence(successor));
+        let mut authority_bytes = Vec::new();
+        for record in &records {
+            serde_json::to_writer(&mut authority_bytes, record).unwrap();
+            authority_bytes.push(b'\n');
+        }
+        fs::write(&authority, authority_bytes).unwrap();
+
+        let plan = plan_withdrawal(
+            root.path(),
+            AtomicIntentWithdrawalRequest {
+                schema_version: ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION.into(),
+                withdrawals: vec![selection(&records)],
+                expansion: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(
+            plan.derived_correspondences[0]
+                .selected_primary_element_id
+                .is_none()
+        );
+        assert!(plan.derived_correspondences[0].supersedes.is_none());
+        assert_eq!(
+            apply_withdrawal(root.path(), &plan).unwrap().status,
+            "applied"
+        );
+
+        let retained = decode_records(&fs::read(&authority).unwrap(), &authority).unwrap();
+        let correspondences = RetainedCorrespondences::try_from_records(retained).unwrap();
+        let history = correspondences.history(predecessor.correspondence_id.as_str());
+        assert_eq!(history.len(), 3);
+        assert!(history[1].supersedes.is_some());
+        assert!(history[2].supersedes.is_none());
     }
 
     #[test]
