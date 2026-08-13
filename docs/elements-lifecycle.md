@@ -670,6 +670,16 @@ rechecks the exact authority witness under repository-local locks and appends
 the reviewed correspondence or rejects stale state. Ambiguous and no-match
 records may retain honest evidence, but never fabricate a primary counterpart.
 
+### Mutation receipt byte counts and locks
+
+For every mutation receipt and apply response, `byte_count` is the total byte
+length of the authoritative stream after the successful application (or exact
+recovered retry). It is not the number of bytes appended by that operation;
+use the before/after content witnesses and the retained record for exact
+append provenance. Repository-local mutation locks are persistent
+process-coordination files named `*.lock`; they are intentionally ignored by
+Git, including when a caller selects a configurable authority path.
+
 `enrich reconciliation` is the compatibility enrichment evaluator. If native
 `.elements/elements.v6.jsonl` exists without legacy `elements.intent.jsonl`, it
 returns `native_v6_intent_loaded` and directs the caller to primary `reconcile`

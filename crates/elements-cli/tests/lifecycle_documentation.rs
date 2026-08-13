@@ -111,12 +111,16 @@ fn guide_keeps_the_six_scenarios_boundaries_and_current_commands_visible() {
         "canonical retained checkpoint authority",
         "non-canonical evidence",
         "compatibility-only",
+        "### Mutation receipt byte counts and locks",
+        "total byte\nlength of the authoritative stream after the successful application",
+        "not the number of bytes appended",
+        "persistent\nprocess-coordination files named `*.lock`",
     ] {
         assert!(GUIDE.contains(policy), "missing lifecycle policy {policy}");
     }
-    assert!(GUIDE.contains(
-        "elr change append --input change.json >change-result.json\nCHANGE_ID=$(jq"
-    ));
+    assert!(
+        GUIDE.contains("elr change append --input change.json >change-result.json\nCHANGE_ID=$(jq")
+    );
 }
 
 #[test]

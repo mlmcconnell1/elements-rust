@@ -240,6 +240,7 @@ pub struct AtomicIntentAdditionApplyResponse {
     pub source_content_witness_after: ContentWitness,
     pub requested_assertion_ids: Vec<V6Identity>,
     pub correspondence_revision_ids: Vec<V6Identity>,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
 }
 
@@ -260,6 +261,7 @@ pub struct AtomicIntentAdditionApplicationReceipt {
     pub source_content_witness_after: ContentWitness,
     pub requested_assertion_ids: Vec<V6Identity>,
     pub correspondence_revision_ids: Vec<V6Identity>,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
     pub outcome: AtomicIntentAdditionApplicationOutcome,
     pub record_witness: ContentWitness,

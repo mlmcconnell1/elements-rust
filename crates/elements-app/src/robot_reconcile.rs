@@ -342,10 +342,7 @@ mod tests {
             native.reasons[0].code,
             "native_v6_requires_primary_reconciliation"
         );
-        assert_eq!(
-            native.actions[0].command,
-            "elr reconcile --repo ."
-        );
+        assert_eq!(native.actions[0].command, "elr reconcile --repo .");
         fs::write(intent_path(&context), "{broken\n").unwrap();
         let error = reconciliation(&context, &IntentEvaluationOptions::default()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidInput);

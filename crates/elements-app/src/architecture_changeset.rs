@@ -98,6 +98,7 @@ pub struct ArchitectureChangesetApplicationReceipt {
     pub source_content_witness_after: ContentWitness,
     pub member_digests: Vec<ContentWitness>,
     pub revision_ids: Vec<String>,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
     pub outcome: ArchitectureChangesetApplicationOutcome,
     pub record_witness: ContentWitness,
@@ -112,6 +113,7 @@ pub struct ArchitectureChangesetApplyResponse {
     pub source_content_witness_before: ContentWitness,
     pub source_content_witness_after: ContentWitness,
     pub revision_ids: Vec<String>,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
 }
 

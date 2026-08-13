@@ -2636,11 +2636,8 @@ fn write_output(
                     }
                     return Ok(());
                 }
-                writeln!(
-                    stderr,
-                    "elr: tru encoding failed; falling back to JSON"
-                )
-                .map_err(|e| output_error(&e))?;
+                writeln!(stderr, "elr: tru encoding failed; falling back to JSON")
+                    .map_err(|e| output_error(&e))?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 writeln!(stderr, "elr: tru not found; falling back to JSON")
@@ -7867,10 +7864,7 @@ fn run_enrich_request(
         }),
     };
     if let Err(error) = result {
-        let _ = writeln!(
-            stderr,
-            "elr: serialize enrichment request: {error}"
-        );
+        let _ = writeln!(stderr, "elr: serialize enrichment request: {error}");
         ExitStatus::Failure
     } else {
         ExitStatus::Success
@@ -8236,11 +8230,7 @@ fn run_scaffold(
                 ExitStatus::Success
             }
             (Ok(false), _) => {
-                let _ = writeln!(
-                    stderr,
-                    "elr: scaffold is stale: {}",
-                    out.display()
-                );
+                let _ = writeln!(stderr, "elr: scaffold is stale: {}", out.display());
                 ExitStatus::Failure
             }
             (_, Ok(false)) => {
@@ -10174,13 +10164,7 @@ mod tests {
         let mut stderr = Vec::new();
         assert_eq!(
             run_from(
-                [
-                    "elr",
-                    "review-packet",
-                    "propose",
-                    "--input",
-                    "packet.json",
-                ],
+                ["elr", "review-packet", "propose", "--input", "packet.json",],
                 root.path(),
                 &mut stdout,
                 &mut stderr,
@@ -10199,13 +10183,9 @@ mod tests {
 
     #[test]
     fn canonical_collection_bounds_are_enforced_by_clap() {
+        assert!(PrimaryCli::try_parse_from(["elr", "search", "literal", "--limit", "0"]).is_err());
         assert!(
-            PrimaryCli::try_parse_from(["elr", "search", "literal", "--limit", "0"])
-                .is_err()
-        );
-        assert!(
-            PrimaryCli::try_parse_from(["elr", "search", "literal", "--limit", "129"])
-                .is_err()
+            PrimaryCli::try_parse_from(["elr", "search", "literal", "--limit", "129"]).is_err()
         );
     }
 

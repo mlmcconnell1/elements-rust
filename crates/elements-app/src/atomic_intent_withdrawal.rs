@@ -196,6 +196,7 @@ pub struct AtomicIntentWithdrawalApplyResponse {
     pub withdrawn_assertion_ids: Vec<V6Identity>,
     pub correspondence_revision_ids: Vec<V6Identity>,
     pub released_observed_element_ids: Vec<V6Identity>,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
 }
 
@@ -217,6 +218,7 @@ pub struct AtomicIntentWithdrawalApplicationReceipt {
     pub withdrawn_assertion_ids: Vec<V6Identity>,
     pub correspondence_revision_ids: Vec<V6Identity>,
     pub released_observed_element_ids: Vec<V6Identity>,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
     pub outcome: AtomicIntentWithdrawalApplicationOutcome,
     pub record_witness: ContentWitness,

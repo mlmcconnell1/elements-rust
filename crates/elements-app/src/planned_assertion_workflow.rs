@@ -56,6 +56,7 @@ pub struct AssertionApplyResponse {
     pub proposal_digest: String,
     pub source_content_witness_before: String,
     pub source_content_witness_after: String,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
 }
 
@@ -86,6 +87,7 @@ pub struct BatchAcceptanceApplyResponse {
     pub source_content_witness_before: String,
     pub source_content_witness_after: String,
     pub records: Vec<PlannedArchitectureAssertion>,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
 }
 

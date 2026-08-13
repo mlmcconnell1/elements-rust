@@ -93,6 +93,7 @@ pub struct ReviewPacketApplyReceipt {
     pub packet: ReviewPacketReceipt,
     pub materialization_status: &'static str,
     pub source_content_witness_after: ContentWitness,
+    /// Total authority bytes after materialization; not the appended-byte length.
     pub byte_count: usize,
 }
 

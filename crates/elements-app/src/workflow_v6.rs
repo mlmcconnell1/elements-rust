@@ -869,9 +869,7 @@ fn execute_dataset_with_planned(
             reason: "reviewed_correspondence_missing",
             record_type: "correspondence_revision",
             count: missing_correspondence_count,
-            follow_up: Some(
-                "elr correspondence candidates <ASSERTION_ID> --repo .".into(),
-            ),
+            follow_up: Some("elr correspondence candidates <ASSERTION_ID> --repo .".into()),
         });
     }
     if request.detail == WorkflowDetail::Concise {

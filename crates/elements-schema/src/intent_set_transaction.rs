@@ -122,6 +122,7 @@ pub struct IntentSetTransactionReceipt {
     pub assertion_revision_ids: Vec<V6Identity>,
     pub correspondence_revision_ids: Vec<V6Identity>,
     pub affected_revision_ids: Vec<V6Identity>,
+    /// Total authority bytes after this application; not the appended-byte length.
     pub byte_count: usize,
     pub outcome: IntentSetApplicationOutcome,
     pub record_witness: ContentWitness,

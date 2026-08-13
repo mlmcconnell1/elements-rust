@@ -8,5 +8,6 @@ testdata/compat/go-baseline/.manifest-rows.jsonl
 # bv (beads viewer) local config and caches
 .bv/
 
-# Elements repository mutation locks are ephemeral process-coordination state.
-.elements/*.lock
+# Repository mutation locks are persistent process-coordination state, never source artifacts.
+# Configurable repository-local authority paths create a sibling `*.lock` file.
+*.lock
