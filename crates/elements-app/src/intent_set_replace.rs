@@ -352,11 +352,13 @@ pub fn plan_replace(
         schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
         operation: IntentSetTransactionOperation::Replace,
         source_content_witness: bytes_witness(&source),
+        basis_source_content_witness: None,
         plan_digest: zero_witness(),
         assertion_effects,
         correspondence_effects,
         affected_revision_ids,
         append_jsonl,
+        basis_append_jsonl: String::new(),
     })
 }
 

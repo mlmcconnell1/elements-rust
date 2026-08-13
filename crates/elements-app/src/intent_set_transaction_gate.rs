@@ -25,11 +25,13 @@ use elements_schema::{
     INTENT_SET_TRANSACTION_MAX_LEDGER_RECORD_BYTES, IntentSetApplicationOutcome,
     IntentSetDecisionDisposition, IntentSetEffectOperation, IntentSetTransactionDecision,
     IntentSetTransactionLedgerRecord, IntentSetTransactionOperation, IntentSetTransactionPlan,
-    IntentSetTransactionReceipt, V6Record, decode_v6_record, validate_v6_records,
+    IntentSetTransactionReceipt, V6Record, decode_assertion_basis_record, decode_v6_record,
+    validate_v6_records,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::assertion_basis_store::DEFAULT_ASSERTION_BASIS_STORE;
 use crate::{ErrorKind, MachineError};
 
 pub const DEFAULT_V6_AUTHORITY: &str = ".elements/elements.v6.jsonl";
@@ -178,6 +180,30 @@ pub fn validate_plan(plan: &IntentSetTransactionPlan) -> Result<(), MachineError
     ) {
         return Err(invalid("unsupported intent-set transaction operation"));
     }
+    let is_bootstrap = plan.operation == IntentSetTransactionOperation::Bootstrap;
+    if is_bootstrap != plan.basis_source_content_witness.is_some()
+        || is_bootstrap == plan.basis_append_jsonl.is_empty()
+    {
+        return Err(invalid("bootstrap basis authority fields are incomplete"));
+    }
+    if is_bootstrap {
+        if !plan.basis_append_jsonl.ends_with('\n') {
+            return Err(invalid("bootstrap basis append bytes are invalid"));
+        }
+        let bases = decode_basis_records(plan.basis_append_jsonl.as_bytes())?;
+        if bases.len() != plan.assertion_effects.len()
+            || bases.iter().any(|basis| {
+                !plan.assertion_effects.iter().any(|effect| {
+                    effect.assertion_id == basis.assertion_id
+                        && effect.revision_id == basis.assertion_revision_id
+                })
+            })
+        {
+            return Err(invalid(
+                "bootstrap basis records do not exactly match assertion effects",
+            ));
+        }
+    }
     if plan.assertion_effects.is_empty()
         || plan.assertion_effects.len() > INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS
         || plan.correspondence_effects.len() > INTENT_SET_TRANSACTION_MAX_CORRESPONDENCE_EFFECTS
@@ -229,6 +255,7 @@ pub fn retain_plan(
             "intent-set transaction source changed before retention",
         ));
     }
+    validate_bootstrap_basis_source(repository_root, plan)?;
     validate_prospective(repository_root, &source, plan.append_jsonl.as_bytes())?;
     validate_effect_predecessors(&source, &authority, plan)?;
     let path = ledger_path(repository_root);
@@ -302,6 +329,7 @@ pub fn record_decision(
             "intent-set transaction source changed before decision",
         ));
     }
+    validate_bootstrap_basis_source(repository_root, plan)?;
     validate_prospective(repository_root, &source, plan.append_jsonl.as_bytes())?;
     validate_effect_predecessors(&source, &authority, plan)?;
     let path = ledger_path(repository_root);
@@ -358,6 +386,7 @@ pub fn record_decision(
 /// # Errors
 /// Returns an error when the plan or acceptance is absent or altered, the
 /// authority is stale/partial, validation fails, or persistence fails.
+#[allow(clippy::too_many_lines)] // Atomic/recovery branches are deliberately adjacent for audit.
 pub fn apply_approved(
     repository_root: &Path,
     plan: &IntentSetTransactionPlan,
@@ -367,6 +396,10 @@ pub fn apply_approved(
     validate_actor_time(&input.actor, &input.applied_at)?;
     let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
     let _authority_lock = acquire_lock(&authority)?;
+    let basis_authority = repository_root.join(DEFAULT_ASSERTION_BASIS_STORE);
+    let _basis_lock = (plan.operation == IntentSetTransactionOperation::Bootstrap)
+        .then(|| acquire_lock(&basis_authority))
+        .transpose()?;
     let path = ledger_path(repository_root);
     let _ledger_lock = acquire_lock(&path)?;
     let records = load_ledger(&path)?;
@@ -415,11 +448,27 @@ pub fn apply_approved(
     }
 
     let source = read_optional(&authority)?;
+    let basis_source = if plan.operation == IntentSetTransactionOperation::Bootstrap {
+        Some(read_optional(&basis_authority)?)
+    } else {
+        None
+    };
     let actual = bytes_witness(&source);
     let expected_after = append_to_source(&source, plan.append_jsonl.as_bytes());
     if actual == plan.source_content_witness {
+        if let Some(expected_basis) = &plan.basis_source_content_witness
+            && basis_source
+                .as_ref()
+                .is_none_or(|actual_basis| bytes_witness(actual_basis) != *expected_basis)
+        {
+            return Err(stale("bootstrap basis authority changed after planning"));
+        }
         validate_prospective(repository_root, &source, plan.append_jsonl.as_bytes())?;
         validate_effect_predecessors(&source, &authority, plan)?;
+        if let Some(basis_before) = &basis_source {
+            let basis_after = append_to_source(basis_before, plan.basis_append_jsonl.as_bytes());
+            crate::merge::write_file(&basis_authority, &basis_after)?;
+        }
         crate::merge::write_file(&authority, &expected_after)?;
         let receipt = build_receipt(
             decision,
@@ -436,6 +485,13 @@ pub fn apply_approved(
     }
 
     if let Some(recovered_after) = find_committed_append(&source, plan) {
+        if let Some(basis_before) = &basis_source
+            && !basis_before.ends_with(plan.basis_append_jsonl.as_bytes())
+        {
+            return Err(conflict(
+                "bootstrap authority has no matching retained basis append",
+            ));
+        }
         let receipt = build_receipt(
             decision,
             plan,
@@ -743,6 +799,22 @@ fn validate_prospective(
     }
     RetainedCorrespondences::try_from_records(records)
         .map_err(|error| invalid(error.to_string()))?;
+    Ok(())
+}
+
+fn validate_bootstrap_basis_source(
+    repository_root: &Path,
+    plan: &IntentSetTransactionPlan,
+) -> Result<(), MachineError> {
+    let Some(expected) = &plan.basis_source_content_witness else {
+        return Ok(());
+    };
+    let path = repository_root.join(DEFAULT_ASSERTION_BASIS_STORE);
+    let source = read_optional(&path)?;
+    if bytes_witness(&source) != *expected {
+        return Err(stale("bootstrap basis authority changed before review"));
+    }
+    decode_basis_records(&source)?;
     Ok(())
 }
 
@@ -1086,6 +1158,17 @@ fn decode_records(bytes: &[u8], path: &Path) -> Result<Vec<V6Record>, MachineErr
         .collect()
 }
 
+fn decode_basis_records(
+    bytes: &[u8],
+) -> Result<Vec<elements_schema::AssertionBasisRecord>, MachineError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| invalid(format!("bootstrap basis bytes are not UTF-8: {error}")))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| decode_assertion_basis_record(line).map_err(invalid))
+        .collect()
+}
+
 fn append_to_source(source: &[u8], append: &[u8]) -> Vec<u8> {
     let mut after = source.to_vec();
     if !after.is_empty() && !after.ends_with(b"\n") {
@@ -1204,6 +1287,7 @@ mod tests {
             schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
             operation: IntentSetTransactionOperation::AddRoot,
             source_content_witness: bytes_witness(b""),
+            basis_source_content_witness: None,
             plan_digest: zero_witness(),
             assertion_effects: vec![IntentSetAssertionEffect {
                 operation: IntentSetEffectOperation::Append,
@@ -1216,6 +1300,7 @@ mod tests {
             correspondence_effects: Vec::new(),
             affected_revision_ids: vec![id("revision:root")],
             append_jsonl: append,
+            basis_append_jsonl: String::new(),
         };
         value = finalize_plan(value).unwrap();
         assert!(

@@ -76,12 +76,19 @@ pub struct IntentSetTransactionPlan {
     pub schema_version: String,
     pub operation: IntentSetTransactionOperation,
     pub source_content_witness: ContentWitness,
+    /// Exact source witness for the separate v7.2 basis authority. Present
+    /// only for the atomic bootstrap operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_source_content_witness: Option<ContentWitness>,
     pub plan_digest: ContentWitness,
     pub assertion_effects: Vec<IntentSetAssertionEffect>,
     pub correspondence_effects: Vec<IntentSetCorrespondenceEffect>,
     pub affected_revision_ids: Vec<V6Identity>,
     /// Exact canonical JSONL bytes used for the single authority transition.
     pub append_jsonl: String,
+    /// Exact canonical v7.2 basis bytes appended with a bootstrap transition.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub basis_append_jsonl: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

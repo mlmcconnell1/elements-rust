@@ -118,6 +118,7 @@ pub fn plan_as_built_bootstrap(
         schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
         operation: IntentSetTransactionOperation::Bootstrap,
         source_content_witness: bytes_witness(&source),
+        basis_source_content_witness: Some(bytes_witness(&basis_source)),
         plan_digest: zero_witness(),
         assertion_effects: accepted
             .iter()
@@ -136,6 +137,7 @@ pub fn plan_as_built_bootstrap(
             .map(|assertion| assertion.id.clone())
             .collect(),
         append_jsonl,
+        basis_append_jsonl: canonical_basis_append(&bases)?,
     })?;
     let mut result = AsBuiltBootstrapPlan {
         schema_version: AS_BUILT_BOOTSTRAP_PLAN_SCHEMA_VERSION,
@@ -153,6 +155,15 @@ pub fn plan_as_built_bootstrap(
 fn canonical_append(
     records: &[elements_schema::PlannedArchitectureAssertion],
 ) -> Result<String, MachineError> {
+    let mut bytes = Vec::new();
+    for value in records {
+        serde_json::to_writer(&mut bytes, value).map_err(|error| invalid(error.to_string()))?;
+        bytes.push(b'\n');
+    }
+    String::from_utf8(bytes).map_err(|error| invalid(error.to_string()))
+}
+
+fn canonical_basis_append(records: &[AssertionBasisRecord]) -> Result<String, MachineError> {
     let mut bytes = Vec::new();
     for value in records {
         serde_json::to_writer(&mut bytes, value).map_err(|error| invalid(error.to_string()))?;
