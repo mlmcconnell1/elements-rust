@@ -7,6 +7,13 @@ fn run(arguments: &[&str]) -> std::process::Output {
         .expect("run elements-rust")
 }
 
+fn run_elr(arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_elr"))
+        .args(arguments)
+        .output()
+        .expect("run elr")
+}
+
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl")
 }
@@ -72,6 +79,24 @@ fn canonical_reads_are_byte_stable_and_keep_stderr_clean() {
                 .starts_with("structural.")
         );
     }
+}
+
+#[test]
+fn installed_elr_alias_has_structural_json_output_parity() {
+    let dataset = fixture();
+    let arguments = [
+        "summary",
+        "--dataset",
+        dataset.to_str().unwrap(),
+        "--compact",
+    ];
+    let canonical = run(&arguments);
+    let alias = run_elr(&arguments);
+    assert!(canonical.status.success());
+    assert!(alias.status.success());
+    assert_eq!(canonical.stdout, alias.stdout);
+    assert_eq!(canonical.stderr, alias.stderr);
+    assert!(serde_json::from_slice::<serde_json::Value>(&alias.stdout).is_ok());
 }
 
 #[test]

@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -8349,7 +8347,7 @@ fn run_merge(
     ExitStatus::Success
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "session")

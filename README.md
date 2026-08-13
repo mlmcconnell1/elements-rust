@@ -21,6 +21,14 @@ answers deterministic structural and impact questions about that anchor.
 Canonical verbs discover the repository and its conventional `.elements`
 artifacts without a positional scaffold path.
 
+`cargo install --path crates/elements-cli --locked` installs both
+`elements-rust` and its short `elr` alias; they run the same CLI and emit the
+same results. Successful direct commands emit canonical JSON on stdout by
+default. Only structural read commands (`summary`, `node`, `search`, `graph`,
+`cycles`, and `layers`) offer `--format json|toon`; JSON remains their default.
+Other commands deliberately do not accept redundant `--json` or `--format`
+flags. Diagnostics always go to stderr.
+
 Rosetta is the agent-facing, read-only composition layer across the provider
 model:
 

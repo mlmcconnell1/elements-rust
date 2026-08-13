@@ -11,6 +11,10 @@ repository.workspace = true
 name = "elements-rust"
 path = "src/main.rs"
 
+[[bin]]
+name = "elr"
+path = "src/elr.rs"
+
 [dependencies]
 elements-app = { path = "../elements-app" }
 elements-core = { path = "../elements-core" }

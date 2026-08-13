@@ -44,6 +44,13 @@ logs go to stderr. Session mode is stricter: stdout contains protocol frames
 only for the lifetime of the process. Libraries do not print directly; CLI and
 session adapters receive explicit output writers.
 
+Direct CLI commands use canonical JSON by default. The structural read family
+(`summary`, `node`, `search`, `graph`, `cycles`, and `layers`) additionally
+offers `--format json|toon`; `json` is the default and TOON is presentation
+only. Other direct commands have one JSON machine-output convention and do not
+accept redundant `--json` or `--format` switches. The supported installed
+executables `elements-rust` and `elr` are aliases with identical behavior.
+
 Tests should capture stdout and stderr independently and verify that errors or
 logging cannot corrupt successful machine output.
 
