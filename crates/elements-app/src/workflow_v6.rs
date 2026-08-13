@@ -489,6 +489,36 @@ pub struct ArchitectureProjectionRow {
     pub source_witnesses: Vec<String>,
 }
 
+/// Whether a projected row belongs to the active root-relative set. Invalid
+/// authorities deliberately return true here so callers can expose their
+/// rows for inspection beside the typed nonconformant profile.
+#[must_use]
+pub fn rooted_projection_row_is_visible(
+    row: &ArchitectureProjectionRow,
+    report: &elements_core::intent_set::RootedIntentSetReport,
+) -> bool {
+    if !report.valid {
+        return true;
+    }
+    let closure = report
+        .node_closure
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    match row.presentation_kind {
+        ArchitecturePresentationKind::PlannedConstituent => row
+            .assertion
+            .as_ref()
+            .is_some_and(|assertion| closure.contains(assertion.assertion_id.as_str())),
+        ArchitecturePresentationKind::PlannedConstraint
+        | ArchitecturePresentationKind::LevelSkipEllipsis => row
+            .parent_id
+            .as_deref()
+            .is_some_and(|parent| closure.contains(parent)),
+        ArchitecturePresentationKind::UnplannedConstituent => true,
+    }
+}
+
 /// Bounded workflow result entries. Variants preserve authoritative record types.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -590,6 +620,37 @@ impl<'a> V6ArchitectureEvaluator<'a> {
     #[must_use]
     pub fn source_content_witness(&self) -> &str {
         &self.source_content_witness
+    }
+
+    /// Returns the typed active intent-set profile used by architecture
+    /// projections. An omitted applicability context is deliberate inspection
+    /// mode; it does not turn a rootless or malformed authority into a valid
+    /// flat hierarchy.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the evaluator's already-validated v6 records cannot be
+    /// reconstructed as retained assertion histories.
+    #[must_use]
+    pub fn rooted_intent_set_report(
+        &self,
+        applicability: Option<&ApplicabilityContext>,
+    ) -> elements_core::intent_set::RootedIntentSetReport {
+        let assertions = self
+            .dataset
+            .v6_records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::PlannedAssertion(value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let retained = RetainedAssertions::try_from_records(assertions)
+            .expect("validated v6 records form retained assertion histories");
+        applicability.map_or_else(
+            || elements_core::intent_set::analyze_rooted_intent_set_unscoped(&retained),
+            |context| elements_core::intent_set::analyze_rooted_intent_set(&retained, context),
+        )
     }
 
     /// Projects current retained assertions for the `plan` surface.
@@ -1051,7 +1112,9 @@ fn architecture_projection_items(
     let context = ArchitectureProjectionContext {
         records,
         applicability: applicability.cloned(),
-        focus: focus_element_ids.iter().cloned().collect(),
+        // Build the complete rooted projection first. Focus is applied after
+        // construction so parent rows remain available as required context.
+        focus: BTreeSet::new(),
         correspondences,
         observed_by_id,
         placement_parents,
@@ -1067,6 +1130,56 @@ fn architecture_projection_items(
             rows.push(row);
         }
     }
+    focus_projection_rows(rows, focus_element_ids)
+}
+
+fn focus_projection_rows(
+    mut rows: Vec<WorkflowItem>,
+    focus_element_ids: &[String],
+) -> Vec<WorkflowItem> {
+    if focus_element_ids.is_empty() {
+        return rows;
+    }
+    let focus = focus_element_ids.iter().cloned().collect::<BTreeSet<_>>();
+    let mut retained_ids = focus.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for item in &rows {
+            let WorkflowItem::ArchitectureProjection(row) = item else {
+                continue;
+            };
+            let row_identity_matches = focus.contains(row.id.as_str())
+                || row.assertion.as_ref().is_some_and(|assertion| {
+                    focus.contains(assertion.assertion_id.as_str())
+                        || focus.contains(assertion.revision_id.as_str())
+                })
+                || row.observed.as_ref().is_some_and(|observed| {
+                    focus.contains(observed.element_id.as_str())
+                        || focus.contains(observed.revision_id.as_str())
+                });
+            if row_identity_matches && let Some(parent) = row.parent_id.as_deref() {
+                changed |= retained_ids.insert(parent.to_owned());
+            }
+            if row
+                .parent_id
+                .as_deref()
+                .is_some_and(|parent| retained_ids.contains(parent))
+                && row
+                    .assertion
+                    .as_ref()
+                    .is_some_and(|assertion| retained_ids.insert(assertion.assertion_id.clone()))
+            {
+                changed = true;
+            }
+        }
+    }
+    rows.retain(|item| {
+        let WorkflowItem::ArchitectureProjection(row) = item else {
+            return false;
+        };
+        architecture_row_is_focused(row, &retained_ids)
+    });
     rows
 }
 
@@ -1077,12 +1190,13 @@ fn projection_parent_ids(assertions: &[&PlannedArchitectureAssertion]) -> BTreeM
             let PlannedAssertionTarget::Placement {
                 ancestor,
                 descendant,
+                match_semantics,
                 ..
             } = &assertion.target
             else {
                 return None;
             };
-            Some((
+            (matches!(match_semantics, PlacementMatch::Direct)).then_some((
                 endpoint_planned_id(descendant)?.to_owned(),
                 endpoint_planned_id(ancestor)?.to_owned(),
             ))

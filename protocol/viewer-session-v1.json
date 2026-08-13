@@ -97,7 +97,7 @@
     "ArchitectureAssertionListParams": ["session_id", "revision?", "assertion_ids?", "applicability?", "filters?", "authority?", "page_token?", "page_size?"],
     "ArchitectureAssertionShowParams": ["session_id", "revision?", "id", "applicability?", "authority?", "page_token?", "page_size?"],
     "ArchitectureAssertionQueryResult": ["revision", "data:ArchitectureAssertionQuery", "next_page_token?", "truncated"],
-    "ArchitectureAssertionQuery": ["schema_version:elements.architecture.assertion-query/1.0", "authority:native_v6", "source_content_witness", "items"],
+    "ArchitectureAssertionQuery": ["schema_version:elements.architecture.assertion-query/1.0", "authority:native_v6", "source_content_witness", "intent_set?", "items"],
     "ArchitectureAssertionItem": ["raw_assertion?", "raw_observed?", "projection"],
     "ArchitectureAssertionProjection": ["id", "presentation_kind", "presentation_only", "display_name", "parent_id?", "descendant_id?", "assertion?", "observed?", "lifecycle?", "target_kind?", "normative", "applicability", "relationship_constraint", "direct_conformance", "aggregate_conformance", "source_witnesses", "total_children", "constituent_children", "constraint_children", "children_truncated"],
     "ArchitectureConformanceProjection": ["aspect", "state?", "evidence_state", "reconciliation_revision_id?", "content_witness?"],

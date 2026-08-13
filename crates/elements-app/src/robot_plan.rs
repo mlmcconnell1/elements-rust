@@ -36,6 +36,37 @@ pub struct PlanAdvisory {
     pub message: &'static str,
 }
 
+/// Compatibility projection metadata for retained v5 intent. v5 records do
+/// not contain a semantic/codebase root, so they remain readable for history
+/// but are never reported as an active rooted set.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentSetProfile {
+    pub lifecycle: &'static str,
+    pub applicability: &'static str,
+    pub roots: Vec<String>,
+    pub top_level_constituents: Vec<String>,
+    pub node_closure: Vec<String>,
+    pub valid: bool,
+    pub active: bool,
+    pub issues: Vec<PlanAdvisory>,
+}
+
+fn legacy_intent_set_profile() -> IntentSetProfile {
+    IntentSetProfile {
+        lifecycle: "rootless",
+        applicability: "indeterminate",
+        roots: Vec::new(),
+        top_level_constituents: Vec::new(),
+        node_closure: Vec::new(),
+        valid: false,
+        active: false,
+        issues: vec![PlanAdvisory {
+            code: "rootless_legacy_intent",
+            message: "retained v5 intent has no active semantic/codebase root; inspect history or migrate it through the reviewed root gate",
+        }],
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PlanOptions {
     pub offset: usize,
@@ -235,6 +266,7 @@ pub struct PlanResponse {
     pub relationships: Vec<PlannedRelationshipView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub advisories: Vec<PlanAdvisory>,
+    pub intent_set: Option<IntentSetProfile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -245,6 +277,7 @@ pub struct PlanNodeResponse {
     pub relationships: Vec<PlannedRelationshipView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub advisories: Vec<PlanAdvisory>,
+    pub intent_set: Option<IntentSetProfile>,
 }
 
 /// Return the filtered planned hierarchy and planned relationships.
@@ -272,6 +305,7 @@ pub fn plan(
             nodes: Vec::new(),
             relationships: Vec::new(),
             advisories: Vec::new(),
+            intent_set: None,
         });
     }
     let projection = project(context, evaluation, &records)?;
@@ -317,6 +351,7 @@ pub fn plan(
         nodes,
         relationships,
         advisories,
+        intent_set: Some(legacy_intent_set_profile()),
     })
 }
 
@@ -364,6 +399,7 @@ pub fn plan_node(
         node,
         relationships,
         advisories: advisory_if(actionable),
+        intent_set: Some(legacy_intent_set_profile()),
     })
 }
 

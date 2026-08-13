@@ -79,6 +79,27 @@ pub fn analyze_rooted_intent_set(
     assertions: &RetainedAssertions,
     context: &ApplicabilityContext,
 ) -> RootedIntentSetReport {
+    analyze_rooted_intent_set_with_matcher(assertions, |assertion| {
+        match_applicability(&assertion.applicability, context)
+    })
+}
+
+/// Analyze a rooted intent set without selecting one narrower applicability
+/// profile. This is the inspection mode used by hierarchy/query projections:
+/// the authority remains visible as authored, while an explicit applicability
+/// request can still narrow it through [`analyze_rooted_intent_set`].
+#[must_use]
+pub fn analyze_rooted_intent_set_unscoped(
+    assertions: &RetainedAssertions,
+) -> RootedIntentSetReport {
+    analyze_rooted_intent_set_with_matcher(assertions, |_| ApplicabilityMatch::Applicable)
+}
+
+#[allow(clippy::too_many_lines)]
+fn analyze_rooted_intent_set_with_matcher(
+    assertions: &RetainedAssertions,
+    mut applicability_matcher: impl FnMut(&PlannedArchitectureAssertion) -> ApplicabilityMatch,
+) -> RootedIntentSetReport {
     let mut report = RootedIntentSetReport {
         applicability: IntentSetApplicability::Applicable,
         lifecycle: IntentSetLifecycle::Empty,
@@ -98,7 +119,7 @@ pub fn analyze_rooted_intent_set(
     let mut active = Vec::new();
     let mut saw_incompatible = false;
     for assertion in assertions.current_revisions() {
-        match match_applicability(&assertion.applicability, context) {
+        match applicability_matcher(assertion) {
             ApplicabilityMatch::Applicable => {}
             ApplicabilityMatch::Indeterminate => {
                 report.applicability = IntentSetApplicability::Indeterminate;

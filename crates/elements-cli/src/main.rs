@@ -3773,13 +3773,19 @@ fn run_primary_assertion_query_inner(
         },
     )?;
     let applicability = parse_assertion_query_applicability(options.applicability.as_deref())?;
+    let intent_set = evaluator.rooted_intent_set_report(applicability.as_ref());
     let focus = show_id.map_or_else(|| options.assertion_ids.clone(), |id| vec![id.to_owned()]);
+    let explicit_focus = show_id.is_some() || !options.assertion_ids.is_empty();
     let rows = evaluator
         .node(&focus, applicability.as_ref())
         .into_iter()
         .filter_map(|item| match item {
             arch_app::workflow_v6::WorkflowItem::ArchitectureProjection(row) => Some(row),
             _ => None,
+        })
+        .filter(|row| {
+            explicit_focus
+                || arch_app::workflow_v6::rooted_projection_row_is_visible(row, &intent_set)
         })
         .filter(|row| assertion_query_row_matches(row, options))
         .collect::<Vec<_>>();
@@ -3917,6 +3923,13 @@ fn run_primary_assertion_query_inner(
             schema_version: arch_protocol::ARCHITECTURE_ASSERTION_QUERY_SCHEMA_VERSION.into(),
             authority: "native_v6".into(),
             source_content_witness: evaluator.source_content_witness().into(),
+            intent_set: Some(serde_json::to_value(intent_set).map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("serialize rooted intent-set profile: {error}"),
+                    false,
+                )
+            })?),
             items,
         },
         next_page_token: truncated.then(|| {

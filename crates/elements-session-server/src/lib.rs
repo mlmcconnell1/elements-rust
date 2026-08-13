@@ -333,6 +333,7 @@ struct NativeV6AuthorityCache {
 /// the stable-id aliases deterministic across requests.
 struct NativeV6DerivedState {
     source_content_witness: String,
+    intent_set: Value,
     projection_rows: Vec<ArchitectureProjectionRow>,
     projection_row_indices_by_focus_id: BTreeMap<String, Vec<usize>>,
     raw_assertions_by_revision_id: BTreeMap<String, elements_schema::PlannedArchitectureAssertion>,
@@ -941,7 +942,7 @@ impl<W: Write, P: Write> Server<W, P> {
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
-                    json!({"revision":self.revision,"items":items,"next_page_token":value.next_offset.map(|next|format!("plan-hierarchy-v1:{next}")),"truncated":value.truncated}),
+                    json!({"revision":self.revision,"status":value.status,"intent_set":value.intent_set,"items":items,"next_page_token":value.next_offset.map(|next|format!("plan-hierarchy-v1:{next}")),"truncated":value.truncated}),
                 )?;
             }
             method::PLAN_NODE => {
@@ -1000,6 +1001,7 @@ impl<W: Write, P: Write> Server<W, P> {
                         page_slice(value.node.lifecycle_decisions, offset, end);
                 }
                 value.relationships = page_slice(value.relationships, offset, end);
+                let intent_set = value.intent_set;
                 let mut node = value.node;
                 let mappings = std::mem::take(&mut node.mappings)
                     .into_iter()
@@ -1056,7 +1058,7 @@ impl<W: Write, P: Write> Server<W, P> {
                 self.cancel_checkpoint(request_id.as_ref())?;
                 self.result(
                     message.id,
-                    json!({"revision":self.revision,"data":data,"next_page_token":truncated.then(||format!("plan-node-v1:{end}"))}),
+                    json!({"revision":self.revision,"intent_set":intent_set,"data":data,"next_page_token":truncated.then(||format!("plan-node-v1:{end}"))}),
                 )?;
             }
             method::ELEMENT_CHANGE => {
@@ -1941,33 +1943,46 @@ impl<W: Write, P: Write> Server<W, P> {
         let raw_assertion_count = derived.raw_assertions_by_revision_id.len();
         let raw_observed_count = derived.raw_observed_by_revision_id.len();
         let applicability_rows;
+        let intent_set;
         let base_rows = if let Some(applicability) = params.applicability.as_ref() {
             let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
                 v6_records: &dataset.v6_records,
                 change_records: &dataset.change_records,
             })
             .map_err(machine_io)?;
-            applicability_rows = native_projection_rows(&evaluator, &[], Some(applicability));
-            &applicability_rows
+            intent_set =
+                serde_json::to_value(evaluator.rooted_intent_set_report(Some(applicability)))
+                    .map_err(io::Error::other)?;
+            applicability_rows =
+                native_projection_rows(&evaluator, &params.assertion_ids, Some(applicability));
+            applicability_rows.iter().collect::<Vec<_>>()
         } else {
-            &derived.projection_rows
+            intent_set = derived.intent_set.clone();
+            derived.projection_rows.iter().collect::<Vec<_>>()
         };
+        let rooted_only = params.assertion_ids.is_empty();
+        let base_rows = base_rows
+            .into_iter()
+            .filter(|row| !rooted_only || native_rooted_projection_row_is_visible(row, &intent_set))
+            .collect::<Vec<_>>();
         let indexed_focus = if params.assertion_ids.is_empty() {
             params.filters.parent_id.iter().cloned().collect::<Vec<_>>()
         } else {
             params.assertion_ids.clone()
         };
-        let rows = if params.applicability.is_none() {
+        let rows: Vec<&ArchitectureProjectionRow> = if params.applicability.is_none() {
             native_cached_projection_rows(&derived, &indexed_focus)
+                .into_iter()
+                .filter(|row| {
+                    !rooted_only || native_rooted_projection_row_is_visible(row, &intent_set)
+                })
+                .collect()
         } else {
-            base_rows
-                .iter()
-                .filter(|row| native_architecture_row_is_focused(row, &params.assertion_ids))
-                .collect::<Vec<_>>()
+            base_rows.clone()
         };
         let candidate_rows = rows.len();
         let count_rows = if params.assertion_ids.is_empty() {
-            base_rows.iter().collect::<Vec<_>>()
+            base_rows.clone()
         } else {
             rows.clone()
         };
@@ -2018,6 +2033,7 @@ impl<W: Write, P: Write> Server<W, P> {
                         .to_owned(),
                     authority: "native_v6".to_owned(),
                     source_content_witness,
+                    intent_set: Some(intent_set),
                     items,
                 },
                 next_page_token,
@@ -2107,26 +2123,31 @@ impl<W: Write, P: Write> Server<W, P> {
         let source_content_witness = derived.source_content_witness.clone();
         let projection_cache_hit = params.applicability.is_none() && derived_index_cache_hit;
         let applicability_rows;
+        let intent_set;
         let base_rows = if let Some(applicability) = params.applicability.as_ref() {
             let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
                 v6_records: &dataset.v6_records,
                 change_records: &dataset.change_records,
             })
             .map_err(machine_io)?;
-            applicability_rows = native_projection_rows(&evaluator, &[], Some(applicability));
-            &applicability_rows
+            intent_set =
+                serde_json::to_value(evaluator.rooted_intent_set_report(Some(applicability)))
+                    .map_err(io::Error::other)?;
+            applicability_rows = native_projection_rows(
+                &evaluator,
+                std::slice::from_ref(&params.id),
+                Some(applicability),
+            );
+            applicability_rows.iter().collect::<Vec<_>>()
         } else {
-            &derived.projection_rows
+            intent_set = derived.intent_set.clone();
+            derived.projection_rows.iter().collect::<Vec<_>>()
         };
-        let rows = if params.applicability.is_none() {
+        let base_rows = base_rows.into_iter().collect::<Vec<_>>();
+        let rows: Vec<&ArchitectureProjectionRow> = if params.applicability.is_none() {
             native_cached_projection_rows(&derived, std::slice::from_ref(&params.id))
         } else {
-            base_rows
-                .iter()
-                .filter(|row| {
-                    native_architecture_row_is_focused(row, std::slice::from_ref(&params.id))
-                })
-                .collect::<Vec<_>>()
+            base_rows.clone()
         };
         if rows
             .iter()
@@ -2188,6 +2209,7 @@ impl<W: Write, P: Write> Server<W, P> {
                         .to_owned(),
                     authority: "native_v6".to_owned(),
                     source_content_witness,
+                    intent_set: Some(intent_set),
                     items: paged,
                 },
                 next_page_token,
@@ -2898,6 +2920,27 @@ fn build_native_v6_derived_state(
     let raw_assertions = native_raw_assertions(&evaluator);
     let raw_observed = native_raw_observed(&dataset.v6_records);
     let projection_rows = native_projection_rows(&evaluator, &[], None);
+    let mut parent_by_assertion_id = BTreeMap::<String, String>::new();
+    for row in &projection_rows {
+        if let (Some(assertion), Some(parent)) = (row.assertion.as_ref(), row.parent_id.as_ref()) {
+            parent_by_assertion_id.insert(assertion.assertion_id.clone(), parent.clone());
+        }
+    }
+    let mut ancestors_by_assertion_id = BTreeMap::<String, BTreeSet<String>>::new();
+    for assertion_id in parent_by_assertion_id.keys() {
+        let mut cursor = assertion_id.as_str();
+        let mut visiting = BTreeSet::new();
+        while let Some(parent) = parent_by_assertion_id.get(cursor) {
+            if !visiting.insert(cursor.to_owned()) {
+                break;
+            }
+            ancestors_by_assertion_id
+                .entry(assertion_id.clone())
+                .or_default()
+                .insert(parent.clone());
+            cursor = parent;
+        }
+    }
     let mut projection_row_indices_by_focus_id = BTreeMap::<String, Vec<usize>>::new();
     for (index, row) in projection_rows.iter().enumerate() {
         let mut identities = BTreeSet::<&str>::from([row.id.as_str()]);
@@ -2914,6 +2957,13 @@ fn build_native_v6_derived_state(
         }
         if let Some(descendant_id) = row.descendant_id.as_deref() {
             identities.insert(descendant_id);
+        }
+        if let Some(assertion) = row.assertion.as_ref() {
+            for (descendant_id, ancestors) in &ancestors_by_assertion_id {
+                if ancestors.contains(&assertion.assertion_id) {
+                    identities.insert(descendant_id);
+                }
+            }
         }
         for identity in identities {
             projection_row_indices_by_focus_id
@@ -2938,6 +2988,15 @@ fn build_native_v6_derived_state(
     }
     Ok(NativeV6DerivedState {
         source_content_witness: evaluator.source_content_witness().to_owned(),
+        intent_set: serde_json::to_value(evaluator.rooted_intent_set_report(None)).map_err(
+            |error| {
+                MachineError::new(
+                    elements_app::ErrorKind::Internal,
+                    format!("serialize rooted intent-set profile: {error}"),
+                    false,
+                )
+            },
+        )?,
         projection_rows,
         projection_row_indices_by_focus_id,
         raw_assertions_by_revision_id: raw_assertions,
@@ -3031,26 +3090,35 @@ fn native_assertion_row_matches_non_parent_filters(
             )))
 }
 
-fn native_architecture_row_is_focused(
+/// Keep a concrete rooted authority on its active root-relative projection.
+/// Invalid/rootless authorities intentionally retain rows for explicit
+/// inspection, but the profile returned beside them makes the nonconformance
+/// visible instead of allowing the rows to masquerade as an active flat set.
+fn native_rooted_projection_row_is_visible(
     row: &ArchitectureProjectionRow,
-    focus_ids: &[String],
+    intent_set: &Value,
 ) -> bool {
-    focus_ids.is_empty()
-        || focus_ids.iter().any(|focus| {
-            focus == &row.id
-                || row.assertion.as_ref().is_some_and(|value| {
-                    focus == &value.assertion_id || focus == &value.revision_id
-                })
-                || row
-                    .observed
-                    .as_ref()
-                    .is_some_and(|value| focus == &value.element_id || focus == &value.revision_id)
-                || row.parent_id.as_ref().is_some_and(|value| focus == value)
-                || row
-                    .descendant_id
-                    .as_ref()
-                    .is_some_and(|value| focus == value)
-        })
+    if intent_set["valid"] != Value::Bool(true) {
+        return true;
+    }
+    let closure = intent_set["node_closure"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<BTreeSet<_>>();
+    match row.presentation_kind {
+        elements_app::workflow_v6::ArchitecturePresentationKind::PlannedConstituent => row
+            .assertion
+            .as_ref()
+            .is_some_and(|assertion| closure.contains(assertion.assertion_id.as_str())),
+        elements_app::workflow_v6::ArchitecturePresentationKind::PlannedConstraint
+        | elements_app::workflow_v6::ArchitecturePresentationKind::LevelSkipEllipsis => row
+            .parent_id
+            .as_deref()
+            .is_some_and(|parent| closure.contains(parent)),
+        elements_app::workflow_v6::ArchitecturePresentationKind::UnplannedConstituent => true,
+    }
 }
 
 fn native_cached_projection_rows<'a>(

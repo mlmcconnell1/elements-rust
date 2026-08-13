@@ -546,6 +546,11 @@ pub struct ArchitectureAssertionQuery {
     pub schema_version: String,
     pub authority: String,
     pub source_content_witness: String,
+    /// Typed active intent-set profile. A non-concrete profile is returned
+    /// alongside inspectable rows so clients cannot mistake legacy/rootless
+    /// data for an active flat hierarchy.
+    #[serde(default)]
+    pub intent_set: Option<Value>,
     pub items: Vec<ArchitectureAssertionItem>,
 }
 
