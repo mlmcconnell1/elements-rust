@@ -615,23 +615,17 @@ fn validate_effects_and_append(plan: &IntentSetTransactionPlan) -> Result<(), Ma
             ));
         }
         match &record {
-            V6Record::PlannedAssertion(_) => {
+            V6Record::PlannedAssertion(value) => {
                 let effect = assertion_by_revision
                     .get(revision.as_str())
                     .ok_or_else(|| invalid("assertion append lacks manifest effect"))?;
-                if effect.revision_content_witness != *record.content_witness() {
-                    return Err(invalid("assertion effect witness does not match append"));
-                }
+                validate_assertion_append(effect, value)?;
             }
             V6Record::Correspondence(value) => {
                 let effect = correspondence_by_revision
                     .get(revision.as_str())
                     .ok_or_else(|| invalid("correspondence append lacks manifest effect"))?;
-                if effect.revision_content_witness != *record.content_witness()
-                    || effect.planned_assertion_id != value.planned_assertion_id
-                {
-                    return Err(invalid("correspondence effect does not match append"));
-                }
+                validate_correspondence_append(effect, value)?;
             }
             _ => {
                 return Err(invalid(
@@ -639,6 +633,53 @@ fn validate_effects_and_append(plan: &IntentSetTransactionPlan) -> Result<(), Ma
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_assertion_append(
+    effect: &elements_schema::IntentSetAssertionEffect,
+    value: &elements_schema::PlannedArchitectureAssertion,
+) -> Result<(), MachineError> {
+    let operation_matches = match effect.operation {
+        IntentSetEffectOperation::Append => value.revision == 1,
+        IntentSetEffectOperation::Retire => {
+            value.lifecycle == elements_schema::AssertionLifecycle::Withdrawn
+        }
+        IntentSetEffectOperation::Supersede => {
+            value.lifecycle == elements_schema::AssertionLifecycle::Superseded
+        }
+        IntentSetEffectOperation::Clear => false,
+    };
+    if effect.revision_content_witness != value.content_witness
+        || effect.assertion_id != value.assertion_id
+        || !operation_matches
+    {
+        return Err(invalid("assertion effect does not match append semantics"));
+    }
+    Ok(())
+}
+
+fn validate_correspondence_append(
+    effect: &elements_schema::IntentSetCorrespondenceEffect,
+    value: &elements_schema::CorrespondenceRevision,
+) -> Result<(), MachineError> {
+    let operation_matches = match effect.operation {
+        IntentSetEffectOperation::Append => value.revision == 1,
+        IntentSetEffectOperation::Supersede => value.revision > 1,
+        IntentSetEffectOperation::Clear => {
+            value.revision > 1 && value.selected_primary_element_id.is_none()
+        }
+        IntentSetEffectOperation::Retire => false,
+    };
+    if effect.revision_content_witness != value.content_witness
+        || effect.correspondence_id != value.correspondence_id
+        || effect.planned_assertion_id != value.planned_assertion_id
+        || !operation_matches
+    {
+        return Err(invalid(
+            "correspondence effect does not match append semantics",
+        ));
     }
     Ok(())
 }
@@ -1183,6 +1224,36 @@ mod tests {
         value
     }
 
+    fn plan_with_correspondence(root: &Path) -> IntentSetTransactionPlan {
+        let mut value = plan(root);
+        let correspondence =
+            include_str!("../../../testdata/specification-v6/wire-contracts.jsonl")
+                .lines()
+                .filter_map(|line| decode_v6_record(line).ok())
+                .find_map(|record| match record {
+                    V6Record::Correspondence(value) if value.revision == 1 => Some(value),
+                    _ => None,
+                })
+                .unwrap();
+        value.append_jsonl.push_str(
+            &serde_json::to_string(&correspondence)
+                .map(|encoded| format!("{encoded}\n"))
+                .unwrap(),
+        );
+        value.correspondence_effects = vec![elements_schema::IntentSetCorrespondenceEffect {
+            operation: IntentSetEffectOperation::Append,
+            correspondence_id: correspondence.correspondence_id,
+            planned_assertion_id: correspondence.planned_assertion_id,
+            previous_revision_id: None,
+            previous_content_witness: None,
+            revision_id: correspondence.revision_id.clone(),
+            revision_content_witness: correspondence.content_witness,
+        }];
+        value.affected_revision_ids.push(correspondence.revision_id);
+        value.affected_revision_ids.sort();
+        finalize_plan(value).unwrap()
+    }
+
     #[test]
     fn requires_review_and_applies_one_exact_authority_transition() {
         let _lock = test_lock();
@@ -1224,6 +1295,43 @@ mod tests {
         assert_eq!(retry.status, "already_applied");
         assert_eq!(retry.receipt, applied.receipt);
         assert_eq!(audit(root.path()).unwrap().receipt_count, 1);
+    }
+
+    #[test]
+    fn rejects_assertion_effect_with_mismatched_assertion_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = plan(root.path());
+        plan.assertion_effects[0].assertion_id = id("assertion:not-the-appended-root");
+
+        let error = finalize_plan(plan).unwrap_err();
+
+        assert!(error.message.contains("append semantics"));
+    }
+
+    #[test]
+    fn rejects_assertion_effect_with_mismatched_operation_semantics() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = plan(root.path());
+        plan.assertion_effects[0].operation = IntentSetEffectOperation::Supersede;
+        plan.assertion_effects[0].previous_revision_id = Some(id("revision:root:previous"));
+        plan.assertion_effects[0].previous_content_witness =
+            Some(ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap());
+
+        let error = finalize_plan(plan).unwrap_err();
+
+        assert!(error.message.contains("append semantics"));
+    }
+
+    #[test]
+    fn rejects_correspondence_effect_with_mismatched_correspondence_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = plan_with_correspondence(root.path());
+        plan.correspondence_effects[0].correspondence_id =
+            id("correspondence:not-the-appended-record");
+
+        let error = finalize_plan(plan).unwrap_err();
+
+        assert!(error.message.contains("append semantics"));
     }
 
     #[test]
