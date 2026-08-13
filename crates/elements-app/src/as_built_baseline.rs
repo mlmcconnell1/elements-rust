@@ -17,6 +17,8 @@ use crate::{ErrorKind, MachineError, scaffold::DEFAULT_OBSERVATIONS_OUTPUT};
 
 pub const AS_BUILT_BASELINE_PLAN_SCHEMA_VERSION: &str = "elements.as-built-baseline-plan/1.0";
 pub const MAX_AS_BUILT_BASELINE_ASSERTIONS: usize = 256;
+pub const DEFAULT_AS_BUILT_OUTPUT_BUDGET_BYTES: usize =
+    elements_schema::INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES;
 
 /// Versioned derivation policy. Every source category is explicit rather than
 /// inferred from a missing field.
@@ -38,6 +40,24 @@ pub struct AsBuiltBaselineRequest {
     pub root_revision_id: V6Identity,
     pub recorded_at: V6Identity,
     pub policy: AsBuiltDerivationPolicy,
+    /// Observed kinds admitted to the proposal. An empty list preserves the
+    /// unfiltered kind selection; the observed codebase root is always kept.
+    #[serde(default)]
+    pub include_element_kinds: Vec<V6Identity>,
+    /// Hard ceiling for generated assertion, basis, and effect records.
+    #[serde(default = "default_assertion_budget")]
+    pub assertion_budget: usize,
+    /// Hard ceiling for the encoded no-write proposal and bootstrap package.
+    #[serde(default = "default_output_budget_bytes")]
+    pub output_budget_bytes: usize,
+}
+
+fn default_assertion_budget() -> usize {
+    MAX_AS_BUILT_BASELINE_ASSERTIONS
+}
+
+fn default_output_budget_bytes() -> usize {
+    DEFAULT_AS_BUILT_OUTPUT_BUDGET_BYTES
 }
 
 /// One deliberate omission from the bounded structural baseline.
@@ -56,6 +76,9 @@ pub struct AsBuiltBaselinePlan {
     pub source_snapshot: SnapshotWitness,
     pub source_content_witness: ContentWitness,
     pub policy: AsBuiltDerivationPolicy,
+    pub include_element_kinds: Vec<V6Identity>,
+    pub assertion_budget: usize,
+    pub output_budget_bytes: usize,
     pub assertions: Vec<PlannedArchitectureAssertion>,
     pub basis_records: Vec<AssertionBasisRecord>,
     pub omissions: Vec<AsBuiltBaselineOmission>,
@@ -113,12 +136,9 @@ fn plan_from_observations(
             "as-built planning requires exactly one observed codebase root",
         ));
     }
-    if elements.len().saturating_mul(2).saturating_sub(1) > MAX_AS_BUILT_BASELINE_ASSERTIONS {
-        return Err(invalid(
-            "as-built observation population exceeds assertion bound",
-        ));
-    }
-    let project_id = roots[0].applicability.project_id.clone();
+    let observed_root_id = roots[0].id.clone();
+    let root_applicability = roots[0].applicability.clone();
+    let project_id = root_applicability.project_id.clone();
     if elements
         .iter()
         .any(|element| element.applicability.project_id != project_id)
@@ -128,16 +148,27 @@ fn plan_from_observations(
         ));
     }
 
+    let (selected, omissions) = select_elements(elements, observed_root_id.clone(), request)?;
+    let generated_assertions = selected.len().saturating_mul(2).saturating_sub(1);
+    if generated_assertions > request.assertion_budget {
+        return Err(selection_budget_error(
+            "as-built selected scope exceeds assertion budget",
+            request,
+            selected.len(),
+            generated_assertions,
+            &omissions,
+        ));
+    }
+
     let suffix = &snapshot.content_witness.as_str()[7..19];
-    let mut assertions = Vec::with_capacity(elements.len());
-    let mut bases = Vec::with_capacity(elements.len());
-    let mut manifest = Vec::with_capacity(elements.len());
-    let observed_root_id = roots[0].id.clone();
+    let mut assertions = Vec::with_capacity(generated_assertions);
+    let mut bases = Vec::with_capacity(generated_assertions);
+    let mut manifest = Vec::with_capacity(generated_assertions);
     let root = planned_node(
         request.root_assertion_id.clone(),
         request.root_revision_id.clone(),
         request,
-        roots[0].applicability.clone(),
+        root_applicability,
         "Observed codebase",
         V6Identity::new("semantic/codebase").expect("static identity"),
     )?;
@@ -149,7 +180,7 @@ fn plan_from_observations(
         &snapshot,
     )?);
     assertions.push(root);
-    for element in elements
+    for element in selected
         .into_iter()
         .filter(|element| element.id != observed_root_id)
     {
@@ -197,14 +228,116 @@ fn plan_from_observations(
         source_snapshot: snapshot.clone(),
         source_content_witness: snapshot.content_witness.clone(),
         policy: request.policy.clone(),
+        include_element_kinds: request.include_element_kinds.clone(),
+        assertion_budget: request.assertion_budget,
+        output_budget_bytes: request.output_budget_bytes,
         assertions,
         basis_records: bases,
-        omissions: Vec::new(),
+        omissions,
         effect_manifest: manifest,
         plan_digest: zero_witness(),
     };
     plan.plan_digest = plan_witness(&plan)?;
+    let encoded = serde_json::to_vec(&plan).map_err(|error| invalid(error.to_string()))?;
+    if encoded.len() > request.output_budget_bytes {
+        return Err(selection_budget_error(
+            "as-built selected scope exceeds output budget",
+            request,
+            plan.assertions.len().div_ceil(2),
+            plan.assertions.len(),
+            &plan.omissions,
+        )
+        .with_detail("encoded_bytes", encoded.len().to_string()));
+    }
     Ok(plan)
+}
+
+fn select_elements(
+    elements: Vec<elements_schema::ObservedElementRecord>,
+    observed_root_id: V6Identity,
+    request: &AsBuiltBaselineRequest,
+) -> Result<
+    (
+        Vec<elements_schema::ObservedElementRecord>,
+        Vec<AsBuiltBaselineOmission>,
+    ),
+    MachineError,
+> {
+    let patterns = request
+        .policy
+        .source_scope
+        .path_patterns
+        .iter()
+        .map(|pattern| {
+            glob::Pattern::new(pattern.as_str()).map_err(|error| {
+                invalid(format!(
+                    "malformed as-built path pattern {pattern}: {error}"
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut selected = Vec::new();
+    let mut omissions = Vec::new();
+    for element in elements {
+        if element.id == observed_root_id {
+            selected.push(element);
+        } else if !request.include_element_kinds.is_empty()
+            && !request
+                .include_element_kinds
+                .contains(&element.element_kind)
+        {
+            omissions.push(AsBuiltBaselineOmission {
+                observed_element_id: element.id.to_string(),
+                reason: "excluded_by_kind",
+            });
+        } else if !patterns.is_empty()
+            && !element.source_fragments.iter().any(|fragment| {
+                patterns.iter().any(|pattern| {
+                    pattern.matches_path(Path::new(fragment.repo_relative_path.as_str()))
+                })
+            })
+        {
+            omissions.push(AsBuiltBaselineOmission {
+                observed_element_id: element.id.to_string(),
+                reason: "excluded_by_path",
+            });
+        } else {
+            selected.push(element);
+        }
+    }
+    if selected.len() == 1 {
+        return Err(invalid(
+            "as-built selection matched no non-root observed elements",
+        ));
+    }
+    Ok((selected, omissions))
+}
+
+fn selection_budget_error(
+    message: &str,
+    request: &AsBuiltBaselineRequest,
+    selected_elements: usize,
+    generated_assertions: usize,
+    omissions: &[AsBuiltBaselineOmission],
+) -> MachineError {
+    let excluded_by_kind = omissions
+        .iter()
+        .filter(|omission| omission.reason == "excluded_by_kind")
+        .count();
+    let excluded_by_path = omissions
+        .iter()
+        .filter(|omission| omission.reason == "excluded_by_path")
+        .count();
+    invalid(message)
+        .with_detail("selected_elements", selected_elements.to_string())
+        .with_detail("generated_assertions", generated_assertions.to_string())
+        .with_detail("assertion_budget", request.assertion_budget.to_string())
+        .with_detail(
+            "output_budget_bytes",
+            request.output_budget_bytes.to_string(),
+        )
+        .with_detail("excluded_by_kind", excluded_by_kind.to_string())
+        .with_detail("excluded_by_path", excluded_by_path.to_string())
 }
 
 fn planned_node(
@@ -330,6 +463,28 @@ fn validate_request(request: &AsBuiltBaselineRequest) -> Result<(), MachineError
     if request.schema_version != AS_BUILT_BASELINE_PLAN_SCHEMA_VERSION {
         return Err(invalid("unsupported as-built baseline request schema"));
     }
+    if request.assertion_budget == 0 || request.assertion_budget > MAX_AS_BUILT_BASELINE_ASSERTIONS
+    {
+        return Err(invalid(format!(
+            "as-built assertion budget must be in 1..={MAX_AS_BUILT_BASELINE_ASSERTIONS}"
+        )));
+    }
+    if request.output_budget_bytes == 0
+        || request.output_budget_bytes > DEFAULT_AS_BUILT_OUTPUT_BUDGET_BYTES
+    {
+        return Err(invalid(format!(
+            "as-built output budget must be in 1..={DEFAULT_AS_BUILT_OUTPUT_BUDGET_BYTES}"
+        )));
+    }
+    let mut kinds = request
+        .include_element_kinds
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    kinds.sort();
+    if kinds.windows(2).any(|values| values[0] == values[1]) {
+        return Err(invalid("as-built include_element_kinds must be unique"));
+    }
     Ok(())
 }
 
@@ -383,7 +538,7 @@ mod tests {
             record_decision, retain_plan,
         },
     };
-    use elements_schema::IntentSetDecisionDisposition;
+    use elements_schema::{IntentSetDecisionDisposition, ObservedSourceFragment};
 
     fn id(value: &str) -> V6Identity {
         V6Identity::new(value).unwrap()
@@ -405,9 +560,12 @@ mod tests {
                     generated_code: id("exclude"),
                     third_party_code: id("exclude"),
                     unsupported_languages: id("omit"),
-                    path_patterns: vec![id("src/**")],
+                    path_patterns: vec![],
                 },
             },
+            include_element_kinds: vec![],
+            assertion_budget: MAX_AS_BUILT_BASELINE_ASSERTIONS,
+            output_budget_bytes: DEFAULT_AS_BUILT_OUTPUT_BUDGET_BYTES,
         }
     }
 
@@ -433,6 +591,37 @@ mod tests {
             V6Record::ObservedElement(root),
             V6Record::ObservedElement(api),
         ]
+    }
+
+    fn scoped_observations() -> Vec<V6Record> {
+        let mut values = observations();
+        let V6Record::ObservedElement(template) = values.pop().unwrap() else {
+            unreachable!()
+        };
+        let observed = |id_value: &str, kind: &str, path: &str| {
+            let mut value = template.clone();
+            value.id = id(id_value);
+            value.revision_id = id(&format!("observed-element:{id_value}:1"));
+            value.element_kind = id(kind);
+            value.name = Some(id_value.into());
+            value.source_fragments = vec![ObservedSourceFragment {
+                repo_relative_path: id(path),
+                language: id("rust"),
+                line_start: None,
+                line_end: None,
+                input_witness: ContentWitness::new(format!("sha256:{}", "b".repeat(64))).unwrap(),
+            }];
+            value.content_witness =
+                compute_v6_content_witness(&V6Record::ObservedElement(value.clone())).unwrap();
+            V6Record::ObservedElement(value)
+        };
+        values.extend([
+            observed("el:directory:src", "directory", "src/directory.marker"),
+            observed("el:file:lib", "file", "src/lib.rs"),
+            observed("el:function:lib", "function", "src/lib.rs"),
+            observed("el:file:test", "file", "tests/lib.rs"),
+        ]);
+        values
     }
 
     #[test]
@@ -486,6 +675,76 @@ mod tests {
         changed_request.policy.policy_version = id("2.0");
         let changed = plan_from_observations(observations(), &changed_request).unwrap();
         assert_ne!(original.plan_digest, changed.plan_digest);
+    }
+
+    #[test]
+    fn selection_scopes_directory_only_and_reports_kind_omissions() {
+        let mut selected_request = request();
+        selected_request.include_element_kinds = vec![id("directory")];
+        selected_request.policy.source_scope.path_patterns = vec![];
+        let plan = plan_from_observations(scoped_observations(), &selected_request).unwrap();
+        assert_eq!(plan.assertions.len(), 3);
+        assert_eq!(
+            plan.omissions
+                .iter()
+                .map(|value| (value.observed_element_id.as_str(), value.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                ("el:file:lib", "excluded_by_kind"),
+                ("el:file:test", "excluded_by_kind"),
+                ("el:function:lib", "excluded_by_kind"),
+            ]
+        );
+        assert!(plan.basis_records.iter().all(|record| match &record.basis {
+            AssertionBasis::AsBuilt(basis) => basis.source_scope.path_patterns.is_empty(),
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn selection_path_patterns_retain_root_and_change_the_digest() {
+        let mut directory_only = request();
+        directory_only.include_element_kinds = vec![id("directory")];
+        directory_only.policy.source_scope.path_patterns = vec![];
+        let directory_plan =
+            plan_from_observations(scoped_observations(), &directory_only).unwrap();
+
+        let mut source_slice = request();
+        source_slice.include_element_kinds = vec![id("directory"), id("file"), id("function")];
+        source_slice.policy.source_scope.path_patterns = vec![id("src/**")];
+        let first = plan_from_observations(scoped_observations(), &source_slice).unwrap();
+        let second = plan_from_observations(scoped_observations(), &source_slice).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.assertions.len(), 7);
+        assert!(
+            first
+                .omissions
+                .iter()
+                .any(|value| value.observed_element_id == "el:file:test"
+                    && value.reason == "excluded_by_path")
+        );
+        assert_ne!(directory_plan.plan_digest, first.plan_digest);
+    }
+
+    #[test]
+    fn selection_budget_rejects_without_truncating() {
+        let mut selected_request = request();
+        selected_request.include_element_kinds = vec![id("directory"), id("file"), id("function")];
+        selected_request.policy.source_scope.path_patterns = vec![];
+        selected_request.assertion_budget = 3;
+        let error = plan_from_observations(scoped_observations(), &selected_request).unwrap_err();
+        assert!(error.message.contains("exceeds assertion budget"));
+        assert_eq!(error.details.get("selected_elements"), Some(&"5".into()));
+        assert_eq!(error.details.get("generated_assertions"), Some(&"9".into()));
+    }
+
+    #[test]
+    fn output_budget_rejects_the_complete_plan() {
+        let mut selected_request = request();
+        selected_request.output_budget_bytes = 1;
+        let error = plan_from_observations(observations(), &selected_request).unwrap_err();
+        assert!(error.message.contains("exceeds output budget"));
+        assert!(error.details.contains_key("encoded_bytes"));
     }
 
     #[test]

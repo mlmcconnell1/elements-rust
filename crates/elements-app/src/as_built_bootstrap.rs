@@ -180,6 +180,22 @@ pub fn plan_as_built_bootstrap(
         bootstrap_digest: zero_witness(),
     };
     result.bootstrap_digest = bootstrap_witness(&result)?;
+    let encoded = serde_json::to_vec(&result).map_err(|error| invalid(error.to_string()))?;
+    if encoded.len() > baseline.output_budget_bytes {
+        return Err(
+            invalid("as-built bootstrap package exceeds requested output budget")
+                .with_detail("encoded_bytes", encoded.len().to_string())
+                .with_detail(
+                    "output_budget_bytes",
+                    baseline.output_budget_bytes.to_string(),
+                )
+                .with_detail(
+                    "assertion_effects",
+                    result.v6_transaction.assertion_effects.len().to_string(),
+                )
+                .with_detail("basis_records", result.basis_records.len().to_string()),
+        );
+    }
     Ok(result)
 }
 
