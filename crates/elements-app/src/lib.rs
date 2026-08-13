@@ -18,6 +18,7 @@ pub mod architecture_decision_gate;
 pub mod architecture_request;
 pub mod as_built_baseline;
 pub mod as_built_bootstrap;
+pub mod as_built_projection;
 pub mod assertion_basis_store;
 pub mod atomic_intent_addition;
 pub mod atomic_intent_withdrawal;
