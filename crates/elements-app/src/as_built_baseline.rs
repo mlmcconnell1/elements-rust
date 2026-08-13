@@ -290,13 +290,7 @@ fn select_elements(
                 observed_element_id: element.id.to_string(),
                 reason: "excluded_by_kind",
             });
-        } else if !patterns.is_empty()
-            && !element.source_fragments.iter().any(|fragment| {
-                patterns.iter().any(|pattern| {
-                    pattern.matches_path(Path::new(fragment.repo_relative_path.as_str()))
-                })
-            })
-        {
+        } else if !patterns.is_empty() && !element_matches_any_path_pattern(&element, &patterns) {
             omissions.push(AsBuiltBaselineOmission {
                 observed_element_id: element.id.to_string(),
                 reason: "excluded_by_path",
@@ -311,6 +305,22 @@ fn select_elements(
         ));
     }
     Ok((selected, omissions))
+}
+
+fn element_matches_any_path_pattern(
+    element: &elements_schema::ObservedElementRecord,
+    patterns: &[glob::Pattern],
+) -> bool {
+    element.source_fragments.iter().any(|fragment| {
+        patterns
+            .iter()
+            .any(|pattern| pattern.matches_path(Path::new(fragment.repo_relative_path.as_str())))
+    }) || element.semantic_locator.as_ref().is_some_and(|locator| {
+        !locator.repo_relative_path.is_empty()
+            && patterns
+                .iter()
+                .any(|pattern| pattern.matches_path(Path::new(&locator.repo_relative_path)))
+    })
 }
 
 fn selection_budget_error(
@@ -604,13 +614,21 @@ mod tests {
             value.revision_id = id(&format!("observed-element:{id_value}:1"));
             value.element_kind = id(kind);
             value.name = Some(id_value.into());
-            value.source_fragments = vec![ObservedSourceFragment {
-                repo_relative_path: id(path),
-                language: id("rust"),
-                line_start: None,
-                line_end: None,
-                input_witness: ContentWitness::new(format!("sha256:{}", "b".repeat(64))).unwrap(),
-            }];
+            value
+                .semantic_locator
+                .get_or_insert_with(Default::default)
+                .repo_relative_path = path.into();
+            value.source_fragments = (kind != "directory")
+                .then(|| ObservedSourceFragment {
+                    repo_relative_path: id(path),
+                    language: id("rust"),
+                    line_start: None,
+                    line_end: None,
+                    input_witness: ContentWitness::new(format!("sha256:{}", "b".repeat(64)))
+                        .unwrap(),
+                })
+                .into_iter()
+                .collect();
             value.content_witness =
                 compute_v6_content_witness(&V6Record::ObservedElement(value.clone())).unwrap();
             V6Record::ObservedElement(value)
