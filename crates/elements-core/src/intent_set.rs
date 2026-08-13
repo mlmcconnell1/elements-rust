@@ -79,7 +79,21 @@ pub fn analyze_rooted_intent_set(
     assertions: &RetainedAssertions,
     context: &ApplicabilityContext,
 ) -> RootedIntentSetReport {
-    analyze_rooted_intent_set_with_matcher(assertions, |assertion| {
+    analyze_rooted_intent_set_with_matcher(assertions.current_revisions(), |assertion| {
+        match_applicability(&assertion.applicability, context)
+    })
+}
+
+/// Analyze caller-selected current heads without replaying unrelated retained
+/// predecessors. This is used by derived reconciliation over compatibility
+/// bundles whose historical records remain readable even when they predate the
+/// current lifecycle-transition rules.
+#[must_use]
+pub fn analyze_rooted_intent_set_heads(
+    assertions: &[&PlannedArchitectureAssertion],
+    context: &ApplicabilityContext,
+) -> RootedIntentSetReport {
+    analyze_rooted_intent_set_with_matcher(assertions.iter().copied(), |assertion| {
         match_applicability(&assertion.applicability, context)
     })
 }
@@ -92,12 +106,14 @@ pub fn analyze_rooted_intent_set(
 pub fn analyze_rooted_intent_set_unscoped(
     assertions: &RetainedAssertions,
 ) -> RootedIntentSetReport {
-    analyze_rooted_intent_set_with_matcher(assertions, |_| ApplicabilityMatch::Applicable)
+    analyze_rooted_intent_set_with_matcher(assertions.current_revisions(), |_| {
+        ApplicabilityMatch::Applicable
+    })
 }
 
 #[allow(clippy::too_many_lines)]
-fn analyze_rooted_intent_set_with_matcher(
-    assertions: &RetainedAssertions,
+fn analyze_rooted_intent_set_with_matcher<'a>(
+    assertions: impl IntoIterator<Item = &'a PlannedArchitectureAssertion>,
     mut applicability_matcher: impl FnMut(&PlannedArchitectureAssertion) -> ApplicabilityMatch,
 ) -> RootedIntentSetReport {
     let mut report = RootedIntentSetReport {
@@ -118,7 +134,7 @@ fn analyze_rooted_intent_set_with_matcher(
 
     let mut active = Vec::new();
     let mut saw_incompatible = false;
-    for assertion in assertions.current_revisions() {
+    for assertion in assertions {
         match applicability_matcher(assertion) {
             ApplicabilityMatch::Applicable => {}
             ApplicabilityMatch::Indeterminate => {

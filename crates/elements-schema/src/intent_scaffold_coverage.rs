@@ -13,7 +13,9 @@ use crate::{ContentWitness, CoverageState, SnapshotWitness, V6Identity};
 pub const INTENT_SCAFFOLD_COVERAGE_SCHEMA_VERSION: &str = "elements.intent_scaffold_coverage/1.0";
 /// Version of the nested containment-shape advisory projection.
 pub const INTENT_SCAFFOLD_CONTAINMENT_SHAPE_SCHEMA_VERSION: &str =
-    "elements.intent_scaffold_containment_shape/1.0";
+    "elements.intent_scaffold_containment_shape/2.0";
+/// Maximum root-relative details embedded in the always-on workflow envelope.
+pub const INTENT_SCAFFOLD_CONTAINMENT_SHAPE_MAX_FINDINGS: u32 = 8;
 /// Maximum findings retained by the default evaluator.
 pub const INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS: u32 = 128;
 
@@ -139,6 +141,34 @@ pub enum IntentScaffoldContainmentShapeStatus {
     NotEvaluated,
 }
 
+/// Whether the repository-scoped intent root can be compared with exactly one
+/// current observed scaffold codebase root.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentScaffoldRootBindingStatus {
+    Bound,
+    RootlessIntent,
+    MultipleIntentRoots,
+    InvalidIntentSet,
+    MissingObservedRoot,
+    AmbiguousObservedRoot,
+    StaleObservedRoot,
+    IncompleteObservedEvidence,
+    IndeterminateApplicability,
+    NotApplicable,
+    UnsupportedObservedRoot,
+}
+
+/// Explicit, versioned normalization applied to raw root-relative paths.
+///
+/// Identity v1 deliberately removes no package, directory, or language layer.
+/// New languages therefore cannot change the interpretation of existing paths.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentScaffoldDepthNormalizationPolicy {
+    IdentityV1,
+}
+
 /// One bounded advisory containment-depth comparison.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -153,19 +183,33 @@ pub struct IntentScaffoldContainmentShapeFinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_element_id: Option<V6Identity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent_depth: Option<u32>,
+    pub intent_root_id: Option<V6Identity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed_depth: Option<u32>,
-    /// Normalized intent path from the corresponding ancestor to the node.
+    pub intent_root_revision_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_root_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_root_revision_id: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_intent_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_observed_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_intent_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_observed_depth: Option<u32>,
+    /// Unmodified accepted containment path from the intent codebase root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub intent_context: Vec<V6Identity>,
-    /// Normalized observed path from the corresponding ancestor to the node.
+    pub raw_intent_path: Vec<V6Identity>,
+    /// Unmodified witnessed `source_contains` path from the scaffold codebase.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub observed_context: Vec<V6Identity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent_anchor_id: Option<V6Identity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed_anchor_id: Option<V6Identity>,
+    pub raw_observed_path: Vec<V6Identity>,
+    /// Path after applying the report's explicit normalization policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub normalized_intent_path: Vec<V6Identity>,
+    /// Path after applying the report's explicit normalization policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub normalized_observed_path: Vec<V6Identity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_witnesses: Vec<ContentWitness>,
     pub rationale: V6Identity,
@@ -177,7 +221,10 @@ pub struct IntentScaffoldContainmentShapeFinding {
 pub struct IntentScaffoldContainmentShapeReport {
     pub schema_version: String,
     pub status: IntentScaffoldContainmentShapeStatus,
+    pub root_binding_status: IntentScaffoldRootBindingStatus,
+    pub normalization_policy: IntentScaffoldDepthNormalizationPolicy,
     pub evaluated_count: u32,
+    pub unbound_count: u32,
     pub matched_count: u32,
     pub extra_scaffold_depth_count: u32,
     pub shallower_scaffold_depth_count: u32,

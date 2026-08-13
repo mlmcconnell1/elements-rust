@@ -1,10 +1,11 @@
 # Specification 7.1: intent roots and planned correspondence
 
 Status: normative v7.1 specification. The planned-correspondence surface is
-implemented; enforcement and reconciliation of the intent-root rules below
-remain implementation work. Specification 6 remains the retained compatibility
-baseline. Reviewed v7.1 correspondence revisions are integrated through the
-unified read-only reconciliation projection without being decoded as v6.
+implemented. Rooted-set validation, root-bound reconciliation, and atomic
+rooted-set transactions are implemented; repository-scale migration remains
+tracked separately. Specification 6 remains the retained compatibility baseline.
+Reviewed v7.1 correspondence revisions are integrated through the unified
+read-only reconciliation projection without being decoded as v6.
 
 ## Problem
 
@@ -85,6 +86,15 @@ scaffold `codebase` anchor is language-neutral, but any normalized-depth policy
 MUST be explicit and preserve the raw `source_contains` path as evidence. Adding
 a language cannot implicitly change the meaning of an existing normalized
 level.
+
+The `elements.intent_scaffold_containment_shape/2.0` derived advisory reports
+the binding state and uses the explicit `identity_v1` normalization policy. It
+therefore preserves every raw containment level for Rust, Go, Python,
+mixed-language, and unknown future scaffold shapes. Each detailed comparison
+names the intent and observed roots and revisions, raw and normalized paths and
+depths, evidence witnesses, and a typed rationale. Root codebase assertions are
+binding anchors rather than depth-zero findings, so a root or parentless node
+cannot become a successful comparison merely by anchoring to itself.
 
 Specification 7.1 is the architecture-specification version. It does not rename
 the existing `elements.planned-correspondence/1.0` wire schema, the v6 intent
