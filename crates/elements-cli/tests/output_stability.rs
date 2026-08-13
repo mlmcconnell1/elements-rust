@@ -101,7 +101,13 @@ fn enrich_is_a_first_class_command_with_complete_help() {
         line.split_whitespace().next() == Some("enrich")
             && line.contains("Author, inspect, and validate semantic annotations")
     }));
-    for command in ["batch-plan", "batch-approve", "batch-apply"] {
+    for command in [
+        "assertion",
+        "relationship",
+        "batch-plan",
+        "batch-approve",
+        "batch-apply",
+    ] {
         assert!(
             top_help
                 .lines()

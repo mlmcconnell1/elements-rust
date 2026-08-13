@@ -661,7 +661,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Optional,
         &[
-            binding(Transport::DirectCli, "plan", Some("list")),
+            binding(Transport::DirectCli, "assertion", Some("list")),
             binding(Transport::Session, "architecture.assertion.list", None),
             binding(Transport::Provider, "planned_assertion.records", None),
         ],
@@ -679,7 +679,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Optional,
         &[
-            binding(Transport::DirectCli, "plan", Some("show")),
+            binding(Transport::DirectCli, "assertion", Some("show")),
             binding(Transport::Session, "architecture.assertion.show", None),
             binding(Transport::Provider, "planned_assertion.show", None),
         ],
@@ -1254,6 +1254,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Optional,
         &[
+            binding(Transport::DirectCli, "relationship", Some("list")),
             binding(Transport::Session, "architecture.relationship.list", None),
             binding(Transport::Provider, "relationship_registry.records", None),
         ],

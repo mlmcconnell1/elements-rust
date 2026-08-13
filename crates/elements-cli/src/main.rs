@@ -835,6 +835,10 @@ enum PrimaryCommand {
     Impact(PrimaryImpactCli),
     /// Evaluate current source through retained identity without writing a scaffold.
     Current(PrimaryCurrentCli),
+    /// List and inspect native architecture assertions.
+    Assertion(PrimaryAssertionCli),
+    /// List native relationship-type definitions.
+    Relationship(PrimaryRelationshipCli),
     /// Discover and author reviewed planned-to-observed correspondence.
     Correspondence(PrimaryCorrespondenceCli),
     /// Propose, inspect, decide, and apply retained architecture review packets.
@@ -1862,20 +1866,100 @@ struct PrimaryAssertionQueryOptions {
     continuation: Option<String>,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust plan list")]
+#[derive(Clone, Debug, Args)]
 struct PrimaryAssertionListCli {
     #[command(flatten)]
     query: PrimaryAssertionQueryOptions,
 }
 
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elements-rust plan show")]
+#[derive(Clone, Debug, Args)]
 struct PrimaryAssertionShowCli {
     /// Exact stable assertion, revision, observed ID, or projected row ID.
     id: String,
     #[command(flatten)]
     query: PrimaryAssertionQueryOptions,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryAssertionCli {
+    #[command(subcommand)]
+    command: PrimaryAssertionCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimaryAssertionCommand {
+    /// List bounded native assertion projections and their raw source records.
+    List(PrimaryAssertionListCli),
+    /// Show one exact native assertion or observed projection.
+    Show(PrimaryAssertionShowCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryRelationshipQueryOptions {
+    /// Repository root containing the canonical native v6 authorities.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Exact relationship-type IDs to select.
+    #[arg(long = "relationship-type-id", value_delimiter = ',')]
+    relationship_type_ids: Vec<String>,
+    /// Exact relationship family IDs to select.
+    #[arg(long = "family-id", value_delimiter = ',')]
+    family_ids: Vec<String>,
+    /// Exact default lens IDs to select.
+    #[arg(long = "lens-id", value_delimiter = ',')]
+    lens_ids: Vec<String>,
+    /// Select definitions that permit each supplied source Element kind.
+    #[arg(long = "source-kind", value_delimiter = ',')]
+    source_kinds: Vec<String>,
+    /// Select definitions that permit each supplied target Element kind.
+    #[arg(long = "target-kind", value_delimiter = ',')]
+    target_kinds: Vec<String>,
+    /// Exact direction filters such as directed or bidirectional.
+    #[arg(long, value_delimiter = ',')]
+    direction: Vec<String>,
+    /// Exact semantics filters such as direct_only or transitive.
+    #[arg(long, value_delimiter = ',')]
+    semantics: Vec<String>,
+    /// Exact cardinality-semantics filters.
+    #[arg(long = "cardinality-semantics", value_delimiter = ',')]
+    cardinality_semantics: Vec<String>,
+    /// Exact provider IDs to select.
+    #[arg(long = "provider-id", value_delimiter = ',')]
+    provider_ids: Vec<String>,
+    /// Maximum records returned in this bounded page.
+    #[arg(long, value_parser = parse_primary_limit)]
+    limit: Option<usize>,
+    /// Opaque continuation emitted by the preceding page.
+    #[arg(long)]
+    continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryRelationshipListCli {
+    #[command(flatten)]
+    query: PrimaryRelationshipQueryOptions,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryRelationshipCli {
+    #[command(subcommand)]
+    command: PrimaryRelationshipCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimaryRelationshipCommand {
+    /// List bounded native relationship-type definitions and their raw records.
+    List(PrimaryRelationshipListCli),
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PrimaryRelationshipQueryResponse {
+    schema_version: &'static str,
+    authority: &'static str,
+    source_content_witness: String,
+    records: Vec<arch_schema::RelationshipTypeDefinition>,
+    next_page_token: Option<String>,
+    truncated: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -3710,38 +3794,6 @@ fn assertion_query_row_matches(
                 )))
 }
 
-fn run_primary_assertion_query(
-    arguments: Vec<OsString>,
-    show: bool,
-    working_directory: &Path,
-    stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> ExitStatus {
-    let query_arguments = std::iter::once(arguments[0].clone())
-        .chain(arguments.into_iter().skip(3))
-        .collect::<Vec<_>>();
-    let query = if show {
-        let cli = match PrimaryAssertionShowCli::try_parse_from(query_arguments) {
-            Ok(cli) => cli,
-            Err(error) => return clap_status(&error, stdout, stderr),
-        };
-        (Some(cli.id), cli.query)
-    } else {
-        let cli = match PrimaryAssertionListCli::try_parse_from(query_arguments) {
-            Ok(cli) => cli,
-            Err(error) => return clap_status(&error, stdout, stderr),
-        };
-        (None, cli.query)
-    };
-    match run_primary_assertion_query_inner(query.0.as_deref(), &query.1, working_directory) {
-        Ok(response) => match write_primary_json(&response, stdout) {
-            Ok(()) => ExitStatus::Success,
-            Err(error) => machine_failure(stderr, error),
-        },
-        Err(error) => machine_failure(stderr, error),
-    }
-}
-
 #[allow(clippy::too_many_lines)]
 fn run_primary_assertion_query_inner(
     show_id: Option<&str>,
@@ -3938,6 +3990,145 @@ fn run_primary_assertion_query_inner(
                 prefix,
                 query_continuation_witness(prefix, source_content_witness, &binding),
                 end
+            )
+        }),
+        truncated,
+    })
+}
+
+fn relationship_query_matches(
+    record: &arch_schema::RelationshipTypeDefinition,
+    options: &PrimaryRelationshipQueryOptions,
+) -> bool {
+    (options.relationship_type_ids.is_empty()
+        || options
+            .relationship_type_ids
+            .contains(&record.relationship_type_id.to_string()))
+        && (options.family_ids.is_empty()
+            || options.family_ids.contains(&record.family_id.to_string()))
+        && (options.lens_ids.is_empty()
+            || options.lens_ids.contains(&record.default_lens.to_string()))
+        && (options.source_kinds.is_empty()
+            || options.source_kinds.iter().all(|kind| {
+                record
+                    .valid_source_kinds
+                    .iter()
+                    .any(|value| value.as_str() == kind)
+            }))
+        && (options.target_kinds.is_empty()
+            || options.target_kinds.iter().all(|kind| {
+                record
+                    .valid_target_kinds
+                    .iter()
+                    .any(|value| value.as_str() == kind)
+            }))
+        && (options.direction.is_empty()
+            || options
+                .direction
+                .contains(&assertion_query_filter_value(record.direction)))
+        && (options.semantics.is_empty()
+            || options
+                .semantics
+                .contains(&assertion_query_filter_value(record.semantics)))
+        && (options.cardinality_semantics.is_empty()
+            || options
+                .cardinality_semantics
+                .contains(&assertion_query_filter_value(record.cardinality_semantics)))
+        && (options.provider_ids.is_empty()
+            || options
+                .provider_ids
+                .contains(&record.provider_id.to_string()))
+}
+
+fn run_primary_relationship_query_inner(
+    options: &PrimaryRelationshipQueryOptions,
+    working_directory: &Path,
+) -> Result<PrimaryRelationshipQueryResponse, MachineError> {
+    validate_query_enum_filters::<arch_schema::RelationshipDirection>(
+        &options.direction,
+        "direction",
+    )?;
+    validate_query_enum_filters::<arch_schema::RelationshipSemantics>(
+        &options.semantics,
+        "semantics",
+    )?;
+    validate_query_enum_filters::<arch_schema::RelationshipCardinalitySemantics>(
+        &options.cardinality_semantics,
+        "cardinality-semantics",
+    )?;
+    let root = primary_gate_root(&options.repo, working_directory);
+    let dataset = arch_app::change_provider::load_composed_v6_workflow_dataset(
+        &root.join(arch_app::change_provider::DEFAULT_V6_RECORDS),
+        &root.join(arch_app::change_provider::DEFAULT_V6_OBSERVATIONS),
+        &root.join(arch_app::change_ledger::DEFAULT_CHANGE_LEDGER),
+    )?;
+    let evaluator = arch_app::workflow_v6::V6ArchitectureEvaluator::new(
+        arch_app::workflow_v6::WorkflowDataset {
+            v6_records: &dataset.v6_records,
+            change_records: &dataset.change_records,
+        },
+    )?;
+    let mut records = dataset
+        .v6_records
+        .iter()
+        .filter_map(|record| match record {
+            arch_schema::V6Record::RelationshipType(value)
+                if relationship_query_matches(value, options) =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    records.sort_by(|left, right| {
+        left.relationship_type_id
+            .cmp(&right.relationship_type_id)
+            .then_with(|| left.revision.cmp(&right.revision))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let page_size = options
+        .limit
+        .unwrap_or(arch_app::operation_registry::DEFAULT_PAGE_ITEMS);
+    let source_content_witness = evaluator.source_content_witness();
+    let binding = serde_json::json!({
+        "relationship_type_ids": options.relationship_type_ids,
+        "family_ids": options.family_ids,
+        "lens_ids": options.lens_ids,
+        "source_kinds": options.source_kinds,
+        "target_kinds": options.target_kinds,
+        "direction": options.direction,
+        "semantics": options.semantics,
+        "cardinality_semantics": options.cardinality_semantics,
+        "provider_ids": options.provider_ids,
+        "limit": page_size,
+    });
+    let prefix = "architecture-relationship-list-v1:";
+    let offset = query_page_offset(
+        options.continuation.as_deref(),
+        prefix,
+        source_content_witness,
+        &binding,
+    )?;
+    if offset > records.len() {
+        return Err(invalid(
+            "relationship query continuation is beyond the available records",
+        ));
+    }
+    let end = offset.saturating_add(page_size).min(records.len());
+    let truncated = end < records.len();
+    Ok(PrimaryRelationshipQueryResponse {
+        schema_version: "elements.architecture.relationship-list.response/1.0",
+        authority: "native_v6",
+        source_content_witness: source_content_witness.to_owned(),
+        records: records
+            .into_iter()
+            .skip(offset)
+            .take(end - offset)
+            .collect(),
+        next_page_token: truncated.then(|| {
+            format!(
+                "{prefix}{}:{end}",
+                query_continuation_witness(prefix, source_content_witness, &binding)
             )
         }),
         truncated,
@@ -5855,6 +6046,33 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::Assertion(options) => {
+            let result = match &options.command {
+                PrimaryAssertionCommand::List(options) => {
+                    run_primary_assertion_query_inner(None, &options.query, working_directory)
+                }
+                PrimaryAssertionCommand::Show(options) => run_primary_assertion_query_inner(
+                    Some(&options.id),
+                    &options.query,
+                    working_directory,
+                ),
+            };
+            return match result.and_then(|response| write_primary_json(&response, stdout)) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
+        PrimaryCommand::Relationship(options) => {
+            let result = match &options.command {
+                PrimaryRelationshipCommand::List(options) => {
+                    run_primary_relationship_query_inner(&options.query, working_directory)
+                }
+            };
+            return match result.and_then(|response| write_primary_json(&response, stdout)) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Plan(options) => {
             return match run_primary_plan(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -6125,6 +6343,8 @@ fn run_primary(
             working_directory,
         ),
         PrimaryCommand::Plan(_)
+        | PrimaryCommand::Assertion(_)
+        | PrimaryCommand::Relationship(_)
         | PrimaryCommand::Correspondence(_)
         | PrimaryCommand::BatchPlan(_)
         | PrimaryCommand::Approve(_)
@@ -6241,14 +6461,6 @@ where
             run_primary_withdrawal_candidates(arguments, working_directory, stdout, stderr)
         }
         Some("query") => run_primary_query(arguments, working_directory, stdout, stderr),
-        Some("plan")
-            if arguments
-                .get(2)
-                .is_some_and(|argument| argument == "list" || argument == "show") =>
-        {
-            let show = arguments.get(2).is_some_and(|argument| argument == "show");
-            run_primary_assertion_query(arguments, show, working_directory, stdout, stderr)
-        }
         Some(_) | None => run_primary(arguments, working_directory, stdout, stderr),
     }
 }
@@ -9460,7 +9672,7 @@ mod tests {
         let mut stderr = Vec::new();
         assert_eq!(
             run_from(
-                ["x", "plan", "list", "--repo", ".", "--limit", "1"],
+                ["x", "assertion", "list", "--repo", ".", "--limit", "1"],
                 root.path(),
                 &mut stdout,
                 &mut stderr,
@@ -9488,7 +9700,7 @@ mod tests {
             run_from(
                 [
                     "x",
-                    "plan",
+                    "assertion",
                     "list",
                     "--repo",
                     ".",
@@ -9516,7 +9728,7 @@ mod tests {
             run_from(
                 [
                     "x",
-                    "plan",
+                    "assertion",
                     "list",
                     "--repo",
                     ".",
@@ -9540,7 +9752,7 @@ mod tests {
             run_from(
                 [
                     "x",
-                    "plan",
+                    "assertion",
                     "list",
                     "--repo",
                     ".",
@@ -9568,7 +9780,7 @@ mod tests {
             run_from(
                 [
                     "x",
-                    "plan",
+                    "assertion",
                     "list",
                     "--repo",
                     ".",
@@ -9587,7 +9799,7 @@ mod tests {
         stderr.clear();
         assert_eq!(
             run_from(
-                ["x", "plan", "show", "plan:api", "--repo", "."],
+                ["x", "assertion", "show", "plan:api", "--repo", "."],
                 root.path(),
                 &mut stdout,
                 &mut stderr,
@@ -9598,6 +9810,73 @@ mod tests {
         );
         let show: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert!(!show["data"]["items"].as_array().unwrap().is_empty());
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "relationship",
+                    "list",
+                    "--repo",
+                    ".",
+                    "--relationship-type-id",
+                    "elements.core/depends_on",
+                    "--limit",
+                    "1",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let relationships: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            relationships["schema_version"],
+            "elements.architecture.relationship-list.response/1.0"
+        );
+        assert!(relationships["source_content_witness"].is_string());
+        assert_eq!(relationships["records"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            relationships["records"][0]["record_type"],
+            "relationship_type_definition"
+        );
+        let relationship_token = relationships["next_page_token"]
+            .as_str()
+            .expect("fixture has two depends_on revisions")
+            .to_owned();
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "relationship",
+                    "list",
+                    "--repo",
+                    ".",
+                    "--relationship-type-id",
+                    "elements.core/depends_on",
+                    "--limit",
+                    "2",
+                    "--continuation",
+                    relationship_token.as_str(),
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stderr).unwrap()["error"]["kind"],
+            "stale_state"
+        );
 
         stdout.clear();
         assert_eq!(
@@ -9701,7 +9980,7 @@ mod tests {
             run_from(
                 [
                     "x",
-                    "plan",
+                    "assertion",
                     "list",
                     "--repo",
                     ".",
@@ -9880,6 +10159,7 @@ mod tests {
             arch_schema::V6Record::PlannedAssertion(value) => value.content_witness = witness,
             arch_schema::V6Record::ObservationCoverage(value) => value.content_witness = witness,
             arch_schema::V6Record::Reconciliation(value) => value.content_witness = witness,
+            arch_schema::V6Record::RelationshipType(value) => value.content_witness = witness,
             _ => panic!("unsupported query fixture record"),
         }
         let mut file = fs::OpenOptions::new()
@@ -9920,6 +10200,17 @@ mod tests {
             .map(|line| serde_json::from_str::<arch_schema::V6Record>(line).unwrap())
             .collect::<Vec<_>>();
         append_native_assertion(root, "second-placement");
+        let mut relationship = parsed
+            .iter()
+            .find_map(|record| match record {
+                arch_schema::V6Record::RelationshipType(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
+        relationship.id =
+            arch_schema::V6Identity::new("relationship-definition:depends-on:2").unwrap();
+        relationship.revision = 2;
+        append_v6_record(root, arch_schema::V6Record::RelationshipType(relationship));
         let mut coverage = parsed
             .iter()
             .find_map(|record| match record {
