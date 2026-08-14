@@ -110,6 +110,72 @@ pub const ASSERTION_LIFECYCLE_COMMANDS: [AssertionLifecycleCommand; 8] = [
     AssertionLifecycleCommand::Supersede,
 ];
 
+/// Versioned machine-readable projection of the canonical lifecycle policy.
+pub const ASSERTION_LIFECYCLE_POLICY_SCHEMA_VERSION: &str =
+    "elements.planned_assertion.lifecycle-policy/1.0";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AssertionLifecyclePolicyCapability {
+    pub schema_version: &'static str,
+    pub state_count: usize,
+    pub command_count: usize,
+    pub entries: Vec<AssertionLifecyclePolicyEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct AssertionLifecyclePolicyEntry {
+    pub current_state: AssertionLifecycle,
+    pub command: AssertionLifecycleCommand,
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_state: Option<AssertionLifecycle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_kind: Option<AssertionLifecycleDecisionKind>,
+    pub terminal: bool,
+    pub requires_replacement_assertion_id: bool,
+}
+
+/// Returns the complete 6-state by 8-command policy matrix.
+#[must_use]
+pub fn assertion_lifecycle_policy_capability() -> AssertionLifecyclePolicyCapability {
+    let entries = ASSERTION_LIFECYCLES
+        .into_iter()
+        .flat_map(|current_state| {
+            ASSERTION_LIFECYCLE_COMMANDS
+                .into_iter()
+                .map(
+                    move |command| match assertion_lifecycle_policy(current_state, command) {
+                        Ok(policy) => AssertionLifecyclePolicyEntry {
+                            current_state,
+                            command,
+                            valid: true,
+                            result_state: Some(policy.next_lifecycle),
+                            decision_kind: policy.decision_kind,
+                            terminal: policy.terminal,
+                            requires_replacement_assertion_id: policy
+                                .requires_replacement_assertion_id,
+                        },
+                        Err(_) => AssertionLifecyclePolicyEntry {
+                            current_state,
+                            command,
+                            valid: false,
+                            result_state: None,
+                            decision_kind: None,
+                            terminal: false,
+                            requires_replacement_assertion_id: false,
+                        },
+                    },
+                )
+        })
+        .collect();
+    AssertionLifecyclePolicyCapability {
+        schema_version: ASSERTION_LIFECYCLE_POLICY_SCHEMA_VERSION,
+        state_count: ASSERTION_LIFECYCLES.len(),
+        command_count: ASSERTION_LIFECYCLE_COMMANDS.len(),
+        entries,
+    }
+}
+
 #[allow(clippy::unnecessary_wraps)]
 const fn allowed_policy(
     next_lifecycle: AssertionLifecycle,
@@ -930,6 +996,45 @@ mod tests {
             }
         }
         assert_eq!(combinations, 6 * 8);
+    }
+
+    #[test]
+    fn lifecycle_policy_capability_is_a_complete_generated_matrix() {
+        let capability = assertion_lifecycle_policy_capability();
+        assert_eq!(
+            capability.schema_version,
+            ASSERTION_LIFECYCLE_POLICY_SCHEMA_VERSION
+        );
+        assert_eq!(capability.state_count, 6);
+        assert_eq!(capability.command_count, 8);
+        assert_eq!(capability.entries.len(), 48);
+        for state in ASSERTION_LIFECYCLES {
+            for command in ASSERTION_LIFECYCLE_COMMANDS {
+                assert_eq!(
+                    capability
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.current_state == state && entry.command == command
+                        })
+                        .count(),
+                    1
+                );
+            }
+        }
+        for entry in &capability.entries {
+            let policy = assertion_lifecycle_policy(entry.current_state, entry.command);
+            assert_eq!(entry.valid, policy.is_ok());
+            if let Ok(policy) = policy {
+                assert_eq!(entry.result_state, Some(policy.next_lifecycle));
+                assert_eq!(entry.decision_kind, policy.decision_kind);
+                assert_eq!(entry.terminal, policy.terminal);
+                assert_eq!(
+                    entry.requires_replacement_assertion_id,
+                    policy.requires_replacement_assertion_id
+                );
+            }
+        }
     }
 
     #[test]

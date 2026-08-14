@@ -30,6 +30,23 @@ assertion does not prohibit it. Conversely, no result may claim confirmed absenc
 without sufficiently current, complete coverage for the exact bounded scope and
 relationship type being evaluated.
 
+## Planned-assertion identity and lifecycle policy
+
+`assertion_id` is the stable identity of one architectural claim. Each retained
+revision has a distinct immutable `id` and a contiguous numeric `revision`.
+Revisioning preserves the claim's history; it does not reopen a terminal claim.
+`revise` keeps a proposed/deferred claim proposed, `replace` retires one claim
+and introduces a replacement stable identity, and `supersede` transitions an
+accepted claim to terminal `superseded` while naming its replacement identity.
+
+The complete six-state/eight-command matrix is generated from the canonical
+policy and is included in `elr capabilities` as the versioned
+`lifecycle_policy` projection. Its 48 entries are the source of truth for
+authoring and retained-history validation. Transaction effect names describe
+storage effects (`append`, `retire`, `supersede`, `clear`, or `attach_basis`);
+they are not lifecycle commands and must not be interpreted as permission to
+rewrite or replace an earlier immutable revision.
+
 ## Bootstrap and the strict assertion fixtures
 
 Bootstrap is explicit and creates only canonical project metadata, an empty

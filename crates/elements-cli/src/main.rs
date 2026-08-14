@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    fmt::Write as _,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -815,6 +816,8 @@ enum PrimaryCommand {
     Init(PrimaryInitCli),
     /// Discover the registry-derived Elements operation and contract surface.
     Capabilities(PrimaryCapabilitiesCli),
+    /// Audit canonical Elements authorities without changing repository state.
+    Doctor(PrimaryDoctorCli),
     /// Author, inspect, and validate semantic annotations for observed Elements.
     Enrich(EnrichCli),
     /// Summarize structure, dependency components, and statically declared packaging entry points.
@@ -929,6 +932,32 @@ struct PrimaryCapabilitiesCli {
         hide = true
     )]
     project_metadata: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum DoctorFormatCli {
+    #[default]
+    Json,
+    Human,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryDoctorCli {
+    /// Repository root to audit.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Maximum findings returned in one bounded response.
+    #[arg(long, alias = "limit", default_value_t = arch_app::doctor::DEFAULT_MAX_FINDINGS)]
+    max_findings: usize,
+    /// Finding offset used to continue a bounded report.
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Output rendering; JSON is the machine-readable default.
+    #[arg(long, value_enum, default_value_t)]
+    format: DoctorFormatCli,
+    /// Render a concise human report instead of JSON.
+    #[arg(long)]
+    human: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -6417,6 +6446,9 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::Doctor(options) => {
+            return run_primary_doctor(options, working_directory, stdout, stderr);
+        }
         PrimaryCommand::ReviewPacket(options) => {
             return match run_primary_review_packet(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -6663,8 +6695,9 @@ fn run_primary(
     let initialized = match command {
         PrimaryCommand::Enrich(_)
         | PrimaryCommand::Capabilities(_)
+        | PrimaryCommand::Doctor(_)
         | PrimaryCommand::ReviewPacket(_) => {
-            unreachable!("capabilities and enrich handled before structural dispatch")
+            unreachable!("capabilities, doctor, and enrich handled before structural dispatch")
         }
         PrimaryCommand::Init(_) => unreachable!("init handled before structural dispatch"),
         PrimaryCommand::Summary(read) => primary_invocation(
@@ -7025,6 +7058,60 @@ fn run_primary_capabilities(
         arch_app::MachineError::new(arch_app::ErrorKind::Internal, error, false)
     })?;
     write_primary_json(&document, stdout)
+}
+
+fn run_primary_doctor(
+    options: &PrimaryDoctorCli,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let repository_root = resolve_cli_path(&options.repo, cwd);
+    let report = match arch_app::doctor::audit(
+        &repository_root,
+        &arch_app::doctor::DoctorOptions {
+            max_findings: options.max_findings,
+            offset: options.offset,
+        },
+    ) {
+        Ok(report) => report,
+        Err(error) => return machine_failure(stderr, error),
+    };
+    let human = options.human || options.format == DoctorFormatCli::Human;
+    let rendered = if human {
+        let mut text = format!(
+            "elr doctor: {} ({} finding{})\n",
+            match report.health {
+                arch_app::doctor::DoctorHealth::Healthy => "healthy",
+                arch_app::doctor::DoctorHealth::Findings => "findings present",
+            },
+            report.total_findings,
+            if report.total_findings == 1 { "" } else { "s" }
+        );
+        for finding in &report.findings {
+            let _ = writeln!(&mut text, "{}: {}", finding.code, finding.message);
+        }
+        if report.truncated {
+            text.push_str("findings truncated; use the continuation offset for more\n");
+        }
+        stdout.write_all(text.as_bytes()).map_err(|error| {
+            MachineError::new(
+                arch_app::ErrorKind::Internal,
+                format!("write doctor report: {error}"),
+                true,
+            )
+        })
+    } else {
+        write_primary_json(&report, stdout)
+    };
+    if let Err(error) = rendered {
+        return machine_failure(stderr, error);
+    }
+    if report.ok {
+        ExitStatus::Success
+    } else {
+        ExitStatus::Findings
+    }
 }
 
 fn run_change_resolve(

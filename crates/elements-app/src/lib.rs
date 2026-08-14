@@ -29,6 +29,7 @@ pub mod compatibility_projection;
 pub mod correspondence_request;
 pub mod correspondence_workflow;
 pub mod current_overlay;
+pub mod doctor;
 pub mod enrich_audit;
 pub mod enrich_mutation;
 pub mod enrich_request;
@@ -417,6 +418,7 @@ impl From<DomainError> for MachineError {
 pub enum ExitStatus {
     Success = 0,
     Failure = 1,
+    Findings = 2,
 }
 
 impl ExitStatus {

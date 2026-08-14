@@ -35,6 +35,7 @@ pub enum OperationId {
     ArchitectureCorrespondenceResolvePlanned,
     ArchitectureCorrespondenceResolvePlannedBatch,
     ArchitectureCorrespondenceSupersede,
+    ArchitectureDoctor,
     ArchitecturePlannedCorrespondenceApply,
     ArchitecturePlannedCorrespondenceApprove,
     ArchitecturePlannedCorrespondencePlan,
@@ -106,6 +107,7 @@ impl OperationId {
                 "architecture.correspondence.resolve_planned_batch"
             }
             Self::ArchitectureCorrespondenceSupersede => "architecture.correspondence.supersede",
+            Self::ArchitectureDoctor => "architecture.doctor",
             Self::ArchitecturePlannedCorrespondenceApply => {
                 "architecture.planned_correspondence.apply"
             }
@@ -190,6 +192,7 @@ impl OperationId {
             | Self::ArchitectureReconcile
             | Self::ArchitectureReconciliationList
             | Self::ArchitectureRelationshipList
+            | Self::ArchitectureDoctor
             | Self::StructuralSnapshotList => ApplicationService::WorkflowV6,
             Self::ArchitecturePlannedCorrespondenceApply
             | Self::ArchitecturePlannedCorrespondenceApprove
@@ -375,6 +378,16 @@ impl OperationBounds {
         }
     }
 
+    const fn doctor() -> Self {
+        Self {
+            default_items: crate::doctor::DEFAULT_MAX_FINDINGS,
+            maximum_items: crate::doctor::MAX_FINDINGS,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: true,
+        }
+    }
+
     const fn atomic_intent_addition() -> Self {
         Self {
             default_items: 1,
@@ -537,6 +550,8 @@ pub struct CapabilityDiscoveryOperation {
     pub evidence: EvidenceCapability,
     pub detail_modes: Vec<CapabilityDetailMode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub detectors: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<TransportBinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compatibility_aliases: Vec<CompatibilityAlias>,
@@ -581,6 +596,7 @@ pub struct CapabilityDiscoveryDocument {
     pub bounds: CapabilityDiscoveryBounds,
     pub operations: Vec<CapabilityDiscoveryOperation>,
     pub recipes: Vec<CapabilityRecipe>,
+    pub lifecycle_policy: elements_core::planned_assertions::AssertionLifecyclePolicyCapability,
 }
 
 impl CapabilityDiscoveryDocument {
@@ -843,6 +859,17 @@ static OPERATIONS: &[OperationDescriptor] = &[
             "correspondence",
             Some("supersede"),
         )],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureDoctor,
+        "elements.doctor.request/1.0",
+        "elements.doctor/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::doctor(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[binding(Transport::DirectCli, "doctor", None)],
         &[],
     ),
     descriptor(
@@ -1673,6 +1700,11 @@ pub fn capability_document_for(
             freshness: descriptor.freshness,
             evidence: descriptor.evidence,
             detail_modes: supported_detail_modes.clone(),
+            detectors: if descriptor.id == OperationId::ArchitectureDoctor {
+                crate::doctor::DOCTOR_DETECTOR_CODES.to_vec()
+            } else {
+                Vec::new()
+            },
             routes: if include_expert_transport {
                 descriptor.transports.to_vec()
             } else {
@@ -2029,6 +2061,8 @@ pub fn capability_document_for(
                 ],
             },
         ],
+        lifecycle_policy: elements_core::planned_assertions::assertion_lifecycle_policy_capability(
+        ),
     };
     validate_recipes(&document.recipes)?;
     if let Some(recipe_id) = recipe_id {
@@ -2116,6 +2150,7 @@ mod tests {
         "architecture.correspondence.resolve_planned",
         "architecture.correspondence.resolve_planned_batch",
         "architecture.correspondence.supersede",
+        "architecture.doctor",
         "architecture.explain",
         "architecture.intent.addition.apply",
         "architecture.intent.addition.plan",
@@ -2404,6 +2439,9 @@ mod tests {
                 ]
         }));
         assert!(document.encoded_size().unwrap() <= MAX_CAPABILITY_DISCOVERY_BYTES);
+        assert_eq!(document.lifecycle_policy.entries.len(), 48);
+        assert_eq!(document.lifecycle_policy.state_count, 6);
+        assert_eq!(document.lifecycle_policy.command_count, 8);
         let wire = serde_json::to_value(document).unwrap();
         assert!(
             wire["operations"][0]["input_schema"]
