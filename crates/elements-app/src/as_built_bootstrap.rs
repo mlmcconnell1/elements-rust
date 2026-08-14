@@ -7,7 +7,8 @@ use elements_schema::{
     AssertionBasisRecord, AssertionLifecycle, AssertionLifecycleDecision,
     AssertionLifecycleDecisionKind, ContentWitness, IntentSetAssertionEffect,
     IntentSetEffectOperation, IntentSetTransactionOperation, IntentSetTransactionPlan, V6Identity,
-    V6Record, compute_assertion_basis_witness, compute_v6_content_witness, decode_v6_record,
+    V6Record, compute_assertion_basis_witness, compute_v6_content_witness,
+    current_correspondence_revision_ids, decode_v6_record,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -291,9 +292,7 @@ fn select_uncovered_assertions<'a>(
                 .filter(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
                 .count()
                 != 1
-            || records
-                .iter()
-                .any(|record| matches!(record, V6Record::Correspondence(_)))
+            || has_selected_current_correspondence(records)
         {
             return Err(invalid(
                 "as-built clean-slate adoption requires a root with no live child assertions, placements, or correspondences",
@@ -381,15 +380,25 @@ fn require_clean_root_adoption(
         .filter(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
         .count()
         != 1
-        || records
-            .iter()
-            .any(|record| matches!(record, V6Record::Correspondence(_)))
+        || has_selected_current_correspondence(records)
     {
         return Err(invalid(
             "as-built clean-slate adoption requires a root with no live child assertions, placements, or correspondences",
         ));
     }
     Ok(())
+}
+
+fn has_selected_current_correspondence(records: &[V6Record]) -> bool {
+    let current_revision_ids = current_correspondence_revision_ids(records);
+    records.iter().any(|record| {
+        matches!(
+            record,
+            V6Record::Correspondence(value)
+                if current_revision_ids.contains(value.revision_id.as_str())
+                    && value.selected_primary_element_id.is_some()
+        )
+    })
 }
 
 fn accept_root_successor(

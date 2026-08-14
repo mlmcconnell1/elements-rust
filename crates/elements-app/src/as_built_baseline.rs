@@ -650,6 +650,72 @@ mod tests {
         values
     }
 
+    fn adoption_correspondence_history(
+        assertion: &PlannedArchitectureAssertion,
+        index: usize,
+        selected_head: bool,
+    ) -> Vec<V6Record> {
+        let mut template = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl")
+            .lines()
+            .filter_map(|line| decode_v6_record(line).ok())
+            .find_map(|record| match record {
+                V6Record::Correspondence(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        template.correspondence_id = id(&format!("correspondence:adoption:{index}"));
+        template.planned_assertion_id = assertion.assertion_id.clone();
+        template.planned_assertion_revision_id = assertion.id.clone();
+        template.planned_assertion_witness = assertion.content_witness.clone();
+        template.input_witnesses = vec![assertion.content_witness.clone()];
+        template.supersedes = None;
+        template.content_witness = zero_witness();
+        template.content_witness =
+            compute_v6_content_witness(&V6Record::Correspondence(template.clone())).unwrap();
+
+        let mut history = Vec::new();
+        for revision in 1..=3 {
+            let mut current = template.clone();
+            current.revision = revision;
+            current.revision_id = id(&format!(
+                "correspondence-revision:adoption:{index}:{revision}"
+            ));
+            if revision == 3 && !selected_head {
+                current.candidates.clear();
+                current.selected_primary_element_id = None;
+                current.confidence = None;
+            }
+            current.content_witness = zero_witness();
+            current.content_witness =
+                compute_v6_content_witness(&V6Record::Correspondence(current.clone())).unwrap();
+            history.push(V6Record::Correspondence(current));
+        }
+        history
+    }
+
+    fn write_adoption_fixture(
+        root: &std::path::Path,
+        existing_root: &PlannedArchitectureAssertion,
+        selected_head: bool,
+    ) -> Vec<u8> {
+        let mut records = vec![V6Record::PlannedAssertion(existing_root.clone())];
+        for index in 0..3 {
+            records.extend(adoption_correspondence_history(
+                existing_root,
+                index,
+                selected_head,
+            ));
+        }
+        let mut bytes = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut bytes, &record).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::create_dir_all(root.join(".elements")).unwrap();
+        fs::write(root.join(DEFAULT_V6_AUTHORITY), &bytes).unwrap();
+        bytes
+    }
+
     #[test]
     fn plan_is_deterministic_rooted_and_does_not_require_authority_bytes() {
         let first = plan_from_observations(observations(), &request()).unwrap();
@@ -1057,6 +1123,135 @@ mod tests {
             package.v6_transaction.append_jsonl.lines().count(),
             baseline.assertions.len() + 1
         );
+    }
+
+    #[test]
+    fn bootstrap_adoption_uses_cleared_correspondence_heads_and_retains_history() {
+        for different_root in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut replacement_request = request();
+            if different_root {
+                replacement_request.root_assertion_id = id("assertion:adopted-root");
+                replacement_request.root_revision_id = id("assertion-revision:adopted-root:1");
+            }
+            let baseline = plan_from_observations(observations(), &replacement_request).unwrap();
+            let actor = id("user:architect");
+            let attribution = AsBuiltBootstrapAttribution {
+                actor: actor.clone(),
+                authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64)))
+                    .unwrap(),
+                decided_at: id("2026-08-13T12:00:00Z"),
+                rationale: id("review:as-built-baseline"),
+            };
+            let mut existing = baseline.assertions[0].clone();
+            if different_root {
+                existing.id = id("assertion-revision:transitional-root:1");
+                existing.assertion_id = id("assertion:transitional-root");
+            } else {
+                existing.applicability = serde_json::from_value(serde_json::json!({
+                    "project_id": "project:test",
+                    "semantic_plane": "elements.plane/source"
+                }))
+                .unwrap();
+            }
+            existing.lifecycle = AssertionLifecycle::Accepted;
+            existing.lifecycle_decision = Some(AssertionLifecycleDecision {
+                kind: AssertionLifecycleDecisionKind::Acceptance,
+                actor: actor.clone(),
+                authority_witness: attribution.authority_witness.clone(),
+                decided_at: attribution.decided_at.clone(),
+                rationale: attribution.rationale.clone(),
+                replacement_assertion_id: None,
+            });
+            existing.content_witness =
+                compute_v6_content_witness(&V6Record::PlannedAssertion(existing.clone())).unwrap();
+            let prefix = write_adoption_fixture(root.path(), &existing, false);
+
+            let package = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap();
+            retain_plan(root.path(), &package.v6_transaction).unwrap();
+            record_decision(
+                root.path(),
+                &package.v6_transaction,
+                IntentSetDecisionInput {
+                    decision: IntentSetDecisionDisposition::Accept,
+                    actor: actor.clone(),
+                    reason: "reviewed cleared correspondence history".into(),
+                    decided_at: id("2026-08-13T12:01:00Z"),
+                },
+            )
+            .unwrap();
+            apply_approved(
+                root.path(),
+                &package.v6_transaction,
+                &IntentSetApplyInput {
+                    actor,
+                    applied_at: id("2026-08-13T12:02:00Z"),
+                },
+            )
+            .unwrap();
+
+            let after = fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap();
+            assert!(after.starts_with(&prefix));
+            assert_eq!(
+                std::str::from_utf8(&after)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.contains("\"record_type\":\"correspondence_revision\""))
+                    .count(),
+                9
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_adoption_rejects_selected_current_correspondence_without_writes() {
+        for different_root in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut replacement_request = request();
+            if different_root {
+                replacement_request.root_assertion_id = id("assertion:adopted-root");
+                replacement_request.root_revision_id = id("assertion-revision:adopted-root:1");
+            }
+            let baseline = plan_from_observations(observations(), &replacement_request).unwrap();
+            let actor = id("user:architect");
+            let attribution = AsBuiltBootstrapAttribution {
+                actor: actor.clone(),
+                authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64)))
+                    .unwrap(),
+                decided_at: id("2026-08-13T12:00:00Z"),
+                rationale: id("review:as-built-baseline"),
+            };
+            let mut existing = baseline.assertions[0].clone();
+            if different_root {
+                existing.id = id("assertion-revision:transitional-root:1");
+                existing.assertion_id = id("assertion:transitional-root");
+            } else {
+                existing.applicability = serde_json::from_value(serde_json::json!({
+                    "project_id": "project:test",
+                    "semantic_plane": "elements.plane/source"
+                }))
+                .unwrap();
+            }
+            existing.lifecycle = AssertionLifecycle::Accepted;
+            existing.lifecycle_decision = Some(AssertionLifecycleDecision {
+                kind: AssertionLifecycleDecisionKind::Acceptance,
+                actor: actor.clone(),
+                authority_witness: attribution.authority_witness.clone(),
+                decided_at: attribution.decided_at.clone(),
+                rationale: attribution.rationale.clone(),
+                replacement_assertion_id: None,
+            });
+            existing.content_witness =
+                compute_v6_content_witness(&V6Record::PlannedAssertion(existing.clone())).unwrap();
+            let before = write_adoption_fixture(root.path(), &existing, true);
+
+            let error = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap_err();
+            assert!(error.message.contains("no live child assertions"));
+            assert_eq!(
+                fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap(),
+                before
+            );
+        }
     }
 
     #[test]
