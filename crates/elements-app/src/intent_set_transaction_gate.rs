@@ -15,7 +15,9 @@ use std::{
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use elements_core::correspondence::RetainedCorrespondences;
+use elements_core::{
+    correspondence::RetainedCorrespondences, planned_assertions::RetainedAssertions,
+};
 use elements_schema::{
     ContentWitness, INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION,
     INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS, INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS,
@@ -634,18 +636,11 @@ fn validate_effects_and_append(plan: &IntentSetTransactionPlan) -> Result<(), Ma
             &effect.revision_id,
             &effect.revision_content_witness,
         )?;
-        if let Some(previous_operation) =
-            assertion_ids.insert(effect.assertion_id.clone(), effect.operation)
+        if assertion_ids
+            .insert(effect.assertion_id.clone(), effect.operation)
+            .is_some()
         {
-            if !matches!(
-                (previous_operation, effect.operation),
-                (
-                    IntentSetEffectOperation::Supersede,
-                    IntentSetEffectOperation::Replace
-                )
-            ) {
-                return Err(invalid("duplicate intent-set assertion effect"));
-            }
+            return Err(invalid("duplicate intent-set assertion effect"));
         }
         if !affected.insert(effect.revision_id.clone()) {
             return Err(invalid("duplicate intent-set affected revision"));
@@ -851,6 +846,15 @@ fn validate_prospective(
     if let Some(issue) = validate_v6_records(&records).issues.first() {
         return Err(invalid(format!("{}: {}", issue.field, issue.message)));
     }
+    let assertions = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::PlannedAssertion(value) => Some(value.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    RetainedAssertions::try_from_records(assertions)
+        .map_err(|error| invalid(format!("planned assertion history: {error}")))?;
     RetainedCorrespondences::try_from_records(records)
         .map_err(|error| invalid(error.to_string()))?;
     Ok(())
@@ -1302,7 +1306,8 @@ mod tests {
 
     use super::*;
     use elements_schema::{
-        ApplicabilityContext, AssertionLifecycle, ContentWitness, IntentSetAssertionEffect,
+        ApplicabilityContext, AssertionLifecycle, AssertionLifecycleDecision,
+        AssertionLifecycleDecisionKind, ContentWitness, IntentSetAssertionEffect,
         PlannedArchitectureAssertion, PlannedAssertionTarget, ProjectId, V6Identity, V6Provenance,
         V6ProvenanceKind, compute_v6_content_witness,
     };
@@ -1393,6 +1398,184 @@ mod tests {
         value.affected_revision_ids.push(correspondence.revision_id);
         value.affected_revision_ids.sort();
         finalize_plan(value).unwrap()
+    }
+
+    fn decision(
+        kind: AssertionLifecycleDecisionKind,
+        replacement_assertion_id: Option<&str>,
+    ) -> AssertionLifecycleDecision {
+        AssertionLifecycleDecision {
+            kind,
+            actor: id("user:reviewer"),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            decided_at: id("2026-08-12T12:01:00Z"),
+            rationale: id("reviewed lifecycle decision"),
+            replacement_assertion_id: replacement_assertion_id.map(id),
+        }
+    }
+
+    fn rehash_assertion(mut value: PlannedArchitectureAssertion) -> PlannedArchitectureAssertion {
+        value.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(value.clone())).unwrap();
+        value
+    }
+
+    fn malformed_history_fixture() -> (tempfile::TempDir, IntentSetTransactionPlan, Vec<u8>) {
+        let root = tempfile::tempdir().unwrap();
+        let mut source_plan = plan(root.path());
+        let proposed = match decode_v6_record(source_plan.append_jsonl.trim()).unwrap() {
+            V6Record::PlannedAssertion(value) => value,
+            _ => unreachable!("test plan must append an assertion"),
+        };
+        let mut accepted = proposed.clone();
+        accepted.lifecycle = AssertionLifecycle::Accepted;
+        accepted.lifecycle_decision =
+            Some(decision(AssertionLifecycleDecisionKind::Acceptance, None));
+        let accepted = rehash_assertion(accepted);
+
+        let mut superseded = accepted.clone();
+        superseded.id = id("revision:root:2");
+        superseded.revision = 2;
+        superseded.lifecycle = AssertionLifecycle::Superseded;
+        superseded.lifecycle_decision = Some(decision(
+            AssertionLifecycleDecisionKind::Supersession,
+            Some("assertion:replacement"),
+        ));
+        let superseded = rehash_assertion(superseded);
+
+        let mut reopened = accepted.clone();
+        reopened.id = id("revision:root:3");
+        reopened.revision = 3;
+        reopened.lifecycle = AssertionLifecycle::Accepted;
+        reopened.lifecycle_decision =
+            Some(decision(AssertionLifecycleDecisionKind::Acceptance, None));
+        let reopened = rehash_assertion(reopened);
+
+        let source = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&accepted).unwrap(),
+            serde_json::to_string(&superseded).unwrap(),
+            serde_json::to_string(&reopened).unwrap(),
+        )
+        .into_bytes();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        fs::write(&authority, &source).unwrap();
+
+        let mut unrelated = proposed;
+        unrelated.id = id("revision:unrelated");
+        unrelated.assertion_id = id("assertion:unrelated");
+        unrelated.content_witness =
+            ContentWitness::new(format!("sha256:{}", "0".repeat(64))).unwrap();
+        unrelated = rehash_assertion(unrelated);
+        source_plan.source_content_witness = bytes_witness(&source);
+        source_plan.append_jsonl = format!("{}\n", serde_json::to_string(&unrelated).unwrap());
+        source_plan.assertion_effects[0].assertion_id = unrelated.assertion_id.clone();
+        source_plan.assertion_effects[0].revision_id = unrelated.id.clone();
+        source_plan.assertion_effects[0].revision_content_witness = unrelated.content_witness;
+        source_plan.affected_revision_ids = vec![unrelated.id];
+        let source_plan = finalize_plan(source_plan).unwrap();
+        (root, source_plan, source)
+    }
+
+    fn accepted_decision_for(plan: &IntentSetTransactionPlan) -> IntentSetTransactionDecision {
+        let mut decision = IntentSetTransactionDecision {
+            schema_version: INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION.into(),
+            decision: IntentSetDecisionDisposition::Accept,
+            actor: id("user:architect"),
+            reason: "reviewed".into(),
+            decided_at: id("2026-08-12T12:01:00Z"),
+            plan_digest: plan.plan_digest.clone(),
+            source_content_witness: plan.source_content_witness.clone(),
+            record_witness: zero_witness(),
+        };
+        decision.record_witness = decision_witness(&decision).unwrap();
+        decision
+    }
+
+    #[test]
+    fn rejects_malformed_retained_assertion_history_at_every_gate_before_writes() {
+        let _lock = test_lock();
+        for phase in ["retain", "decision", "apply"] {
+            let (root, plan, source) = malformed_history_fixture();
+            let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+            let ledger = ledger_path(root.path());
+            if phase != "retain" {
+                append_record(
+                    &ledger,
+                    &IntentSetTransactionLedgerRecord::Plan(Box::new(plan.clone())),
+                )
+                .unwrap();
+            }
+            if phase == "apply" {
+                let decision = accepted_decision_for(&plan);
+                append_record(
+                    &ledger,
+                    &IntentSetTransactionLedgerRecord::Decision(decision),
+                )
+                .unwrap();
+            }
+            let authority_before = fs::read(&authority).unwrap();
+            let ledger_before = fs::read(&ledger).unwrap_or_default();
+
+            let error = match phase {
+                "retain" => retain_plan(root.path(), &plan).unwrap_err(),
+                "decision" => record_decision(
+                    root.path(),
+                    &plan,
+                    IntentSetDecisionInput {
+                        decision: IntentSetDecisionDisposition::Accept,
+                        actor: id("user:architect"),
+                        reason: "reviewed".into(),
+                        decided_at: id("2026-08-12T12:01:00Z"),
+                    },
+                )
+                .unwrap_err(),
+                "apply" => apply_approved(
+                    root.path(),
+                    &plan,
+                    &IntentSetApplyInput {
+                        actor: id("user:architect"),
+                        applied_at: id("2026-08-12T12:02:00Z"),
+                    },
+                )
+                .unwrap_err(),
+                _ => unreachable!(),
+            };
+            assert_eq!(error.kind, ErrorKind::InvalidInput, "phase {phase}");
+            assert!(
+                error.message.contains("planned assertion history")
+                    || error.message.contains("illegal lifecycle transition"),
+                "phase {phase}: {}",
+                error.message
+            );
+            assert_eq!(fs::read(&authority).unwrap(), authority_before);
+            assert_eq!(fs::read(&ledger).unwrap_or_default(), ledger_before);
+            assert_eq!(bytes_witness(&source), plan.source_content_witness);
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_assertion_effects_even_for_supersede_and_replace() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = plan(root.path());
+        let mut duplicate = plan.assertion_effects[0].clone();
+        duplicate.operation = IntentSetEffectOperation::Supersede;
+        duplicate.previous_revision_id = Some(id("revision:root:previous"));
+        duplicate.previous_content_witness =
+            Some(ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap());
+        duplicate.revision_id = id("revision:root:2");
+        plan.assertion_effects.push(duplicate);
+        plan.affected_revision_ids.push(id("revision:root:2"));
+        plan.affected_revision_ids.sort();
+
+        let error = validate_effects_and_append(&plan).unwrap_err();
+
+        assert!(
+            error
+                .message
+                .contains("duplicate intent-set assertion effect")
+        );
     }
 
     #[test]
