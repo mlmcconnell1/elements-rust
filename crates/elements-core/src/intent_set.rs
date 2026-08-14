@@ -73,6 +73,11 @@ impl RootedIntentSetReport {
 }
 
 /// Analyze one applicable rooted intent set from current retained assertion heads.
+///
+/// Accepted deterministic (`derived`) assertions are included because an
+/// accepted as-built baseline is a structural intent-set authority. This does
+/// not make derived assertions normative for reconciliation; that separate
+/// policy remains enforced by [`crate::planned_assertions::eligibility`].
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn analyze_rooted_intent_set(
@@ -149,7 +154,7 @@ fn analyze_rooted_intent_set_with_matcher<'a>(
         if assertion.lifecycle != AssertionLifecycle::Accepted
             || !matches!(
                 assertion.provenance.kind,
-                V6ProvenanceKind::Declared | V6ProvenanceKind::Imported
+                V6ProvenanceKind::Declared | V6ProvenanceKind::Derived | V6ProvenanceKind::Imported
             )
             || assertion.lifecycle_decision.as_ref().is_none_or(|d| {
                 !matches!(
@@ -552,6 +557,27 @@ mod tests {
         let result = report(rootless);
         assert_eq!(result.roots, vec!["plan:root"]);
         assert_eq!(result.top_level_constituents, vec!["plan:package"]);
+        assert!(result.is_valid());
+    }
+
+    #[test]
+    fn accepted_derived_as_built_nodes_form_a_rooted_set() {
+        let mut records = node("plan:root", SEMANTIC_CODEBASE_KIND);
+        records.extend(node("plan:package", "semantic/package"));
+        records.extend(placement("place:package", "plan:root", "plan:package"));
+        for assertion in &mut records {
+            assertion.provenance.kind = V6ProvenanceKind::Derived;
+            assertion.content_witness = elements_schema::compute_v6_content_witness(
+                &elements_schema::V6Record::PlannedAssertion(assertion.clone()),
+            )
+            .unwrap();
+        }
+
+        let result = report(records);
+
+        assert_eq!(result.lifecycle, IntentSetLifecycle::Concrete);
+        assert_eq!(result.roots, vec!["plan:root"]);
+        assert_eq!(result.node_closure, vec!["plan:package", "plan:root"]);
         assert!(result.is_valid());
     }
 
