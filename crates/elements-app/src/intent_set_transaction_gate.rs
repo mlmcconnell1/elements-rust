@@ -657,6 +657,12 @@ pub fn apply_approved(
 /// relationship is malformed.
 pub fn audit(repository_root: &Path) -> Result<IntentSetTransactionAudit, MachineError> {
     let records = load_ledger(&ledger_path(repository_root))?;
+    audit_records(records)
+}
+
+pub(crate) fn audit_records(
+    records: Vec<IntentSetTransactionLedgerRecord>,
+) -> Result<IntentSetTransactionAudit, MachineError> {
     let plans = records
         .iter()
         .filter(|record| matches!(record, IntentSetTransactionLedgerRecord::Plan(_)))
@@ -1388,19 +1394,21 @@ fn load_ledger(path: &Path) -> Result<Vec<IntentSetTransactionLedgerRecord>, Mac
             let record = serde_json::from_str::<IntentSetTransactionLedgerRecord>(line).map_err(
                 |error| invalid(format!("decode intent-set transaction ledger: {error}")),
             )?;
-            validate_record_bound(&record)?;
-            match &record {
-                IntentSetTransactionLedgerRecord::Plan(plan) => validate_plan(plan)?,
-                IntentSetTransactionLedgerRecord::Decision(decision) => {
-                    validate_decision(decision)?;
-                }
-                IntentSetTransactionLedgerRecord::Receipt(receipt) => {
-                    validate_receipt(receipt)?;
-                }
-            }
+            validate_ledger_record(&record)?;
             Ok(record)
         })
         .collect()
+}
+
+pub(crate) fn validate_ledger_record(
+    record: &IntentSetTransactionLedgerRecord,
+) -> Result<(), MachineError> {
+    validate_record_bound(record)?;
+    match record {
+        IntentSetTransactionLedgerRecord::Plan(plan) => validate_plan(plan),
+        IntentSetTransactionLedgerRecord::Decision(decision) => validate_decision(decision),
+        IntentSetTransactionLedgerRecord::Receipt(receipt) => validate_receipt(receipt),
+    }
 }
 
 fn validate_receipt(receipt: &IntentSetTransactionReceipt) -> Result<(), MachineError> {

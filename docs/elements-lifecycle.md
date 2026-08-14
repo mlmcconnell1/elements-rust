@@ -740,6 +740,14 @@ authority, assertion-basis, and immutable-ledger effects. This makes the same
 fixer applicable to any stable assertion identity and to transactions with
 multiple affected records.
 
+The repair provenance reader also recognizes witnessed v1 transaction ledgers
+whose historical storage effects were named `append`, `replace`, `retire`,
+`supersede`, or `clear`. It verifies their original plan, decision, and receipt
+witnesses and exact append manifests without rewriting the ledger. This
+compatibility is confined to doctor recovery: current transaction authoring,
+retention, audit, and application continue to require the v2
+`append_new`/`append_revision`/`attach_basis` vocabulary.
+
 Repair deliberately uses a witnessed rewrite of the invalid transaction's
 authority and basis appends. A normal invalidation record would leave those
 records in the retained-history validator and would not make the authority
