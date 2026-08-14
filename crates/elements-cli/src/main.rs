@@ -2019,7 +2019,7 @@ struct PrimaryRelationshipQueryOptions {
     /// Exact direction filters such as directed or bidirectional.
     #[arg(long, value_delimiter = ',')]
     direction: Vec<String>,
-    /// Exact semantics filters such as direct_only or transitive.
+    /// Exact semantics filters such as `direct_only` or transitive.
     #[arg(long, value_delimiter = ',')]
     semantics: Vec<String>,
     /// Exact cardinality-semantics filters.
@@ -5959,6 +5959,7 @@ fn run_primary_correspondence(
     }
 }
 
+#[allow(clippy::too_many_lines)] // Keep the candidate derivation as one auditable deterministic projection.
 fn containment_placement_candidates(
     records: &[arch_schema::V6Record],
     applicability: &arch_schema::ApplicabilityContext,
@@ -8550,6 +8551,12 @@ fn run_merge(
     ExitStatus::Success
 }
 
+/// Runs the `elr` command-line entry point.
+///
+/// # Panics
+///
+/// Panics only if an internal [`ExitStatus`] value cannot be represented as a
+/// process exit byte; the enum's defined variants are all within that range.
 pub fn main() -> ExitCode {
     if std::env::args_os()
         .nth(1)
@@ -9439,6 +9446,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_lines)] // One end-to-end test keeps request and digest parity together.
     #[test]
     fn placement_builder_emits_canonical_request_and_preserves_plan_digest_parity() {
         let root = tempfile::tempdir().unwrap();
