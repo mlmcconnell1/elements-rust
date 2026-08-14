@@ -702,6 +702,51 @@ Git, including when a caller selects a configurable authority path.
 returns `native_v6_intent_loaded` and directs the caller to primary `reconcile`
 instead of claiming no intent was loaded.
 
+### Explicit doctor repair for invalid retained transactions
+
+Ordinary `elr doctor` is always read-only. It assigns every finding a stable
+`finding_id`; `elr capabilities` advertises the separately registered fixers,
+their addressed finding codes, write scopes, schemas, and required apply
+options. The first fixer handles a terminal planned assertion that was later
+reopened by an already-applied intent-set transaction:
+
+```bash
+elr doctor --repo . >doctor.json
+FINDING_ID=$(jq -r '.findings[] |
+  select(.code == "planned_assertion.terminal_reopened") | .finding_id' doctor.json)
+
+# Read-only: resolve exact transaction provenance and preview every effect.
+elr doctor repair --repo . --finding-id "$FINDING_ID" >repair-plan.json
+PLAN_WITNESS=$(jq -r '.plan.plan_witness' repair-plan.json)
+
+# Mutating: explicit authorization bound to that unchanged plan.
+elr doctor repair --repo . --finding-id "$FINDING_ID" --apply \
+  --plan-witness "$PLAN_WITNESS" --actor user:architect \
+  --reason 'remove an invalid retained transaction' \
+  --applied-at 2026-08-14T20:03:00Z
+```
+
+The repair unit is the complete provenance-bound transaction, not a
+repository-specific assertion or a hand-selected JSONL line. The plan locates
+the unique accepted plan and receipt that introduced the current malformed
+revision, binds every relevant authority by byte witness, and enumerates the
+authority, assertion-basis, and immutable-ledger effects. This makes the same
+fixer applicable to any stable assertion identity and to transactions with
+multiple affected records.
+
+Repair deliberately uses a witnessed rewrite of the invalid transaction's
+authority and basis appends. A normal invalidation record would leave those
+records in the retained-history validator and would not make the authority
+healthy. The transaction ledger is never rewritten: it remains the historical
+proof of what occurred. Before mutation, apply rechecks the plan under the
+authority locks. It then preserves verbatim copies of all bound sources and an
+authorization manifest under the plan-witness-named
+`.elements/doctor-repair-*` directory, performs atomic source replacements,
+and reruns full doctor, retained assertion/correspondence, assertion-basis,
+transaction-ledger, registry, scaffold, and content-witness validation. Any
+failure restores the exact pre-run bytes; a changed or ambiguous source is a
+refusal. Reapplying an already committed plan returns `already_applied`.
+
 ### Supersede correspondence after an observation refresh
 
 When the same stable observed Element has a refreshed snapshot or state

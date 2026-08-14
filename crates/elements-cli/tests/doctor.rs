@@ -38,6 +38,25 @@ fn authority_snapshot(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+fn assert_repair_capability(capabilities: &serde_json::Value) {
+    let fixer = &capabilities["operations"][0]["fixers"][0];
+    assert_eq!(
+        fixer["fixer_id"],
+        "planned_assertion.rollback_invalid_transaction/1.0"
+    );
+    assert_eq!(
+        fixer["addressed_finding_codes"][0],
+        "planned_assertion.terminal_reopened"
+    );
+    assert_eq!(
+        fixer["request_schema"],
+        "elements.doctor.repair.request/1.0"
+    );
+    assert_eq!(fixer["response_schema"], "elements.doctor.repair/1.0");
+    assert_eq!(fixer["mutating"], true);
+    assert_eq!(fixer["dry_run_default"], true);
+}
+
 #[test]
 fn doctor_reports_healthy_complete_authority_and_advertises_it() {
     let root = initialized_root();
@@ -115,6 +134,7 @@ fn doctor_reports_healthy_complete_authority_and_advertises_it() {
             .iter()
             .any(|code| code == "planned_assertion.malformed_replacement_link")
     );
+    assert_repair_capability(&capabilities);
 
     let capabilities = run(root.path(), &["capabilities"]);
     let capabilities: serde_json::Value = serde_json::from_slice(&capabilities.stdout).unwrap();
@@ -230,6 +250,12 @@ fn doctor_identifies_terminal_reopening_with_revision_witnesses() {
         .iter()
         .find(|finding| finding["code"] == "planned_assertion.terminal_reopened")
         .expect("terminal reopening finding");
+    assert!(
+        finding["finding_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("doctor-finding:sha256:")
+    );
     assert_eq!(finding["evidence"]["stable_assertion_id"], "plan:hhp");
     assert_eq!(finding["evidence"]["prior_revision"], 2);
     assert_eq!(finding["evidence"]["current_revision"], 3);
@@ -258,4 +284,52 @@ fn doctor_identifies_terminal_reopening_with_revision_witnesses() {
         .expect("aggregate retained-history finding");
     assert_eq!(retained["source_path"], ".elements/elements.v6.jsonl");
     assert!(retained["line"].as_u64().is_some());
+}
+
+#[test]
+fn doctor_repair_is_explicit_and_defaults_to_a_read_only_noop_plan() {
+    let root = initialized_root();
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='doctor-repair'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(root.path().join("src/lib.rs"), "pub fn repair() {}\n").unwrap();
+    assert!(run(root.path(), &["scaffold"]).status.success());
+    fs::write(
+        root.path()
+            .join(".elements/elements.intent-set-transactions.jsonl"),
+        b"",
+    )
+    .unwrap();
+    let before = authority_snapshot(root.path());
+
+    let dry_run = run(
+        root.path(),
+        &["doctor", "repair", "--assertion-id", "plan:not-retained"],
+    );
+
+    assert!(
+        dry_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(response["schema_version"], "elements.doctor.repair/1.0");
+    assert_eq!(response["status"], "not_needed");
+    assert_eq!(authority_snapshot(root.path()), before);
+
+    let incomplete_apply = run(
+        root.path(),
+        &[
+            "doctor",
+            "repair",
+            "--assertion-id",
+            "plan:not-retained",
+            "--apply",
+        ],
+    );
+    assert_eq!(incomplete_apply.status.code(), Some(1));
+    assert_eq!(authority_snapshot(root.path()), before);
 }

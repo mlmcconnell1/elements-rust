@@ -944,7 +944,7 @@ enum DoctorFormatCli {
 #[derive(Clone, Debug, Args)]
 struct PrimaryDoctorCli {
     /// Repository root to audit.
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", global = true)]
     repo: PathBuf,
     /// Maximum findings returned in one bounded response.
     #[arg(long, alias = "limit", default_value_t = arch_app::doctor::DEFAULT_MAX_FINDINGS)]
@@ -958,6 +958,42 @@ struct PrimaryDoctorCli {
     /// Render a concise human report instead of JSON.
     #[arg(long)]
     human: bool,
+    #[command(subcommand)]
+    command: Option<PrimaryDoctorCommandCli>,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimaryDoctorCommandCli {
+    /// Plan or explicitly apply a registered repair for one diagnosed finding.
+    Repair(PrimaryDoctorRepairCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryDoctorRepairCli {
+    /// Registered fixer identity advertised by capabilities.
+    #[arg(long, default_value = arch_app::doctor_repair::TERMINAL_REOPEN_FIXER_ID)]
+    fixer: String,
+    /// Exact deterministic finding identity from a prior doctor report.
+    #[arg(long, conflicts_with = "assertion_id")]
+    finding_id: Option<String>,
+    /// Stable assertion selector; refuses when more than one finding matches.
+    #[arg(long, conflicts_with = "finding_id")]
+    assertion_id: Option<String>,
+    /// Apply the exact witnessed plan; omission is a read-only dry-run.
+    #[arg(long)]
+    apply: bool,
+    /// Exact plan witness returned by dry-run.
+    #[arg(long, requires = "apply")]
+    plan_witness: Option<String>,
+    /// Actor authorizing an explicit repair apply.
+    #[arg(long, requires = "apply")]
+    actor: Option<String>,
+    /// Human rationale retained in immutable repair metadata.
+    #[arg(long, requires = "apply")]
+    reason: Option<String>,
+    /// Canonical whole-second UTC application time.
+    #[arg(long, requires = "apply")]
+    applied_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -7067,6 +7103,45 @@ fn run_primary_doctor(
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
     let repository_root = resolve_cli_path(&options.repo, cwd);
+    if let Some(PrimaryDoctorCommandCli::Repair(repair)) = &options.command {
+        let selector = arch_app::doctor_repair::DoctorRepairSelector {
+            finding_id: repair.finding_id.clone(),
+            stable_assertion_id: repair.assertion_id.clone(),
+        };
+        let result = if repair.apply {
+            let required = repair
+                .plan_witness
+                .as_ref()
+                .zip(repair.actor.as_ref())
+                .zip(repair.reason.as_ref())
+                .zip(repair.applied_at.as_ref());
+            let Some((((plan_witness, actor), reason), applied_at)) = required else {
+                return machine_failure(
+                    stderr,
+                    invalid(
+                        "doctor repair --apply requires --plan-witness, --actor, --reason, and --applied-at",
+                    ),
+                );
+            };
+            arch_app::doctor_repair::apply(
+                &repository_root,
+                &arch_app::doctor_repair::DoctorRepairApplyInput {
+                    fixer_id: repair.fixer.clone(),
+                    selector,
+                    plan_witness: plan_witness.clone(),
+                    actor: actor.clone(),
+                    reason: reason.clone(),
+                    applied_at: applied_at.clone(),
+                },
+            )
+        } else {
+            arch_app::doctor_repair::dry_run(&repository_root, &repair.fixer, &selector)
+        };
+        return match result.and_then(|response| write_primary_json(&response, stdout)) {
+            Ok(()) => ExitStatus::Success,
+            Err(error) => machine_failure(stderr, error),
+        };
+    }
     let report = match arch_app::doctor::audit(
         &repository_root,
         &arch_app::doctor::DoctorOptions {
@@ -7089,7 +7164,11 @@ fn run_primary_doctor(
             if report.total_findings == 1 { "" } else { "s" }
         );
         for finding in &report.findings {
-            let _ = writeln!(&mut text, "{}: {}", finding.code, finding.message);
+            let _ = writeln!(
+                &mut text,
+                "{} [{}]: {}",
+                finding.code, finding.finding_id, finding.message
+            );
         }
         if report.truncated {
             text.push_str("findings truncated; use the continuation offset for more\n");
@@ -8741,7 +8820,7 @@ mod tests {
             addition.proposals[0].revision_id.as_str(),
             "assertion-revision:new:1"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.9");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0");
 
         stdout.clear();
         assert_eq!(

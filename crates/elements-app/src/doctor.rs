@@ -14,6 +14,7 @@ use elements_schema::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{ErrorKind, MachineError};
 
@@ -70,6 +71,7 @@ pub enum DoctorSeverity {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DoctorFinding {
+    pub finding_id: String,
     pub code: String,
     pub severity: DoctorSeverity,
     pub message: String,
@@ -269,9 +271,17 @@ impl<'a> Audit<'a> {
             record_id.as_deref().unwrap_or_default(),
             message
         );
+        let finding_id = doctor_finding_id(
+            &code,
+            source_path.as_deref(),
+            line,
+            record_id.as_deref(),
+            &evidence,
+        );
         self.findings.push(FindingDraft {
             sort_key,
             finding: DoctorFinding {
+                finding_id,
                 code,
                 severity,
                 message,
@@ -1200,6 +1210,21 @@ fn json_usize(value: usize) -> Value {
 
 fn json_u64(value: u64) -> Value {
     Value::Number(value.into())
+}
+
+fn doctor_finding_id(
+    code: &str,
+    source_path: Option<&str>,
+    line: Option<usize>,
+    record_id: Option<&str>,
+    evidence: &BTreeMap<String, Value>,
+) -> String {
+    let encoded = serde_json::to_vec(&(code, source_path, line, record_id, evidence))
+        .expect("doctor finding identity projection is serializable");
+    let mut digest = Sha256::new();
+    digest.update(b"elements.doctor.finding/1\0");
+    digest.update(encoded);
+    format!("doctor-finding:sha256:{:x}", digest.finalize())
 }
 
 fn related_location(records: &[LocatedRecord], message: &str) -> Option<(PathBuf, usize, String)> {

@@ -30,6 +30,7 @@ pub mod correspondence_request;
 pub mod correspondence_workflow;
 pub mod current_overlay;
 pub mod doctor;
+pub mod doctor_repair;
 pub mod enrich_audit;
 pub mod enrich_mutation;
 pub mod enrich_request;

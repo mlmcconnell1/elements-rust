@@ -1331,7 +1331,7 @@ fn validate_record_bound(record: &IntentSetTransactionLedgerRecord) -> Result<()
     Ok(())
 }
 
-fn decision_witness(
+pub(crate) fn decision_witness(
     decision: &IntentSetTransactionDecision,
 ) -> Result<ContentWitness, MachineError> {
     let mut value = serde_json::to_value(decision).map_err(|error| internal(error.to_string()))?;
@@ -1342,7 +1342,9 @@ fn decision_witness(
     hash_canonical(b"elements.intent-set-transaction-decision/1\0", &value)
 }
 
-fn receipt_witness(receipt: &IntentSetTransactionReceipt) -> Result<ContentWitness, MachineError> {
+pub(crate) fn receipt_witness(
+    receipt: &IntentSetTransactionReceipt,
+) -> Result<ContentWitness, MachineError> {
     let mut value = serde_json::to_value(receipt).map_err(|error| internal(error.to_string()))?;
     value
         .as_object_mut()
@@ -1504,7 +1506,7 @@ fn zero_witness() -> ContentWitness {
     ContentWitness::new(format!("sha256:{}", "0".repeat(64))).expect("zero witness")
 }
 
-fn acquire_lock(path: &Path) -> Result<File, MachineError> {
+pub(crate) fn acquire_lock(path: &Path) -> Result<File, MachineError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|error| io_error("create intent-set lock directory", parent, &error))?;

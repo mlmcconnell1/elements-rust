@@ -552,6 +552,8 @@ pub struct CapabilityDiscoveryOperation {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub detectors: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixers: Vec<crate::doctor_repair::DoctorFixerCapability>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<TransportBinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compatibility_aliases: Vec<CompatibilityAlias>,
@@ -1702,6 +1704,11 @@ pub fn capability_document_for(
             detail_modes: supported_detail_modes.clone(),
             detectors: if descriptor.id == OperationId::ArchitectureDoctor {
                 crate::doctor::DOCTOR_DETECTOR_CODES.to_vec()
+            } else {
+                Vec::new()
+            },
+            fixers: if descriptor.id == OperationId::ArchitectureDoctor {
+                crate::doctor_repair::fixer_capabilities()
             } else {
                 Vec::new()
             },
