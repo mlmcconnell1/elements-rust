@@ -266,7 +266,7 @@ fn normalized_differential_documents_only_identity_and_provenance_deviations() {
             "run",
             "-tags",
             "legacy",
-            "./cmd/elements-viewer",
+            "./cmd/elv",
             "scaffold",
             "--repo",
             repo.path().to_str().unwrap(),

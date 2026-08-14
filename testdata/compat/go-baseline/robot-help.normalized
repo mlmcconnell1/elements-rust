@@ -1,6 +1,6 @@
 {
   "manifest_version": "1",
-  "elements_viewer_version": "elements-viewer 0.102 revision=3491fa2edc369028b7460c1e91853e3d4e0683b2",
+  "elements_viewer_version": "elements-viewer 0.104 revision=ddcb1ec9d6f4b005e020bdf582946fbdaa1cbe8b",
   "discovery_command": "elements-viewer --robot-help",
   "robot_shared_filters": [
     {
@@ -520,7 +520,7 @@
         }
       ],
       "examples": [
-        "elements-viewer --robot-shortest-path cmd/elements-viewer/main.go pkg/loader/loader.go"
+        "elements-viewer --robot-shortest-path cmd/elv/main.go pkg/loader/loader.go"
       ]
     },
     {

@@ -15,7 +15,7 @@
     {
       "id": "el:package-archv-eye3j0gj2t0y",
       "kind": "package",
-      "path": "cmd/elements-viewer",
+      "path": "cmd/elv",
       "language": "go"
     },
     {

@@ -8,7 +8,7 @@
       "entry_point_score": 1,
       "has_main": true,
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/elements-viewer/main.go"
+      "path": "cmd/elv/main.go"
     }
   ],
   "follow_ups": [],
@@ -16,10 +16,10 @@
   "hierarchy": [
     {
       "children": null,
-      "display_name": "elements-viewer",
+      "display_name": "elv",
       "id": "el:package-archv-eye3j0gj2t0y",
       "kind": "package",
-      "path": "cmd/elements-viewer",
+      "path": "cmd/elv",
       "total_children": 0
     },
     {
@@ -100,7 +100,7 @@
       "fan_in": 0,
       "fan_out": 36,
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/elements-viewer/main.go",
+      "path": "cmd/elv/main.go",
       "score": 36
     },
     {
@@ -154,7 +154,7 @@
       "is_test_only": false,
       "layer": "entrypoint",
       "loc": 13707,
-      "path": "cmd/elements-viewer",
+      "path": "cmd/elv",
       "production_files": 8,
       "rolled_up_fan_in": 0,
       "rolled_up_fan_out": 16,
@@ -489,7 +489,7 @@
     }
   ],
   "production_files": 54,
-  "scaffold_status": "fresh",
+  "scaffold_status": "stale",
   "scope": "production",
   "test_files": 0,
   "top_level_dirs": [

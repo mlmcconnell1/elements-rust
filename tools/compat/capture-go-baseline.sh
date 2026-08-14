@@ -17,7 +17,7 @@ go_version=$(go version)
 mkdir -p "$output_dir"
 binary="$output_dir/.reference-binary"
 manifest_rows="$output_dir/.manifest-rows.jsonl"
-(cd "$go_repo" && go build -trimpath -o "$binary" ./cmd/elements-viewer)
+(cd "$go_repo" && go build -tags legacy -trimpath -o "$binary" ./cmd/elv)
 binary_sha256=$(sha256sum "$binary" | cut -d' ' -f1)
 : >"$manifest_rows"
 
@@ -77,7 +77,7 @@ done <"$case_file"
 jq -s \
   --arg format_version "1" --arg normalization_version "1" \
   --arg go_commit "$go_commit" --arg go_version "$go_version" --arg binary_sha256 "$binary_sha256" \
-  '{format_version:$format_version,normalization_version:$normalization_version,reference:{repository:"elements-viewer",commit:$go_commit,go_version:$go_version,binary_sha256:$binary_sha256,build_command:"go build -trimpath -o <OUTPUT_DIR>/.reference-binary ./cmd/elements-viewer"},cases:.}' \
+  '{format_version:$format_version,normalization_version:$normalization_version,reference:{repository:"elements-viewer",commit:$go_commit,go_version:$go_version,binary_sha256:$binary_sha256,build_command:"go build -tags legacy -trimpath -o <OUTPUT_DIR>/.reference-binary ./cmd/elv"},cases:.}' \
   "$manifest_rows" >"$output_dir/manifest.json"
 
 printf 'captured %s cases from elements-viewer %s in %s\n' "$(jq '.cases | length' "$output_dir/manifest.json")" "$go_commit" "$output_dir"

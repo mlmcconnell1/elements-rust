@@ -46,16 +46,16 @@
       "entry_point_score": 1,
       "has_main": true,
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/elements-viewer/main.go"
+      "path": "cmd/elv/main.go"
     }
   ],
   "hierarchy": [
     {
       "children": null,
-      "display_name": "elements-viewer",
+      "display_name": "elv",
       "id": "el:package-archv-eye3j0gj2t0y",
       "kind": "package",
-      "path": "cmd/elements-viewer",
+      "path": "cmd/elv",
       "total_children": 0
     },
     {
@@ -95,7 +95,7 @@
     {
       "id": "el:file-main-go-4kfr7dbd7dk6",
       "kind": "file",
-      "path": "cmd/elements-viewer/main.go",
+      "path": "cmd/elv/main.go",
       "rank": 1,
       "reasons": [
         "has_main",

@@ -5,8 +5,8 @@
     {
       "id": "el:package-archv-eye3j0gj2t0y",
       "kind": "package",
-      "path": "cmd/elements-viewer",
-      "display_name": "elements-viewer",
+      "path": "cmd/elv",
+      "display_name": "elv",
       "children": null,
       "total_children": 0
     },
@@ -193,7 +193,7 @@
   "entrypoints": [
     {
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/elements-viewer/main.go",
+      "path": "cmd/elv/main.go",
       "has_main": true,
       "entry_point_score": 1
     }
@@ -244,7 +244,7 @@
     {
       "rank": 1,
       "id": "el:file-main-go-4kfr7dbd7dk6",
-      "path": "cmd/elements-viewer/main.go",
+      "path": "cmd/elv/main.go",
       "kind": "file",
       "reasons": [
         "has_main",

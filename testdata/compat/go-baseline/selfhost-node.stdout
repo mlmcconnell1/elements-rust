@@ -98,7 +98,7 @@
     },
     {
       "target_id": "el:file-enrich-go-bdzka8gfwtx3",
-      "target_path": "cmd/elements-viewer/enrich.go",
+      "target_path": "cmd/elv/enrich.go",
       "target_kind": "file",
       "target_display_name": "enrich.go",
       "kind": "direct_import",
