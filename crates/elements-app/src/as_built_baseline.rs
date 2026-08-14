@@ -556,8 +556,8 @@ mod tests {
     };
     use elements_schema::{
         AssertionLifecycleDecision, AssertionLifecycleDecisionKind, DirectRealization,
-        IntentSetDecisionDisposition, IntentSetEffectOperation, ObservedSourceFragment,
-        PlannedAssertionTarget, V6Provenance, V6ProvenanceKind,
+        INTENT_SET_TRANSACTION_OPERATIONS, IntentSetDecisionDisposition, IntentSetEffectOperation,
+        ObservedSourceFragment, PlannedAssertionTarget, V6Provenance, V6ProvenanceKind,
     };
 
     fn id(value: &str) -> V6Identity {
@@ -815,6 +815,35 @@ mod tests {
         elements_core::planned_assertions::RetainedAssertions::try_from_records(assertions.clone())
             .unwrap();
         assertions
+    }
+
+    fn assert_transaction_retained_conformance(
+        root: &std::path::Path,
+        plan: &elements_schema::IntentSetTransactionPlan,
+    ) {
+        let mut records = fs::read_to_string(root.join(DEFAULT_V6_AUTHORITY))
+            .unwrap_or_default()
+            .lines()
+            .map(decode_v6_record)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        records.extend(
+            plan.append_jsonl
+                .lines()
+                .map(decode_v6_record)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+        );
+        let assertions = records
+            .iter()
+            .filter_map(|record| match record {
+                V6Record::PlannedAssertion(assertion) => Some(assertion.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        elements_core::planned_assertions::RetainedAssertions::try_from_records(assertions)
+            .unwrap();
+        elements_core::correspondence::RetainedCorrespondences::try_from_records(records).unwrap();
     }
 
     #[test]
@@ -1601,18 +1630,22 @@ mod tests {
                 .unwrap()
                 .v6_transaction;
 
-        let plans = [add_root, replace, bootstrap, addition];
+        let plans = [
+            ("add_root", add_root_repository.path(), add_root),
+            ("replace", replace_repository.path(), replace),
+            ("bootstrap", bootstrap_repository.path(), bootstrap),
+            ("as_built_addition", addition_repository.path(), addition),
+        ];
         assert_eq!(
-            plans.iter().map(|plan| plan.operation).collect::<Vec<_>>(),
-            vec![
-                elements_schema::IntentSetTransactionOperation::AddRoot,
-                elements_schema::IntentSetTransactionOperation::Replace,
-                elements_schema::IntentSetTransactionOperation::Bootstrap,
-                elements_schema::IntentSetTransactionOperation::AsBuiltAddition,
-            ]
+            plans
+                .iter()
+                .map(|(_, _, plan)| plan.operation)
+                .collect::<Vec<_>>(),
+            INTENT_SET_TRANSACTION_OPERATIONS
         );
-        for plan in plans {
+        for (planner, repository, plan) in plans {
             validate_plan(&plan).unwrap();
+            assert_transaction_retained_conformance(repository, &plan);
             assert!(plan.append_jsonl.ends_with('\n'));
             assert_eq!(
                 plan.assertion_effects
@@ -1630,7 +1663,10 @@ mod tests {
             let mut malformed = plan.clone();
             malformed.assertion_effects[0].revision_content_witness =
                 ContentWitness::new(format!("sha256:{}", "f".repeat(64))).unwrap();
-            assert!(finalize_plan(malformed).is_err());
+            assert!(
+                finalize_plan(malformed).is_err(),
+                "{planner} bypassed finalization"
+            );
         }
     }
 }

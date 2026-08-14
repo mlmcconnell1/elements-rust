@@ -35,17 +35,23 @@ relationship type being evaluated.
 `assertion_id` is the stable identity of one architectural claim. Each retained
 revision has a distinct immutable `id` and a contiguous numeric `revision`.
 Revisioning preserves the claim's history; it does not reopen a terminal claim.
-`revise` keeps a proposed/deferred claim proposed, `replace` retires one claim
-and introduces a replacement stable identity, and `supersede` transitions an
-accepted claim to terminal `superseded` while naming its replacement identity.
+`revise` appends a new immutable revision under the same proposed or deferred
+stable identity and leaves the claim proposed. `replace` transitions the old
+claim to terminal `withdrawn` and names a separately created replacement stable
+identity. `supersede` transitions an accepted claim to terminal `superseded`
+and likewise names a separate replacement identity. A genuinely new claim gets
+a new `assertion_id` and begins at revision 1; it is not another revision of the
+retired claim.
 
 The complete six-state/eight-command matrix is generated from the canonical
 policy and is included in `elr capabilities` as the versioned
 `lifecycle_policy` projection. Its 48 entries are the source of truth for
 authoring and retained-history validation. Transaction effect names describe
-storage effects (`append`, `retire`, `supersede`, `clear`, or `attach_basis`);
-they are not lifecycle commands and must not be interpreted as permission to
-rewrite or replace an earlier immutable revision.
+only v2 storage effects: `append_new` stores revision 1 for a new stable
+identity, `append_revision` stores the next revision of an existing identity,
+and `attach_basis` adds separate immutable as-built provenance without adding a
+v6 record. They are not lifecycle commands and do not imply `replace` or
+`supersede` semantics, nor permission to rewrite an earlier immutable revision.
 
 ## Bootstrap and the strict assertion fixtures
 

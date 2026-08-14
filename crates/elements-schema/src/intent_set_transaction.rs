@@ -35,6 +35,14 @@ pub enum IntentSetTransactionOperation {
     AsBuiltAddition,
 }
 
+/// Complete canonical operation set used by cross-planner conformance checks.
+pub const INTENT_SET_TRANSACTION_OPERATIONS: [IntentSetTransactionOperation; 4] = [
+    IntentSetTransactionOperation::AddRoot,
+    IntentSetTransactionOperation::Replace,
+    IntentSetTransactionOperation::Bootstrap,
+    IntentSetTransactionOperation::AsBuiltAddition,
+];
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentSetEffectOperation {

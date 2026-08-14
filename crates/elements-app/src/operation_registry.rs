@@ -2142,6 +2142,8 @@ pub fn compatibility_alias(
 mod tests {
     use std::collections::BTreeSet;
 
+    use sha2::{Digest, Sha256};
+
     use super::*;
 
     const EXPECTED_IDS: &[&str] = &[
@@ -2462,6 +2464,104 @@ mod tests {
                 .unwrap()
                 > 0
         );
+    }
+
+    #[test]
+    fn lifecycle_policy_wire_schema_and_complete_snapshot_are_stable() {
+        let policy = elements_core::planned_assertions::assertion_lifecycle_policy_capability();
+        let encoded = serde_json::to_vec(&policy).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&encoded)),
+            "3b04f9ce2531dfd6c1ed40f9585137ee09b6c2820b5df3696f8ab5798502c899"
+        );
+
+        let wire = serde_json::to_value(policy).unwrap();
+        let object = wire.as_object().unwrap();
+        assert_eq!(
+            object.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["command_count", "entries", "schema_version", "state_count"])
+        );
+        assert_eq!(
+            object["schema_version"],
+            "elements.planned_assertion.lifecycle-policy/1.0"
+        );
+        assert_eq!(object["state_count"], 6);
+        assert_eq!(object["command_count"], 8);
+
+        let entries = object["entries"].as_array().unwrap();
+        let states = BTreeSet::from([
+            "accepted",
+            "deferred",
+            "not_applicable",
+            "proposed",
+            "superseded",
+            "withdrawn",
+        ]);
+        let commands = BTreeSet::from([
+            "accept",
+            "defer",
+            "not_applicable",
+            "reject",
+            "replace",
+            "revise",
+            "supersede",
+            "withdraw",
+        ]);
+        let decision_kinds = BTreeSet::from([
+            "acceptance",
+            "not_applicable",
+            "replacement",
+            "supersession",
+            "withdrawal",
+        ]);
+        let mut combinations = BTreeSet::new();
+        for entry in entries {
+            let entry = entry.as_object().unwrap();
+            let state = entry["current_state"].as_str().unwrap();
+            let command = entry["command"].as_str().unwrap();
+            assert!(states.contains(state));
+            assert!(commands.contains(command));
+            assert!(combinations.insert((state, command)));
+            assert!(entry["terminal"].is_boolean());
+            assert!(entry["requires_replacement_assertion_id"].is_boolean());
+
+            let valid = entry["valid"].as_bool().unwrap();
+            assert_eq!(entry.contains_key("result_state"), valid);
+            if let Some(result) = entry.get("result_state") {
+                assert!(states.contains(result.as_str().unwrap()));
+            }
+            if let Some(decision) = entry.get("decision_kind") {
+                assert!(decision_kinds.contains(decision.as_str().unwrap()));
+                assert!(valid);
+            }
+            let mut expected_keys = BTreeSet::from([
+                "command",
+                "current_state",
+                "requires_replacement_assertion_id",
+                "terminal",
+                "valid",
+            ]);
+            if valid {
+                expected_keys.insert("result_state");
+            }
+            if entry.contains_key("decision_kind") {
+                expected_keys.insert("decision_kind");
+            }
+            assert_eq!(
+                entry.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                expected_keys
+            );
+        }
+        assert_eq!(combinations.len(), states.len() * commands.len());
+        for state in states {
+            assert_eq!(
+                combinations
+                    .iter()
+                    .filter(|(candidate, _)| *candidate == state)
+                    .count(),
+                commands.len()
+            );
+        }
     }
 
     #[test]
