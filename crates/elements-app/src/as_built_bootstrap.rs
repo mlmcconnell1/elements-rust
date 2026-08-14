@@ -94,13 +94,13 @@ pub fn plan_as_built_bootstrap(
     let basis_source = read_optional(&basis_path)?;
     let retained_bases = crate::assertion_basis_store::load_assertion_bases(repository_root)?;
     validate_baseline_completeness(baseline)?;
-    let additions = select_uncovered_assertions(&existing, &retained_bases, baseline)?;
-    if additions.is_empty() {
+    let selection = select_uncovered_assertions(&existing, &retained_bases, baseline)?;
+    if selection.additions.is_empty() && selection.attachments.is_empty() {
         return Err(invalid("as-built addition has no uncovered assertions"));
     }
-    let mut accepted = Vec::with_capacity(baseline.assertions.len());
-    let mut bases = Vec::with_capacity(baseline.basis_records.len());
-    for (proposal, basis) in additions {
+    let mut accepted = Vec::with_capacity(selection.additions.len());
+    let mut bases = Vec::with_capacity(selection.additions.len() + selection.attachments.len());
+    for (proposal, basis) in selection.additions {
         if proposal.lifecycle != AssertionLifecycle::Proposed
             || basis.assertion_id != proposal.assertion_id
             || basis.assertion_revision_id != proposal.id
@@ -128,7 +128,29 @@ pub fn plan_as_built_bootstrap(
         accepted.push(assertion);
         bases.push(accepted_basis);
     }
-    let append_jsonl = canonical_append(&accepted)?;
+    let attachments = selection
+        .attachments
+        .into_iter()
+        .map(|(proposal, basis, current)| {
+            let mut accepted_basis = basis.clone();
+            accepted_basis.assertion_revision_id = current.id.clone();
+            accepted_basis.assertion_id = current.assertion_id.clone();
+            accepted_basis.content_witness =
+                compute_assertion_basis_witness(&accepted_basis).map_err(invalid)?;
+            Ok((proposal, current, accepted_basis))
+        })
+        .collect::<Result<Vec<_>, MachineError>>()?;
+    let superseded = selection
+        .superseded_root
+        .as_ref()
+        .map(|current| supersede_clean_root(current, baseline, attribution))
+        .transpose()?;
+    let append_records = superseded
+        .iter()
+        .cloned()
+        .chain(accepted.iter().cloned())
+        .collect::<Vec<_>>();
+    let append_jsonl = canonical_append(&append_records)?;
     let transaction = finalize_plan(IntentSetTransactionPlan {
         schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
         operation: if existing.iter().any(|record| matches!(record, V6Record::PlannedAssertion(value) if value.lifecycle == AssertionLifecycle::Accepted)) {
@@ -139,7 +161,17 @@ pub fn plan_as_built_bootstrap(
         source_content_witness: bytes_witness(&source),
         basis_source_content_witness: Some(bytes_witness(&basis_source)),
         plan_digest: zero_witness(),
-        assertion_effects: accepted
+        assertion_effects: superseded
+            .iter()
+            .map(|assertion| IntentSetAssertionEffect {
+                operation: IntentSetEffectOperation::Supersede,
+                assertion_id: assertion.assertion_id.clone(),
+                previous_revision_id: selection.superseded_root.as_ref().map(|value| value.id.clone()),
+                previous_content_witness: selection.superseded_root.as_ref().map(|value| value.content_witness.clone()),
+                revision_id: assertion.id.clone(),
+                revision_content_witness: assertion.content_witness.clone(),
+            })
+            .chain(accepted
             .iter()
             .map(|assertion| IntentSetAssertionEffect {
                 operation: IntentSetEffectOperation::Append,
@@ -149,18 +181,32 @@ pub fn plan_as_built_bootstrap(
                 revision_id: assertion.id.clone(),
                 revision_content_witness: assertion.content_witness.clone(),
             })
+            )
+            .chain(attachments.iter().map(|(_, current, _)| IntentSetAssertionEffect {
+                operation: IntentSetEffectOperation::AttachBasis,
+                assertion_id: current.assertion_id.clone(),
+                previous_revision_id: Some(current.id.clone()),
+                previous_content_witness: Some(current.content_witness.clone()),
+                revision_id: current.id.clone(),
+                revision_content_witness: current.content_witness.clone(),
+            }))
             .collect(),
         correspondence_effects: vec![],
         affected_revision_ids: {
             let mut ids = accepted
                 .iter()
                 .map(|assertion| assertion.id.clone())
+                .chain(superseded.iter().map(|assertion| assertion.id.clone()))
+                .chain(attachments.iter().map(|(_, current, _)| current.id.clone()))
                 .collect::<Vec<_>>();
             ids.sort();
             ids
         },
         append_jsonl,
-        basis_append_jsonl: canonical_basis_append(&bases)?,
+        basis_append_jsonl: {
+            bases.extend(attachments.iter().map(|(_, _, basis)| basis.clone()));
+            canonical_basis_append(&bases)?
+        },
     })?;
     let mut result = AsBuiltBootstrapPlan {
         schema_version: AS_BUILT_BOOTSTRAP_PLAN_SCHEMA_VERSION,
@@ -195,13 +241,7 @@ fn select_uncovered_assertions<'a>(
     records: &[V6Record],
     retained_bases: &[AssertionBasisRecord],
     baseline: &'a AsBuiltBaselinePlan,
-) -> Result<
-    Vec<(
-        &'a elements_schema::PlannedArchitectureAssertion,
-        &'a AssertionBasisRecord,
-    )>,
-    MachineError,
-> {
+) -> Result<SelectedAssertions<'a>, MachineError> {
     let retained =
         RetainedAssertions::try_from_records(records.iter().filter_map(|record| match record {
             V6Record::PlannedAssertion(assertion) => Some(assertion.clone()),
@@ -215,20 +255,36 @@ fn select_uncovered_assertions<'a>(
     let has_accepted = retained
         .current_revisions()
         .any(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted);
+    let mut selected = SelectedAssertions::default();
     if has_accepted
         && baseline
             .assertions
             .first()
             .is_some_and(|root| retained.current(root.assertion_id.as_str()).is_none())
     {
-        return Err(invalid(
-            "as-built addition must reuse the retained accepted as-built root",
-        ));
+        let roots = retained.current_revisions().filter(|assertion| {
+            assertion.lifecycle == AssertionLifecycle::Accepted
+                && matches!(&assertion.target, elements_schema::PlannedAssertionTarget::Node { element_kind, .. } if element_kind.as_str() == "semantic/codebase")
+        }).cloned().collect::<Vec<_>>();
+        if roots.len() != 1
+            || retained
+                .current_revisions()
+                .filter(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
+                .count()
+                != 1
+            || records
+                .iter()
+                .any(|record| matches!(record, V6Record::Correspondence(_)))
+        {
+            return Err(invalid(
+                "as-built clean-slate adoption requires a root with no live child assertions, placements, or correspondences",
+            ));
+        }
+        selected.superseded_root = Some(roots.into_iter().next().expect("exactly one root"));
     }
-    let mut additions = Vec::new();
     for (proposal, basis) in baseline.assertions.iter().zip(&baseline.basis_records) {
         let Some(current) = retained.current(proposal.assertion_id.as_str()) else {
-            additions.push((proposal, basis));
+            selected.additions.push((proposal, basis));
             continue;
         };
         if current.lifecycle == AssertionLifecycle::Accepted
@@ -241,11 +297,77 @@ fn select_uncovered_assertions<'a>(
         {
             continue;
         }
+        if proposal == baseline.assertions.first().expect("baseline is nonempty")
+            && current.lifecycle == AssertionLifecycle::Accepted
+            && current.target == proposal.target
+            && current.applicability == proposal.applicability
+            && bases.get(current.id.as_str()).is_none()
+        {
+            selected
+                .attachments
+                .push((proposal, basis, current.clone()));
+            continue;
+        }
         return Err(invalid(
             "as-built addition collides with retained planned assertion",
         ));
     }
-    Ok(additions)
+    Ok(selected)
+}
+
+#[derive(Default)]
+struct SelectedAssertions<'a> {
+    additions: Vec<(
+        &'a elements_schema::PlannedArchitectureAssertion,
+        &'a AssertionBasisRecord,
+    )>,
+    attachments: Vec<(
+        &'a elements_schema::PlannedArchitectureAssertion,
+        &'a AssertionBasisRecord,
+        elements_schema::PlannedArchitectureAssertion,
+    )>,
+    superseded_root: Option<elements_schema::PlannedArchitectureAssertion>,
+}
+
+fn supersede_clean_root(
+    current: &elements_schema::PlannedArchitectureAssertion,
+    baseline: &AsBuiltBaselinePlan,
+    attribution: &AsBuiltBootstrapAttribution,
+) -> Result<elements_schema::PlannedArchitectureAssertion, MachineError> {
+    let mut next = current.clone();
+    next.id = V6Identity::new(format!(
+        "{}:as-built-superseded:{}",
+        current.id, baseline.plan_id
+    ))
+    .map_err(|error| {
+        invalid(format!(
+            "derive clean-slate root revision identity: {error}"
+        ))
+    })?;
+    next.revision = next
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| invalid("clean-slate root revision overflow"))?;
+    next.recorded_at = attribution.decided_at.clone();
+    next.lifecycle = AssertionLifecycle::Superseded;
+    next.lifecycle_decision = Some(AssertionLifecycleDecision {
+        kind: AssertionLifecycleDecisionKind::Supersession,
+        actor: attribution.actor.clone(),
+        authority_witness: attribution.authority_witness.clone(),
+        decided_at: attribution.decided_at.clone(),
+        rationale: attribution.rationale.clone(),
+        replacement_assertion_id: Some(
+            baseline
+                .assertions
+                .first()
+                .expect("baseline is nonempty")
+                .assertion_id
+                .clone(),
+        ),
+    });
+    next.content_witness = compute_v6_content_witness(&V6Record::PlannedAssertion(next.clone()))
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(next)
 }
 
 fn validate_baseline_completeness(baseline: &AsBuiltBaselinePlan) -> Result<(), MachineError> {

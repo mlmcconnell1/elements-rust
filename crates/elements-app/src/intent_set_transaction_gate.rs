@@ -195,9 +195,19 @@ pub fn validate_plan(plan: &IntentSetTransactionPlan) -> Result<(), MachineError
             return Err(invalid("bootstrap basis append bytes are invalid"));
         }
         let bases = decode_basis_records(plan.basis_append_jsonl.as_bytes())?;
-        if bases.len() != plan.assertion_effects.len()
+        let basis_effects = plan
+            .assertion_effects
+            .iter()
+            .filter(|effect| {
+                matches!(
+                    effect.operation,
+                    IntentSetEffectOperation::Append | IntentSetEffectOperation::AttachBasis
+                )
+            })
+            .collect::<Vec<_>>();
+        if bases.len() != basis_effects.len()
             || bases.iter().any(|basis| {
-                !plan.assertion_effects.iter().any(|effect| {
+                !basis_effects.iter().any(|effect| {
                     effect.assertion_id == basis.assertion_id
                         && effect.revision_id == basis.assertion_revision_id
                 })
@@ -658,7 +668,12 @@ fn validate_effects_and_append(plan: &IntentSetTransactionPlan) -> Result<(), Ma
             decode_v6_record(line).map_err(|error| invalid(format!("decode append: {error}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if appended.len() != plan.assertion_effects.len() + plan.correspondence_effects.len() {
+    let appended_assertion_effects = plan
+        .assertion_effects
+        .iter()
+        .filter(|effect| effect.operation != IntentSetEffectOperation::AttachBasis)
+        .count();
+    if appended.len() != appended_assertion_effects + plan.correspondence_effects.len() {
         return Err(invalid("intent-set append and effect counts differ"));
     }
     let assertion_by_revision = plan
@@ -711,6 +726,7 @@ fn validate_assertion_append(
 ) -> Result<(), MachineError> {
     let operation_matches = match effect.operation {
         IntentSetEffectOperation::Append => value.revision == 1,
+        IntentSetEffectOperation::AttachBasis => false,
         IntentSetEffectOperation::Retire => {
             value.lifecycle == elements_schema::AssertionLifecycle::Withdrawn
         }
@@ -739,6 +755,7 @@ fn validate_correspondence_append(
             value.revision > 1 && value.selected_primary_element_id.is_none()
         }
         IntentSetEffectOperation::Retire => false,
+        IntentSetEffectOperation::AttachBasis => false,
     };
     if effect.revision_content_witness != value.content_witness
         || effect.correspondence_id != value.correspondence_id
@@ -773,6 +790,15 @@ fn validate_effect_common(
         IntentSetEffectOperation::Append => {
             Err(invalid("append effect must not have a previous revision"))
         }
+        IntentSetEffectOperation::AttachBasis
+            if previous_revision_id == Some(revision_id)
+                && previous_content_witness == Some(revision_content_witness) =>
+        {
+            Ok(())
+        }
+        IntentSetEffectOperation::AttachBasis => Err(invalid(
+            "basis attachment must exactly witness its retained revision",
+        )),
         IntentSetEffectOperation::Retire
         | IntentSetEffectOperation::Supersede
         | IntentSetEffectOperation::Clear

@@ -553,7 +553,8 @@ mod tests {
         },
     };
     use elements_schema::{
-        IntentSetDecisionDisposition, ObservedSourceFragment, V6Provenance, V6ProvenanceKind,
+        AssertionLifecycleDecision, AssertionLifecycleDecisionKind, IntentSetDecisionDisposition,
+        IntentSetEffectOperation, ObservedSourceFragment, V6Provenance, V6ProvenanceKind,
     };
 
     fn id(value: &str) -> V6Identity {
@@ -861,6 +862,109 @@ mod tests {
         assert_eq!(
             fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap(),
             authority_before
+        );
+    }
+
+    #[test]
+    fn bootstrap_attaches_basis_to_matching_accepted_root_without_reappending_it() {
+        let root = tempfile::tempdir().unwrap();
+        let baseline = plan_from_observations(observations(), &request()).unwrap();
+        let actor = id("user:architect");
+        let attribution = AsBuiltBootstrapAttribution {
+            actor: actor.clone(),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            decided_at: id("2026-08-13T12:00:00Z"),
+            rationale: id("review:as-built-baseline"),
+        };
+        let mut existing = baseline.assertions[0].clone();
+        existing.lifecycle = AssertionLifecycle::Accepted;
+        existing.lifecycle_decision = Some(AssertionLifecycleDecision {
+            kind: AssertionLifecycleDecisionKind::Acceptance,
+            actor: actor.clone(),
+            authority_witness: attribution.authority_witness.clone(),
+            decided_at: attribution.decided_at.clone(),
+            rationale: attribution.rationale.clone(),
+            replacement_assertion_id: None,
+        });
+        existing.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(existing.clone())).unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        fs::write(
+            root.path().join(DEFAULT_V6_AUTHORITY),
+            format!("{}\n", serde_json::to_string(&existing).unwrap()),
+        )
+        .unwrap();
+
+        let package = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap();
+        assert!(
+            package
+                .v6_transaction
+                .assertion_effects
+                .iter()
+                .any(|effect| {
+                    effect.operation == IntentSetEffectOperation::AttachBasis
+                        && effect.revision_id == existing.id
+                        && effect.previous_content_witness == Some(existing.content_witness.clone())
+                })
+        );
+        assert_eq!(package.basis_records.len(), baseline.basis_records.len());
+        assert_eq!(
+            package.v6_transaction.append_jsonl.lines().count(),
+            baseline.assertions.len() - 1
+        );
+    }
+
+    #[test]
+    fn bootstrap_adopts_only_a_clean_transitional_root() {
+        let root = tempfile::tempdir().unwrap();
+        let mut replacement_request = request();
+        replacement_request.root_assertion_id = id("assertion:as-built-root");
+        replacement_request.root_revision_id = id("assertion-revision:as-built-root:1");
+        replacement_request.plan_id = id("baseline:adopt");
+        let baseline = plan_from_observations(observations(), &replacement_request).unwrap();
+        let actor = id("user:architect");
+        let attribution = AsBuiltBootstrapAttribution {
+            actor: actor.clone(),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            decided_at: id("2026-08-13T12:00:00Z"),
+            rationale: id("review:as-built-baseline"),
+        };
+        let mut transitional = baseline.assertions[0].clone();
+        transitional.id = id("assertion-revision:transitional-root:1");
+        transitional.assertion_id = id("assertion:transitional-root");
+        transitional.lifecycle = AssertionLifecycle::Accepted;
+        transitional.lifecycle_decision = Some(AssertionLifecycleDecision {
+            kind: AssertionLifecycleDecisionKind::Acceptance,
+            actor: actor.clone(),
+            authority_witness: attribution.authority_witness.clone(),
+            decided_at: attribution.decided_at.clone(),
+            rationale: attribution.rationale.clone(),
+            replacement_assertion_id: None,
+        });
+        transitional.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(transitional.clone())).unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        fs::write(
+            root.path().join(DEFAULT_V6_AUTHORITY),
+            format!("{}\n", serde_json::to_string(&transitional).unwrap()),
+        )
+        .unwrap();
+
+        let package = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap();
+        assert!(
+            package
+                .v6_transaction
+                .assertion_effects
+                .iter()
+                .any(|effect| {
+                    effect.operation == IntentSetEffectOperation::Supersede
+                        && effect.assertion_id == transitional.assertion_id
+                        && effect.previous_revision_id == Some(transitional.id.clone())
+                })
+        );
+        assert_eq!(
+            package.v6_transaction.append_jsonl.lines().count(),
+            baseline.assertions.len() + 1
         );
     }
 

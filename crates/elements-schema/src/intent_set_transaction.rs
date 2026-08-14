@@ -39,6 +39,9 @@ pub enum IntentSetTransactionOperation {
 #[serde(rename_all = "snake_case")]
 pub enum IntentSetEffectOperation {
     Append,
+    /// Attach immutable as-built provenance to an already retained assertion
+    /// revision. This does not append a v6 authority record.
+    AttachBasis,
     Retire,
     Supersede,
     Clear,
