@@ -543,12 +543,18 @@ mod tests {
         as_built_bootstrap::{AsBuiltBootstrapAttribution, plan_as_built_bootstrap},
         as_built_projection::{AsBuiltDivergence, project_as_built_baselines},
         assertion_basis_store::DEFAULT_ASSERTION_BASIS_STORE,
+        atomic_intent_withdrawal::{
+            ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION, AtomicIntentWithdrawalRequest,
+            AtomicIntentWithdrawalSelection, apply_withdrawal, plan_withdrawal,
+        },
         intent_set_transaction_gate::{
             DEFAULT_V6_AUTHORITY, IntentSetApplyInput, IntentSetDecisionInput, apply_approved,
             record_decision, retain_plan,
         },
     };
-    use elements_schema::{IntentSetDecisionDisposition, ObservedSourceFragment};
+    use elements_schema::{
+        IntentSetDecisionDisposition, ObservedSourceFragment, V6Provenance, V6ProvenanceKind,
+    };
 
     fn id(value: &str) -> V6Identity {
         V6Identity::new(value).unwrap()
@@ -855,6 +861,111 @@ mod tests {
         assert_eq!(
             fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap(),
             authority_before
+        );
+    }
+
+    #[test]
+    fn bootstrap_allows_terminal_history_and_retained_basis_records() {
+        let root = tempfile::tempdir().unwrap();
+        let baseline = plan_from_observations(observations(), &request()).unwrap();
+        let actor = id("user:architect");
+        let attribution = AsBuiltBootstrapAttribution {
+            actor: actor.clone(),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            decided_at: id("2026-08-13T12:00:00Z"),
+            rationale: id("review:as-built-baseline"),
+        };
+        let first = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap();
+        retain_plan(root.path(), &first.v6_transaction).unwrap();
+        record_decision(
+            root.path(),
+            &first.v6_transaction,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Accept,
+                actor: actor.clone(),
+                reason: "reviewed complete as-built baseline".into(),
+                decided_at: id("2026-08-13T12:01:00Z"),
+            },
+        )
+        .unwrap();
+        apply_approved(
+            root.path(),
+            &first.v6_transaction,
+            &IntentSetApplyInput {
+                actor: actor.clone(),
+                applied_at: id("2026-08-13T12:02:00Z"),
+            },
+        )
+        .unwrap();
+
+        let mut replacement_request = request();
+        replacement_request.plan_id = id("baseline:replacement");
+        replacement_request.root_assertion_id = id("assertion:replacement-root");
+        replacement_request.root_revision_id = id("assertion-revision:replacement-root:1");
+        let replacement = plan_from_observations(observations(), &replacement_request).unwrap();
+        assert!(
+            plan_as_built_bootstrap(root.path(), &replacement, &attribution)
+                .unwrap_err()
+                .message
+                .contains("no current accepted planned assertions")
+        );
+
+        let accepted = fs::read_to_string(root.path().join(DEFAULT_V6_AUTHORITY))
+            .unwrap()
+            .lines()
+            .map(decode_v6_record)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                V6Record::PlannedAssertion(assertion) => Some(assertion),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let withdrawal = plan_withdrawal(
+            root.path(),
+            AtomicIntentWithdrawalRequest {
+                schema_version: ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION.into(),
+                withdrawals: accepted
+                    .iter()
+                    .enumerate()
+                    .map(|(index, assertion)| AtomicIntentWithdrawalSelection {
+                        assertion_id: assertion.assertion_id.clone(),
+                        expected_revision_id: assertion.id.clone(),
+                        expected_content_witness: assertion.content_witness.clone(),
+                        revision_id: id(&format!("assertion-revision:retired:{index}:2")),
+                        recorded_at: id("2026-08-13T12:03:00Z"),
+                        provenance: V6Provenance {
+                            kind: V6ProvenanceKind::Declared,
+                            actor: actor.clone(),
+                            authority_witness: None,
+                        },
+                        actor: actor.clone(),
+                        authority_witness: ContentWitness::new(format!(
+                            "sha256:{}",
+                            "b".repeat(64)
+                        ))
+                        .unwrap(),
+                        rationale: id("withdrawal:brownfield-reset"),
+                    })
+                    .collect(),
+                expansion: vec![],
+            },
+        )
+        .unwrap();
+        apply_withdrawal(root.path(), &withdrawal).unwrap();
+
+        let second = plan_as_built_bootstrap(root.path(), &replacement, &attribution).unwrap();
+        assert_ne!(
+            second.basis_source_content_witness,
+            first.basis_source_content_witness
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join(DEFAULT_ASSERTION_BASIS_STORE))
+                .unwrap()
+                .lines()
+                .count(),
+            first.basis_records.len()
         );
     }
 }

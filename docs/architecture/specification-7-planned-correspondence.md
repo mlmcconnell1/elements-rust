@@ -52,6 +52,13 @@ it MUST NOT silently materialize accepted intent during scaffold refresh,
 reconciliation, or ordinary reads. A rejected, deferred, stale, incomplete, or
 tampered bootstrap plan MUST write no intent authority bytes.
 
+An as-built bootstrap MAY append to a valid authority that retains terminal
+planned-assertion history and its matching assertion-basis records. Those prior
+records remain part of the exact before-state witnesses; they MUST NOT be
+deleted or rewritten. A bootstrap MUST reject an authority with current
+accepted planned assertions, rather than treating retained terminal history as
+live intent.
+
 The derivation policy MUST be versioned, retained with the plan, and state at
 least the source scope and inclusion treatment for production source, tests,
 generated code, vendored or third-party code, and unsupported languages. It

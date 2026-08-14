@@ -2,6 +2,7 @@
 
 use std::{fs, path::Path};
 
+use elements_core::planned_assertions::RetainedAssertions;
 use elements_schema::{
     AssertionBasisRecord, AssertionLifecycle, AssertionLifecycleDecision,
     AssertionLifecycleDecisionKind, ContentWitness, IntentSetAssertionEffect,
@@ -77,8 +78,10 @@ pub fn plan_as_built_bootstrap_request(
 ///
 /// # Errors
 ///
-/// Returns an error for non-empty or malformed bootstrap authorities, altered
-/// baseline records, and any invalid accepted assertion or basis conversion.
+/// Returns an error for malformed authorities, current accepted intent,
+/// altered baseline records, and any invalid accepted assertion or basis
+/// conversion. Terminal retained history and its matching basis records remain
+/// part of the append-only authorities and are valid bootstrap predecessors.
 pub fn plan_as_built_bootstrap(
     repository_root: &Path,
     baseline: &AsBuiltBaselinePlan,
@@ -87,29 +90,11 @@ pub fn plan_as_built_bootstrap(
     let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
     let source = read_optional(&authority)?;
     let existing = decode_records(&source, &authority)?;
-    if existing
-        .iter()
-        .any(|record| matches!(record, V6Record::PlannedAssertion(_)))
-    {
-        return Err(invalid(
-            "as-built bootstrap requires an empty planned-assertion authority",
-        ));
-    }
+    require_no_current_accepted_assertions(&existing)?;
     let basis_path = repository_root.join(DEFAULT_ASSERTION_BASIS_STORE);
     let basis_source = read_optional(&basis_path)?;
-    if !basis_source.is_empty() {
-        return Err(invalid(
-            "as-built bootstrap requires an empty assertion-basis authority",
-        ));
-    }
-    if baseline.assertions.len() != baseline.basis_records.len()
-        || baseline.assertions.len() != baseline.effect_manifest.len()
-        || baseline.assertions.is_empty()
-    {
-        return Err(invalid(
-            "baseline plan does not fully enumerate assertions, bases, and effects",
-        ));
-    }
+    crate::assertion_basis_store::load_assertion_bases(repository_root)?;
+    validate_baseline_completeness(baseline)?;
     let mut accepted = Vec::with_capacity(baseline.assertions.len());
     let mut bases = Vec::with_capacity(baseline.basis_records.len());
     for (proposal, basis) in baseline.assertions.iter().zip(&baseline.basis_records) {
@@ -197,6 +182,36 @@ pub fn plan_as_built_bootstrap(
         );
     }
     Ok(result)
+}
+
+fn require_no_current_accepted_assertions(records: &[V6Record]) -> Result<(), MachineError> {
+    let retained =
+        RetainedAssertions::try_from_records(records.iter().filter_map(|record| match record {
+            V6Record::PlannedAssertion(assertion) => Some(assertion.clone()),
+            _ => None,
+        }))
+        .map_err(|error| invalid(error.to_string()))?;
+    if retained
+        .current_revisions()
+        .any(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
+    {
+        return Err(invalid(
+            "as-built bootstrap requires no current accepted planned assertions",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_baseline_completeness(baseline: &AsBuiltBaselinePlan) -> Result<(), MachineError> {
+    if baseline.assertions.len() != baseline.basis_records.len()
+        || baseline.assertions.len() != baseline.effect_manifest.len()
+        || baseline.assertions.is_empty()
+    {
+        return Err(invalid(
+            "baseline plan does not fully enumerate assertions, bases, and effects",
+        ));
+    }
+    Ok(())
 }
 
 fn canonical_append(
