@@ -201,7 +201,9 @@ pub fn validate_plan(plan: &IntentSetTransactionPlan) -> Result<(), MachineError
             .filter(|effect| {
                 matches!(
                     effect.operation,
-                    IntentSetEffectOperation::Append | IntentSetEffectOperation::AttachBasis
+                    IntentSetEffectOperation::Append
+                        | IntentSetEffectOperation::AttachBasis
+                        | IntentSetEffectOperation::Replace
                 )
             })
             .collect::<Vec<_>>();
@@ -621,7 +623,7 @@ pub fn audit(repository_root: &Path) -> Result<IntentSetTransactionAudit, Machin
 }
 
 fn validate_effects_and_append(plan: &IntentSetTransactionPlan) -> Result<(), MachineError> {
-    let mut assertion_ids = BTreeSet::new();
+    let mut assertion_ids = BTreeMap::new();
     let mut correspondence_ids = BTreeSet::new();
     let mut affected = BTreeSet::new();
     for effect in &plan.assertion_effects {
@@ -632,8 +634,18 @@ fn validate_effects_and_append(plan: &IntentSetTransactionPlan) -> Result<(), Ma
             &effect.revision_id,
             &effect.revision_content_witness,
         )?;
-        if !assertion_ids.insert(effect.assertion_id.clone()) {
-            return Err(invalid("duplicate intent-set assertion effect"));
+        if let Some(previous_operation) =
+            assertion_ids.insert(effect.assertion_id.clone(), effect.operation)
+        {
+            if !matches!(
+                (previous_operation, effect.operation),
+                (
+                    IntentSetEffectOperation::Supersede,
+                    IntentSetEffectOperation::Replace
+                )
+            ) {
+                return Err(invalid("duplicate intent-set assertion effect"));
+            }
         }
         if !affected.insert(effect.revision_id.clone()) {
             return Err(invalid("duplicate intent-set affected revision"));
@@ -727,6 +739,9 @@ fn validate_assertion_append(
     let operation_matches = match effect.operation {
         IntentSetEffectOperation::Append => value.revision == 1,
         IntentSetEffectOperation::AttachBasis => false,
+        IntentSetEffectOperation::Replace => {
+            value.lifecycle == elements_schema::AssertionLifecycle::Accepted && value.revision > 1
+        }
         IntentSetEffectOperation::Retire => {
             value.lifecycle == elements_schema::AssertionLifecycle::Withdrawn
         }
@@ -756,6 +771,7 @@ fn validate_correspondence_append(
         }
         IntentSetEffectOperation::Retire => false,
         IntentSetEffectOperation::AttachBasis => false,
+        IntentSetEffectOperation::Replace => false,
     };
     if effect.revision_content_witness != value.content_witness
         || effect.correspondence_id != value.correspondence_id
@@ -801,6 +817,7 @@ fn validate_effect_common(
         )),
         IntentSetEffectOperation::Retire
         | IntentSetEffectOperation::Supersede
+        | IntentSetEffectOperation::Replace
         | IntentSetEffectOperation::Clear
             if previous_revision_id.is_some() && previous_content_witness.is_some() =>
         {
@@ -808,6 +825,7 @@ fn validate_effect_common(
         }
         IntentSetEffectOperation::Retire
         | IntentSetEffectOperation::Supersede
+        | IntentSetEffectOperation::Replace
         | IntentSetEffectOperation::Clear => {
             Err(invalid("terminal effect lacks complete previous witness"))
         }

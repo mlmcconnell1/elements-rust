@@ -928,6 +928,84 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_supersedes_a_minimal_root_with_a_snapshot_bound_successor() {
+        let root = tempfile::tempdir().unwrap();
+        let baseline = plan_from_observations(observations(), &request()).unwrap();
+        let actor = id("user:architect");
+        let attribution = AsBuiltBootstrapAttribution {
+            actor: actor.clone(),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            decided_at: id("2026-08-13T12:00:00Z"),
+            rationale: id("review:as-built-baseline"),
+        };
+        let mut existing = baseline.assertions[0].clone();
+        existing.applicability = serde_json::from_value(serde_json::json!({
+            "project_id": "project:test",
+            "semantic_plane": "elements.plane/source"
+        }))
+        .unwrap();
+        existing.lifecycle = AssertionLifecycle::Accepted;
+        existing.lifecycle_decision = Some(AssertionLifecycleDecision {
+            kind: AssertionLifecycleDecisionKind::Acceptance,
+            actor: actor.clone(),
+            authority_witness: attribution.authority_witness.clone(),
+            decided_at: attribution.decided_at.clone(),
+            rationale: attribution.rationale.clone(),
+            replacement_assertion_id: None,
+        });
+        existing.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(existing.clone())).unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        fs::write(
+            root.path().join(DEFAULT_V6_AUTHORITY),
+            format!("{}\n", serde_json::to_string(&existing).unwrap()),
+        )
+        .unwrap();
+
+        let package = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap();
+        let effects = &package.v6_transaction.assertion_effects;
+        assert!(
+            effects
+                .iter()
+                .any(|effect| effect.operation == IntentSetEffectOperation::Supersede)
+        );
+        let successor = effects
+            .iter()
+            .find(|effect| effect.operation == IntentSetEffectOperation::Replace)
+            .unwrap();
+        assert_eq!(successor.assertion_id, existing.assertion_id);
+        assert_eq!(successor.previous_revision_id, Some(existing.id.clone()));
+        assert_ne!(successor.revision_id, existing.id);
+        assert!(
+            package
+                .basis_records
+                .iter()
+                .any(|basis| basis.assertion_revision_id == successor.revision_id)
+        );
+        retain_plan(root.path(), &package.v6_transaction).unwrap();
+        record_decision(
+            root.path(),
+            &package.v6_transaction,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Accept,
+                actor: actor.clone(),
+                reason: "reviewed root applicability supersession".into(),
+                decided_at: id("2026-08-13T12:01:00Z"),
+            },
+        )
+        .unwrap();
+        apply_approved(
+            root.path(),
+            &package.v6_transaction,
+            &IntentSetApplyInput {
+                actor,
+                applied_at: id("2026-08-13T12:02:00Z"),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn bootstrap_adopts_only_a_clean_transitional_root() {
         let root = tempfile::tempdir().unwrap();
         let mut replacement_request = request();

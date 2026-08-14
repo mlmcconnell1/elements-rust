@@ -42,6 +42,8 @@ pub enum IntentSetEffectOperation {
     /// Attach immutable as-built provenance to an already retained assertion
     /// revision. This does not append a v6 authority record.
     AttachBasis,
+    /// Replace a retained assertion revision with an accepted successor.
+    Replace,
     Retire,
     Supersede,
     Clear,
