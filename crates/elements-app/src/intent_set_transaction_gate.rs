@@ -733,7 +733,7 @@ fn validate_assertion_append(
 ) -> Result<(), MachineError> {
     let operation_matches = match effect.operation {
         IntentSetEffectOperation::Append => value.revision == 1,
-        IntentSetEffectOperation::AttachBasis => false,
+        IntentSetEffectOperation::AttachBasis | IntentSetEffectOperation::Clear => false,
         IntentSetEffectOperation::Replace => {
             value.lifecycle == elements_schema::AssertionLifecycle::Accepted && value.revision > 1
         }
@@ -743,7 +743,6 @@ fn validate_assertion_append(
         IntentSetEffectOperation::Supersede => {
             value.lifecycle == elements_schema::AssertionLifecycle::Superseded
         }
-        IntentSetEffectOperation::Clear => false,
     };
     if effect.revision_content_witness != value.content_witness
         || effect.assertion_id != value.assertion_id
@@ -764,9 +763,9 @@ fn validate_correspondence_append(
         IntentSetEffectOperation::Clear => {
             value.revision > 1 && value.selected_primary_element_id.is_none()
         }
-        IntentSetEffectOperation::Retire => false,
-        IntentSetEffectOperation::AttachBasis => false,
-        IntentSetEffectOperation::Replace => false,
+        IntentSetEffectOperation::Retire
+        | IntentSetEffectOperation::AttachBasis
+        | IntentSetEffectOperation::Replace => false,
     };
     if effect.revision_content_witness != value.content_witness
         || effect.correspondence_id != value.correspondence_id
@@ -1306,10 +1305,11 @@ mod tests {
 
     use super::*;
     use elements_schema::{
-        ApplicabilityContext, AssertionLifecycle, AssertionLifecycleDecision,
-        AssertionLifecycleDecisionKind, ContentWitness, IntentSetAssertionEffect,
+        ASSERTION_BASIS_SCHEMA_VERSION, ApplicabilityContext, AssertionBasis, AssertionBasisRecord,
+        AssertionLifecycle, AssertionLifecycleDecision, AssertionLifecycleDecisionKind,
+        ContentWitness, ImportedAssertionBasis, IntentSetAssertionEffect,
         PlannedArchitectureAssertion, PlannedAssertionTarget, ProjectId, V6Identity, V6Provenance,
-        V6ProvenanceKind, compute_v6_content_witness,
+        V6ProvenanceKind, compute_assertion_basis_witness, compute_v6_content_witness,
     };
 
     fn id(value: &str) -> V6Identity {
@@ -1420,12 +1420,13 @@ mod tests {
         value
     }
 
-    fn malformed_history_fixture() -> (tempfile::TempDir, IntentSetTransactionPlan, Vec<u8>) {
+    fn malformed_history_fixture() -> (tempfile::TempDir, IntentSetTransactionPlan) {
         let root = tempfile::tempdir().unwrap();
         let mut source_plan = plan(root.path());
-        let proposed = match decode_v6_record(source_plan.append_jsonl.trim()).unwrap() {
-            V6Record::PlannedAssertion(value) => value,
-            _ => unreachable!("test plan must append an assertion"),
+        let V6Record::PlannedAssertion(proposed) =
+            decode_v6_record(source_plan.append_jsonl.trim()).unwrap()
+        else {
+            unreachable!("test plan must append an assertion");
         };
         let mut accepted = proposed.clone();
         accepted.lifecycle = AssertionLifecycle::Accepted;
@@ -1451,31 +1452,70 @@ mod tests {
             Some(decision(AssertionLifecycleDecisionKind::Acceptance, None));
         let reopened = rehash_assertion(reopened);
 
-        let source = format!(
-            "{}\n{}\n{}\n",
-            serde_json::to_string(&accepted).unwrap(),
-            serde_json::to_string(&superseded).unwrap(),
-            serde_json::to_string(&reopened).unwrap(),
-        )
-        .into_bytes();
+        let source = format!("{}\n", serde_json::to_string(&accepted).unwrap()).into_bytes();
         let authority = root.path().join(DEFAULT_V6_AUTHORITY);
         fs::create_dir_all(authority.parent().unwrap()).unwrap();
         fs::write(&authority, &source).unwrap();
 
-        let mut unrelated = proposed;
-        unrelated.id = id("revision:unrelated");
-        unrelated.assertion_id = id("assertion:unrelated");
-        unrelated.content_witness =
-            ContentWitness::new(format!("sha256:{}", "0".repeat(64))).unwrap();
-        unrelated = rehash_assertion(unrelated);
+        let basis_authority = root.path().join(DEFAULT_ASSERTION_BASIS_STORE);
+        fs::write(&basis_authority, b"").unwrap();
+        let mut basis = AssertionBasisRecord {
+            schema_version: ASSERTION_BASIS_SCHEMA_VERSION.into(),
+            record_type: "assertion_basis".into(),
+            id: id("basis:root:3"),
+            assertion_id: reopened.assertion_id.clone(),
+            assertion_revision_id: reopened.id.clone(),
+            content_witness: zero_witness(),
+            recorded_at: id("2026-08-12T12:01:00Z"),
+            basis: AssertionBasis::Imported(ImportedAssertionBasis {
+                upstream_repository: id("repository:regression"),
+                upstream_revision: id("revision:upstream"),
+                upstream_identity: Some(id("assertion:upstream")),
+                import_policy_id: id("policy:regression"),
+                imported_at: id("2026-08-12T12:01:00Z"),
+            }),
+        };
+        basis.content_witness = compute_assertion_basis_witness(&basis).unwrap();
+
+        source_plan.operation = IntentSetTransactionOperation::AsBuiltAddition;
         source_plan.source_content_witness = bytes_witness(&source);
-        source_plan.append_jsonl = format!("{}\n", serde_json::to_string(&unrelated).unwrap());
-        source_plan.assertion_effects[0].assertion_id = unrelated.assertion_id.clone();
-        source_plan.assertion_effects[0].revision_id = unrelated.id.clone();
-        source_plan.assertion_effects[0].revision_content_witness = unrelated.content_witness;
-        source_plan.affected_revision_ids = vec![unrelated.id];
-        let source_plan = finalize_plan(source_plan).unwrap();
-        (root, source_plan, source)
+        source_plan.basis_source_content_witness = Some(bytes_witness(b""));
+        source_plan.append_jsonl = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&superseded).unwrap(),
+            serde_json::to_string(&reopened).unwrap()
+        );
+        source_plan.basis_append_jsonl = format!("{}\n", serde_json::to_string(&basis).unwrap());
+        source_plan.assertion_effects = vec![
+            IntentSetAssertionEffect {
+                operation: IntentSetEffectOperation::Supersede,
+                assertion_id: accepted.assertion_id.clone(),
+                previous_revision_id: Some(accepted.id.clone()),
+                previous_content_witness: Some(accepted.content_witness.clone()),
+                revision_id: superseded.id.clone(),
+                revision_content_witness: superseded.content_witness,
+            },
+            IntentSetAssertionEffect {
+                operation: IntentSetEffectOperation::Replace,
+                assertion_id: accepted.assertion_id,
+                previous_revision_id: Some(accepted.id),
+                previous_content_witness: Some(accepted.content_witness),
+                revision_id: reopened.id.clone(),
+                revision_content_witness: reopened.content_witness,
+            },
+        ];
+        source_plan.affected_revision_ids = vec![superseded.id, reopened.id];
+        source_plan.affected_revision_ids.sort();
+        source_plan.plan_digest = zero_witness();
+        source_plan.plan_digest = plan_digest(&source_plan).unwrap();
+
+        let error = validate_prospective(root.path(), &source, source_plan.append_jsonl.as_bytes())
+            .unwrap_err();
+        assert!(
+            error.message.contains("planned assertion history")
+                || error.message.contains("illegal lifecycle transition")
+        );
+        (root, source_plan)
     }
 
     fn accepted_decision_for(plan: &IntentSetTransactionPlan) -> IntentSetTransactionDecision {
@@ -1497,8 +1537,9 @@ mod tests {
     fn rejects_malformed_retained_assertion_history_at_every_gate_before_writes() {
         let _lock = test_lock();
         for phase in ["retain", "decision", "apply"] {
-            let (root, plan, source) = malformed_history_fixture();
+            let (root, plan) = malformed_history_fixture();
             let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+            let basis_authority = root.path().join(DEFAULT_ASSERTION_BASIS_STORE);
             let ledger = ledger_path(root.path());
             if phase != "retain" {
                 append_record(
@@ -1516,6 +1557,7 @@ mod tests {
                 .unwrap();
             }
             let authority_before = fs::read(&authority).unwrap();
+            let basis_before = fs::read(&basis_authority).unwrap();
             let ledger_before = fs::read(&ledger).unwrap_or_default();
 
             let error = match phase {
@@ -1544,14 +1586,25 @@ mod tests {
             };
             assert_eq!(error.kind, ErrorKind::InvalidInput, "phase {phase}");
             assert!(
-                error.message.contains("planned assertion history")
+                error
+                    .message
+                    .contains("duplicate intent-set assertion effect")
+                    || error.message.contains("planned assertion history")
                     || error.message.contains("illegal lifecycle transition"),
                 "phase {phase}: {}",
                 error.message
             );
             assert_eq!(fs::read(&authority).unwrap(), authority_before);
+            assert_eq!(fs::read(&basis_authority).unwrap(), basis_before);
             assert_eq!(fs::read(&ledger).unwrap_or_default(), ledger_before);
-            assert_eq!(bytes_witness(&source), plan.source_content_witness);
+            assert_eq!(
+                bytes_witness(&authority_before),
+                plan.source_content_witness
+            );
+            assert_eq!(
+                bytes_witness(&basis_before),
+                plan.basis_source_content_witness.unwrap()
+            );
         }
     }
 

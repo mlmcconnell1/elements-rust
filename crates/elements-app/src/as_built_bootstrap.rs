@@ -8,9 +8,10 @@ use elements_core::planned_assertions::{
 use elements_schema::{
     AssertionBasisRecord, AssertionLifecycle, AssertionLifecycleDecision,
     AssertionLifecycleDecisionKind, ContentWitness, IntentSetAssertionEffect,
-    IntentSetEffectOperation, IntentSetTransactionOperation, IntentSetTransactionPlan, V6Identity,
-    V6Provenance, V6ProvenanceKind, V6Record, compute_assertion_basis_witness,
-    compute_v6_content_witness, current_correspondence_revision_ids, decode_v6_record,
+    IntentSetEffectOperation, IntentSetTransactionOperation, IntentSetTransactionPlan,
+    PlannedArchitectureAssertion, V6Identity, V6Provenance, V6ProvenanceKind, V6Record,
+    compute_assertion_basis_witness, compute_v6_content_witness,
+    current_correspondence_revision_ids, decode_v6_record,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -157,8 +158,84 @@ pub fn plan_as_built_bootstrap(
         .as_ref()
         .map(|current| supersede_clean_root(&retained, current, baseline, attribution))
         .transpose()?;
+    let transaction = build_transaction(TransactionParts {
+        existing: &existing,
+        source: &source,
+        basis_source: &basis_source,
+        accepted: &accepted,
+        bases: &mut bases,
+        attachments: &attachments,
+        superseded: superseded.as_ref(),
+        superseded_root: superseded_root.as_ref(),
+    })?;
+    finalize_bootstrap_result(baseline, transaction, &basis_source, bases)
+}
+
+fn finalize_bootstrap_result(
+    baseline: &AsBuiltBaselinePlan,
+    transaction: IntentSetTransactionPlan,
+    basis_source: &[u8],
+    bases: Vec<AssertionBasisRecord>,
+) -> Result<AsBuiltBootstrapPlan, MachineError> {
+    let mut result = AsBuiltBootstrapPlan {
+        schema_version: AS_BUILT_BOOTSTRAP_PLAN_SCHEMA_VERSION,
+        record_type: "as_built_bootstrap_plan",
+        baseline_plan_digest: baseline.plan_digest.clone(),
+        v6_transaction: transaction,
+        basis_source_content_witness: bytes_witness(basis_source),
+        basis_records: bases,
+        bootstrap_digest: zero_witness(),
+    };
+    result.bootstrap_digest = bootstrap_witness(&result)?;
+    let encoded = serde_json::to_vec(&result).map_err(|error| invalid(error.to_string()))?;
+    if encoded.len() > baseline.output_budget_bytes {
+        return Err(
+            invalid("as-built bootstrap package exceeds requested output budget")
+                .with_detail("encoded_bytes", encoded.len().to_string())
+                .with_detail(
+                    "output_budget_bytes",
+                    baseline.output_budget_bytes.to_string(),
+                )
+                .with_detail(
+                    "assertion_effects",
+                    result.v6_transaction.assertion_effects.len().to_string(),
+                )
+                .with_detail("basis_records", result.basis_records.len().to_string()),
+        );
+    }
+    Ok(result)
+}
+
+struct TransactionParts<'a> {
+    existing: &'a [V6Record],
+    source: &'a [u8],
+    basis_source: &'a [u8],
+    accepted: &'a [PlannedArchitectureAssertion],
+    bases: &'a mut Vec<AssertionBasisRecord>,
+    attachments: &'a [(
+        &'a PlannedArchitectureAssertion,
+        PlannedArchitectureAssertion,
+        AssertionBasisRecord,
+    )],
+    superseded: Option<&'a PlannedArchitectureAssertion>,
+    superseded_root: Option<&'a PlannedArchitectureAssertion>,
+}
+
+fn build_transaction(
+    parts: TransactionParts<'_>,
+) -> Result<IntentSetTransactionPlan, MachineError> {
+    let TransactionParts {
+        existing,
+        source,
+        basis_source,
+        accepted,
+        bases,
+        attachments,
+        superseded,
+        superseded_root,
+    } = parts;
     let append_records = superseded
-        .iter()
+        .into_iter()
         .cloned()
         .chain(accepted.iter().cloned())
         .collect::<Vec<_>>();
@@ -172,24 +249,25 @@ pub fn plan_as_built_bootstrap(
         .collect::<Vec<_>>();
     RetainedAssertions::try_from_records(prospective_assertions)
         .map_err(|error| invalid(format!("prospective planned assertion history: {error}")))?;
-    let append_jsonl = canonical_append(&append_records)?;
-    let transaction = finalize_plan(IntentSetTransactionPlan {
+    bases.extend(attachments.iter().map(|(_, _, basis)| basis.clone()));
+    finalize_plan(IntentSetTransactionPlan {
         schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
         operation: if existing.iter().any(|record| matches!(record, V6Record::PlannedAssertion(value) if value.lifecycle == AssertionLifecycle::Accepted)) {
             IntentSetTransactionOperation::AsBuiltAddition
         } else {
             IntentSetTransactionOperation::Bootstrap
         },
-        source_content_witness: bytes_witness(&source),
-        basis_source_content_witness: Some(bytes_witness(&basis_source)),
+        source_content_witness: bytes_witness(source),
+        basis_source_content_witness: Some(bytes_witness(basis_source)),
         plan_digest: zero_witness(),
         assertion_effects: superseded
-            .iter()
+            .into_iter()
             .map(|assertion| IntentSetAssertionEffect {
                 operation: IntentSetEffectOperation::Supersede,
                 assertion_id: assertion.assertion_id.clone(),
-                previous_revision_id: superseded_root.as_ref().map(|value| value.id.clone()),
-                previous_content_witness: superseded_root.as_ref().map(|value| value.content_witness.clone()),
+                previous_revision_id: superseded_root.map(|value| value.id.clone()),
+                previous_content_witness: superseded_root
+                    .map(|value| value.content_witness.clone()),
                 revision_id: assertion.id.clone(),
                 revision_content_witness: assertion.content_witness.clone(),
             })
@@ -215,45 +293,15 @@ pub fn plan_as_built_bootstrap(
             let mut ids = accepted
                 .iter()
                 .map(|assertion| assertion.id.clone())
-                .chain(superseded.iter().map(|assertion| assertion.id.clone()))
+                .chain(superseded.into_iter().map(|assertion| assertion.id.clone()))
                 .chain(attachments.iter().map(|(_, current, _)| current.id.clone()))
                 .collect::<Vec<_>>();
             ids.sort();
             ids
         },
-        append_jsonl,
-        basis_append_jsonl: {
-            bases.extend(attachments.iter().map(|(_, _, basis)| basis.clone()));
-            canonical_basis_append(&bases)?
-        },
-    })?;
-    let mut result = AsBuiltBootstrapPlan {
-        schema_version: AS_BUILT_BOOTSTRAP_PLAN_SCHEMA_VERSION,
-        record_type: "as_built_bootstrap_plan",
-        baseline_plan_digest: baseline.plan_digest.clone(),
-        v6_transaction: transaction,
-        basis_source_content_witness: bytes_witness(&basis_source),
-        basis_records: bases,
-        bootstrap_digest: zero_witness(),
-    };
-    result.bootstrap_digest = bootstrap_witness(&result)?;
-    let encoded = serde_json::to_vec(&result).map_err(|error| invalid(error.to_string()))?;
-    if encoded.len() > baseline.output_budget_bytes {
-        return Err(
-            invalid("as-built bootstrap package exceeds requested output budget")
-                .with_detail("encoded_bytes", encoded.len().to_string())
-                .with_detail(
-                    "output_budget_bytes",
-                    baseline.output_budget_bytes.to_string(),
-                )
-                .with_detail(
-                    "assertion_effects",
-                    result.v6_transaction.assertion_effects.len().to_string(),
-                )
-                .with_detail("basis_records", result.basis_records.len().to_string()),
-        );
-    }
-    Ok(result)
+        append_jsonl: canonical_append(&append_records)?,
+        basis_append_jsonl: canonical_basis_append(bases)?,
+    })
 }
 
 fn select_uncovered_assertions<'a>(
@@ -288,7 +336,14 @@ fn select_uncovered_assertions<'a>(
         if roots.len() != 1
             || retained
                 .current_revisions()
-                .filter(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
+                .filter(|assertion| {
+                    matches!(
+                        assertion.lifecycle,
+                        AssertionLifecycle::Proposed
+                            | AssertionLifecycle::Deferred
+                            | AssertionLifecycle::Accepted
+                    )
+                })
                 .count()
                 != 1
             || has_selected_current_correspondence(records)
@@ -321,9 +376,9 @@ fn select_uncovered_assertions<'a>(
                         .push((proposal, basis, current.clone()));
                     continue;
                 }
-                Some(retained_basis)
-                    if retained_basis.assertion_id == proposal.assertion_id
-                        && retained_basis.basis == basis.basis =>
+                Some(stored_basis)
+                    if stored_basis.assertion_id == proposal.assertion_id
+                        && stored_basis.basis == basis.basis =>
                 {
                     continue;
                 }
