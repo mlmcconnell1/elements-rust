@@ -299,7 +299,8 @@ fn select_uncovered_assertions<'a>(
         }
         if proposal == baseline.assertions.first().expect("baseline is nonempty")
             && current.lifecycle == AssertionLifecycle::Accepted
-            && current.target == proposal.target
+            && is_semantic_codebase_root(current)
+            && is_semantic_codebase_root(proposal)
             && current.applicability == proposal.applicability
             && bases.get(current.id.as_str()).is_none()
         {
@@ -313,6 +314,14 @@ fn select_uncovered_assertions<'a>(
         ));
     }
     Ok(selected)
+}
+
+fn is_semantic_codebase_root(assertion: &elements_schema::PlannedArchitectureAssertion) -> bool {
+    matches!(
+        &assertion.target,
+        elements_schema::PlannedAssertionTarget::Node { element_kind, .. }
+            if element_kind.as_str() == "semantic/codebase"
+    )
 }
 
 #[derive(Default)]

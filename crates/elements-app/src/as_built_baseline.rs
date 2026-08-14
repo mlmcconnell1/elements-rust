@@ -553,8 +553,9 @@ mod tests {
         },
     };
     use elements_schema::{
-        AssertionLifecycleDecision, AssertionLifecycleDecisionKind, IntentSetDecisionDisposition,
-        IntentSetEffectOperation, ObservedSourceFragment, V6Provenance, V6ProvenanceKind,
+        AssertionLifecycleDecision, AssertionLifecycleDecisionKind, DirectRealization,
+        IntentSetDecisionDisposition, IntentSetEffectOperation, ObservedSourceFragment,
+        PlannedAssertionTarget, V6Provenance, V6ProvenanceKind,
     };
 
     fn id(value: &str) -> V6Identity {
@@ -877,6 +878,18 @@ mod tests {
             rationale: id("review:as-built-baseline"),
         };
         let mut existing = baseline.assertions[0].clone();
+        let PlannedAssertionTarget::Node {
+            name,
+            description,
+            direct_realization,
+            ..
+        } = &mut existing.target
+        else {
+            unreachable!("baseline root is a node assertion");
+        };
+        *name = id("HHP-Lab-as-built-intent-root");
+        *description = Some("replacement semantic/codebase root".into());
+        *direct_realization = DirectRealization::Required;
         existing.lifecycle = AssertionLifecycle::Accepted;
         existing.lifecycle_decision = Some(AssertionLifecycleDecision {
             kind: AssertionLifecycleDecisionKind::Acceptance,
