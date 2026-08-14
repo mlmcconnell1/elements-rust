@@ -177,16 +177,20 @@ pub fn validate_plan(plan: &IntentSetTransactionPlan) -> Result<(), MachineError
         IntentSetTransactionOperation::AddRoot
             | IntentSetTransactionOperation::Replace
             | IntentSetTransactionOperation::Bootstrap
+            | IntentSetTransactionOperation::AsBuiltAddition
     ) {
         return Err(invalid("unsupported intent-set transaction operation"));
     }
-    let is_bootstrap = plan.operation == IntentSetTransactionOperation::Bootstrap;
-    if is_bootstrap != plan.basis_source_content_witness.is_some()
-        || is_bootstrap == plan.basis_append_jsonl.is_empty()
+    let has_as_built_basis = matches!(
+        plan.operation,
+        IntentSetTransactionOperation::Bootstrap | IntentSetTransactionOperation::AsBuiltAddition
+    );
+    if has_as_built_basis != plan.basis_source_content_witness.is_some()
+        || has_as_built_basis == plan.basis_append_jsonl.is_empty()
     {
         return Err(invalid("bootstrap basis authority fields are incomplete"));
     }
-    if is_bootstrap {
+    if has_as_built_basis {
         if !plan.basis_append_jsonl.ends_with('\n') {
             return Err(invalid("bootstrap basis append bytes are invalid"));
         }
@@ -397,9 +401,12 @@ pub fn apply_approved(
     let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
     let _authority_lock = acquire_lock(&authority)?;
     let basis_authority = repository_root.join(DEFAULT_ASSERTION_BASIS_STORE);
-    let _basis_lock = (plan.operation == IntentSetTransactionOperation::Bootstrap)
-        .then(|| acquire_lock(&basis_authority))
-        .transpose()?;
+    let _basis_lock = matches!(
+        plan.operation,
+        IntentSetTransactionOperation::Bootstrap | IntentSetTransactionOperation::AsBuiltAddition
+    )
+    .then(|| acquire_lock(&basis_authority))
+    .transpose()?;
     let path = ledger_path(repository_root);
     let _ledger_lock = acquire_lock(&path)?;
     let records = load_ledger(&path)?;
@@ -448,7 +455,10 @@ pub fn apply_approved(
     }
 
     let source = read_optional(&authority)?;
-    let basis_source = if plan.operation == IntentSetTransactionOperation::Bootstrap {
+    let basis_source = if matches!(
+        plan.operation,
+        IntentSetTransactionOperation::Bootstrap | IntentSetTransactionOperation::AsBuiltAddition
+    ) {
         Some(read_optional(&basis_authority)?)
     } else {
         None

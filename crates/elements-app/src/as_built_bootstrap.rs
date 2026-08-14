@@ -1,6 +1,6 @@
 //! Translation of a proposed as-built baseline into one reviewed v6 bootstrap transaction.
 
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use elements_core::planned_assertions::RetainedAssertions;
 use elements_schema::{
@@ -90,14 +90,17 @@ pub fn plan_as_built_bootstrap(
     let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
     let source = read_optional(&authority)?;
     let existing = decode_records(&source, &authority)?;
-    require_no_current_accepted_assertions(&existing)?;
     let basis_path = repository_root.join(DEFAULT_ASSERTION_BASIS_STORE);
     let basis_source = read_optional(&basis_path)?;
-    crate::assertion_basis_store::load_assertion_bases(repository_root)?;
+    let retained_bases = crate::assertion_basis_store::load_assertion_bases(repository_root)?;
     validate_baseline_completeness(baseline)?;
+    let additions = select_uncovered_assertions(&existing, &retained_bases, baseline)?;
+    if additions.is_empty() {
+        return Err(invalid("as-built addition has no uncovered assertions"));
+    }
     let mut accepted = Vec::with_capacity(baseline.assertions.len());
     let mut bases = Vec::with_capacity(baseline.basis_records.len());
-    for (proposal, basis) in baseline.assertions.iter().zip(&baseline.basis_records) {
+    for (proposal, basis) in additions {
         if proposal.lifecycle != AssertionLifecycle::Proposed
             || basis.assertion_id != proposal.assertion_id
             || basis.assertion_revision_id != proposal.id
@@ -128,7 +131,11 @@ pub fn plan_as_built_bootstrap(
     let append_jsonl = canonical_append(&accepted)?;
     let transaction = finalize_plan(IntentSetTransactionPlan {
         schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
-        operation: IntentSetTransactionOperation::Bootstrap,
+        operation: if existing.iter().any(|record| matches!(record, V6Record::PlannedAssertion(value) if value.lifecycle == AssertionLifecycle::Accepted)) {
+            IntentSetTransactionOperation::AsBuiltAddition
+        } else {
+            IntentSetTransactionOperation::Bootstrap
+        },
         source_content_witness: bytes_witness(&source),
         basis_source_content_witness: Some(bytes_witness(&basis_source)),
         plan_digest: zero_witness(),
@@ -184,22 +191,61 @@ pub fn plan_as_built_bootstrap(
     Ok(result)
 }
 
-fn require_no_current_accepted_assertions(records: &[V6Record]) -> Result<(), MachineError> {
+fn select_uncovered_assertions<'a>(
+    records: &[V6Record],
+    retained_bases: &[AssertionBasisRecord],
+    baseline: &'a AsBuiltBaselinePlan,
+) -> Result<
+    Vec<(
+        &'a elements_schema::PlannedArchitectureAssertion,
+        &'a AssertionBasisRecord,
+    )>,
+    MachineError,
+> {
     let retained =
         RetainedAssertions::try_from_records(records.iter().filter_map(|record| match record {
             V6Record::PlannedAssertion(assertion) => Some(assertion.clone()),
             _ => None,
         }))
         .map_err(|error| invalid(error.to_string()))?;
-    if retained
+    let bases = retained_bases
+        .iter()
+        .map(|basis| (basis.assertion_revision_id.as_str(), basis))
+        .collect::<BTreeMap<_, _>>();
+    let has_accepted = retained
         .current_revisions()
-        .any(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
+        .any(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted);
+    if has_accepted
+        && baseline
+            .assertions
+            .first()
+            .is_some_and(|root| retained.current(root.assertion_id.as_str()).is_none())
     {
         return Err(invalid(
-            "as-built bootstrap requires no current accepted planned assertions",
+            "as-built addition must reuse the retained accepted as-built root",
         ));
     }
-    Ok(())
+    let mut additions = Vec::new();
+    for (proposal, basis) in baseline.assertions.iter().zip(&baseline.basis_records) {
+        let Some(current) = retained.current(proposal.assertion_id.as_str()) else {
+            additions.push((proposal, basis));
+            continue;
+        };
+        if current.lifecycle == AssertionLifecycle::Accepted
+            && bases
+                .get(current.id.as_str())
+                .is_some_and(|retained_basis| {
+                    retained_basis.assertion_id == proposal.assertion_id
+                        && retained_basis.basis == basis.basis
+                })
+        {
+            continue;
+        }
+        return Err(invalid(
+            "as-built addition collides with retained planned assertion",
+        ));
+    }
+    Ok(additions)
 }
 
 fn validate_baseline_completeness(baseline: &AsBuiltBaselinePlan) -> Result<(), MachineError> {

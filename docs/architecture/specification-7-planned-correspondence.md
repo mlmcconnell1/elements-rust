@@ -59,6 +59,14 @@ deleted or rewritten. A bootstrap MUST reject an authority with current
 accepted planned assertions, rather than treating retained terminal history as
 live intent.
 
+An existing accepted as-built baseline MAY instead be refined through an
+`as_built_addition` transaction. The planner MUST reuse the retained as-built
+root, omit only assertions whose current accepted head has the same retained
+as-built basis, and append bases and accepted assertion revisions atomically
+for every uncovered assertion. A colliding identity with different retained
+intent or basis evidence is invalid; unrelated accepted intent remains outside
+the refinement delta.
+
 The derivation policy MUST be versioned, retained with the plan, and state at
 least the source scope and inclusion treatment for production source, tests,
 generated code, vendored or third-party code, and unsupported languages. It

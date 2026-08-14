@@ -867,7 +867,9 @@ mod tests {
     #[test]
     fn bootstrap_allows_terminal_history_and_retained_basis_records() {
         let root = tempfile::tempdir().unwrap();
-        let baseline = plan_from_observations(observations(), &request()).unwrap();
+        let mut directory_request = request();
+        directory_request.include_element_kinds = vec![id("directory")];
+        let baseline = plan_from_observations(scoped_observations(), &directory_request).unwrap();
         let actor = id("user:architect");
         let attribution = AsBuiltBootstrapAttribution {
             actor: actor.clone(),
@@ -898,16 +900,28 @@ mod tests {
         )
         .unwrap();
 
+        let mut refinement_request = directory_request.clone();
+        refinement_request.include_element_kinds =
+            vec![id("directory"), id("file"), id("function")];
+        let refinement =
+            plan_from_observations(scoped_observations(), &refinement_request).unwrap();
+        let addition = plan_as_built_bootstrap(root.path(), &refinement, &attribution).unwrap();
+        assert_eq!(
+            addition.v6_transaction.operation,
+            elements_schema::IntentSetTransactionOperation::AsBuiltAddition
+        );
+        assert_eq!(addition.basis_records.len(), 6);
+
         let mut replacement_request = request();
         replacement_request.plan_id = id("baseline:replacement");
         replacement_request.root_assertion_id = id("assertion:replacement-root");
         replacement_request.root_revision_id = id("assertion-revision:replacement-root:1");
         let replacement = plan_from_observations(observations(), &replacement_request).unwrap();
         assert!(
-            plan_as_built_bootstrap(root.path(), &replacement, &attribution)
+            plan_as_built_bootstrap(root.path(), &baseline, &attribution)
                 .unwrap_err()
                 .message
-                .contains("no current accepted planned assertions")
+                .contains("no uncovered assertions")
         );
 
         let accepted = fs::read_to_string(root.path().join(DEFAULT_V6_AUTHORITY))
