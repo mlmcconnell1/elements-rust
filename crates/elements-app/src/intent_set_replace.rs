@@ -22,17 +22,15 @@ use elements_schema::{
     AssertionLifecycleDecisionKind, ContentWitness, CorrespondenceCandidateDisposition,
     CorrespondenceRevision, DirectRealization, INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS,
     INTENT_SET_TRANSACTION_MAX_CORRESPONDENCE_EFFECTS,
-    INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES, IntentSetAssertionEffect,
-    IntentSetCorrespondenceEffect, IntentSetEffectOperation, IntentSetTransactionOperation,
+    INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES, IntentSetTransactionOperation,
     IntentSetTransactionPlan, PlannedArchitectureAssertion, PlannedAssertionTarget,
     V6_PLANNED_ASSERTION_SCHEMA_VERSION, V6Identity, V6Provenance, V6ProvenanceKind, V6Record,
     compute_v6_content_witness, decode_v6_record, validate_v6_records,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::intent_set_transaction_gate::{
-    DEFAULT_V6_AUTHORITY, INTENT_SET_TRANSACTION_SCHEMA_VERSION, finalize_plan,
+    DEFAULT_V6_AUTHORITY, IntentSetTransactionDraft, finalize_transaction,
 };
 use crate::{ErrorKind, MachineError};
 
@@ -279,91 +277,16 @@ pub fn plan_replace(
                 .map(V6Record::Correspondence),
         )
         .collect::<Vec<_>>();
-    let append_jsonl = canonical_append(&append_records)?;
-
-    let mut assertion_effects = terminal_assertions
-        .iter()
-        .map(|record| IntentSetAssertionEffect {
-            operation: IntentSetEffectOperation::Retire,
-            assertion_id: record.assertion_id.clone(),
-            previous_revision_id: Some(
-                retiring
-                    .iter()
-                    .find(|previous| previous.assertion_id == record.assertion_id)
-                    .expect("terminal assertion has predecessor")
-                    .id
-                    .clone(),
-            ),
-            previous_content_witness: Some(
-                retiring
-                    .iter()
-                    .find(|previous| previous.assertion_id == record.assertion_id)
-                    .expect("terminal assertion has predecessor")
-                    .content_witness
-                    .clone(),
-            ),
-            revision_id: record.id.clone(),
-            revision_content_witness: record.content_witness.clone(),
-        })
-        .collect::<Vec<_>>();
-    assertion_effects.push(IntentSetAssertionEffect {
-        operation: IntentSetEffectOperation::Append,
-        assertion_id: root.assertion_id.clone(),
-        previous_revision_id: None,
-        previous_content_witness: None,
-        revision_id: root.id.clone(),
-        revision_content_witness: root.content_witness.clone(),
-    });
-    assertion_effects.extend(replacement_assertions.iter().map(|record| {
-        IntentSetAssertionEffect {
-            operation: IntentSetEffectOperation::Append,
-            assertion_id: record.assertion_id.clone(),
-            previous_revision_id: None,
-            previous_content_witness: None,
-            revision_id: record.id.clone(),
-            revision_content_witness: record.content_witness.clone(),
-        }
-    }));
-    let correspondence_effects = cleared_correspondences
-        .iter()
-        .map(|record| {
-            let predecessor = current_correspondences
-                .get(record.correspondence_id.as_str())
-                .expect("cleared correspondence has predecessor");
-            IntentSetCorrespondenceEffect {
-                operation: IntentSetEffectOperation::Clear,
-                correspondence_id: record.correspondence_id.clone(),
-                planned_assertion_id: record.planned_assertion_id.clone(),
-                previous_revision_id: Some(predecessor.revision_id.clone()),
-                previous_content_witness: Some(predecessor.content_witness.clone()),
-                revision_id: record.revision_id.clone(),
-                revision_content_witness: record.content_witness.clone(),
-            }
-        })
-        .collect::<Vec<_>>();
-    let affected_revision_ids = assertion_effects
-        .iter()
-        .map(|effect| effect.revision_id.clone())
-        .chain(
-            correspondence_effects
-                .iter()
-                .map(|effect| effect.revision_id.clone()),
-        )
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    finalize_plan(IntentSetTransactionPlan {
-        schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
-        operation: IntentSetTransactionOperation::Replace,
-        source_content_witness: bytes_witness(&source),
-        basis_source_content_witness: None,
-        plan_digest: zero_witness(),
-        assertion_effects,
-        correspondence_effects,
-        affected_revision_ids,
-        append_jsonl,
-        basis_append_jsonl: String::new(),
-    })
+    finalize_transaction(
+        repository_root,
+        &IntentSetTransactionDraft {
+            operation: IntentSetTransactionOperation::Replace,
+            source,
+            append_records,
+            basis_source: None,
+            basis_records: Vec::new(),
+        },
+    )
 }
 
 fn validate_request(request: &IntentSetReplaceRequest) -> Result<(), MachineError> {
@@ -524,6 +447,7 @@ fn current_correspondences(records: &[V6Record]) -> BTreeMap<String, Corresponde
     current
 }
 
+#[cfg(test)]
 fn canonical_append(records: &[V6Record]) -> Result<String, MachineError> {
     let mut bytes = Vec::new();
     for record in records {
@@ -580,12 +504,6 @@ fn validate_records(records: &[V6Record]) -> Result<(), MachineError> {
     Ok(())
 }
 
-fn bytes_witness(bytes: &[u8]) -> ContentWitness {
-    let mut digest = Sha256::new();
-    digest.update(bytes);
-    ContentWitness::new(format!("sha256:{:x}", digest.finalize())).expect("sha256 witness")
-}
-
 fn zero_witness() -> ContentWitness {
     ContentWitness::new(format!("sha256:{}", "0".repeat(64))).expect("zero witness")
 }
@@ -595,7 +513,7 @@ fn invalid(message: impl Into<String>) -> MachineError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{io::Write, path::Path};
 
@@ -706,7 +624,7 @@ mod tests {
         )
     }
 
-    fn old_set() -> Vec<V6Record> {
+    pub(crate) fn old_set() -> Vec<V6Record> {
         vec![
             V6Record::PlannedAssertion(node(
                 "plan:old-root",
@@ -750,7 +668,7 @@ mod tests {
         records
     }
 
-    fn request() -> IntentSetReplaceRequest {
+    pub(crate) fn request() -> IntentSetReplaceRequest {
         IntentSetReplaceRequest {
             schema_version: INTENT_SET_REPLACE_SCHEMA_VERSION.into(),
             root_assertion_id: V6Identity::new("plan:new-root").unwrap(),
@@ -765,7 +683,7 @@ mod tests {
         }
     }
 
-    fn write_records(root: &TempDir, records: &[V6Record]) {
+    pub(crate) fn write_records(root: &TempDir, records: &[V6Record]) {
         let path = root.path().join(DEFAULT_V6_AUTHORITY);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, canonical_append(records).unwrap()).unwrap();
@@ -898,6 +816,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // Full correspondence lineage setup is one conformance scenario.
     fn selected_correspondence_is_cleared_and_its_history_remains_queryable() {
         let root = tempfile::tempdir().unwrap();
         let mut records = large_old_set(65);

@@ -7,10 +7,9 @@ use elements_core::planned_assertions::{
 };
 use elements_schema::{
     AssertionBasisRecord, AssertionLifecycle, AssertionLifecycleDecision,
-    AssertionLifecycleDecisionKind, ContentWitness, IntentSetAssertionEffect,
-    IntentSetEffectOperation, IntentSetTransactionOperation, IntentSetTransactionPlan,
-    PlannedArchitectureAssertion, V6Identity, V6Provenance, V6ProvenanceKind, V6Record,
-    compute_assertion_basis_witness, compute_v6_content_witness,
+    AssertionLifecycleDecisionKind, ContentWitness, IntentSetTransactionOperation,
+    IntentSetTransactionPlan, PlannedArchitectureAssertion, V6Identity, V6Provenance,
+    V6ProvenanceKind, V6Record, compute_assertion_basis_witness, compute_v6_content_witness,
     current_correspondence_revision_ids, decode_v6_record,
 };
 use serde::{Deserialize, Serialize};
@@ -21,7 +20,7 @@ use crate::{
     as_built_baseline::AsBuiltBaselinePlan,
     assertion_basis_store::DEFAULT_ASSERTION_BASIS_STORE,
     intent_set_transaction_gate::{
-        DEFAULT_V6_AUTHORITY, INTENT_SET_TRANSACTION_SCHEMA_VERSION, finalize_plan,
+        DEFAULT_V6_AUTHORITY, IntentSetTransactionDraft, finalize_transaction,
     },
 };
 
@@ -159,6 +158,7 @@ pub fn plan_as_built_bootstrap(
         .map(|current| supersede_clean_root(&retained, current, baseline, attribution))
         .transpose()?;
     let transaction = build_transaction(TransactionParts {
+        repository_root,
         existing: &existing,
         source: &source,
         basis_source: &basis_source,
@@ -166,7 +166,6 @@ pub fn plan_as_built_bootstrap(
         bases: &mut bases,
         attachments: &attachments,
         superseded: superseded.as_ref(),
-        superseded_root: superseded_root.as_ref(),
     })?;
     finalize_bootstrap_result(baseline, transaction, &basis_source, bases)
 }
@@ -207,6 +206,7 @@ fn finalize_bootstrap_result(
 }
 
 struct TransactionParts<'a> {
+    repository_root: &'a Path,
     existing: &'a [V6Record],
     source: &'a [u8],
     basis_source: &'a [u8],
@@ -218,13 +218,13 @@ struct TransactionParts<'a> {
         AssertionBasisRecord,
     )],
     superseded: Option<&'a PlannedArchitectureAssertion>,
-    superseded_root: Option<&'a PlannedArchitectureAssertion>,
 }
 
 fn build_transaction(
     parts: TransactionParts<'_>,
 ) -> Result<IntentSetTransactionPlan, MachineError> {
     let TransactionParts {
+        repository_root,
         existing,
         source,
         basis_source,
@@ -232,75 +232,26 @@ fn build_transaction(
         bases,
         attachments,
         superseded,
-        superseded_root,
     } = parts;
     let append_records = superseded
         .into_iter()
         .cloned()
         .chain(accepted.iter().cloned())
         .collect::<Vec<_>>();
-    let prospective_assertions = existing
-        .iter()
-        .filter_map(|record| match record {
-            V6Record::PlannedAssertion(assertion) => Some(assertion.clone()),
-            _ => None,
-        })
-        .chain(append_records.iter().cloned())
-        .collect::<Vec<_>>();
-    RetainedAssertions::try_from_records(prospective_assertions)
-        .map_err(|error| invalid(format!("prospective planned assertion history: {error}")))?;
     bases.extend(attachments.iter().map(|(_, _, basis)| basis.clone()));
-    finalize_plan(IntentSetTransactionPlan {
-        schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
+    finalize_transaction(repository_root, &IntentSetTransactionDraft {
         operation: if existing.iter().any(|record| matches!(record, V6Record::PlannedAssertion(value) if value.lifecycle == AssertionLifecycle::Accepted)) {
             IntentSetTransactionOperation::AsBuiltAddition
         } else {
             IntentSetTransactionOperation::Bootstrap
         },
-        source_content_witness: bytes_witness(source),
-        basis_source_content_witness: Some(bytes_witness(basis_source)),
-        plan_digest: zero_witness(),
-        assertion_effects: superseded
+        source: source.to_vec(),
+        append_records: append_records
             .into_iter()
-            .map(|assertion| IntentSetAssertionEffect {
-                operation: IntentSetEffectOperation::Supersede,
-                assertion_id: assertion.assertion_id.clone(),
-                previous_revision_id: superseded_root.map(|value| value.id.clone()),
-                previous_content_witness: superseded_root
-                    .map(|value| value.content_witness.clone()),
-                revision_id: assertion.id.clone(),
-                revision_content_witness: assertion.content_witness.clone(),
-            })
-            .chain(accepted.iter().map(|assertion| IntentSetAssertionEffect {
-                operation: IntentSetEffectOperation::Append,
-                assertion_id: assertion.assertion_id.clone(),
-                previous_revision_id: None,
-                previous_content_witness: None,
-                revision_id: assertion.id.clone(),
-                revision_content_witness: assertion.content_witness.clone(),
-            }))
-            .chain(attachments.iter().map(|(_, current, _)| IntentSetAssertionEffect {
-                operation: IntentSetEffectOperation::AttachBasis,
-                assertion_id: current.assertion_id.clone(),
-                previous_revision_id: Some(current.id.clone()),
-                previous_content_witness: Some(current.content_witness.clone()),
-                revision_id: current.id.clone(),
-                revision_content_witness: current.content_witness.clone(),
-            }))
+            .map(V6Record::PlannedAssertion)
             .collect(),
-        correspondence_effects: vec![],
-        affected_revision_ids: {
-            let mut ids = accepted
-                .iter()
-                .map(|assertion| assertion.id.clone())
-                .chain(superseded.into_iter().map(|assertion| assertion.id.clone()))
-                .chain(attachments.iter().map(|(_, current, _)| current.id.clone()))
-                .collect::<Vec<_>>();
-            ids.sort();
-            ids
-        },
-        append_jsonl: canonical_append(&append_records)?,
-        basis_append_jsonl: canonical_basis_append(bases)?,
+        basis_source: Some(basis_source.to_vec()),
+        basis_records: bases.clone(),
     })
 }
 
@@ -496,25 +447,6 @@ fn validate_baseline_completeness(baseline: &AsBuiltBaselinePlan) -> Result<(), 
     Ok(())
 }
 
-fn canonical_append(
-    records: &[elements_schema::PlannedArchitectureAssertion],
-) -> Result<String, MachineError> {
-    let mut bytes = Vec::new();
-    for value in records {
-        serde_json::to_writer(&mut bytes, value).map_err(|error| invalid(error.to_string()))?;
-        bytes.push(b'\n');
-    }
-    String::from_utf8(bytes).map_err(|error| invalid(error.to_string()))
-}
-
-fn canonical_basis_append(records: &[AssertionBasisRecord]) -> Result<String, MachineError> {
-    let mut bytes = Vec::new();
-    for value in records {
-        serde_json::to_writer(&mut bytes, value).map_err(|error| invalid(error.to_string()))?;
-        bytes.push(b'\n');
-    }
-    String::from_utf8(bytes).map_err(|error| invalid(error.to_string()))
-}
 fn read_optional(path: &Path) -> Result<Vec<u8>, MachineError> {
     match fs::read(path) {
         Ok(bytes) => Ok(bytes),

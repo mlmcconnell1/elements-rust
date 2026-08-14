@@ -12,17 +12,16 @@ use elements_core::intent_set::{
 use elements_core::planned_assertions::RetainedAssertions;
 use elements_schema::{
     ApplicabilityContext, AssertionEndpoint, AssertionLifecycle, AssertionLifecycleDecision,
-    AssertionLifecycleDecisionKind, ContentWitness, DirectRealization, IntentSetAssertionEffect,
-    IntentSetEffectOperation, IntentSetTransactionOperation, IntentSetTransactionPlan,
-    PlannedArchitectureAssertion, PlannedAssertionTarget, PlannedElementEndpoint,
-    RelationshipTypeId, V6_PLANNED_ASSERTION_SCHEMA_VERSION, V6Identity, V6Provenance,
-    V6ProvenanceKind, V6Record, compute_v6_content_witness, decode_v6_record, validate_v6_records,
+    AssertionLifecycleDecisionKind, ContentWitness, DirectRealization,
+    IntentSetTransactionOperation, IntentSetTransactionPlan, PlannedArchitectureAssertion,
+    PlannedAssertionTarget, PlannedElementEndpoint, RelationshipTypeId,
+    V6_PLANNED_ASSERTION_SCHEMA_VERSION, V6Identity, V6Provenance, V6ProvenanceKind, V6Record,
+    compute_v6_content_witness, decode_v6_record, validate_v6_records,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::intent_set_transaction_gate::{
-    DEFAULT_V6_AUTHORITY, INTENT_SET_TRANSACTION_SCHEMA_VERSION, finalize_plan,
+    DEFAULT_V6_AUTHORITY, IntentSetTransactionDraft, finalize_transaction,
 };
 use crate::{ErrorKind, MachineError};
 
@@ -222,44 +221,19 @@ pub fn plan_add_root(
         )?);
     }
 
-    let append_jsonl = append_records
-        .iter()
-        .map(|record| {
-            serde_json::to_string(&V6Record::PlannedAssertion(record.clone()))
-                .map_err(|error| invalid(format!("encode root migration record: {error}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .join("\n")
-        + "\n";
-    let assertion_effects = append_records
-        .iter()
-        .map(|record| IntentSetAssertionEffect {
-            operation: IntentSetEffectOperation::Append,
-            assertion_id: record.assertion_id.clone(),
-            previous_revision_id: None,
-            previous_content_witness: None,
-            revision_id: record.id.clone(),
-            revision_content_witness: record.content_witness.clone(),
-        })
-        .collect::<Vec<_>>();
-    let affected_revision_ids = assertion_effects
-        .iter()
-        .map(|effect| effect.revision_id.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    finalize_plan(IntentSetTransactionPlan {
-        schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
-        operation: IntentSetTransactionOperation::AddRoot,
-        source_content_witness: bytes_witness(&source),
-        basis_source_content_witness: None,
-        plan_digest: zero_witness(),
-        assertion_effects,
-        correspondence_effects: Vec::new(),
-        affected_revision_ids,
-        append_jsonl,
-        basis_append_jsonl: String::new(),
-    })
+    finalize_transaction(
+        repository_root,
+        &IntentSetTransactionDraft {
+            operation: IntentSetTransactionOperation::AddRoot,
+            source,
+            append_records: append_records
+                .into_iter()
+                .map(V6Record::PlannedAssertion)
+                .collect(),
+            basis_source: None,
+            basis_records: Vec::new(),
+        },
+    )
 }
 
 fn validate_request(request: &IntentSetAddRootRequest) -> Result<(), MachineError> {
@@ -346,12 +320,6 @@ fn decode_records(bytes: &[u8], path: &Path) -> Result<Vec<V6Record>, MachineErr
         .collect()
 }
 
-fn bytes_witness(bytes: &[u8]) -> ContentWitness {
-    let mut digest = Sha256::new();
-    digest.update(bytes);
-    ContentWitness::new(format!("sha256:{:x}", digest.finalize())).expect("sha256 witness")
-}
-
 fn zero_witness() -> ContentWitness {
     ContentWitness::new(format!("sha256:{}", "0".repeat(64))).expect("zero witness")
 }
@@ -361,7 +329,7 @@ fn invalid(message: impl Into<String>) -> MachineError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{collections::BTreeMap, io::Write, path::Path};
 
@@ -478,7 +446,7 @@ mod tests {
         )
     }
 
-    fn authority_root() -> TempDir {
+    pub(crate) fn authority_root() -> TempDir {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(DEFAULT_V6_AUTHORITY);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -495,7 +463,7 @@ mod tests {
         root
     }
 
-    fn request() -> IntentSetAddRootRequest {
+    pub(crate) fn request() -> IntentSetAddRootRequest {
         IntentSetAddRootRequest {
             schema_version: INTENT_SET_ADD_ROOT_SCHEMA_VERSION.into(),
             root_assertion_id: V6Identity::new("plan:hhp-lab").unwrap(),

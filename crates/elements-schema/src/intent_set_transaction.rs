@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::{ContentWitness, V6Identity};
 
 pub const INTENT_SET_TRANSACTION_PLAN_SCHEMA_VERSION: &str =
-    "elements.intent_set_transaction_plan/1.0";
+    "elements.intent_set_transaction_plan/2.0";
 pub const INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION: &str =
-    "elements.intent_set_transaction_ledger/1.0";
+    "elements.intent_set_transaction_ledger/2.0";
 pub const INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS: usize = 1024;
 pub const INTENT_SET_TRANSACTION_MAX_CORRESPONDENCE_EFFECTS: usize = 2048;
 pub const INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS: usize =
@@ -38,15 +38,13 @@ pub enum IntentSetTransactionOperation {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentSetEffectOperation {
-    Append,
+    /// Append the first revision for a new stable identity.
+    AppendNew,
+    /// Append the next immutable revision for an existing stable identity.
+    AppendRevision,
     /// Attach immutable as-built provenance to an already retained assertion
     /// revision. This does not append a v6 authority record.
     AttachBasis,
-    /// Replace a retained assertion revision with an accepted successor.
-    Replace,
-    Retire,
-    Supersede,
-    Clear,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -151,4 +149,36 @@ pub enum IntentSetTransactionLedgerRecord {
     Plan(Box<IntentSetTransactionPlan>),
     Decision(IntentSetTransactionDecision),
     Receipt(IntentSetTransactionReceipt),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_storage_effect_vocabulary_is_explicit_and_rejects_v1_domain_aliases() {
+        assert_eq!(
+            INTENT_SET_TRANSACTION_PLAN_SCHEMA_VERSION,
+            "elements.intent_set_transaction_plan/2.0"
+        );
+        assert_eq!(
+            INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION,
+            "elements.intent_set_transaction_ledger/2.0"
+        );
+        assert_eq!(
+            [
+                IntentSetEffectOperation::AppendNew,
+                IntentSetEffectOperation::AppendRevision,
+                IntentSetEffectOperation::AttachBasis,
+            ]
+            .map(|operation| serde_json::to_string(&operation).unwrap()),
+            ["\"append_new\"", "\"append_revision\"", "\"attach_basis\""]
+        );
+        for legacy in ["append", "replace", "retire", "supersede", "clear"] {
+            assert!(
+                serde_json::from_str::<IntentSetEffectOperation>(&format!("\"{legacy}\"")).is_err(),
+                "legacy v1 effect {legacy} must not be an implicit alias"
+            );
+        }
+    }
 }

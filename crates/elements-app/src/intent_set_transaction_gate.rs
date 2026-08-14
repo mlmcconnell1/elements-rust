@@ -19,7 +19,7 @@ use elements_core::{
     correspondence::RetainedCorrespondences, planned_assertions::RetainedAssertions,
 };
 use elements_schema::{
-    ContentWitness, INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION,
+    AssertionBasisRecord, ContentWitness, INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION,
     INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS, INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS,
     INTENT_SET_TRANSACTION_MAX_CORRESPONDENCE_EFFECTS,
     INTENT_SET_TRANSACTION_MAX_DECISION_REASON_BYTES,
@@ -150,6 +150,97 @@ pub struct IntentSetTransactionAudit {
     pub receipt_count: usize,
 }
 
+/// Typed input to the shared intent-set transaction finalization boundary.
+///
+/// Planners provide domain records, not effect manifests or encoded append
+/// bytes. Finalization derives both storage effects and exact predecessor
+/// witnesses from the retained source authority.
+#[derive(Clone, Debug)]
+pub struct IntentSetTransactionDraft {
+    pub operation: IntentSetTransactionOperation,
+    pub source: Vec<u8>,
+    pub append_records: Vec<V6Record>,
+    pub basis_source: Option<Vec<u8>>,
+    pub basis_records: Vec<AssertionBasisRecord>,
+}
+
+/// Compile typed domain records into one validated transaction plan.
+///
+/// The finalizer owns canonical encoding, storage-effect terminology,
+/// predecessor selection, affected revision IDs, prospective retained-history
+/// validation, effect/record agreement, digests, and encoded bounds.
+///
+/// # Errors
+/// Returns an error when the retained source, typed mutations, basis records,
+/// prospective histories, generated manifest, or encoded plan is invalid.
+pub fn finalize_transaction(
+    repository_root: &Path,
+    draft: &IntentSetTransactionDraft,
+) -> Result<IntentSetTransactionPlan, MachineError> {
+    let authority = repository_root.join(DEFAULT_V6_AUTHORITY);
+    if read_optional(&authority)? != draft.source {
+        return Err(stale(
+            "intent-set transaction source changed during finalization",
+        ));
+    }
+    let existing = decode_records(&draft.source, &authority)?;
+    validate_prospective(repository_root, &draft.source, b"")?;
+
+    let has_basis = matches!(
+        draft.operation,
+        IntentSetTransactionOperation::Bootstrap | IntentSetTransactionOperation::AsBuiltAddition
+    );
+    if has_basis != draft.basis_source.is_some() || has_basis == draft.basis_records.is_empty() {
+        return Err(invalid(
+            "as-built transactions require source and appended basis records",
+        ));
+    }
+    if let Some(basis_source) = &draft.basis_source {
+        let basis_path = repository_root.join(DEFAULT_ASSERTION_BASIS_STORE);
+        if read_optional(&basis_path)? != *basis_source {
+            return Err(stale("intent-set basis source changed during finalization"));
+        }
+        decode_basis_records(basis_source)?;
+    }
+
+    let append_jsonl = canonical_v6_append(&draft.append_records)?;
+    let basis_append_jsonl = canonical_basis_append(&draft.basis_records)?;
+    let (assertion_effects, correspondence_effects) =
+        derive_effects(&existing, &draft.append_records, &draft.basis_records)?;
+    let affected_revision_ids = assertion_effects
+        .iter()
+        .map(|effect| effect.revision_id.clone())
+        .chain(
+            correspondence_effects
+                .iter()
+                .map(|effect| effect.revision_id.clone()),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    validate_prospective(repository_root, &draft.source, append_jsonl.as_bytes()).map_err(
+        |error| {
+            invalid(format!(
+                "prospective planned assertion history or correspondence history: {}",
+                error.message
+            ))
+        },
+    )?;
+    finalize_plan(IntentSetTransactionPlan {
+        schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
+        operation: draft.operation,
+        source_content_witness: bytes_witness(&draft.source),
+        basis_source_content_witness: draft.basis_source.as_deref().map(bytes_witness),
+        plan_digest: zero_witness(),
+        assertion_effects,
+        correspondence_effects,
+        affected_revision_ids,
+        append_jsonl,
+        basis_append_jsonl,
+    })
+}
+
 /// Finalize a planner-created plan by computing its digest and validating all
 /// effect/append correspondence. This does not read or write repository state.
 ///
@@ -197,16 +288,29 @@ pub fn validate_plan(plan: &IntentSetTransactionPlan) -> Result<(), MachineError
             return Err(invalid("bootstrap basis append bytes are invalid"));
         }
         let bases = decode_basis_records(plan.basis_append_jsonl.as_bytes())?;
+        let accepted_append_revisions = plan
+            .append_jsonl
+            .lines()
+            .map(|line| {
+                decode_v6_record(line).map_err(|error| invalid(format!("decode append: {error}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter_map(|record| match record {
+                V6Record::PlannedAssertion(assertion)
+                    if assertion.lifecycle == elements_schema::AssertionLifecycle::Accepted =>
+                {
+                    Some(assertion.id)
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
         let basis_effects = plan
             .assertion_effects
             .iter()
             .filter(|effect| {
-                matches!(
-                    effect.operation,
-                    IntentSetEffectOperation::Append
-                        | IntentSetEffectOperation::AttachBasis
-                        | IntentSetEffectOperation::Replace
-                )
+                effect.operation == IntentSetEffectOperation::AttachBasis
+                    || accepted_append_revisions.contains(&effect.revision_id)
             })
             .collect::<Vec<_>>();
         if bases.len() != basis_effects.len()
@@ -624,6 +728,180 @@ pub fn audit(repository_root: &Path) -> Result<IntentSetTransactionAudit, Machin
     })
 }
 
+fn canonical_v6_append(records: &[V6Record]) -> Result<String, MachineError> {
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, record)
+            .map_err(|error| invalid(format!("encode intent-set append: {error}")))?;
+        bytes.push(b'\n');
+    }
+    String::from_utf8(bytes).map_err(|error| invalid(format!("intent-set append UTF-8: {error}")))
+}
+
+fn canonical_basis_append(records: &[AssertionBasisRecord]) -> Result<String, MachineError> {
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, record)
+            .map_err(|error| invalid(format!("encode intent-set basis append: {error}")))?;
+        bytes.push(b'\n');
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| invalid(format!("intent-set basis append UTF-8: {error}")))
+}
+
+#[allow(clippy::too_many_lines)] // Assertion, correspondence, and basis derivation stay adjacent for audit.
+fn derive_effects(
+    existing: &[V6Record],
+    append_records: &[V6Record],
+    basis_records: &[AssertionBasisRecord],
+) -> Result<
+    (
+        Vec<elements_schema::IntentSetAssertionEffect>,
+        Vec<elements_schema::IntentSetCorrespondenceEffect>,
+    ),
+    MachineError,
+> {
+    let mut current_assertions = BTreeMap::new();
+    let mut current_correspondences = BTreeMap::new();
+    for record in existing {
+        match record {
+            V6Record::PlannedAssertion(value) => {
+                let entry = current_assertions
+                    .entry(value.assertion_id.to_string())
+                    .or_insert(value);
+                if value.revision > entry.revision {
+                    *entry = value;
+                }
+            }
+            V6Record::Correspondence(value) => {
+                let entry = current_correspondences
+                    .entry(value.correspondence_id.to_string())
+                    .or_insert(value);
+                if value.revision > entry.revision {
+                    *entry = value;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut assertion_effects = Vec::new();
+    let mut correspondence_effects = Vec::new();
+    let mut appended_assertion_ids = BTreeSet::new();
+    let mut appended_assertion_revisions = BTreeMap::new();
+    let mut appended_correspondence_ids = BTreeSet::new();
+    for record in append_records {
+        match record {
+            V6Record::PlannedAssertion(value) => {
+                if !appended_assertion_ids.insert(value.assertion_id.clone()) {
+                    return Err(invalid(
+                        "intent-set append contains duplicate assertion identity",
+                    ));
+                }
+                if appended_assertion_revisions
+                    .insert(value.id.clone(), value)
+                    .is_some()
+                {
+                    return Err(invalid(
+                        "prospective planned assertion history contains a duplicate revision identity",
+                    ));
+                }
+                let predecessor = current_assertions.get(value.assertion_id.as_str()).copied();
+                let operation = if let Some(previous) = predecessor {
+                    if value.revision != previous.revision.saturating_add(1) {
+                        return Err(invalid("intent-set assertion revision is not contiguous"));
+                    }
+                    IntentSetEffectOperation::AppendRevision
+                } else {
+                    if value.revision != 1 {
+                        return Err(invalid("new intent-set assertion must begin at revision 1"));
+                    }
+                    IntentSetEffectOperation::AppendNew
+                };
+                assertion_effects.push(elements_schema::IntentSetAssertionEffect {
+                    operation,
+                    assertion_id: value.assertion_id.clone(),
+                    previous_revision_id: predecessor.map(|previous| previous.id.clone()),
+                    previous_content_witness: predecessor
+                        .map(|previous| previous.content_witness.clone()),
+                    revision_id: value.id.clone(),
+                    revision_content_witness: value.content_witness.clone(),
+                });
+            }
+            V6Record::Correspondence(value) => {
+                if !appended_correspondence_ids.insert(value.correspondence_id.clone()) {
+                    return Err(invalid(
+                        "intent-set append contains duplicate correspondence identity",
+                    ));
+                }
+                let predecessor = current_correspondences
+                    .get(value.correspondence_id.as_str())
+                    .copied();
+                let operation = if let Some(previous) = predecessor {
+                    if value.revision != previous.revision.saturating_add(1) {
+                        return Err(invalid(
+                            "intent-set correspondence revision is not contiguous",
+                        ));
+                    }
+                    IntentSetEffectOperation::AppendRevision
+                } else {
+                    if value.revision != 1 {
+                        return Err(invalid(
+                            "new intent-set correspondence must begin at revision 1",
+                        ));
+                    }
+                    IntentSetEffectOperation::AppendNew
+                };
+                correspondence_effects.push(elements_schema::IntentSetCorrespondenceEffect {
+                    operation,
+                    correspondence_id: value.correspondence_id.clone(),
+                    planned_assertion_id: value.planned_assertion_id.clone(),
+                    previous_revision_id: predecessor.map(|previous| previous.revision_id.clone()),
+                    previous_content_witness: predecessor
+                        .map(|previous| previous.content_witness.clone()),
+                    revision_id: value.revision_id.clone(),
+                    revision_content_witness: value.content_witness.clone(),
+                });
+            }
+            _ => {
+                return Err(invalid(
+                    "intent-set transaction may only append intent records",
+                ));
+            }
+        }
+    }
+
+    let mut attached_revisions = BTreeSet::new();
+    for basis in basis_records {
+        if appended_assertion_revisions
+            .get(&basis.assertion_revision_id)
+            .is_some_and(|assertion| assertion.assertion_id == basis.assertion_id)
+        {
+            continue;
+        }
+        if !attached_revisions.insert(basis.assertion_revision_id.clone()) {
+            return Err(invalid("duplicate intent-set basis attachment"));
+        }
+        let Some(current) = current_assertions.get(basis.assertion_id.as_str()).copied() else {
+            return Err(invalid("basis attachment assertion is not retained"));
+        };
+        if current.id != basis.assertion_revision_id {
+            return Err(invalid(
+                "basis attachment must reference the current assertion revision",
+            ));
+        }
+        assertion_effects.push(elements_schema::IntentSetAssertionEffect {
+            operation: IntentSetEffectOperation::AttachBasis,
+            assertion_id: current.assertion_id.clone(),
+            previous_revision_id: Some(current.id.clone()),
+            previous_content_witness: Some(current.content_witness.clone()),
+            revision_id: current.id.clone(),
+            revision_content_witness: current.content_witness.clone(),
+        });
+    }
+    Ok((assertion_effects, correspondence_effects))
+}
+
 fn validate_effects_and_append(plan: &IntentSetTransactionPlan) -> Result<(), MachineError> {
     let mut assertion_ids = BTreeMap::new();
     let mut correspondence_ids = BTreeSet::new();
@@ -732,17 +1010,9 @@ fn validate_assertion_append(
     value: &elements_schema::PlannedArchitectureAssertion,
 ) -> Result<(), MachineError> {
     let operation_matches = match effect.operation {
-        IntentSetEffectOperation::Append => value.revision == 1,
-        IntentSetEffectOperation::AttachBasis | IntentSetEffectOperation::Clear => false,
-        IntentSetEffectOperation::Replace => {
-            value.lifecycle == elements_schema::AssertionLifecycle::Accepted && value.revision > 1
-        }
-        IntentSetEffectOperation::Retire => {
-            value.lifecycle == elements_schema::AssertionLifecycle::Withdrawn
-        }
-        IntentSetEffectOperation::Supersede => {
-            value.lifecycle == elements_schema::AssertionLifecycle::Superseded
-        }
+        IntentSetEffectOperation::AppendNew => value.revision == 1,
+        IntentSetEffectOperation::AppendRevision => value.revision > 1,
+        IntentSetEffectOperation::AttachBasis => false,
     };
     if effect.revision_content_witness != value.content_witness
         || effect.assertion_id != value.assertion_id
@@ -758,14 +1028,9 @@ fn validate_correspondence_append(
     value: &elements_schema::CorrespondenceRevision,
 ) -> Result<(), MachineError> {
     let operation_matches = match effect.operation {
-        IntentSetEffectOperation::Append => value.revision == 1,
-        IntentSetEffectOperation::Supersede => value.revision > 1,
-        IntentSetEffectOperation::Clear => {
-            value.revision > 1 && value.selected_primary_element_id.is_none()
-        }
-        IntentSetEffectOperation::Retire
-        | IntentSetEffectOperation::AttachBasis
-        | IntentSetEffectOperation::Replace => false,
+        IntentSetEffectOperation::AppendNew => value.revision == 1,
+        IntentSetEffectOperation::AppendRevision => value.revision > 1,
+        IntentSetEffectOperation::AttachBasis => false,
     };
     if effect.revision_content_witness != value.content_witness
         || effect.correspondence_id != value.correspondence_id
@@ -792,14 +1057,14 @@ fn validate_effect_common(
         ));
     }
     match operation {
-        IntentSetEffectOperation::Append
+        IntentSetEffectOperation::AppendNew
             if previous_revision_id.is_none() && previous_content_witness.is_none() =>
         {
             Ok(())
         }
-        IntentSetEffectOperation::Append => {
-            Err(invalid("append effect must not have a previous revision"))
-        }
+        IntentSetEffectOperation::AppendNew => Err(invalid(
+            "append-new effect must not have a previous revision",
+        )),
         IntentSetEffectOperation::AttachBasis
             if previous_revision_id == Some(revision_id)
                 && previous_content_witness == Some(revision_content_witness) =>
@@ -809,20 +1074,14 @@ fn validate_effect_common(
         IntentSetEffectOperation::AttachBasis => Err(invalid(
             "basis attachment must exactly witness its retained revision",
         )),
-        IntentSetEffectOperation::Retire
-        | IntentSetEffectOperation::Supersede
-        | IntentSetEffectOperation::Replace
-        | IntentSetEffectOperation::Clear
+        IntentSetEffectOperation::AppendRevision
             if previous_revision_id.is_some() && previous_content_witness.is_some() =>
         {
             Ok(())
         }
-        IntentSetEffectOperation::Retire
-        | IntentSetEffectOperation::Supersede
-        | IntentSetEffectOperation::Replace
-        | IntentSetEffectOperation::Clear => {
-            Err(invalid("terminal effect lacks complete previous witness"))
-        }
+        IntentSetEffectOperation::AppendRevision => Err(invalid(
+            "append-revision effect lacks complete previous witness",
+        )),
     }
 }
 
@@ -1349,7 +1608,7 @@ mod tests {
             basis_source_content_witness: None,
             plan_digest: zero_witness(),
             assertion_effects: vec![IntentSetAssertionEffect {
-                operation: IntentSetEffectOperation::Append,
+                operation: IntentSetEffectOperation::AppendNew,
                 assertion_id: assertion.assertion_id,
                 previous_revision_id: None,
                 previous_content_witness: None,
@@ -1387,7 +1646,7 @@ mod tests {
                 .unwrap(),
         );
         value.correspondence_effects = vec![elements_schema::IntentSetCorrespondenceEffect {
-            operation: IntentSetEffectOperation::Append,
+            operation: IntentSetEffectOperation::AppendNew,
             correspondence_id: correspondence.correspondence_id,
             planned_assertion_id: correspondence.planned_assertion_id,
             previous_revision_id: None,
@@ -1452,7 +1711,12 @@ mod tests {
             Some(decision(AssertionLifecycleDecisionKind::Acceptance, None));
         let reopened = rehash_assertion(reopened);
 
-        let source = format!("{}\n", serde_json::to_string(&accepted).unwrap()).into_bytes();
+        let source = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&accepted).unwrap(),
+            serde_json::to_string(&superseded).unwrap()
+        )
+        .into_bytes();
         let authority = root.path().join(DEFAULT_V6_AUTHORITY);
         fs::create_dir_all(authority.parent().unwrap()).unwrap();
         fs::write(&authority, &source).unwrap();
@@ -1480,31 +1744,17 @@ mod tests {
         source_plan.operation = IntentSetTransactionOperation::AsBuiltAddition;
         source_plan.source_content_witness = bytes_witness(&source);
         source_plan.basis_source_content_witness = Some(bytes_witness(b""));
-        source_plan.append_jsonl = format!(
-            "{}\n{}\n",
-            serde_json::to_string(&superseded).unwrap(),
-            serde_json::to_string(&reopened).unwrap()
-        );
+        source_plan.append_jsonl = format!("{}\n", serde_json::to_string(&reopened).unwrap());
         source_plan.basis_append_jsonl = format!("{}\n", serde_json::to_string(&basis).unwrap());
-        source_plan.assertion_effects = vec![
-            IntentSetAssertionEffect {
-                operation: IntentSetEffectOperation::Supersede,
-                assertion_id: accepted.assertion_id.clone(),
-                previous_revision_id: Some(accepted.id.clone()),
-                previous_content_witness: Some(accepted.content_witness.clone()),
-                revision_id: superseded.id.clone(),
-                revision_content_witness: superseded.content_witness,
-            },
-            IntentSetAssertionEffect {
-                operation: IntentSetEffectOperation::Replace,
-                assertion_id: accepted.assertion_id,
-                previous_revision_id: Some(accepted.id),
-                previous_content_witness: Some(accepted.content_witness),
-                revision_id: reopened.id.clone(),
-                revision_content_witness: reopened.content_witness,
-            },
-        ];
-        source_plan.affected_revision_ids = vec![superseded.id, reopened.id];
+        source_plan.assertion_effects = vec![IntentSetAssertionEffect {
+            operation: IntentSetEffectOperation::AppendRevision,
+            assertion_id: accepted.assertion_id,
+            previous_revision_id: Some(superseded.id.clone()),
+            previous_content_witness: Some(superseded.content_witness.clone()),
+            revision_id: reopened.id.clone(),
+            revision_content_witness: reopened.content_witness,
+        }];
+        source_plan.affected_revision_ids = vec![reopened.id];
         source_plan.affected_revision_ids.sort();
         source_plan.plan_digest = zero_witness();
         source_plan.plan_digest = plan_digest(&source_plan).unwrap();
@@ -1609,11 +1859,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_assertion_effects_even_for_supersede_and_replace() {
+    fn rejects_duplicate_assertion_effects_across_storage_operations() {
         let root = tempfile::tempdir().unwrap();
         let mut plan = plan(root.path());
         let mut duplicate = plan.assertion_effects[0].clone();
-        duplicate.operation = IntentSetEffectOperation::Supersede;
+        duplicate.operation = IntentSetEffectOperation::AppendRevision;
         duplicate.previous_revision_id = Some(id("revision:root:previous"));
         duplicate.previous_content_witness =
             Some(ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap());
@@ -1689,7 +1939,7 @@ mod tests {
     fn rejects_assertion_effect_with_mismatched_operation_semantics() {
         let root = tempfile::tempdir().unwrap();
         let mut plan = plan(root.path());
-        plan.assertion_effects[0].operation = IntentSetEffectOperation::Supersede;
+        plan.assertion_effects[0].operation = IntentSetEffectOperation::AppendRevision;
         plan.assertion_effects[0].previous_revision_id = Some(id("revision:root:previous"));
         plan.assertion_effects[0].previous_content_witness =
             Some(ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap());
@@ -1751,6 +2001,127 @@ mod tests {
                 .count()
                 >= 2
         );
+    }
+
+    #[test]
+    fn typed_finalizer_rejects_duplicate_stable_ids_and_revision_gaps() {
+        let root = tempfile::tempdir().unwrap();
+        let seed = plan(root.path());
+        let V6Record::PlannedAssertion(first) = decode_v6_record(seed.append_jsonl.trim()).unwrap()
+        else {
+            unreachable!()
+        };
+        let mut duplicate = first.clone();
+        duplicate.id = id("revision:root:duplicate");
+        duplicate.content_witness = zero_witness();
+        duplicate = rehash_assertion(duplicate);
+        let duplicate_error = finalize_transaction(
+            root.path(),
+            &IntentSetTransactionDraft {
+                operation: IntentSetTransactionOperation::AddRoot,
+                source: Vec::new(),
+                append_records: vec![
+                    V6Record::PlannedAssertion(first.clone()),
+                    V6Record::PlannedAssertion(duplicate),
+                ],
+                basis_source: None,
+                basis_records: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            duplicate_error
+                .message
+                .contains("duplicate assertion identity")
+        );
+
+        let source = format!("{}\n", serde_json::to_string(&first).unwrap()).into_bytes();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        fs::write(&authority, &source).unwrap();
+        let mut gap = first;
+        gap.id = id("revision:root:3");
+        gap.revision = 3;
+        gap.content_witness = zero_witness();
+        gap = rehash_assertion(gap);
+        let gap_error = finalize_transaction(
+            root.path(),
+            &IntentSetTransactionDraft {
+                operation: IntentSetTransactionOperation::Replace,
+                source,
+                append_records: vec![V6Record::PlannedAssertion(gap)],
+                basis_source: None,
+                basis_records: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(gap_error.message.contains("revision is not contiguous"));
+    }
+
+    #[test]
+    fn predecessor_and_accepting_actor_mismatches_are_rejected() {
+        let _lock = test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let seed = plan(root.path());
+        let V6Record::PlannedAssertion(proposed) =
+            decode_v6_record(seed.append_jsonl.trim()).unwrap()
+        else {
+            unreachable!()
+        };
+        let source = format!("{}\n", serde_json::to_string(&proposed).unwrap()).into_bytes();
+        let authority = root.path().join(DEFAULT_V6_AUTHORITY);
+        fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        fs::write(&authority, &source).unwrap();
+        let mut accepted = proposed.clone();
+        accepted.id = id("revision:root:2");
+        accepted.revision = 2;
+        accepted.lifecycle = AssertionLifecycle::Accepted;
+        accepted.lifecycle_decision =
+            Some(decision(AssertionLifecycleDecisionKind::Acceptance, None));
+        accepted.content_witness = zero_witness();
+        accepted = rehash_assertion(accepted);
+        let plan = finalize_transaction(
+            root.path(),
+            &IntentSetTransactionDraft {
+                operation: IntentSetTransactionOperation::Replace,
+                source: source.clone(),
+                append_records: vec![V6Record::PlannedAssertion(accepted)],
+                basis_source: None,
+                basis_records: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let mut stale = plan.clone();
+        stale.assertion_effects[0].previous_content_witness =
+            Some(ContentWitness::new(format!("sha256:{}", "f".repeat(64))).unwrap());
+        let stale = finalize_plan(stale).unwrap();
+        let error = validate_effect_predecessors(&source, &authority, &stale).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
+
+        retain_plan(root.path(), &plan).unwrap();
+        record_decision(
+            root.path(),
+            &plan,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Accept,
+                actor: id("user:architect"),
+                reason: "reviewed".into(),
+                decided_at: id("2026-08-12T12:01:00Z"),
+            },
+        )
+        .unwrap();
+        let actor_error = apply_approved(
+            root.path(),
+            &plan,
+            &IntentSetApplyInput {
+                actor: id("user:different-architect"),
+                applied_at: id("2026-08-12T12:02:00Z"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(actor_error.kind, ErrorKind::Conflict);
+        assert!(actor_error.message.contains("accepting actor"));
     }
 
     #[test]

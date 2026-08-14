@@ -547,9 +547,11 @@ mod tests {
             ATOMIC_INTENT_WITHDRAWAL_SCHEMA_VERSION, AtomicIntentWithdrawalRequest,
             AtomicIntentWithdrawalSelection, apply_withdrawal, plan_withdrawal,
         },
+        intent_set_add_root::plan_add_root,
+        intent_set_replace::plan_replace,
         intent_set_transaction_gate::{
             DEFAULT_V6_AUTHORITY, IntentSetApplyInput, IntentSetDecisionInput, apply_approved,
-            record_decision, retain_plan,
+            finalize_plan, record_decision, retain_plan, validate_plan,
         },
     };
     use elements_schema::{
@@ -1235,7 +1237,7 @@ mod tests {
             effects
                 .iter()
                 .filter(|effect| {
-                    effect.operation == IntentSetEffectOperation::Supersede
+                    effect.operation == IntentSetEffectOperation::AppendRevision
                         && effect.assertion_id == transitional.assertion_id
                 })
                 .count(),
@@ -1244,7 +1246,7 @@ mod tests {
         let appended_root = effects
             .iter()
             .find(|effect| {
-                effect.operation == IntentSetEffectOperation::Append
+                effect.operation == IntentSetEffectOperation::AppendNew
                     && effect.assertion_id == baseline.assertions[0].assertion_id
             })
             .unwrap();
@@ -1542,5 +1544,93 @@ mod tests {
                 .count(),
             first.basis_records.len()
         );
+    }
+
+    #[test]
+    fn every_intent_set_planner_uses_the_shared_finalization_contract() {
+        let add_root_repository = crate::intent_set_add_root::tests::authority_root();
+        let add_root = plan_add_root(
+            add_root_repository.path(),
+            &crate::intent_set_add_root::tests::request(),
+        )
+        .unwrap();
+
+        let replace_repository = tempfile::tempdir().unwrap();
+        crate::intent_set_replace::tests::write_records(
+            &replace_repository,
+            &crate::intent_set_replace::tests::old_set(),
+        );
+        let replace = plan_replace(
+            replace_repository.path(),
+            &crate::intent_set_replace::tests::request(),
+        )
+        .unwrap();
+
+        let bootstrap_repository = tempfile::tempdir().unwrap();
+        let baseline = plan_from_observations(observations(), &request()).unwrap();
+        let actor = id("user:conformance-reviewer");
+        let attribution = AsBuiltBootstrapAttribution {
+            actor: actor.clone(),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            decided_at: id("2026-08-13T12:00:00Z"),
+            rationale: id("review:planner-conformance"),
+        };
+        let bootstrap =
+            plan_as_built_bootstrap(bootstrap_repository.path(), &baseline, &attribution)
+                .unwrap()
+                .v6_transaction;
+
+        let addition_repository = tempfile::tempdir().unwrap();
+        let mut directory_request = request();
+        directory_request.include_element_kinds = vec![id("directory")];
+        let directory_baseline =
+            plan_from_observations(scoped_observations(), &directory_request).unwrap();
+        apply_bootstrap(
+            addition_repository.path(),
+            &directory_baseline,
+            &attribution,
+            &actor,
+        );
+        let mut refinement_request = directory_request;
+        refinement_request.include_element_kinds =
+            vec![id("directory"), id("file"), id("function")];
+        let refinement =
+            plan_from_observations(scoped_observations(), &refinement_request).unwrap();
+        let addition =
+            plan_as_built_bootstrap(addition_repository.path(), &refinement, &attribution)
+                .unwrap()
+                .v6_transaction;
+
+        let plans = [add_root, replace, bootstrap, addition];
+        assert_eq!(
+            plans.iter().map(|plan| plan.operation).collect::<Vec<_>>(),
+            vec![
+                elements_schema::IntentSetTransactionOperation::AddRoot,
+                elements_schema::IntentSetTransactionOperation::Replace,
+                elements_schema::IntentSetTransactionOperation::Bootstrap,
+                elements_schema::IntentSetTransactionOperation::AsBuiltAddition,
+            ]
+        );
+        for plan in plans {
+            validate_plan(&plan).unwrap();
+            assert!(plan.append_jsonl.ends_with('\n'));
+            assert_eq!(
+                plan.assertion_effects
+                    .iter()
+                    .map(|effect| &effect.revision_id)
+                    .chain(
+                        plan.correspondence_effects
+                            .iter()
+                            .map(|effect| &effect.revision_id)
+                    )
+                    .collect::<std::collections::BTreeSet<_>>(),
+                plan.affected_revision_ids.iter().collect()
+            );
+
+            let mut malformed = plan.clone();
+            malformed.assertion_effects[0].revision_content_witness =
+                ContentWitness::new(format!("sha256:{}", "f".repeat(64))).unwrap();
+            assert!(finalize_plan(malformed).is_err());
+        }
     }
 }
