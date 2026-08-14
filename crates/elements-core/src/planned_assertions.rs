@@ -74,6 +74,162 @@ pub enum AssertionTransition {
     },
 }
 
+/// Typed commands understood by the planned-assertion lifecycle policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssertionLifecycleCommand {
+    Revise,
+    Accept,
+    Defer,
+    Reject,
+    Withdraw,
+    NotApplicable,
+    Replace,
+    Supersede,
+}
+
+/// Every lifecycle represented by the planned-assertion state machine.
+pub const ASSERTION_LIFECYCLES: [AssertionLifecycle; 6] = [
+    AssertionLifecycle::Proposed,
+    AssertionLifecycle::Accepted,
+    AssertionLifecycle::Deferred,
+    AssertionLifecycle::Withdrawn,
+    AssertionLifecycle::NotApplicable,
+    AssertionLifecycle::Superseded,
+];
+
+/// Every typed command represented by the planned-assertion state machine.
+pub const ASSERTION_LIFECYCLE_COMMANDS: [AssertionLifecycleCommand; 8] = [
+    AssertionLifecycleCommand::Revise,
+    AssertionLifecycleCommand::Accept,
+    AssertionLifecycleCommand::Defer,
+    AssertionLifecycleCommand::Reject,
+    AssertionLifecycleCommand::Withdraw,
+    AssertionLifecycleCommand::NotApplicable,
+    AssertionLifecycleCommand::Replace,
+    AssertionLifecycleCommand::Supersede,
+];
+
+#[allow(clippy::unnecessary_wraps)]
+const fn allowed_policy(
+    next_lifecycle: AssertionLifecycle,
+    decision_kind: Option<AssertionLifecycleDecisionKind>,
+    requires_replacement_assertion_id: bool,
+) -> Result<AssertionLifecyclePolicy, InvalidAssertionLifecycleTransition> {
+    Ok(AssertionLifecyclePolicy {
+        next_lifecycle,
+        decision_kind,
+        terminal: is_terminal(next_lifecycle),
+        requires_replacement_assertion_id,
+    })
+}
+
+const fn invalid_policy(
+    current_lifecycle: AssertionLifecycle,
+    command: AssertionLifecycleCommand,
+) -> Result<AssertionLifecyclePolicy, InvalidAssertionLifecycleTransition> {
+    Err(InvalidAssertionLifecycleTransition {
+        current_lifecycle,
+        command,
+    })
+}
+
+/// The exact result and decision requirements of an allowed lifecycle command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct AssertionLifecyclePolicy {
+    pub next_lifecycle: AssertionLifecycle,
+    pub decision_kind: Option<AssertionLifecycleDecisionKind>,
+    pub terminal: bool,
+    pub requires_replacement_assertion_id: bool,
+}
+
+/// Typed explanation for a command rejected by the lifecycle policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct InvalidAssertionLifecycleTransition {
+    pub current_lifecycle: AssertionLifecycle,
+    pub command: AssertionLifecycleCommand,
+}
+
+/// Returns the canonical result for one planned-assertion lifecycle command.
+///
+/// This is the only transition matrix for planned assertions. Authoring and
+/// retained-history validation both consume this policy.
+///
+/// # Errors
+/// Returns [`InvalidAssertionLifecycleTransition`] when the command is not
+/// allowed from the supplied current lifecycle.
+pub const fn assertion_lifecycle_policy(
+    current_lifecycle: AssertionLifecycle,
+    command: AssertionLifecycleCommand,
+) -> Result<AssertionLifecyclePolicy, InvalidAssertionLifecycleTransition> {
+    match command {
+        AssertionLifecycleCommand::Revise => match current_lifecycle {
+            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred => {
+                allowed_policy(AssertionLifecycle::Proposed, None, false)
+            }
+            _ => invalid_policy(current_lifecycle, command),
+        },
+        AssertionLifecycleCommand::Accept => match current_lifecycle {
+            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred => allowed_policy(
+                AssertionLifecycle::Accepted,
+                Some(AssertionLifecycleDecisionKind::Acceptance),
+                false,
+            ),
+            _ => invalid_policy(current_lifecycle, command),
+        },
+        AssertionLifecycleCommand::Defer => match current_lifecycle {
+            AssertionLifecycle::Proposed => {
+                allowed_policy(AssertionLifecycle::Deferred, None, false)
+            }
+            _ => invalid_policy(current_lifecycle, command),
+        },
+        AssertionLifecycleCommand::Reject => match current_lifecycle {
+            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred => allowed_policy(
+                AssertionLifecycle::Withdrawn,
+                Some(AssertionLifecycleDecisionKind::Withdrawal),
+                false,
+            ),
+            _ => invalid_policy(current_lifecycle, command),
+        },
+        AssertionLifecycleCommand::Withdraw => match current_lifecycle {
+            AssertionLifecycle::Accepted => allowed_policy(
+                AssertionLifecycle::Withdrawn,
+                Some(AssertionLifecycleDecisionKind::Withdrawal),
+                false,
+            ),
+            _ => invalid_policy(current_lifecycle, command),
+        },
+        AssertionLifecycleCommand::NotApplicable => match current_lifecycle {
+            AssertionLifecycle::Proposed
+            | AssertionLifecycle::Deferred
+            | AssertionLifecycle::Accepted => allowed_policy(
+                AssertionLifecycle::NotApplicable,
+                Some(AssertionLifecycleDecisionKind::NotApplicable),
+                false,
+            ),
+            _ => invalid_policy(current_lifecycle, command),
+        },
+        AssertionLifecycleCommand::Replace => match current_lifecycle {
+            AssertionLifecycle::Proposed
+            | AssertionLifecycle::Deferred
+            | AssertionLifecycle::Accepted => allowed_policy(
+                AssertionLifecycle::Withdrawn,
+                Some(AssertionLifecycleDecisionKind::Replacement),
+                true,
+            ),
+            _ => invalid_policy(current_lifecycle, command),
+        },
+        AssertionLifecycleCommand::Supersede => match current_lifecycle {
+            AssertionLifecycle::Accepted => allowed_policy(
+                AssertionLifecycle::Superseded,
+                Some(AssertionLifecycleDecisionKind::Supersession),
+                true,
+            ),
+            _ => invalid_policy(current_lifecycle, command),
+        },
+    }
+}
+
 impl AssertionTransition {
     /// Stable operation name used in previews and audit responses.
     #[must_use]
@@ -87,6 +243,21 @@ impl AssertionTransition {
             Self::NotApplicable(_) => "not_applicable",
             Self::Replace { .. } => "replace",
             Self::Supersede { .. } => "supersede",
+        }
+    }
+
+    /// Returns the canonical policy command represented by this domain value.
+    #[must_use]
+    pub const fn lifecycle_command(&self) -> AssertionLifecycleCommand {
+        match self {
+            Self::Revise(_) => AssertionLifecycleCommand::Revise,
+            Self::Accept(_) => AssertionLifecycleCommand::Accept,
+            Self::Defer { .. } => AssertionLifecycleCommand::Defer,
+            Self::Reject(_) => AssertionLifecycleCommand::Reject,
+            Self::Withdraw(_) => AssertionLifecycleCommand::Withdraw,
+            Self::NotApplicable(_) => AssertionLifecycleCommand::NotApplicable,
+            Self::Replace { .. } => AssertionLifecycleCommand::Replace,
+            Self::Supersede { .. } => AssertionLifecycleCommand::Supersede,
         }
     }
 }
@@ -245,7 +416,14 @@ impl RetainedAssertions {
             )
         })?;
         self.reject_revision_collision(&attribution.revision_id)?;
-        validate_transition(previous, &transition)?;
+        let policy = assertion_lifecycle_policy(previous.lifecycle, transition.lifecycle_command())
+            .map_err(|error| {
+                invalid(format!(
+                    "operation {} is invalid from lifecycle {:?}",
+                    transition.operation(),
+                    error.current_lifecycle
+                ))
+            })?;
         let mut candidate = previous.clone();
         candidate.id = attribution.revision_id;
         candidate.revision = candidate
@@ -258,66 +436,43 @@ impl RetainedAssertions {
         candidate.lifecycle_decision = None;
         match transition {
             AssertionTransition::Revise(revision) => {
-                candidate.lifecycle = AssertionLifecycle::Proposed;
+                candidate.lifecycle = policy.next_lifecycle;
                 candidate.applicability = revision.applicability;
                 candidate.rationale = revision.rationale;
                 candidate.target = revision.target;
                 candidate.realization_work_refs = revision.realization_work_refs;
             }
-            AssertionTransition::Accept(decision) => {
-                candidate.lifecycle = AssertionLifecycle::Accepted;
-                candidate.lifecycle_decision = Some(lifecycle_decision(
-                    decision,
-                    AssertionLifecycleDecisionKind::Acceptance,
-                    &attribution.recorded_at,
-                    None,
-                ));
-            }
             AssertionTransition::Defer { rationale } => {
-                candidate.lifecycle = AssertionLifecycle::Deferred;
+                candidate.lifecycle = policy.next_lifecycle;
                 candidate.rationale = rationale;
             }
-            AssertionTransition::Reject(decision) | AssertionTransition::Withdraw(decision) => {
-                candidate.lifecycle = AssertionLifecycle::Withdrawn;
-                candidate.lifecycle_decision = Some(lifecycle_decision(
+            AssertionTransition::Accept(decision)
+            | AssertionTransition::Reject(decision)
+            | AssertionTransition::Withdraw(decision)
+            | AssertionTransition::NotApplicable(decision) => {
+                apply_policy_decision(
+                    &mut candidate,
+                    policy,
                     decision,
-                    AssertionLifecycleDecisionKind::Withdrawal,
                     &attribution.recorded_at,
                     None,
-                ));
-            }
-            AssertionTransition::NotApplicable(decision) => {
-                candidate.lifecycle = AssertionLifecycle::NotApplicable;
-                candidate.lifecycle_decision = Some(lifecycle_decision(
-                    decision,
-                    AssertionLifecycleDecisionKind::NotApplicable,
-                    &attribution.recorded_at,
-                    None,
-                ));
+                )?;
             }
             AssertionTransition::Replace {
                 decision,
                 replacement_assertion_id,
-            } => {
-                candidate.lifecycle = AssertionLifecycle::Withdrawn;
-                candidate.lifecycle_decision = Some(lifecycle_decision(
-                    decision,
-                    AssertionLifecycleDecisionKind::Replacement,
-                    &attribution.recorded_at,
-                    Some(replacement_assertion_id),
-                ));
             }
-            AssertionTransition::Supersede {
+            | AssertionTransition::Supersede {
                 decision,
                 replacement_assertion_id,
             } => {
-                candidate.lifecycle = AssertionLifecycle::Superseded;
-                candidate.lifecycle_decision = Some(lifecycle_decision(
+                apply_policy_decision(
+                    &mut candidate,
+                    policy,
                     decision,
-                    AssertionLifecycleDecisionKind::Supersession,
                     &attribution.recorded_at,
                     Some(replacement_assertion_id),
-                ));
+                )?;
             }
         }
         finalize(candidate)
@@ -430,42 +585,6 @@ pub fn match_applicability(
     outcome
 }
 
-fn validate_transition(
-    record: &PlannedArchitectureAssertion,
-    transition: &AssertionTransition,
-) -> Result<(), DomainError> {
-    let valid = match transition {
-        AssertionTransition::Revise(_) | AssertionTransition::Accept(_) => matches!(
-            record.lifecycle,
-            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred
-        ),
-        AssertionTransition::Defer { .. } => record.lifecycle == AssertionLifecycle::Proposed,
-        AssertionTransition::Reject(_) => matches!(
-            record.lifecycle,
-            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred
-        ),
-        AssertionTransition::Withdraw(_) | AssertionTransition::Supersede { .. } => {
-            record.lifecycle == AssertionLifecycle::Accepted
-        }
-        AssertionTransition::Replace { .. } => matches!(
-            record.lifecycle,
-            AssertionLifecycle::Proposed
-                | AssertionLifecycle::Deferred
-                | AssertionLifecycle::Accepted
-        ),
-        AssertionTransition::NotApplicable(_) => !is_terminal(record.lifecycle),
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "operation {} is invalid from lifecycle {:?}",
-            transition.operation(),
-            record.lifecycle
-        )))
-    }
-}
-
 fn validate_history(history: &[PlannedArchitectureAssertion]) -> Result<(), DomainError> {
     let Some(first) = history.first() else {
         return Ok(());
@@ -487,32 +606,10 @@ fn validate_history(history: &[PlannedArchitectureAssertion]) -> Result<(), Doma
                 current.revision
             )));
         }
-        let legal = match previous.lifecycle {
-            AssertionLifecycle::Proposed => matches!(
-                current.lifecycle,
-                AssertionLifecycle::Proposed
-                    | AssertionLifecycle::Accepted
-                    | AssertionLifecycle::Deferred
-                    | AssertionLifecycle::Withdrawn
-                    | AssertionLifecycle::NotApplicable
-            ),
-            AssertionLifecycle::Deferred => matches!(
-                current.lifecycle,
-                AssertionLifecycle::Proposed
-                    | AssertionLifecycle::Accepted
-                    | AssertionLifecycle::Withdrawn
-                    | AssertionLifecycle::NotApplicable
-            ),
-            AssertionLifecycle::Accepted => matches!(
-                current.lifecycle,
-                AssertionLifecycle::Withdrawn
-                    | AssertionLifecycle::NotApplicable
-                    | AssertionLifecycle::Superseded
-            ),
-            AssertionLifecycle::Withdrawn
-            | AssertionLifecycle::NotApplicable
-            | AssertionLifecycle::Superseded => false,
-        };
+        let legal = ASSERTION_LIFECYCLE_COMMANDS.iter().any(|command| {
+            assertion_lifecycle_policy(previous.lifecycle, *command)
+                .is_ok_and(|policy| policy.next_lifecycle == current.lifecycle)
+        });
         if !legal {
             return Err(conflict(format!(
                 "planned assertion {:?} has illegal lifecycle transition {:?} -> {:?}",
@@ -567,6 +664,33 @@ fn lifecycle_decision(
         rationale: decision.rationale,
         replacement_assertion_id,
     }
+}
+
+fn apply_policy_decision(
+    candidate: &mut PlannedArchitectureAssertion,
+    policy: AssertionLifecyclePolicy,
+    decision: ReviewAttribution,
+    decided_at: &V6Identity,
+    replacement_assertion_id: Option<V6Identity>,
+) -> Result<(), DomainError> {
+    if policy.requires_replacement_assertion_id != replacement_assertion_id.is_some() {
+        return Err(invalid(
+            "lifecycle policy replacement identity requirement was not satisfied",
+        ));
+    }
+    let Some(decision_kind) = policy.decision_kind else {
+        return Err(invalid(
+            "lifecycle policy does not require a decision attribution",
+        ));
+    };
+    candidate.lifecycle = policy.next_lifecycle;
+    candidate.lifecycle_decision = Some(lifecycle_decision(
+        decision,
+        decision_kind,
+        decided_at,
+        replacement_assertion_id,
+    ));
+    Ok(())
 }
 
 fn zero_witness() -> ContentWitness {
@@ -646,6 +770,196 @@ mod tests {
             actor: identity("user:reviewer"),
             authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
             rationale: identity("Reviewed architecture decision"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lifecycle_policy_covers_every_state_and_command_exactly() {
+        type Expected = Option<(
+            AssertionLifecycle,
+            Option<AssertionLifecycleDecisionKind>,
+            bool,
+            bool,
+        )>;
+
+        let expected: [(AssertionLifecycle, [Expected; 8]); 6] = [
+            (
+                AssertionLifecycle::Proposed,
+                [
+                    Some((AssertionLifecycle::Proposed, None, false, false)),
+                    Some((
+                        AssertionLifecycle::Accepted,
+                        Some(AssertionLifecycleDecisionKind::Acceptance),
+                        false,
+                        false,
+                    )),
+                    Some((AssertionLifecycle::Deferred, None, false, false)),
+                    Some((
+                        AssertionLifecycle::Withdrawn,
+                        Some(AssertionLifecycleDecisionKind::Withdrawal),
+                        true,
+                        false,
+                    )),
+                    None,
+                    Some((
+                        AssertionLifecycle::NotApplicable,
+                        Some(AssertionLifecycleDecisionKind::NotApplicable),
+                        true,
+                        false,
+                    )),
+                    Some((
+                        AssertionLifecycle::Withdrawn,
+                        Some(AssertionLifecycleDecisionKind::Replacement),
+                        true,
+                        true,
+                    )),
+                    None,
+                ],
+            ),
+            (
+                AssertionLifecycle::Accepted,
+                [
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some((
+                        AssertionLifecycle::Withdrawn,
+                        Some(AssertionLifecycleDecisionKind::Withdrawal),
+                        true,
+                        false,
+                    )),
+                    Some((
+                        AssertionLifecycle::NotApplicable,
+                        Some(AssertionLifecycleDecisionKind::NotApplicable),
+                        true,
+                        false,
+                    )),
+                    Some((
+                        AssertionLifecycle::Withdrawn,
+                        Some(AssertionLifecycleDecisionKind::Replacement),
+                        true,
+                        true,
+                    )),
+                    Some((
+                        AssertionLifecycle::Superseded,
+                        Some(AssertionLifecycleDecisionKind::Supersession),
+                        true,
+                        true,
+                    )),
+                ],
+            ),
+            (
+                AssertionLifecycle::Deferred,
+                [
+                    Some((AssertionLifecycle::Proposed, None, false, false)),
+                    Some((
+                        AssertionLifecycle::Accepted,
+                        Some(AssertionLifecycleDecisionKind::Acceptance),
+                        false,
+                        false,
+                    )),
+                    None,
+                    Some((
+                        AssertionLifecycle::Withdrawn,
+                        Some(AssertionLifecycleDecisionKind::Withdrawal),
+                        true,
+                        false,
+                    )),
+                    None,
+                    Some((
+                        AssertionLifecycle::NotApplicable,
+                        Some(AssertionLifecycleDecisionKind::NotApplicable),
+                        true,
+                        false,
+                    )),
+                    Some((
+                        AssertionLifecycle::Withdrawn,
+                        Some(AssertionLifecycleDecisionKind::Replacement),
+                        true,
+                        true,
+                    )),
+                    None,
+                ],
+            ),
+            (
+                AssertionLifecycle::Withdrawn,
+                [None, None, None, None, None, None, None, None],
+            ),
+            (
+                AssertionLifecycle::NotApplicable,
+                [None, None, None, None, None, None, None, None],
+            ),
+            (
+                AssertionLifecycle::Superseded,
+                [None, None, None, None, None, None, None, None],
+            ),
+        ];
+
+        let mut combinations = 0;
+        for (current_lifecycle, expected_commands) in expected {
+            for (command, expected) in ASSERTION_LIFECYCLE_COMMANDS
+                .into_iter()
+                .zip(expected_commands)
+            {
+                combinations += 1;
+                let actual = assertion_lifecycle_policy(current_lifecycle, command);
+                match expected {
+                    Some((next_lifecycle, decision_kind, terminal, replacement)) => {
+                        assert_eq!(
+                            actual,
+                            Ok(AssertionLifecyclePolicy {
+                                next_lifecycle,
+                                decision_kind,
+                                terminal,
+                                requires_replacement_assertion_id: replacement,
+                            }),
+                            "unexpected policy for {current_lifecycle:?} + {command:?}"
+                        );
+                    }
+                    None => assert_eq!(
+                        actual,
+                        Err(InvalidAssertionLifecycleTransition {
+                            current_lifecycle,
+                            command,
+                        }),
+                        "unexpectedly allowed {current_lifecycle:?} + {command:?}"
+                    ),
+                }
+            }
+        }
+        assert_eq!(combinations, 6 * 8);
+    }
+
+    #[test]
+    fn imported_history_edges_agree_with_the_canonical_policy() {
+        let base = RetainedAssertions::default()
+            .preview_proposal(
+                attribution("assertion-revision:edge:1", "user:author"),
+                proposal(),
+            )
+            .unwrap();
+        for previous_lifecycle in ASSERTION_LIFECYCLES {
+            for next_lifecycle in ASSERTION_LIFECYCLES {
+                let policy_allows_edge = ASSERTION_LIFECYCLE_COMMANDS.iter().any(|command| {
+                    assertion_lifecycle_policy(previous_lifecycle, *command)
+                        .is_ok_and(|policy| policy.next_lifecycle == next_lifecycle)
+                });
+
+                let mut previous = base.clone();
+                previous.lifecycle = previous_lifecycle;
+                previous.revision = 1;
+                let mut current = base.clone();
+                current.lifecycle = next_lifecycle;
+                current.revision = 2;
+
+                assert_eq!(
+                    validate_history(&[previous, current]).is_ok(),
+                    policy_allows_edge,
+                    "history validation disagrees for {previous_lifecycle:?} -> {next_lifecycle:?}"
+                );
+            }
         }
     }
 
