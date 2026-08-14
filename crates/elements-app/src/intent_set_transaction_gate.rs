@@ -42,6 +42,10 @@ pub const DEFAULT_INTENT_SET_TRANSACTION_LEDGER: &str =
     ".elements/elements.intent-set-transactions.jsonl";
 pub const INTENT_SET_TRANSACTION_SCHEMA_VERSION: &str =
     elements_schema::INTENT_SET_TRANSACTION_PLAN_SCHEMA_VERSION;
+pub(crate) const LEGACY_TRANSACTION_PLAN_SCHEMA_VERSION: &str =
+    "elements.intent_set_transaction_plan/1.0";
+pub(crate) const LEGACY_TRANSACTION_LEDGER_SCHEMA_VERSION: &str =
+    "elements.intent_set_transaction_ledger/1.0";
 
 #[cfg(test)]
 static SIMULATE_RECEIPT_WRITE_FAILURE: AtomicBool = AtomicBool::new(false);
@@ -660,7 +664,7 @@ pub fn audit(repository_root: &Path) -> Result<IntentSetTransactionAudit, Machin
     audit_records(records)
 }
 
-pub(crate) fn audit_records(
+fn audit_records(
     records: Vec<IntentSetTransactionLedgerRecord>,
 ) -> Result<IntentSetTransactionAudit, MachineError> {
     let plans = records
@@ -675,6 +679,18 @@ pub(crate) fn audit_records(
         .iter()
         .filter(|record| matches!(record, IntentSetTransactionLedgerRecord::Receipt(_)))
         .count();
+    validate_ledger_lineage(&records)?;
+    Ok(IntentSetTransactionAudit {
+        records,
+        plan_count: plans,
+        decision_count: decisions,
+        receipt_count: receipts,
+    })
+}
+
+fn validate_ledger_lineage(
+    records: &[IntentSetTransactionLedgerRecord],
+) -> Result<(), MachineError> {
     for receipt in records.iter().filter_map(|record| match record {
         IntentSetTransactionLedgerRecord::Receipt(receipt) => Some(receipt),
         _ => None,
@@ -726,12 +742,7 @@ pub(crate) fn audit_records(
             return Err(conflict("intent-set receipt does not match its plan"));
         }
     }
-    Ok(IntentSetTransactionAudit {
-        records,
-        plan_count: plans,
-        decision_count: decisions,
-        receipt_count: receipts,
-    })
+    Ok(())
 }
 
 fn canonical_v6_append(records: &[V6Record]) -> Result<String, MachineError> {
@@ -1388,21 +1399,372 @@ fn load_ledger(path: &Path) -> Result<Vec<IntentSetTransactionLedgerRecord>, Mac
             "intent-set transaction ledger is not UTF-8: {error}"
         ))
     })?;
-    text.lines()
+    let records = text
+        .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let record = serde_json::from_str::<IntentSetTransactionLedgerRecord>(line).map_err(
-                |error| invalid(format!("decode intent-set transaction ledger: {error}")),
-            )?;
-            validate_ledger_record(&record)?;
-            Ok(record)
-        })
-        .collect()
+        .map(decode_ledger_record)
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_ledger_lineage(&records)?;
+    Ok(records)
 }
 
-pub(crate) fn validate_ledger_record(
-    record: &IntentSetTransactionLedgerRecord,
+fn decode_ledger_record(line: &str) -> Result<IntentSetTransactionLedgerRecord, MachineError> {
+    if line.len() > INTENT_SET_TRANSACTION_MAX_LEDGER_RECORD_BYTES {
+        return Err(invalid("intent-set transaction ledger record is oversized"));
+    }
+    let raw: serde_json::Value = serde_json::from_str(line)
+        .map_err(|error| invalid(format!("decode intent-set transaction ledger: {error}")))?;
+    let object = raw
+        .as_object()
+        .ok_or_else(|| invalid("intent-set transaction ledger record is not an object"))?;
+    let record_type = object
+        .get("record_type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid("intent-set transaction record_type is missing"))?;
+    let schema_version = object
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid("intent-set transaction schema_version is missing"))?;
+    let current_schema = match record_type {
+        "plan" => INTENT_SET_TRANSACTION_SCHEMA_VERSION,
+        "decision" | "receipt" => INTENT_SET_TRANSACTION_LEDGER_SCHEMA_VERSION,
+        _ => return Err(invalid("unknown intent-set transaction record type")),
+    };
+    if schema_version == current_schema {
+        let record = serde_json::from_value(raw)
+            .map_err(|error| invalid(format!("decode intent-set transaction ledger: {error}")))?;
+        validate_ledger_record(&record)?;
+        return Ok(record);
+    }
+    match (record_type, schema_version) {
+        ("plan", LEGACY_TRANSACTION_PLAN_SCHEMA_VERSION) => decode_legacy_plan(raw),
+        ("decision", LEGACY_TRANSACTION_LEDGER_SCHEMA_VERSION) => {
+            let record: IntentSetTransactionLedgerRecord = serde_json::from_value(raw)
+                .map_err(|error| invalid(format!("decode legacy transaction decision: {error}")))?;
+            let IntentSetTransactionLedgerRecord::Decision(decision) = &record else {
+                unreachable!()
+            };
+            validate_legacy_decision(decision)?;
+            Ok(record)
+        }
+        ("receipt", LEGACY_TRANSACTION_LEDGER_SCHEMA_VERSION) => {
+            let record: IntentSetTransactionLedgerRecord = serde_json::from_value(raw)
+                .map_err(|error| invalid(format!("decode legacy transaction receipt: {error}")))?;
+            let IntentSetTransactionLedgerRecord::Receipt(receipt) = &record else {
+                unreachable!()
+            };
+            validate_legacy_receipt(receipt)?;
+            Ok(record)
+        }
+        _ => Err(invalid(format!(
+            "unsupported intent-set transaction schema {schema_version}"
+        ))),
+    }
+}
+
+fn decode_legacy_plan(
+    mut raw: serde_json::Value,
+) -> Result<IntentSetTransactionLedgerRecord, MachineError> {
+    validate_raw_record_witness(
+        &raw,
+        "plan_digest",
+        b"elements.intent-set-transaction-plan/1\0",
+        true,
+    )?;
+    let original_digest = raw
+        .get("plan_digest")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid("legacy transaction plan digest is missing"))?;
+    let original_digest = ContentWitness::new(original_digest)
+        .map_err(|error| invalid(format!("legacy transaction plan digest: {error}")))?;
+    let object = raw
+        .as_object_mut()
+        .expect("legacy transaction plan was already checked as an object");
+    object.insert(
+        "schema_version".into(),
+        serde_json::Value::String(INTENT_SET_TRANSACTION_SCHEMA_VERSION.into()),
+    );
+    normalize_legacy_effects(object, "assertion_effects")?;
+    normalize_legacy_effects(object, "correspondence_effects")?;
+    let record: IntentSetTransactionLedgerRecord = serde_json::from_value(raw)
+        .map_err(|error| invalid(format!("decode legacy transaction plan: {error}")))?;
+    let IntentSetTransactionLedgerRecord::Plan(mut plan) = record else {
+        unreachable!()
+    };
+    plan.schema_version = LEGACY_TRANSACTION_PLAN_SCHEMA_VERSION.into();
+    plan.plan_digest = original_digest;
+    validate_legacy_plan(&plan)?;
+    Ok(IntentSetTransactionLedgerRecord::Plan(plan))
+}
+
+fn normalize_legacy_effects(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
 ) -> Result<(), MachineError> {
+    let effects = object
+        .get_mut(field)
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| invalid(format!("legacy transaction {field} are missing")))?;
+    for effect in effects {
+        let effect = effect
+            .as_object_mut()
+            .ok_or_else(|| invalid(format!("legacy transaction {field} entry is not an object")))?;
+        let operation = effect
+            .get("operation")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid(format!("legacy transaction {field} operation is missing")))?;
+        let has_revision = effect.contains_key("previous_revision_id");
+        let has_witness = effect.contains_key("previous_content_witness");
+        if has_revision != has_witness {
+            return Err(invalid(format!(
+                "legacy transaction {field} predecessor witness is incomplete"
+            )));
+        }
+        let normalized = match operation {
+            "append" | "replace" | "retire" | "supersede" | "clear" if has_revision => {
+                "append_revision"
+            }
+            "append" => "append_new",
+            "replace" | "retire" | "supersede" | "clear" => {
+                return Err(invalid(format!(
+                    "legacy transaction {field} {operation} effect lacks a predecessor"
+                )));
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "unknown legacy transaction effect operation {operation}"
+                )));
+            }
+        };
+        effect.insert(
+            "operation".into(),
+            serde_json::Value::String(normalized.into()),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)] // The legacy plan is checked as one exact provenance envelope.
+fn validate_legacy_plan(plan: &IntentSetTransactionPlan) -> Result<(), MachineError> {
+    if plan.schema_version != LEGACY_TRANSACTION_PLAN_SCHEMA_VERSION
+        || plan.assertion_effects.is_empty()
+        || plan.assertion_effects.len() > INTENT_SET_TRANSACTION_MAX_ASSERTION_EFFECTS
+        || plan.correspondence_effects.len() > INTENT_SET_TRANSACTION_MAX_CORRESPONDENCE_EFFECTS
+        || plan.affected_revision_ids.len() > INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS
+        || plan.append_jsonl.is_empty()
+        || !plan.append_jsonl.ends_with('\n')
+        || plan.append_jsonl.len() > INTENT_SET_TRANSACTION_MAX_ENCODED_APPEND_BYTES
+    {
+        return Err(invalid(
+            "legacy transaction plan shape or bounds are invalid",
+        ));
+    }
+    if serde_json::to_vec(plan)
+        .map_err(|error| internal(format!("encode legacy transaction plan: {error}")))?
+        .len()
+        > INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES
+    {
+        return Err(invalid(
+            "legacy transaction plan exceeds encoded-byte bound",
+        ));
+    }
+    let expected_revision_ids = plan
+        .assertion_effects
+        .iter()
+        .map(|effect| effect.revision_id.to_string())
+        .chain(
+            plan.correspondence_effects
+                .iter()
+                .map(|effect| effect.revision_id.to_string()),
+        )
+        .collect::<BTreeSet<_>>();
+    let affected_revision_ids = plan
+        .affected_revision_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>();
+    if expected_revision_ids.len() != plan.affected_revision_ids.len()
+        || expected_revision_ids != affected_revision_ids
+    {
+        return Err(invalid(
+            "legacy transaction affected revisions do not match its effects",
+        ));
+    }
+
+    let records = plan
+        .append_jsonl
+        .lines()
+        .map(|line| decode_v6_record(line).map_err(|error| invalid(error.to_string())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut assertions = BTreeMap::new();
+    let mut correspondences = BTreeMap::new();
+    for record in records {
+        match record {
+            V6Record::PlannedAssertion(assertion) => {
+                if assertions
+                    .insert(
+                        assertion.id.to_string(),
+                        (
+                            assertion.assertion_id.to_string(),
+                            assertion.content_witness.to_string(),
+                        ),
+                    )
+                    .is_some()
+                {
+                    return Err(invalid("legacy transaction append repeats a revision"));
+                }
+            }
+            V6Record::Correspondence(correspondence) => {
+                if correspondences
+                    .insert(
+                        correspondence.revision_id.to_string(),
+                        (
+                            correspondence.correspondence_id.to_string(),
+                            correspondence.planned_assertion_id.to_string(),
+                            correspondence.content_witness.to_string(),
+                        ),
+                    )
+                    .is_some()
+                {
+                    return Err(invalid("legacy transaction append repeats a revision"));
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "legacy transaction append has an unsupported record",
+                ));
+            }
+        }
+    }
+    if assertions.len() != plan.assertion_effects.len()
+        || correspondences.len() != plan.correspondence_effects.len()
+    {
+        return Err(invalid(
+            "legacy transaction append does not exactly match its effects",
+        ));
+    }
+    for effect in &plan.assertion_effects {
+        if !matches!(
+            effect.operation,
+            IntentSetEffectOperation::AppendNew | IntentSetEffectOperation::AppendRevision
+        ) || assertions.get(effect.revision_id.as_str())
+            != Some(&(
+                effect.assertion_id.to_string(),
+                effect.revision_content_witness.to_string(),
+            ))
+        {
+            return Err(invalid(
+                "legacy transaction assertion effect does not match its append",
+            ));
+        }
+    }
+    for effect in &plan.correspondence_effects {
+        if !matches!(
+            effect.operation,
+            IntentSetEffectOperation::AppendNew | IntentSetEffectOperation::AppendRevision
+        ) || correspondences.get(effect.revision_id.as_str())
+            != Some(&(
+                effect.correspondence_id.to_string(),
+                effect.planned_assertion_id.to_string(),
+                effect.revision_content_witness.to_string(),
+            ))
+        {
+            return Err(invalid(
+                "legacy transaction correspondence effect does not match its append",
+            ));
+        }
+    }
+    validate_legacy_basis_append(plan)
+}
+
+fn validate_legacy_basis_append(plan: &IntentSetTransactionPlan) -> Result<(), MachineError> {
+    if plan.basis_append_jsonl.is_empty() {
+        if plan.basis_source_content_witness.is_some() {
+            return Err(invalid("legacy transaction basis provenance is partial"));
+        }
+        return Ok(());
+    }
+    if plan.basis_source_content_witness.is_none() || !plan.basis_append_jsonl.ends_with('\n') {
+        return Err(invalid("legacy transaction basis provenance is incomplete"));
+    }
+    let affected = plan
+        .affected_revision_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>();
+    let mut basis_ids = BTreeSet::new();
+    for line in plan.basis_append_jsonl.lines() {
+        let basis = decode_assertion_basis_record(line).map_err(invalid)?;
+        if !affected.contains(basis.assertion_revision_id.as_str())
+            || !basis_ids.insert(basis.id.to_string())
+        {
+            return Err(invalid(
+                "legacy transaction basis append does not match affected revisions",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_legacy_decision(decision: &IntentSetTransactionDecision) -> Result<(), MachineError> {
+    if decision.schema_version != LEGACY_TRANSACTION_LEDGER_SCHEMA_VERSION
+        || decision.reason.trim().is_empty()
+        || decision.actor.as_str().is_empty()
+        || !elements_schema::is_canonical_whole_second_utc_timestamp(decision.decided_at.as_str())
+        || decision_witness(decision)? != decision.record_witness
+    {
+        return Err(invalid("invalid legacy transaction decision"));
+    }
+    Ok(())
+}
+
+fn validate_legacy_receipt(receipt: &IntentSetTransactionReceipt) -> Result<(), MachineError> {
+    if receipt.schema_version != LEGACY_TRANSACTION_LEDGER_SCHEMA_VERSION
+        || receipt.actor.as_str().is_empty()
+        || !elements_schema::is_canonical_whole_second_utc_timestamp(receipt.applied_at.as_str())
+        || receipt.assertion_revision_ids.is_empty()
+            && receipt.correspondence_revision_ids.is_empty()
+        || receipt.affected_revision_ids.len()
+            != receipt.assertion_revision_ids.len() + receipt.correspondence_revision_ids.len()
+        || receipt_witness(receipt)? != receipt.record_witness
+    {
+        return Err(invalid("invalid legacy transaction receipt"));
+    }
+    Ok(())
+}
+
+fn validate_raw_record_witness(
+    raw: &serde_json::Value,
+    witness_field: &str,
+    domain: &[u8],
+    replace_with_zero: bool,
+) -> Result<(), MachineError> {
+    let expected = raw
+        .get(witness_field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid(format!("legacy transaction {witness_field} is missing")))?;
+    let mut projected = raw.clone();
+    let object = projected
+        .as_object_mut()
+        .ok_or_else(|| invalid("legacy transaction witness record is not an object"))?;
+    object.remove("record_type");
+    if replace_with_zero {
+        object.insert(
+            witness_field.into(),
+            serde_json::Value::String(format!("sha256:{}", "0".repeat(64))),
+        );
+    } else {
+        object.remove(witness_field);
+    }
+    if hash_canonical(domain, &projected)?.as_str() != expected {
+        return Err(invalid(format!(
+            "legacy transaction {witness_field} does not match content"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ledger_record(record: &IntentSetTransactionLedgerRecord) -> Result<(), MachineError> {
     validate_record_bound(record)?;
     match record {
         IntentSetTransactionLedgerRecord::Plan(plan) => validate_plan(plan),
@@ -1687,6 +2049,372 @@ mod tests {
         value.content_witness =
             compute_v6_content_witness(&V6Record::PlannedAssertion(value.clone())).unwrap();
         value
+    }
+
+    fn apply_transaction(
+        root: &Path,
+        plan: &IntentSetTransactionPlan,
+        decided_at: &str,
+        applied_at: &str,
+    ) {
+        retain_plan(root, plan).unwrap();
+        record_decision(
+            root,
+            plan,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Accept,
+                actor: id("user:architect"),
+                reason: "reviewed mixed-version transaction".into(),
+                decided_at: id(decided_at),
+            },
+        )
+        .unwrap();
+        apply_approved(
+            root,
+            plan,
+            &IntentSetApplyInput {
+                actor: id("user:architect"),
+                applied_at: id(applied_at),
+            },
+        )
+        .unwrap();
+    }
+
+    fn revision_plan(
+        root: &Path,
+        revision: u64,
+        lifecycle: AssertionLifecycle,
+        decision_kind: AssertionLifecycleDecisionKind,
+    ) -> IntentSetTransactionPlan {
+        let authority = root.join(DEFAULT_V6_AUTHORITY);
+        let source = fs::read(&authority).unwrap();
+        let previous = source
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| std::str::from_utf8(line).ok())
+            .filter_map(|line| decode_v6_record(line).ok())
+            .filter_map(|record| match record {
+                V6Record::PlannedAssertion(assertion) => Some(assertion),
+                _ => None,
+            })
+            .next_back()
+            .unwrap();
+        let mut next = previous;
+        next.id = id(&format!("revision:root:{revision}"));
+        next.revision = revision;
+        next.lifecycle = lifecycle;
+        next.lifecycle_decision = Some(decision(decision_kind, None));
+        next.recorded_at = id(&format!("2026-08-12T12:0{revision}:00Z"));
+        let next = rehash_assertion(next);
+        finalize_transaction(
+            root,
+            &IntentSetTransactionDraft {
+                operation: IntentSetTransactionOperation::Replace,
+                source,
+                append_records: vec![V6Record::PlannedAssertion(next)],
+                basis_source: None,
+                basis_records: Vec::new(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn set_raw_witness(
+        record: &mut serde_json::Value,
+        field: &str,
+        domain: &[u8],
+        replace_with_zero: bool,
+    ) -> String {
+        let mut projected = record.clone();
+        let object = projected.as_object_mut().unwrap();
+        object.remove("record_type");
+        if replace_with_zero {
+            object.insert(
+                field.into(),
+                serde_json::Value::String(format!("sha256:{}", "0".repeat(64))),
+            );
+        } else {
+            object.remove(field);
+        }
+        let witness = hash_canonical(domain, &projected).unwrap().to_string();
+        record[field] = serde_json::Value::String(witness.clone());
+        witness
+    }
+
+    fn encode_raw_records(records: &[serde_json::Value]) -> String {
+        let mut bytes = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut bytes, record).unwrap();
+            bytes.push(b'\n');
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn rewrite_completed_transactions_as_legacy(root: &Path, revision_operations: &[&str]) {
+        let path = ledger_path(root);
+        let mut records = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), revision_operations.len() * 3);
+        for (index, records) in records.chunks_exact_mut(3).enumerate() {
+            let [plan, decision, receipt] = records else {
+                unreachable!()
+            };
+            plan["schema_version"] =
+                serde_json::Value::String(LEGACY_TRANSACTION_PLAN_SCHEMA_VERSION.into());
+            for field in ["assertion_effects", "correspondence_effects"] {
+                for effect in plan[field].as_array_mut().unwrap() {
+                    let operation = match effect["operation"].as_str().unwrap() {
+                        "append_new" => "append",
+                        "append_revision" => revision_operations[index],
+                        unexpected => panic!("unexpected current operation {unexpected}"),
+                    };
+                    effect["operation"] = serde_json::Value::String(operation.into());
+                }
+            }
+            let plan_digest = set_raw_witness(
+                plan,
+                "plan_digest",
+                b"elements.intent-set-transaction-plan/1\0",
+                true,
+            );
+
+            decision["schema_version"] =
+                serde_json::Value::String(LEGACY_TRANSACTION_LEDGER_SCHEMA_VERSION.into());
+            decision["plan_digest"] = serde_json::Value::String(plan_digest.clone());
+            let decision_witness = set_raw_witness(
+                decision,
+                "record_witness",
+                b"elements.intent-set-transaction-decision/1\0",
+                false,
+            );
+
+            receipt["schema_version"] =
+                serde_json::Value::String(LEGACY_TRANSACTION_LEDGER_SCHEMA_VERSION.into());
+            receipt["plan_digest"] = serde_json::Value::String(plan_digest);
+            receipt["decision_witness"] = serde_json::Value::String(decision_witness);
+            set_raw_witness(
+                receipt,
+                "record_witness",
+                b"elements.intent-set-transaction-receipt/1\0",
+                false,
+            );
+        }
+        let bytes = encode_raw_records(&records);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn legacy_effect_normalization_covers_the_closed_v1_vocabulary() {
+        let mut value = serde_json::json!({
+            "effects": [
+                {"operation": "append"},
+                {"operation": "append", "previous_revision_id": "revision:1", "previous_content_witness": "sha256:prior"},
+                {"operation": "replace", "previous_revision_id": "revision:1", "previous_content_witness": "sha256:prior"},
+                {"operation": "retire", "previous_revision_id": "revision:1", "previous_content_witness": "sha256:prior"},
+                {"operation": "supersede", "previous_revision_id": "revision:1", "previous_content_witness": "sha256:prior"},
+                {"operation": "clear", "previous_revision_id": "revision:1", "previous_content_witness": "sha256:prior"}
+            ]
+        });
+
+        normalize_legacy_effects(value.as_object_mut().unwrap(), "effects").unwrap();
+
+        assert_eq!(
+            value["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|effect| effect["operation"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "append_new",
+                "append_revision",
+                "append_revision",
+                "append_revision",
+                "append_revision",
+                "append_revision",
+            ]
+        );
+        for malformed in [
+            serde_json::json!({"effects": [{"operation": "invented"}]}),
+            serde_json::json!({"effects": [{"operation": "replace"}]}),
+            serde_json::json!({"effects": [{"operation": "append", "previous_revision_id": "revision:1"}]}),
+        ] {
+            let mut malformed = malformed;
+            assert!(
+                normalize_legacy_effects(malformed.as_object_mut().unwrap(), "effects").is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn witnessed_v1_history_allows_a_complete_v2_transaction_without_rewriting_history() {
+        let _lock = test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let first = plan(root.path());
+        apply_transaction(
+            root.path(),
+            &first,
+            "2026-08-12T12:01:00Z",
+            "2026-08-12T12:02:00Z",
+        );
+        let second = revision_plan(
+            root.path(),
+            2,
+            AssertionLifecycle::Accepted,
+            AssertionLifecycleDecisionKind::Acceptance,
+        );
+        apply_transaction(
+            root.path(),
+            &second,
+            "2026-08-12T12:03:00Z",
+            "2026-08-12T12:04:00Z",
+        );
+        rewrite_completed_transactions_as_legacy(root.path(), &["append", "replace"]);
+        let ledger = ledger_path(root.path());
+        let legacy_bytes = fs::read(&ledger).unwrap();
+
+        let legacy_audit = audit(root.path()).unwrap();
+        assert_eq!(legacy_audit.plan_count, 2);
+        assert_eq!(legacy_audit.decision_count, 2);
+        assert_eq!(legacy_audit.receipt_count, 2);
+        assert_eq!(fs::read(&ledger).unwrap(), legacy_bytes);
+
+        let third = revision_plan(
+            root.path(),
+            3,
+            AssertionLifecycle::Withdrawn,
+            AssertionLifecycleDecisionKind::Withdrawal,
+        );
+        assert_eq!(retain_plan(root.path(), &third).unwrap(), "retained");
+        assert_eq!(
+            retained_plan(root.path(), &third.plan_digest).unwrap(),
+            third
+        );
+        record_decision(
+            root.path(),
+            &third,
+            IntentSetDecisionInput {
+                decision: IntentSetDecisionDisposition::Accept,
+                actor: id("user:architect"),
+                reason: "reviewed current transaction over witnessed history".into(),
+                decided_at: id("2026-08-12T12:05:00Z"),
+            },
+        )
+        .unwrap();
+        let applied = apply_approved(
+            root.path(),
+            &third,
+            &IntentSetApplyInput {
+                actor: id("user:architect"),
+                applied_at: id("2026-08-12T12:06:00Z"),
+            },
+        )
+        .unwrap();
+        let retry = apply_approved(
+            root.path(),
+            &third,
+            &IntentSetApplyInput {
+                actor: id("user:architect"),
+                applied_at: id("2026-08-12T12:06:00Z"),
+            },
+        )
+        .unwrap();
+        assert_eq!(applied.status, "applied");
+        assert_eq!(retry.status, "already_applied");
+        assert_eq!(retry.receipt, applied.receipt);
+
+        let mixed_bytes = fs::read(&ledger).unwrap();
+        assert!(mixed_bytes.starts_with(&legacy_bytes));
+        let mixed_audit = audit(root.path()).unwrap();
+        assert_eq!(mixed_audit.plan_count, 3);
+        assert_eq!(mixed_audit.decision_count, 3);
+        assert_eq!(mixed_audit.receipt_count, 3);
+        let IntentSetTransactionLedgerRecord::Plan(current_plan) = &mixed_audit.records[6] else {
+            panic!("seventh mixed-ledger record must be the current plan");
+        };
+        assert_eq!(
+            current_plan.schema_version,
+            INTENT_SET_TRANSACTION_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn mixed_ledger_reader_rejects_forged_and_unknown_legacy_records() {
+        let _lock = test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let first = plan(root.path());
+        apply_transaction(
+            root.path(),
+            &first,
+            "2026-08-12T12:01:00Z",
+            "2026-08-12T12:02:00Z",
+        );
+        rewrite_completed_transactions_as_legacy(root.path(), &["append"]);
+        let path = ledger_path(root.path());
+        let mut records = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        records[0]["operation"] = serde_json::Value::String("replace".into());
+        fs::write(&path, encode_raw_records(&records)).unwrap();
+
+        let error = audit(root.path()).unwrap_err();
+        assert!(error.message.contains("plan_digest does not match content"));
+        let unknown = serde_json::json!({
+            "record_type": "plan",
+            "schema_version": "elements.intent_set_transaction_plan/0.9"
+        });
+        let error = decode_ledger_record(&serde_json::to_string(&unknown).unwrap()).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("unsupported intent-set transaction schema")
+        );
+
+        let lineage_root = tempfile::tempdir().unwrap();
+        let first = plan(lineage_root.path());
+        apply_transaction(
+            lineage_root.path(),
+            &first,
+            "2026-08-12T12:01:00Z",
+            "2026-08-12T12:02:00Z",
+        );
+        rewrite_completed_transactions_as_legacy(lineage_root.path(), &["append"]);
+        let lineage_path = ledger_path(lineage_root.path());
+        let mut records = fs::read_to_string(&lineage_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        records[2]["decision_witness"] =
+            serde_json::Value::String(format!("sha256:{}", "f".repeat(64)));
+        set_raw_witness(
+            &mut records[2],
+            "record_witness",
+            b"elements.intent-set-transaction-receipt/1\0",
+            false,
+        );
+        let broken_bytes = encode_raw_records(&records);
+        fs::write(&lineage_path, &broken_bytes).unwrap();
+        let candidate = revision_plan(
+            lineage_root.path(),
+            2,
+            AssertionLifecycle::Accepted,
+            AssertionLifecycleDecisionKind::Acceptance,
+        );
+
+        let error = retain_plan(lineage_root.path(), &candidate).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(
+            error
+                .message
+                .contains("receipt lacks exact plan or decision")
+        );
+        assert_eq!(fs::read_to_string(lineage_path).unwrap(), broken_bytes);
     }
 
     fn malformed_history_fixture() -> (tempfile::TempDir, IntentSetTransactionPlan) {

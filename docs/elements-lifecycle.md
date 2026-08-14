@@ -46,12 +46,13 @@ retired claim.
 The complete six-state/eight-command matrix is generated from the canonical
 policy and is included in `elr capabilities` as the versioned
 `lifecycle_policy` projection. Its 48 entries are the source of truth for
-authoring and retained-history validation. Transaction effect names describe
-only v2 storage effects: `append_new` stores revision 1 for a new stable
-identity, `append_revision` stores the next revision of an existing identity,
-and `attach_basis` adds separate immutable as-built provenance without adding a
-v6 record. They are not lifecycle commands and do not imply `replace` or
-`supersede` semantics, nor permission to rewrite an earlier immutable revision.
+authoring and retained-history validation. Newly authored transaction effect
+names describe only v2 storage effects: `append_new` stores revision 1 for a new
+stable identity, `append_revision` stores the next revision of an existing
+identity, and `attach_basis` adds separate immutable as-built provenance without
+adding a v6 record. They are not lifecycle commands and do not imply `replace`
+or `supersede` semantics, nor permission to rewrite an earlier immutable
+revision.
 
 ## Bootstrap and the strict assertion fixtures
 
@@ -740,13 +741,15 @@ authority, assertion-basis, and immutable-ledger effects. This makes the same
 fixer applicable to any stable assertion identity and to transactions with
 multiple affected records.
 
-The repair provenance reader also recognizes witnessed v1 transaction ledgers
-whose historical storage effects were named `append`, `replace`, `retire`,
-`supersede`, or `clear`. It verifies their original plan, decision, and receipt
-witnesses and exact append manifests without rewriting the ledger. This
-compatibility is confined to doctor recovery: current transaction authoring,
-retention, audit, and application continue to require the v2
-`append_new`/`append_revision`/`attach_basis` vocabulary.
+The shared transaction provenance reader also recognizes witnessed v1 ledger
+records whose historical storage effects were named `append`, `replace`,
+`retire`, `supersede`, or `clear`. It verifies their original plan, decision,
+and receipt witnesses and exact append manifests, then normalizes their storage
+effects only in memory. This permits retention, lookup, audit, decision, normal
+application, and doctor recovery over mixed v1/v2 history without rewriting
+the ledger. New plans and appended ledger records continue to require the v2
+`append_new`/`append_revision`/`attach_basis` vocabulary; legacy names are never
+accepted as aliases in v2 input.
 
 Repair deliberately uses a witnessed rewrite of the invalid transaction's
 authority and basis appends. A normal invalidation record would leave those
