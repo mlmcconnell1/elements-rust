@@ -716,6 +716,35 @@ mod tests {
         bytes
     }
 
+    fn assert_prospective_assertions(
+        root: &std::path::Path,
+        append_jsonl: &str,
+    ) -> Vec<PlannedArchitectureAssertion> {
+        let mut records = fs::read_to_string(root.join(DEFAULT_V6_AUTHORITY))
+            .unwrap()
+            .lines()
+            .map(decode_v6_record)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        records.extend(
+            append_jsonl
+                .lines()
+                .map(decode_v6_record)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+        );
+        let assertions = records
+            .into_iter()
+            .filter_map(|record| match record {
+                V6Record::PlannedAssertion(assertion) => Some(assertion),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        elements_core::planned_assertions::RetainedAssertions::try_from_records(assertions.clone())
+            .unwrap();
+        assertions
+    }
+
     #[test]
     fn plan_is_deterministic_rooted_and_does_not_require_authority_bytes() {
         let first = plan_from_observations(observations(), &request()).unwrap();
@@ -994,7 +1023,64 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_supersedes_a_minimal_root_with_a_snapshot_bound_successor() {
+    fn bootstrap_rejects_incompatible_same_id_basis_without_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let baseline = plan_from_observations(observations(), &request()).unwrap();
+        let actor = id("user:architect");
+        let attribution = AsBuiltBootstrapAttribution {
+            actor: actor.clone(),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            decided_at: id("2026-08-13T12:00:00Z"),
+            rationale: id("review:as-built-baseline"),
+        };
+        let mut existing = baseline.assertions[0].clone();
+        existing.lifecycle = AssertionLifecycle::Accepted;
+        existing.lifecycle_decision = Some(AssertionLifecycleDecision {
+            kind: AssertionLifecycleDecisionKind::Acceptance,
+            actor,
+            authority_witness: attribution.authority_witness.clone(),
+            decided_at: attribution.decided_at.clone(),
+            rationale: attribution.rationale.clone(),
+            replacement_assertion_id: None,
+        });
+        existing.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(existing.clone())).unwrap();
+        let mut retained_basis = baseline.basis_records[0].clone();
+        let elements_schema::AssertionBasis::AsBuilt(basis) = &mut retained_basis.basis else {
+            unreachable!("baseline basis is as-built");
+        };
+        basis.observed_element_ids.push(id("el:other"));
+        basis.observed_element_ids.sort();
+        retained_basis.content_witness = compute_assertion_basis_witness(&retained_basis).unwrap();
+
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        fs::write(
+            root.path().join(DEFAULT_V6_AUTHORITY),
+            format!("{}\n", serde_json::to_string(&existing).unwrap()),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(DEFAULT_ASSERTION_BASIS_STORE),
+            format!("{}\n", serde_json::to_string(&retained_basis).unwrap()),
+        )
+        .unwrap();
+        let authority_before = fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap();
+        let basis_before = fs::read(root.path().join(DEFAULT_ASSERTION_BASIS_STORE)).unwrap();
+
+        let error = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap_err();
+        assert!(error.message.contains("same stable as-built root identity"));
+        assert_eq!(
+            fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap(),
+            authority_before
+        );
+        assert_eq!(
+            fs::read(root.path().join(DEFAULT_ASSERTION_BASIS_STORE)).unwrap(),
+            basis_before
+        );
+    }
+
+    #[test]
+    fn bootstrap_rejects_incompatible_same_id_root_without_writes() {
         let root = tempfile::tempdir().unwrap();
         let baseline = plan_from_observations(observations(), &request()).unwrap();
         let actor = id("user:architect");
@@ -1027,48 +1113,14 @@ mod tests {
             format!("{}\n", serde_json::to_string(&existing).unwrap()),
         )
         .unwrap();
+        let before = fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap();
 
-        let package = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap();
-        let effects = &package.v6_transaction.assertion_effects;
-        assert!(
-            effects
-                .iter()
-                .any(|effect| effect.operation == IntentSetEffectOperation::Supersede)
+        let error = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap_err();
+        assert!(error.message.contains("same stable as-built root identity"));
+        assert_eq!(
+            fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap(),
+            before
         );
-        let successor = effects
-            .iter()
-            .find(|effect| effect.operation == IntentSetEffectOperation::Replace)
-            .unwrap();
-        assert_eq!(successor.assertion_id, existing.assertion_id);
-        assert_eq!(successor.previous_revision_id, Some(existing.id.clone()));
-        assert_ne!(successor.revision_id, existing.id);
-        assert!(
-            package
-                .basis_records
-                .iter()
-                .any(|basis| basis.assertion_revision_id == successor.revision_id)
-        );
-        retain_plan(root.path(), &package.v6_transaction).unwrap();
-        record_decision(
-            root.path(),
-            &package.v6_transaction,
-            IntentSetDecisionInput {
-                decision: IntentSetDecisionDisposition::Accept,
-                actor: actor.clone(),
-                reason: "reviewed root applicability supersession".into(),
-                decided_at: id("2026-08-13T12:01:00Z"),
-            },
-        )
-        .unwrap();
-        apply_approved(
-            root.path(),
-            &package.v6_transaction,
-            &IntentSetApplyInput {
-                actor,
-                applied_at: id("2026-08-13T12:02:00Z"),
-            },
-        )
-        .unwrap();
     }
 
     #[test]
@@ -1108,17 +1160,57 @@ mod tests {
         .unwrap();
 
         let package = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap();
-        assert!(
-            package
-                .v6_transaction
-                .assertion_effects
+        let effects = &package.v6_transaction.assertion_effects;
+        assert_eq!(
+            effects
                 .iter()
-                .any(|effect| {
+                .filter(|effect| {
                     effect.operation == IntentSetEffectOperation::Supersede
                         && effect.assertion_id == transitional.assertion_id
-                        && effect.previous_revision_id == Some(transitional.id.clone())
                 })
+                .count(),
+            1
         );
+        let appended_root = effects
+            .iter()
+            .find(|effect| {
+                effect.operation == IntentSetEffectOperation::Append
+                    && effect.assertion_id == baseline.assertions[0].assertion_id
+            })
+            .unwrap();
+        assert_eq!(appended_root.revision_id, baseline.assertions[0].id);
+        assert!(appended_root.previous_revision_id.is_none());
+        let superseded_root = package
+            .v6_transaction
+            .append_jsonl
+            .lines()
+            .map(decode_v6_record)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .into_iter()
+            .find_map(|record| match record {
+                V6Record::PlannedAssertion(assertion)
+                    if assertion.assertion_id == transitional.assertion_id =>
+                {
+                    Some(assertion)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            superseded_root
+                .lifecycle_decision
+                .as_ref()
+                .and_then(|decision| decision.replacement_assertion_id.as_ref()),
+            Some(&baseline.assertions[0].assertion_id)
+        );
+        assert!(
+            package
+                .basis_records
+                .iter()
+                .any(|basis| basis.assertion_revision_id == baseline.assertions[0].id)
+        );
+        assert_prospective_assertions(root.path(), &package.v6_transaction.append_jsonl);
         assert_eq!(
             package.v6_transaction.append_jsonl.lines().count(),
             baseline.assertions.len() + 1
@@ -1127,7 +1219,7 @@ mod tests {
 
     #[test]
     fn bootstrap_adoption_uses_cleared_correspondence_heads_and_retains_history() {
-        for different_root in [false, true] {
+        for different_root in [true] {
             let root = tempfile::tempdir().unwrap();
             let mut replacement_request = request();
             if different_root {
@@ -1147,12 +1239,6 @@ mod tests {
             if different_root {
                 existing.id = id("assertion-revision:transitional-root:1");
                 existing.assertion_id = id("assertion:transitional-root");
-            } else {
-                existing.applicability = serde_json::from_value(serde_json::json!({
-                    "project_id": "project:test",
-                    "semantic_plane": "elements.plane/source"
-                }))
-                .unwrap();
             }
             existing.lifecycle = AssertionLifecycle::Accepted;
             existing.lifecycle_decision = Some(AssertionLifecycleDecision {
@@ -1168,6 +1254,7 @@ mod tests {
             let prefix = write_adoption_fixture(root.path(), &existing, false);
 
             let package = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap();
+            assert_prospective_assertions(root.path(), &package.v6_transaction.append_jsonl);
             retain_plan(root.path(), &package.v6_transaction).unwrap();
             record_decision(
                 root.path(),
@@ -1200,12 +1287,14 @@ mod tests {
                     .count(),
                 9
             );
+            let repeat = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap_err();
+            assert!(repeat.message.contains("no uncovered assertions"));
         }
     }
 
     #[test]
     fn bootstrap_adoption_rejects_selected_current_correspondence_without_writes() {
-        for different_root in [false, true] {
+        for different_root in [true] {
             let root = tempfile::tempdir().unwrap();
             let mut replacement_request = request();
             if different_root {
@@ -1225,12 +1314,6 @@ mod tests {
             if different_root {
                 existing.id = id("assertion-revision:transitional-root:1");
                 existing.assertion_id = id("assertion:transitional-root");
-            } else {
-                existing.applicability = serde_json::from_value(serde_json::json!({
-                    "project_id": "project:test",
-                    "semantic_plane": "elements.plane/source"
-                }))
-                .unwrap();
             }
             existing.lifecycle = AssertionLifecycle::Accepted;
             existing.lifecycle_decision = Some(AssertionLifecycleDecision {
@@ -1252,6 +1335,55 @@ mod tests {
                 before
             );
         }
+    }
+
+    #[test]
+    fn bootstrap_rejects_distinct_root_revision_identity_collision_without_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut replacement_request = request();
+        replacement_request.root_assertion_id = id("assertion:adopted-root");
+        replacement_request.root_revision_id = id("assertion-revision:adopted-root:1");
+        replacement_request.plan_id = id("baseline:adopt");
+        let baseline = plan_from_observations(observations(), &replacement_request).unwrap();
+        let actor = id("user:architect");
+        let attribution = AsBuiltBootstrapAttribution {
+            actor: actor.clone(),
+            authority_witness: ContentWitness::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            decided_at: id("2026-08-13T12:00:00Z"),
+            rationale: id("review:as-built-baseline"),
+        };
+        let mut transitional = baseline.assertions[0].clone();
+        transitional.id = baseline.assertions[0].id.clone();
+        transitional.assertion_id = id("assertion:transitional-root");
+        transitional.lifecycle = AssertionLifecycle::Accepted;
+        transitional.lifecycle_decision = Some(AssertionLifecycleDecision {
+            kind: AssertionLifecycleDecisionKind::Acceptance,
+            actor,
+            authority_witness: attribution.authority_witness.clone(),
+            decided_at: attribution.decided_at.clone(),
+            rationale: attribution.rationale.clone(),
+            replacement_assertion_id: None,
+        });
+        transitional.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(transitional.clone())).unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        fs::write(
+            root.path().join(DEFAULT_V6_AUTHORITY),
+            format!("{}\n", serde_json::to_string(&transitional).unwrap()),
+        )
+        .unwrap();
+        let before = fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap();
+
+        let error = plan_as_built_bootstrap(root.path(), &baseline, &attribution).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("prospective planned assertion history")
+        );
+        assert_eq!(
+            fs::read(root.path().join(DEFAULT_V6_AUTHORITY)).unwrap(),
+            before
+        );
     }
 
     #[test]

@@ -2,13 +2,15 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
-use elements_core::planned_assertions::RetainedAssertions;
+use elements_core::planned_assertions::{
+    AssertionTransition, RetainedAssertions, ReviewAttribution, RevisionAttribution,
+};
 use elements_schema::{
     AssertionBasisRecord, AssertionLifecycle, AssertionLifecycleDecision,
     AssertionLifecycleDecisionKind, ContentWitness, IntentSetAssertionEffect,
     IntentSetEffectOperation, IntentSetTransactionOperation, IntentSetTransactionPlan, V6Identity,
-    V6Record, compute_assertion_basis_witness, compute_v6_content_witness,
-    current_correspondence_revision_ids, decode_v6_record,
+    V6Provenance, V6ProvenanceKind, V6Record, compute_assertion_basis_witness,
+    compute_v6_content_witness, current_correspondence_revision_ids, decode_v6_record,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -96,20 +98,21 @@ pub fn plan_as_built_bootstrap(
     let retained_bases = crate::assertion_basis_store::load_assertion_bases(repository_root)?;
     validate_baseline_completeness(baseline)?;
     let selection = select_uncovered_assertions(&existing, &retained_bases, baseline)?;
-    if selection.additions.is_empty()
-        && selection.attachments.is_empty()
-        && selection.root_successor.is_none()
-    {
+    if selection.additions.is_empty() && selection.attachments.is_empty() {
         return Err(invalid("as-built addition has no uncovered assertions"));
     }
     let SelectedAssertions {
         additions,
         attachments: selected_attachments,
         superseded_root,
-        root_successor: selected_successor,
     } = selection;
-    let mut accepted =
-        Vec::with_capacity(additions.len() + usize::from(selected_successor.is_some()));
+    let retained =
+        RetainedAssertions::try_from_records(existing.iter().filter_map(|record| match record {
+            V6Record::PlannedAssertion(assertion) => Some(assertion.clone()),
+            _ => None,
+        }))
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut accepted = Vec::with_capacity(additions.len());
     let mut bases = Vec::with_capacity(accepted.capacity() + selected_attachments.len());
     for (proposal, basis) in additions {
         if proposal.lifecycle != AssertionLifecycle::Proposed
@@ -139,15 +142,6 @@ pub fn plan_as_built_bootstrap(
         accepted.push(assertion);
         bases.push(accepted_basis);
     }
-    let root_successor = selected_successor
-        .map(|(proposal, basis, current)| {
-            accept_root_successor(proposal, basis, &current, baseline, attribution)
-        })
-        .transpose()?;
-    if let Some((assertion, basis, _)) = &root_successor {
-        accepted.push(assertion.clone());
-        bases.push(basis.clone());
-    }
     let attachments = selected_attachments
         .into_iter()
         .map(|(proposal, basis, current)| {
@@ -161,13 +155,23 @@ pub fn plan_as_built_bootstrap(
         .collect::<Result<Vec<_>, MachineError>>()?;
     let superseded = superseded_root
         .as_ref()
-        .map(|current| supersede_clean_root(current, baseline, attribution))
+        .map(|current| supersede_clean_root(&retained, current, baseline, attribution))
         .transpose()?;
     let append_records = superseded
         .iter()
         .cloned()
         .chain(accepted.iter().cloned())
         .collect::<Vec<_>>();
+    let prospective_assertions = existing
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::PlannedAssertion(assertion) => Some(assertion.clone()),
+            _ => None,
+        })
+        .chain(append_records.iter().cloned())
+        .collect::<Vec<_>>();
+    RetainedAssertions::try_from_records(prospective_assertions)
+        .map_err(|error| invalid(format!("prospective planned assertion history: {error}")))?;
     let append_jsonl = canonical_append(&append_records)?;
     let transaction = finalize_plan(IntentSetTransactionPlan {
         schema_version: INTENT_SET_TRANSACTION_SCHEMA_VERSION.into(),
@@ -189,18 +193,13 @@ pub fn plan_as_built_bootstrap(
                 revision_id: assertion.id.clone(),
                 revision_content_witness: assertion.content_witness.clone(),
             })
-            .chain(accepted.iter().map(|assertion| {
-                let predecessor = root_successor.as_ref().and_then(|(successor, _, current)| {
-                    (successor.id == assertion.id).then_some(current)
-                });
-                IntentSetAssertionEffect {
-                    operation: if predecessor.is_some() { IntentSetEffectOperation::Replace } else { IntentSetEffectOperation::Append },
-                    assertion_id: assertion.assertion_id.clone(),
-                    previous_revision_id: predecessor.map(|value| value.id.clone()),
-                    previous_content_witness: predecessor.map(|value| value.content_witness.clone()),
-                    revision_id: assertion.id.clone(),
-                    revision_content_witness: assertion.content_witness.clone(),
-                }
+            .chain(accepted.iter().map(|assertion| IntentSetAssertionEffect {
+                operation: IntentSetEffectOperation::Append,
+                assertion_id: assertion.assertion_id.clone(),
+                previous_revision_id: None,
+                previous_content_witness: None,
+                revision_id: assertion.id.clone(),
+                revision_content_witness: assertion.content_witness.clone(),
             }))
             .chain(attachments.iter().map(|(_, current, _)| IntentSetAssertionEffect {
                 operation: IntentSetEffectOperation::AttachBasis,
@@ -305,6 +304,36 @@ fn select_uncovered_assertions<'a>(
             selected.additions.push((proposal, basis));
             continue;
         };
+        if proposal == baseline.assertions.first().expect("baseline is nonempty")
+            && current.lifecycle == AssertionLifecycle::Accepted
+            && is_semantic_codebase_root(current)
+            && is_semantic_codebase_root(proposal)
+        {
+            if current.applicability != proposal.applicability {
+                return Err(invalid(
+                    "same stable as-built root identity cannot adopt incompatible applicability",
+                ));
+            }
+            match bases.get(current.id.as_str()) {
+                None => {
+                    selected
+                        .attachments
+                        .push((proposal, basis, current.clone()));
+                    continue;
+                }
+                Some(retained_basis)
+                    if retained_basis.assertion_id == proposal.assertion_id
+                        && retained_basis.basis == basis.basis =>
+                {
+                    continue;
+                }
+                Some(_) => {
+                    return Err(invalid(
+                        "same stable as-built root identity cannot adopt a different basis",
+                    ));
+                }
+            }
+        }
         if current.lifecycle == AssertionLifecycle::Accepted
             && bases
                 .get(current.id.as_str())
@@ -313,28 +342,6 @@ fn select_uncovered_assertions<'a>(
                         && retained_basis.basis == basis.basis
                 })
         {
-            continue;
-        }
-        if proposal == baseline.assertions.first().expect("baseline is nonempty")
-            && current.lifecycle == AssertionLifecycle::Accepted
-            && is_semantic_codebase_root(current)
-            && is_semantic_codebase_root(proposal)
-            && current.applicability == proposal.applicability
-            && bases.get(current.id.as_str()).is_none()
-        {
-            selected
-                .attachments
-                .push((proposal, basis, current.clone()));
-            continue;
-        }
-        if proposal == baseline.assertions.first().expect("baseline is nonempty")
-            && current.lifecycle == AssertionLifecycle::Accepted
-            && is_semantic_codebase_root(current)
-            && is_semantic_codebase_root(proposal)
-        {
-            require_clean_root_adoption(&retained, records)?;
-            selected.superseded_root = Some(current.clone());
-            selected.root_successor = Some((proposal, basis, current.clone()));
             continue;
         }
         return Err(invalid(
@@ -364,29 +371,6 @@ struct SelectedAssertions<'a> {
         elements_schema::PlannedArchitectureAssertion,
     )>,
     superseded_root: Option<elements_schema::PlannedArchitectureAssertion>,
-    root_successor: Option<(
-        &'a elements_schema::PlannedArchitectureAssertion,
-        &'a AssertionBasisRecord,
-        elements_schema::PlannedArchitectureAssertion,
-    )>,
-}
-
-fn require_clean_root_adoption(
-    retained: &RetainedAssertions,
-    records: &[V6Record],
-) -> Result<(), MachineError> {
-    if retained
-        .current_revisions()
-        .filter(|assertion| assertion.lifecycle == AssertionLifecycle::Accepted)
-        .count()
-        != 1
-        || has_selected_current_correspondence(records)
-    {
-        return Err(invalid(
-            "as-built clean-slate adoption requires a root with no live child assertions, placements, or correspondences",
-        ));
-    }
-    Ok(())
 }
 
 fn has_selected_current_correspondence(records: &[V6Record]) -> bool {
@@ -401,61 +385,13 @@ fn has_selected_current_correspondence(records: &[V6Record]) -> bool {
     })
 }
 
-fn accept_root_successor(
-    proposal: &elements_schema::PlannedArchitectureAssertion,
-    basis: &AssertionBasisRecord,
-    current: &elements_schema::PlannedArchitectureAssertion,
-    baseline: &AsBuiltBaselinePlan,
-    attribution: &AsBuiltBootstrapAttribution,
-) -> Result<
-    (
-        elements_schema::PlannedArchitectureAssertion,
-        AssertionBasisRecord,
-        elements_schema::PlannedArchitectureAssertion,
-    ),
-    MachineError,
-> {
-    let mut assertion = proposal.clone();
-    assertion.id = V6Identity::new(format!(
-        "{}:as-built-successor:{}",
-        current.id, baseline.plan_id
-    ))
-    .map_err(|error| {
-        invalid(format!(
-            "derive as-built successor root revision identity: {error}"
-        ))
-    })?;
-    assertion.revision = current
-        .revision
-        .checked_add(2)
-        .ok_or_else(|| invalid("as-built successor root revision overflow"))?;
-    assertion.lifecycle = AssertionLifecycle::Accepted;
-    assertion.lifecycle_decision = Some(AssertionLifecycleDecision {
-        kind: AssertionLifecycleDecisionKind::Acceptance,
-        actor: attribution.actor.clone(),
-        authority_witness: attribution.authority_witness.clone(),
-        decided_at: attribution.decided_at.clone(),
-        rationale: attribution.rationale.clone(),
-        replacement_assertion_id: None,
-    });
-    assertion.content_witness =
-        compute_v6_content_witness(&V6Record::PlannedAssertion(assertion.clone()))
-            .map_err(|error| invalid(error.to_string()))?;
-    let mut accepted_basis = basis.clone();
-    accepted_basis.assertion_id = assertion.assertion_id.clone();
-    accepted_basis.assertion_revision_id = assertion.id.clone();
-    accepted_basis.content_witness =
-        compute_assertion_basis_witness(&accepted_basis).map_err(invalid)?;
-    Ok((assertion, accepted_basis, current.clone()))
-}
-
 fn supersede_clean_root(
+    retained: &RetainedAssertions,
     current: &elements_schema::PlannedArchitectureAssertion,
     baseline: &AsBuiltBaselinePlan,
     attribution: &AsBuiltBootstrapAttribution,
 ) -> Result<elements_schema::PlannedArchitectureAssertion, MachineError> {
-    let mut next = current.clone();
-    next.id = V6Identity::new(format!(
+    let revision_id = V6Identity::new(format!(
         "{}:as-built-superseded:{}",
         current.id, baseline.plan_id
     ))
@@ -464,30 +400,33 @@ fn supersede_clean_root(
             "derive clean-slate root revision identity: {error}"
         ))
     })?;
-    next.revision = next
-        .revision
-        .checked_add(1)
-        .ok_or_else(|| invalid("clean-slate root revision overflow"))?;
-    next.recorded_at = attribution.decided_at.clone();
-    next.lifecycle = AssertionLifecycle::Superseded;
-    next.lifecycle_decision = Some(AssertionLifecycleDecision {
-        kind: AssertionLifecycleDecisionKind::Supersession,
-        actor: attribution.actor.clone(),
-        authority_witness: attribution.authority_witness.clone(),
-        decided_at: attribution.decided_at.clone(),
-        rationale: attribution.rationale.clone(),
-        replacement_assertion_id: Some(
-            baseline
-                .assertions
-                .first()
-                .expect("baseline is nonempty")
-                .assertion_id
-                .clone(),
-        ),
-    });
-    next.content_witness = compute_v6_content_witness(&V6Record::PlannedAssertion(next.clone()))
-        .map_err(|error| invalid(error.to_string()))?;
-    Ok(next)
+    retained
+        .preview_transition(
+            current.assertion_id.as_str(),
+            RevisionAttribution {
+                revision_id,
+                recorded_at: attribution.decided_at.clone(),
+                provenance: V6Provenance {
+                    kind: V6ProvenanceKind::Declared,
+                    actor: attribution.actor.clone(),
+                    authority_witness: Some(attribution.authority_witness.clone()),
+                },
+            },
+            AssertionTransition::Supersede {
+                decision: ReviewAttribution {
+                    actor: attribution.actor.clone(),
+                    authority_witness: attribution.authority_witness.clone(),
+                    rationale: attribution.rationale.clone(),
+                },
+                replacement_assertion_id: baseline
+                    .assertions
+                    .first()
+                    .expect("baseline is nonempty")
+                    .assertion_id
+                    .clone(),
+            },
+        )
+        .map_err(|error| invalid(format!("supersede clean as-built root: {error}")))
 }
 
 fn validate_baseline_completeness(baseline: &AsBuiltBaselinePlan) -> Result<(), MachineError> {
