@@ -1,14 +1,19 @@
 //! Read-only derivation of a proposed Specification 7.2 as-built baseline.
 
-use std::{fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use elements_schema::{
     ASSERTION_BASIS_SCHEMA_VERSION, ApplicabilityContext, AsBuiltAssertionBasis, AssertionBasis,
     AssertionBasisRecord, AssertionBasisScope, AssertionEndpoint, AssertionLifecycle,
-    ContentWitness, DirectRealization, PlacementMatch, PlannedArchitectureAssertion,
-    PlannedAssertionTarget, PlannedElementEndpoint, RelationshipTypeId, SnapshotWitness,
-    V6_PLANNED_ASSERTION_SCHEMA_VERSION, V6Identity, V6Provenance, V6ProvenanceKind, V6Record,
-    compute_assertion_basis_witness, compute_v6_content_witness, decode_v6_record,
+    ContentWitness, DirectRealization, ObservedElementRecord, ObservedRelationshipRecord,
+    PlacementMatch, PlannedArchitectureAssertion, PlannedAssertionTarget, PlannedElementEndpoint,
+    ProjectId, RelationshipTypeId, SnapshotWitness, V6_PLANNED_ASSERTION_SCHEMA_VERSION,
+    V6Identity, V6Provenance, V6ProvenanceKind, V6Record, compute_assertion_basis_witness,
+    compute_v6_content_witness, decode_v6_record,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +24,11 @@ pub const AS_BUILT_BASELINE_PLAN_SCHEMA_VERSION: &str = "elements.as-built-basel
 pub const MAX_AS_BUILT_BASELINE_ASSERTIONS: usize = 256;
 pub const DEFAULT_AS_BUILT_OUTPUT_BUDGET_BYTES: usize =
     elements_schema::INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES;
+
+const OBSERVED_CONTAINMENT_RELATIONSHIP_TYPES: [&str; 2] = [
+    "elements.core/source_contains",
+    "elements.core/lexically_declares",
+];
 
 /// Versioned derivation policy. Every source category is explicit rather than
 /// inferred from a missing field.
@@ -110,13 +120,19 @@ fn plan_from_observations(
     records: Vec<V6Record>,
     request: &AsBuiltBaselineRequest,
 ) -> Result<AsBuiltBaselinePlan, MachineError> {
-    let mut elements = records
-        .into_iter()
-        .filter_map(|record| match record {
-            V6Record::ObservedElement(value) => Some(value),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let mut elements = Vec::new();
+    let mut relationships = Vec::new();
+    for record in records {
+        match record {
+            V6Record::ObservedElement(value) => elements.push(value),
+            V6Record::ObservedRelationship(value)
+                if is_observed_containment_relationship(&value) =>
+            {
+                relationships.push(value);
+            }
+            _ => {}
+        }
+    }
     elements.sort_by(|left, right| left.id.cmp(&right.id));
     if elements.is_empty() {
         return Err(invalid("as-built planning requires observed elements"));
@@ -148,7 +164,8 @@ fn plan_from_observations(
         ));
     }
 
-    let (selected, omissions) = select_elements(elements, &observed_root_id, request)?;
+    let all_elements = elements;
+    let (selected, omissions) = select_elements(all_elements.clone(), &observed_root_id, request)?;
     let generated_assertions = selected.len().saturating_mul(2).saturating_sub(1);
     if generated_assertions > request.assertion_budget {
         return Err(selection_budget_error(
@@ -160,7 +177,30 @@ fn plan_from_observations(
         ));
     }
 
+    let parent_by_child =
+        observed_containment_parents(&all_elements, &relationships, &snapshot, &project_id)?;
+    validate_observed_containment_paths(&selected, &observed_root_id, &parent_by_child)?;
+
     let suffix = &snapshot.content_witness.as_str()[7..19];
+    let selected_ids = selected
+        .iter()
+        .map(|element| element.id.clone())
+        .collect::<BTreeSet<_>>();
+    let assertion_ids = selected
+        .iter()
+        .map(|element| {
+            let assertion_id = if element.id == observed_root_id {
+                request.root_assertion_id.clone()
+            } else {
+                V6Identity::new(format!(
+                    "{}:observed:{}:{suffix}",
+                    request.plan_id, element.id
+                ))
+                .map_err(|error| invalid(format!("derive assertion identity: {error}")))?
+            };
+            Ok((element.id.clone(), assertion_id))
+        })
+        .collect::<Result<BTreeMap<_, _>, MachineError>>()?;
     let mut assertions = Vec::with_capacity(generated_assertions);
     let mut bases = Vec::with_capacity(generated_assertions);
     let mut manifest = Vec::with_capacity(generated_assertions);
@@ -175,7 +215,7 @@ fn plan_from_observations(
     manifest.push(root.id.clone());
     bases.push(as_built_basis(
         &root,
-        observed_root_id.clone(),
+        vec![observed_root_id.clone()],
         request,
         &snapshot,
     )?);
@@ -184,11 +224,10 @@ fn plan_from_observations(
         .into_iter()
         .filter(|element| element.id != observed_root_id)
     {
-        let assertion_id = V6Identity::new(format!(
-            "{}:observed:{}:{suffix}",
-            request.plan_id, element.id
-        ))
-        .map_err(|error| invalid(format!("derive assertion identity: {error}")))?;
+        let assertion_id = assertion_ids
+            .get(&element.id)
+            .cloned()
+            .expect("selected element has a generated assertion identity");
         let revision_id = V6Identity::new(format!("{assertion_id}:revision:1"))
             .map_err(|error| invalid(format!("derive assertion revision identity: {error}")))?;
         let name = element
@@ -206,18 +245,26 @@ fn plan_from_observations(
         manifest.push(assertion.id.clone());
         bases.push(as_built_basis(
             &assertion,
-            element.id.clone(),
+            vec![element.id.clone()],
             request,
             &snapshot,
         )?);
+        let (parent_id, path_ids) = selected_containment_parent(
+            &element.id,
+            &selected_ids,
+            &observed_root_id,
+            &parent_by_child,
+        )?;
         let placement = planned_placement(
-            &request.root_assertion_id,
+            assertion_ids
+                .get(&parent_id)
+                .expect("selected parent has a generated assertion identity"),
             assertion.assertion_id.clone(),
             request,
             element.applicability.clone(),
         )?;
         manifest.push(placement.id.clone());
-        bases.push(as_built_basis(&placement, element.id, request, &snapshot)?);
+        bases.push(as_built_basis(&placement, path_ids, request, &snapshot)?);
         assertions.push(assertion);
         assertions.push(placement);
     }
@@ -250,6 +297,123 @@ fn plan_from_observations(
         .with_detail("encoded_bytes", encoded.len().to_string()));
     }
     Ok(plan)
+}
+
+fn is_observed_containment_relationship(relationship: &ObservedRelationshipRecord) -> bool {
+    OBSERVED_CONTAINMENT_RELATIONSHIP_TYPES.contains(&relationship.relationship_type_id.as_str())
+}
+
+fn observed_containment_parents(
+    elements: &[ObservedElementRecord],
+    relationships: &[ObservedRelationshipRecord],
+    snapshot: &SnapshotWitness,
+    project_id: &ProjectId,
+) -> Result<BTreeMap<V6Identity, V6Identity>, MachineError> {
+    let element_ids = elements
+        .iter()
+        .map(|element| element.id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut parents = BTreeMap::new();
+    for relationship in relationships {
+        if relationship.snapshot != *snapshot {
+            return Err(invalid(format!(
+                "as-built containment relationship {} disagrees on observation snapshot",
+                relationship.id
+            )));
+        }
+        if relationship.applicability.project_id != *project_id {
+            return Err(invalid(format!(
+                "as-built containment relationship {} disagrees on project identity",
+                relationship.id
+            )));
+        }
+        if !element_ids.contains(&relationship.source_element_id)
+            || !element_ids.contains(&relationship.target_element_id)
+        {
+            return Err(invalid(format!(
+                "as-built containment relationship {} references an unknown observed Element",
+                relationship.id
+            )));
+        }
+        if relationship.source_element_id == relationship.target_element_id {
+            return Err(invalid(format!(
+                "as-built containment relationship {} is self-referential",
+                relationship.id
+            )));
+        }
+        if parents
+            .insert(
+                relationship.target_element_id.clone(),
+                relationship.source_element_id.clone(),
+            )
+            .is_some()
+        {
+            return Err(invalid(format!(
+                "observed Element {} has multiple containment parents",
+                relationship.target_element_id
+            )));
+        }
+    }
+    Ok(parents)
+}
+
+fn validate_observed_containment_paths(
+    elements: &[ObservedElementRecord],
+    observed_root_id: &V6Identity,
+    parent_by_child: &BTreeMap<V6Identity, V6Identity>,
+) -> Result<(), MachineError> {
+    if let Some(parent) = parent_by_child.get(observed_root_id) {
+        return Err(invalid(format!(
+            "observed codebase root {observed_root_id} has containment parent {parent}"
+        )));
+    }
+    for element in elements {
+        if element.id == *observed_root_id {
+            continue;
+        }
+        let mut current = element.id.clone();
+        let mut visited = BTreeSet::new();
+        while current != *observed_root_id {
+            if !visited.insert(current.clone()) {
+                return Err(invalid(format!(
+                    "observed containment contains a cycle at {}",
+                    element.id
+                )));
+            }
+            current = parent_by_child.get(&current).cloned().ok_or_else(|| {
+                invalid(format!(
+                    "observed Element {} has no containment path to codebase root {}",
+                    element.id, observed_root_id
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn selected_containment_parent(
+    child_id: &V6Identity,
+    selected_ids: &BTreeSet<V6Identity>,
+    observed_root_id: &V6Identity,
+    parent_by_child: &BTreeMap<V6Identity, V6Identity>,
+) -> Result<(V6Identity, Vec<V6Identity>), MachineError> {
+    let mut current = child_id.clone();
+    let mut path_ids = vec![child_id.clone()];
+    loop {
+        let parent_id = parent_by_child.get(&current).cloned().ok_or_else(|| {
+            invalid(format!(
+                "observed Element {child_id} has no containment parent"
+            ))
+        })?;
+        path_ids.push(parent_id.clone());
+        if selected_ids.contains(&parent_id) {
+            return Ok((parent_id, path_ids));
+        }
+        if parent_id == *observed_root_id {
+            return Ok((parent_id, path_ids));
+        }
+        current = parent_id;
+    }
 }
 
 fn select_elements(
@@ -444,10 +608,12 @@ fn planned_placement(
 
 fn as_built_basis(
     assertion: &PlannedArchitectureAssertion,
-    observed_element_id: V6Identity,
+    mut observed_element_ids: Vec<V6Identity>,
     request: &AsBuiltBaselineRequest,
     snapshot: &SnapshotWitness,
 ) -> Result<AssertionBasisRecord, MachineError> {
+    observed_element_ids.sort();
+    observed_element_ids.dedup();
     let mut record = AssertionBasisRecord {
         schema_version: ASSERTION_BASIS_SCHEMA_VERSION.into(),
         record_type: "assertion_basis".into(),
@@ -462,7 +628,7 @@ fn as_built_basis(
             derivation_policy_id: request.policy.policy_id.clone(),
             derivation_policy_version: request.policy.policy_version.clone(),
             source_scope: request.policy.source_scope.clone(),
-            observed_element_ids: vec![observed_element_id],
+            observed_element_ids,
         })),
     };
     record.content_witness = compute_assertion_basis_witness(&record).map_err(invalid)?;
@@ -608,16 +774,64 @@ mod tests {
         api.content_witness =
             compute_v6_content_witness(&V6Record::ObservedElement(api.clone())).unwrap();
         vec![
-            V6Record::ObservedElement(root),
-            V6Record::ObservedElement(api),
+            V6Record::ObservedElement(root.clone()),
+            V6Record::ObservedElement(api.clone()),
+            observed_relationship(
+                "relationship:root-api",
+                &root,
+                &api,
+                "elements.core/source_contains",
+            ),
         ]
     }
 
-    fn scoped_observations() -> Vec<V6Record> {
-        let mut values = observations();
-        let V6Record::ObservedElement(template) = values.pop().unwrap() else {
-            unreachable!()
+    fn observed_relationship(
+        relationship_id: &str,
+        parent: &ObservedElementRecord,
+        child: &ObservedElementRecord,
+        relationship_type: &str,
+    ) -> V6Record {
+        let mut relationship = ObservedRelationshipRecord {
+            schema_version: elements_schema::V6_SEMANTIC_GRAPH_SCHEMA_VERSION.into(),
+            record_type: "observed_relationship".into(),
+            id: id(relationship_id),
+            revision_id: id(&format!("{relationship_id}:revision:1")),
+            source_element_id: parent.id.clone(),
+            target_element_id: child.id.clone(),
+            relationship_type_id: RelationshipTypeId::new(relationship_type).unwrap(),
+            relationship_definition_revision_id: None,
+            relationship_definition_witness: None,
+            content_witness: zero_witness(),
+            snapshot: parent.snapshot.clone(),
+            applicability: parent.applicability.clone(),
+            provenance: parent.provenance.clone(),
+            recorded_at: parent.recorded_at.clone(),
+            extensions: BTreeMap::new(),
         };
+        relationship.content_witness =
+            compute_v6_content_witness(&V6Record::ObservedRelationship(relationship.clone()))
+                .unwrap();
+        V6Record::ObservedRelationship(relationship)
+    }
+
+    fn scoped_observations() -> Vec<V6Record> {
+        let base = observations();
+        let root = base
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) if value.element_kind.as_str() == "codebase" => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let template = base
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) if value.id != root.id => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap();
         let observed = |id_value: &str, kind: &str, path: &str| {
             let mut value = template.clone();
             value.id = id(id_value);
@@ -641,15 +855,43 @@ mod tests {
                 .collect();
             value.content_witness =
                 compute_v6_content_witness(&V6Record::ObservedElement(value.clone())).unwrap();
-            V6Record::ObservedElement(value)
+            value
         };
-        values.extend([
-            observed("el:directory:src", "directory", "src/directory.marker"),
-            observed("el:file:lib", "file", "src/lib.rs"),
-            observed("el:function:lib", "function", "src/lib.rs"),
-            observed("el:file:test", "file", "tests/lib.rs"),
-        ]);
-        values
+        let directory = observed("el:directory:src", "directory", "src/directory.marker");
+        let file_lib = observed("el:file:lib", "file", "src/lib.rs");
+        let function_lib = observed("el:function:lib", "function", "src/lib.rs");
+        let file_test = observed("el:file:test", "file", "tests/lib.rs");
+        vec![
+            V6Record::ObservedElement(root.clone()),
+            V6Record::ObservedElement(directory.clone()),
+            V6Record::ObservedElement(file_lib.clone()),
+            V6Record::ObservedElement(function_lib.clone()),
+            V6Record::ObservedElement(file_test.clone()),
+            observed_relationship(
+                "relationship:root-directory",
+                &root,
+                &directory,
+                "elements.core/source_contains",
+            ),
+            observed_relationship(
+                "relationship:directory-file",
+                &directory,
+                &file_lib,
+                "elements.core/source_contains",
+            ),
+            observed_relationship(
+                "relationship:file-function",
+                &file_lib,
+                &function_lib,
+                "elements.core/lexically_declares",
+            ),
+            observed_relationship(
+                "relationship:root-test-file",
+                &root,
+                &file_test,
+                "elements.core/source_contains",
+            ),
+        ]
     }
 
     fn adoption_correspondence_history(
