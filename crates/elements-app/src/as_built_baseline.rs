@@ -894,6 +894,248 @@ mod tests {
         ]
     }
 
+    fn observed_element(records: &[V6Record], element_id: &str) -> ObservedElementRecord {
+        records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) if value.id.as_str() == element_id => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing observed element {element_id}"))
+    }
+
+    fn node_assertion_id(plan: &AsBuiltBaselinePlan, name: &str) -> V6Identity {
+        plan.assertions
+            .iter()
+            .find_map(|assertion| match &assertion.target {
+                PlannedAssertionTarget::Node {
+                    name: node_name, ..
+                } if node_name.as_str() == name => Some(assertion.assertion_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing planned node {name}"))
+    }
+
+    fn placement_ancestor(plan: &AsBuiltBaselinePlan, descendant: &V6Identity) -> V6Identity {
+        plan.assertions
+            .iter()
+            .find_map(|assertion| match &assertion.target {
+                PlannedAssertionTarget::Placement {
+                    ancestor: AssertionEndpoint::PlannedElement(ancestor),
+                    descendant: AssertionEndpoint::PlannedElement(candidate),
+                    ..
+                } if candidate.planned_element_id == *descendant => {
+                    Some(ancestor.planned_element_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing placement for {descendant}"))
+    }
+
+    fn placement_basis_ids(plan: &AsBuiltBaselinePlan, descendant: &V6Identity) -> Vec<V6Identity> {
+        let placement = plan
+            .assertions
+            .iter()
+            .find(|assertion| {
+                matches!(
+                    &assertion.target,
+                    PlannedAssertionTarget::Placement {
+                        descendant: AssertionEndpoint::PlannedElement(candidate),
+                        ..
+                    } if candidate.planned_element_id == *descendant
+                )
+            })
+            .unwrap();
+        match &plan
+            .basis_records
+            .iter()
+            .find(|record| record.assertion_revision_id == placement.id)
+            .unwrap()
+            .basis
+        {
+            AssertionBasis::AsBuilt(basis) => basis.observed_element_ids.clone(),
+            _ => panic!("placement basis is not as-built evidence"),
+        }
+    }
+
+    fn assert_placement_endpoints_resolve(plan: &AsBuiltBaselinePlan) {
+        let planned_ids = plan
+            .assertions
+            .iter()
+            .map(|assertion| assertion.assertion_id.clone())
+            .collect::<BTreeSet<_>>();
+        for assertion in &plan.assertions {
+            let PlannedAssertionTarget::Placement {
+                ancestor: AssertionEndpoint::PlannedElement(ancestor),
+                descendant: AssertionEndpoint::PlannedElement(descendant),
+                ..
+            } = &assertion.target
+            else {
+                continue;
+            };
+            assert!(planned_ids.contains(&ancestor.planned_element_id));
+            assert!(planned_ids.contains(&descendant.planned_element_id));
+        }
+    }
+
+    fn assert_invalid_without_writes(records: Vec<V6Record>, expected_message: &str) {
+        let root = tempfile::tempdir().unwrap();
+        let authority = root.path().join("authority.jsonl");
+        let basis = root.path().join("basis.jsonl");
+        fs::write(&authority, b"authority-before").unwrap();
+        fs::write(&basis, b"basis-before").unwrap();
+        let error = plan_from_observations(records, &request()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(
+            error.message.contains(expected_message),
+            "{} did not contain {expected_message:?}",
+            error.message
+        );
+        assert_eq!(fs::read(authority).unwrap(), b"authority-before");
+        assert_eq!(fs::read(basis).unwrap(), b"basis-before");
+    }
+
+    #[test]
+    fn nested_scaffold_preserves_each_observed_ancestor_and_basis_path() {
+        let plan = plan_from_observations(scoped_observations(), &request()).unwrap();
+        let root = node_assertion_id(&plan, "Observed codebase");
+        let directory = node_assertion_id(&plan, "el:directory:src");
+        let file = node_assertion_id(&plan, "el:file:lib");
+        let function = node_assertion_id(&plan, "el:function:lib");
+        let test_file = node_assertion_id(&plan, "el:file:test");
+
+        assert_eq!(placement_ancestor(&plan, &directory), root);
+        assert_eq!(placement_ancestor(&plan, &file), directory);
+        assert_eq!(placement_ancestor(&plan, &function), file);
+        assert_eq!(placement_ancestor(&plan, &test_file), root);
+        assert_eq!(
+            placement_basis_ids(&plan, &function),
+            vec![id("el:file:lib"), id("el:function:lib")]
+        );
+        assert_placement_endpoints_resolve(&plan);
+    }
+
+    #[test]
+    fn selected_scope_compresses_through_omitted_ancestors_deterministically() {
+        let mut selected_request = request();
+        selected_request.include_element_kinds = vec![id("file"), id("function")];
+        let first = plan_from_observations(scoped_observations(), &selected_request).unwrap();
+        let second = plan_from_observations(scoped_observations(), &selected_request).unwrap();
+        assert_eq!(first, second);
+
+        let root = node_assertion_id(&first, "Observed codebase");
+        let file = node_assertion_id(&first, "el:file:lib");
+        let function = node_assertion_id(&first, "el:function:lib");
+        let test_file = node_assertion_id(&first, "el:file:test");
+        assert_eq!(placement_ancestor(&first, &file), root);
+        assert_eq!(placement_ancestor(&first, &function), file);
+        assert_eq!(placement_ancestor(&first, &test_file), root);
+        assert!(first.omissions.iter().any(|omission| {
+            omission.observed_element_id == "el:directory:src"
+                && omission.reason == "excluded_by_kind"
+        }));
+        assert_placement_endpoints_resolve(&first);
+    }
+
+    #[test]
+    fn dependency_relationships_do_not_change_planned_containment() {
+        let baseline = plan_from_observations(scoped_observations(), &request()).unwrap();
+        let mut values = scoped_observations();
+        let root = observed_element(&values, "el:codebase");
+        let function = observed_element(&values, "el:function:lib");
+        values.push(observed_relationship(
+            "relationship:root-depends-on-function",
+            &root,
+            &function,
+            "elements.core/depends_on",
+        ));
+        assert_eq!(
+            plan_from_observations(values, &request()).unwrap(),
+            baseline
+        );
+    }
+
+    #[test]
+    fn malformed_containment_evidence_is_rejected_before_output() {
+        let mut missing_parent = scoped_observations();
+        missing_parent.retain(|record| {
+            !matches!(
+                record,
+                V6Record::ObservedRelationship(value)
+                    if value.id.as_str() == "relationship:directory-file"
+            )
+        });
+        assert_invalid_without_writes(missing_parent, "no containment path");
+
+        let mut duplicate_parent = scoped_observations();
+        let root = observed_element(&duplicate_parent, "el:codebase");
+        let file = observed_element(&duplicate_parent, "el:file:test");
+        duplicate_parent.push(observed_relationship(
+            "relationship:duplicate-root-test-file",
+            &root,
+            &file,
+            "elements.core/source_contains",
+        ));
+        assert_invalid_without_writes(duplicate_parent, "multiple containment parents");
+
+        let mut cycle = scoped_observations();
+        let file = observed_element(&cycle, "el:file:lib");
+        let directory = observed_element(&cycle, "el:directory:src");
+        let V6Record::ObservedRelationship(root_directory) = cycle
+            .iter_mut()
+            .find(|record| {
+                matches!(
+                    record,
+                    V6Record::ObservedRelationship(value)
+                        if value.id.as_str() == "relationship:root-directory"
+                )
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        root_directory.source_element_id = file.id;
+        root_directory.target_element_id = directory.id;
+        assert_invalid_without_writes(cycle, "contains a cycle");
+
+        let mut foreign_snapshot = scoped_observations();
+        let V6Record::ObservedRelationship(relationship) = foreign_snapshot
+            .iter_mut()
+            .find(|record| {
+                matches!(
+                    record,
+                    V6Record::ObservedRelationship(value)
+                        if value.id.as_str() == "relationship:root-directory"
+                )
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        relationship.snapshot.snapshot_id = id("snapshot:foreign");
+        assert_invalid_without_writes(foreign_snapshot, "observation snapshot");
+
+        let mut foreign_project = scoped_observations();
+        let V6Record::ObservedRelationship(relationship) = foreign_project
+            .iter_mut()
+            .find(|record| {
+                matches!(
+                    record,
+                    V6Record::ObservedRelationship(value)
+                        if value.id.as_str() == "relationship:root-directory"
+                )
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        relationship.applicability.project_id =
+            elements_schema::ProjectId::new("project:foreign").unwrap();
+        assert_invalid_without_writes(foreign_project, "project identity");
+    }
+
     fn adoption_correspondence_history(
         assertion: &PlannedArchitectureAssertion,
         index: usize,
