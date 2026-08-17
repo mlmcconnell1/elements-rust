@@ -65,6 +65,7 @@ pub mod storage_roles;
 pub mod structural_output;
 pub mod v6_migration;
 pub mod workflow_v6;
+pub mod working_intent;
 
 pub const DEFAULT_SCAFFOLD: &str = ".elements/elements.scaffold.jsonl";
 

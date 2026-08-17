@@ -12,6 +12,7 @@ mod graph;
 pub mod intent;
 pub mod intent_scaffold_coverage;
 pub mod intent_set;
+pub mod intent_view;
 pub mod jsonl;
 pub mod lineage;
 mod model;

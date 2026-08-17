@@ -577,6 +577,7 @@ fn accepted_architecture_decision_refresh_reconciliation_and_storage_audit_are_d
 
     let roles = [
         StorageRole::AuthoredRetainedArchitecture,
+        StorageRole::WorkingOperationalIntent,
         StorageRole::PersistentStructuralIdentity,
         StorageRole::RegenerableObservedFacts,
         StorageRole::AppendOnlyHistory,

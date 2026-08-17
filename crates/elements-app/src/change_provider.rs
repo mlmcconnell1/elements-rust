@@ -1096,7 +1096,7 @@ mod tests {
             native.structural_registry_version,
             operation_registry::REGISTRY_SCHEMA_VERSION
         );
-        assert_eq!(native.storage.roles.len(), 4);
+        assert_eq!(native.storage.roles.len(), 5);
         assert!(
             native
                 .storage

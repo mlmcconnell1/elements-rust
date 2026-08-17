@@ -16,8 +16,8 @@ use elements_core::{
 };
 use elements_schema::{
     Annotation, ContentWitness, ElementChangeLedgerRecord, ProjectMetadata,
-    RetainedReconciliationCheckpointBatch, V6Record, decode_v6_record,
-    validate_retained_checkpoint_history, validate_v6_records,
+    RetainedReconciliationCheckpointBatch, V6Record, V8IntentElement, decode_v6_record,
+    validate_retained_checkpoint_history, validate_v6_records, validate_v8_intent_element,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +35,7 @@ pub const STORAGE_AUDIT_SCHEMA_VERSION: &str = "elements.storage_audit/1.0";
 #[serde(rename_all = "snake_case")]
 pub enum StorageRole {
     AuthoredRetainedArchitecture,
+    WorkingOperationalIntent,
     PersistentStructuralIdentity,
     RegenerableObservedFacts,
     AppendOnlyHistory,
@@ -52,6 +53,7 @@ pub enum StorageFormat {
     ScaffoldJsonl,
     ChangeLedgerJsonl,
     RetainedCheckpointJsonl,
+    WorkingIntentJsonl,
     Jsonl,
     Json,
     OpaqueText,
@@ -203,6 +205,16 @@ pub fn storage_manifest() -> StorageManifest {
             false,
             true,
             "canonical retained v6 architecture records",
+        ),
+        artifact(
+            "working_intent",
+            crate::working_intent::DEFAULT_WORKING_INTENT_STORE,
+            StorageRole::WorkingOperationalIntent,
+            StorageFormat::WorkingIntentJsonl,
+            true,
+            false,
+            false,
+            "mutable working intent used by live views; never accepted authority",
         ),
         artifact(
             "planned_correspondence_v7",
@@ -592,6 +604,7 @@ const fn artifact(
 fn all_roles() -> Vec<StorageRole> {
     vec![
         StorageRole::AuthoredRetainedArchitecture,
+        StorageRole::WorkingOperationalIntent,
         StorageRole::PersistentStructuralIdentity,
         StorageRole::RegenerableObservedFacts,
         StorageRole::AppendOnlyHistory,
@@ -601,7 +614,7 @@ fn all_roles() -> Vec<StorageRole> {
 fn validate_manifest(manifest: &StorageManifest) -> Result<(), MachineError> {
     if manifest.roles != all_roles() {
         return Err(invalid(
-            "storage manifest does not declare exactly four roles",
+            "storage manifest does not declare exactly five roles",
         ));
     }
     let mut paths = BTreeSet::new();
@@ -729,6 +742,7 @@ type ArtifactValidation = (
     Option<RegistryContinuityAudit>,
 );
 
+#[allow(clippy::too_many_lines)]
 fn validate_artifact(format: StorageFormat, bytes: &[u8]) -> Result<ArtifactValidation, String> {
     match format {
         StorageFormat::ProjectMetadata => {
@@ -809,6 +823,22 @@ fn validate_artifact(format: StorageFormat, bytes: &[u8]) -> Result<ArtifactVali
                 ));
             }
             Ok((records.len(), None, None))
+        }
+        StorageFormat::WorkingIntentJsonl => {
+            let lines = json_lines(bytes)?;
+            let mut identities = BTreeSet::new();
+            for line in &lines {
+                let element: V8IntentElement =
+                    serde_json::from_str(line).map_err(|error| error.to_string())?;
+                if !identities.insert(element.intent_element_id.to_string()) {
+                    return Err("working intent contains duplicate identity".into());
+                }
+                let validation = validate_v8_intent_element(&element);
+                if let Some(issue) = validation.issues.first() {
+                    return Err(issue.to_string());
+                }
+            }
+            Ok((lines.len(), None, None))
         }
         StorageFormat::ScaffoldJsonl | StorageFormat::Jsonl => {
             let lines = json_lines(bytes)?;
@@ -951,7 +981,7 @@ fn verify_consumers(request: &StorageAuditRequest) -> (Vec<String>, Vec<StorageF
             findings.push(StorageFinding {
                 code: "consumer_evidence_incompatible",
                 message: format!(
-                    "required consumer {consumer_id:?} does not support the exact four-role manifest"
+                    "required consumer {consumer_id:?} does not support the exact five-role manifest"
                 ),
                 blocking: true,
             });

@@ -10,7 +10,8 @@ use std::{
 use elements_core::{jsonl, planned_assertions::assertion_lifecycle_policy};
 use elements_schema::{
     AssertionEndpoint, AssertionLifecycle, AssertionLifecycleDecisionKind, PlannedAssertionTarget,
-    V6Record, V6ValidationCode, decode_v6_record, validate_v6_records,
+    V6Record, V6ValidationCode, V8IntentElement, decode_v6_record, validate_v6_records,
+    validate_v8_intent_element,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -53,6 +54,9 @@ pub const DOCTOR_DETECTOR_CODES: &[&str] = &[
     "v6.duplicate_revision_identity",
     "v6.revision_gap",
     "v6.schema_error",
+    "working_intent.decode_error",
+    "working_intent.duplicate_identity",
+    "working_intent.schema_error",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -172,6 +176,8 @@ pub fn audit(
         true,
     )?;
     audit.scan_v6_file(&elements.join("elements.v6.jsonl"), "authority", false)?;
+    audit
+        .scan_working_intent(&elements.join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE))?;
     audit.cross_validate();
 
     let mut findings = audit.findings;
@@ -606,6 +612,65 @@ impl<'a> Audit<'a> {
             }
         }
         self.v6_records.extend(valid);
+        Ok(())
+    }
+
+    fn scan_working_intent(&mut self, path: &Path) -> Result<(), MachineError> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(MachineError::new(
+                    ErrorKind::Internal,
+                    format!("read working intent {}: {error}", path.display()),
+                    true,
+                ));
+            }
+        };
+        let mut identities = BTreeSet::new();
+        for (line_index, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            self.count("working_intent", 1);
+            let element = match serde_json::from_str::<V8IntentElement>(line) {
+                Ok(element) => element,
+                Err(error) => {
+                    self.add(
+                        "working_intent.decode_error",
+                        DoctorSeverity::Error,
+                        format!("working intent line is malformed: {error}"),
+                        Some(path),
+                        Some(line_index + 1),
+                        None,
+                        BTreeMap::new(),
+                    );
+                    continue;
+                }
+            };
+            if !identities.insert(element.intent_element_id.to_string()) {
+                self.add(
+                    "working_intent.duplicate_identity",
+                    DoctorSeverity::Error,
+                    "working intent contains a duplicate stable identity",
+                    Some(path),
+                    Some(line_index + 1),
+                    Some(element.intent_element_id.to_string()),
+                    BTreeMap::new(),
+                );
+            }
+            if let Some(issue) = validate_v8_intent_element(&element).issues.first() {
+                self.add(
+                    "working_intent.schema_error",
+                    DoctorSeverity::Error,
+                    issue.to_string(),
+                    Some(path),
+                    Some(line_index + 1),
+                    Some(element.intent_element_id.to_string()),
+                    BTreeMap::new(),
+                );
+            }
+        }
         Ok(())
     }
 

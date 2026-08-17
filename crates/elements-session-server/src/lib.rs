@@ -271,6 +271,7 @@ fn storage_role_diagnostics() -> Vec<protocol::Diagnostic> {
         .map(|role| {
             let role_name = match role {
                 StorageRole::AuthoredRetainedArchitecture => "authored_retained_architecture",
+                StorageRole::WorkingOperationalIntent => "working_operational_intent",
                 StorageRole::PersistentStructuralIdentity => "persistent_structural_identity",
                 StorageRole::RegenerableObservedFacts => "regenerable_observed_facts",
                 StorageRole::AppendOnlyHistory => "append_only_history",
@@ -5696,6 +5697,7 @@ mod tests {
             codes,
             [
                 "storage_role.authored_retained_architecture",
+                "storage_role.working_operational_intent",
                 "storage_role.persistent_structural_identity",
                 "storage_role.regenerable_observed_facts",
                 "storage_role.append_only_history",

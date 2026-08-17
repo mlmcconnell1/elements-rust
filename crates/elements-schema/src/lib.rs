@@ -15,6 +15,7 @@ mod review_packet;
 mod specification_v6;
 mod specification_v7;
 mod specification_v72;
+mod specification_v8;
 
 pub use annotation::*;
 pub use architecture_decision_gate::*;
@@ -30,6 +31,7 @@ pub use retained_reconciliation_checkpoint::*;
 pub use review_packet::*;
 pub use specification_v6::*;
 pub use specification_v7::*;
+pub use specification_v8::*;
 pub use specification_v72::*;
 
 /// Stable crate identity used by initial workspace dependency checks.
