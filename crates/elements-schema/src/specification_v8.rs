@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{ApplicabilityContext, ContentWitness, ProjectId, SnapshotWitness, V6Identity};
+use crate::{
+    ApplicabilityContext, ContentWitness, PlannedCorrespondenceTransition, ProjectId,
+    SnapshotWitness, V6Identity,
+};
 
 pub const V8_SYSTEM_SPEC_VERSION: &str = "8.0";
 pub const V8_INTENT_ELEMENT_SCHEMA_VERSION: &str = "elements.intent-element/8.0";
@@ -257,6 +260,10 @@ pub struct V8PlannedCorrespondence {
     pub applicability: ApplicabilityContext,
     #[serde(rename = "match")]
     pub match_expectation: V8MatchExpectation,
+    /// Optional structured transition. Omitted fields in the transition are
+    /// unconstrained; advisory text is never promoted into a constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<PlannedCorrespondenceTransition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,7 +363,15 @@ pub struct V8CorrespondenceCandidate {
 pub struct V8Guardrail {
     pub decision: GuardrailDecision,
     pub policy: GuardrailPolicy,
+    /// Stable advertised profile which interpreted the structured policy.
+    #[serde(default = "default_guardrail_profile")]
+    pub policy_profile: V6Identity,
     pub reason: String,
+}
+
+fn default_guardrail_profile() -> V6Identity {
+    V6Identity::new("elements.policy.specification-8.default/1.0")
+        .expect("default guardrail profile is valid")
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -632,6 +647,46 @@ pub fn validate_v8_intent_view(view: &V8IntentView) -> V8ValidationReport {
         report
             .issues
             .extend(validate_v8_intent_element(element).issues);
+    }
+    report
+}
+
+#[must_use]
+pub fn validate_v8_correspondence_result(result: &V8CorrespondenceResult) -> V8ValidationReport {
+    let mut report = V8ValidationReport::default();
+    if result.schema_version != V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION {
+        report.issues.push(V8ValidationIssue {
+            code: "v8.schema_version",
+            field: "schema_version",
+            message: format!("expected {V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION}"),
+        });
+    }
+    check_identity(&result.intent_element_id, "intent_element_id", &mut report);
+    check_identity(
+        &result.intent_revision_id,
+        "intent_revision_id",
+        &mut report,
+    );
+    check_identity(
+        &result.guardrail.policy_profile,
+        "guardrail.policy_profile",
+        &mut report,
+    );
+    if result.candidates.len() > MAX_V8_CANDIDATES {
+        report.issues.push(V8ValidationIssue {
+            code: "v8.bound_exceeded",
+            field: "candidates",
+            message: format!("candidate count exceeds {MAX_V8_CANDIDATES}"),
+        });
+    }
+    for candidate in &result.candidates {
+        check_identity(&candidate.element_id, "candidates.element_id", &mut report);
+        if let Some(revision) = &candidate.revision_id {
+            check_identity(revision, "candidates.revision_id", &mut report);
+        }
+        if let Some(path) = &candidate.repo_relative_path {
+            check_identity(path, "candidates.repo_relative_path", &mut report);
+        }
     }
     report
 }

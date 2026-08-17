@@ -5,10 +5,12 @@ use std::{error::Error, fmt};
 pub mod analysis;
 pub mod change_ledger;
 pub mod correspondence;
+pub mod correspondence_v8;
 pub mod datasource;
 pub mod extraction;
 pub mod goextract;
 mod graph;
+pub mod guardrails_v8;
 pub mod intent;
 pub mod intent_scaffold_coverage;
 pub mod intent_set;
@@ -27,7 +29,13 @@ pub mod semantic_graph;
 pub mod strands;
 
 pub use analysis::*;
+pub use correspondence_v8::{
+    V8ObservedState, V8ResolutionError, V8ResolutionOptions, resolve_v8_correspondence,
+};
 pub use graph::{ArchitectureGraph, GraphEdge, RelationKind};
+pub use guardrails_v8::{
+    V8GuardrailContext, V8Operation, default_v8_policy_profile, evaluate_v8_guardrail,
+};
 pub use intent_scaffold_coverage::evaluate_intent_scaffold_coverage;
 pub use lineage::*;
 pub use model::{ArchitectureModel, LookupError, ModelBuildError, SemanticLocatorKey};

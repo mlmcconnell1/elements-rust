@@ -11,11 +11,12 @@ use std::{
 };
 
 use elements_core::intent_view::{
-    EffectiveIntentView, IntentViewError, IntentViewRequest, compose_intent_view,
+    EffectiveIntentView, IntentViewError, IntentViewRequest, IntentViewStructure,
+    compose_intent_view,
 };
 use elements_schema::{
-    IntentViewSource, IntentViewSourceKind, MAX_V8_ELEMENTS, V8IntentElement,
-    validate_v8_intent_element,
+    IntentViewSource, IntentViewSourceKind, MAX_V8_ELEMENTS, V6Identity,
+    V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement, validate_v8_intent_element,
 };
 use serde::Serialize;
 
@@ -30,6 +31,29 @@ pub struct WorkingIntentSnapshot {
     pub source_id: String,
     pub element_count: usize,
     pub content_witness: String,
+}
+
+/// Application-owned read projection for visualization and sessions.  The
+/// structure is derived from the selected view and never written as intent.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkingIntentViewProjection {
+    pub schema_version: &'static str,
+    pub view_witness: String,
+    pub elements: Vec<V8IntentElement>,
+    pub structure: IntentViewStructure,
+}
+
+#[must_use]
+pub fn project_working_intent_view(
+    view: &EffectiveIntentView,
+    observed_root_ids: &[V6Identity],
+) -> WorkingIntentViewProjection {
+    WorkingIntentViewProjection {
+        schema_version: V8_INTENT_VIEW_SCHEMA_VERSION,
+        view_witness: view.view_witness.clone(),
+        elements: view.elements.clone(),
+        structure: view.containment_structure(observed_root_ids),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -393,6 +417,29 @@ mod tests {
         let _ = workspace
             .view(Vec::new(), &IntentViewRequest::default())
             .unwrap();
+        assert!(!workspace.path().exists());
+    }
+
+    #[test]
+    fn projection_exposes_virtual_structure_without_authored_root() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = WorkingIntentWorkspace::in_memory(
+            root.path(),
+            [element("revision:1", "src/service.py")],
+        )
+        .unwrap();
+        let view = workspace
+            .view(Vec::new(), &IntentViewRequest::default())
+            .unwrap();
+        let projection = project_working_intent_view(&view, &[]);
+        assert_eq!(
+            projection.structure.roots[0].origin,
+            elements_schema::RootOrigin::Virtual
+        );
+        assert_eq!(
+            projection.structure.evidence[0].source,
+            elements_core::intent_view::ContainmentEvidenceSource::Virtual
+        );
         assert!(!workspace.path().exists());
     }
 }
