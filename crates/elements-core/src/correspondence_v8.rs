@@ -409,7 +409,7 @@ fn legacy_projection(finding: V8Finding) -> V8LegacyProjection {
         | V8Finding::Unsupported => V7LegacyFinding::Indeterminate,
     };
     V8LegacyProjection {
-        schema_version: "elements.correspondence-result/v7-projection/1.0".into(),
+        schema_version: elements_schema::V8_LEGACY_PROJECTION_SCHEMA_VERSION.into(),
         state,
         projection: "derived_v7_read_projection".into(),
     }
@@ -503,6 +503,10 @@ pub fn resolve_v8_correspondence(
             V8ObservationEvidence {
                 coverage: observed.coverage,
                 snapshot: observed.snapshot.clone(),
+                snapshot_id: observed
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.snapshot_id.clone()),
                 candidate_ids: Vec::new(),
                 candidate_witnesses: Vec::new(),
                 scope: observed.scope.clone(),
@@ -558,6 +562,10 @@ pub fn resolve_v8_correspondence(
     let evidence = V8ObservationEvidence {
         coverage: observed.coverage,
         snapshot: observed.snapshot.clone(),
+        snapshot_id: observed
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.snapshot_id.clone()),
         candidate_ids: candidates
             .iter()
             .map(|candidate| candidate.element_id.clone())
@@ -615,7 +623,7 @@ fn result(
         intent_element_id: intent.intent_element_id.clone(),
         intent_version_status: version_status(intent, pinned),
         intent_lifecycle: intent.lifecycle,
-        intent_revision_id: intent.revision_id.clone(),
+        intent_revision_id: Some(intent.revision_id.clone()),
         intent_content_witness: intent.content_witness.clone(),
         finding,
         confidence,

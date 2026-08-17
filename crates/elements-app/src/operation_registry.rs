@@ -596,6 +596,7 @@ pub struct CapabilityDiscoveryDocument {
     pub requested_detail: CapabilityDetailMode,
     pub supported_detail_modes: Vec<CapabilityDetailMode>,
     pub bounds: CapabilityDiscoveryBounds,
+    pub schema_manifests: Vec<elements_schema::V8SchemaManifest>,
     pub operations: Vec<CapabilityDiscoveryOperation>,
     pub recipes: Vec<CapabilityRecipe>,
     pub lifecycle_policy: elements_core::planned_assertions::AssertionLifecyclePolicyCapability,
@@ -1780,6 +1781,7 @@ pub fn capability_document_for(
             maximum_operations: OPERATIONS.len(),
             maximum_output_bytes: MAX_CAPABILITY_DISCOVERY_BYTES,
         },
+        schema_manifests: vec![elements_schema::v8_schema_manifest()],
         operations,
         recipes: vec![
             CapabilityRecipe {
@@ -2427,6 +2429,15 @@ mod tests {
         let document = capability_document(CapabilityDetailMode::Concise);
         assert_eq!(document.schema_version, CAPABILITY_DISCOVERY_SCHEMA_VERSION);
         assert_eq!(document.registry_schema_version, REGISTRY_SCHEMA_VERSION);
+        assert_eq!(document.schema_manifests.len(), 1);
+        assert_eq!(
+            document.schema_manifests[0].record_schema_versions["planned_correspondence"],
+            elements_schema::V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION
+        );
+        assert_eq!(
+            document.schema_manifests[0].record_schema_versions["correspondence_result"],
+            elements_schema::V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION
+        );
         assert_eq!(document.operations.len(), operations().len());
         assert_eq!(
             document

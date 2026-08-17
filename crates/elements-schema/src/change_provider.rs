@@ -4,6 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     ElementChangeId, ElementId, IntentLifecycle, NonBlankText, PlannedElementKind, ProjectId,
+    V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION, V8_INTENT_ELEMENT_SCHEMA_VERSION,
+    V8_INTENT_VIEW_SCHEMA_VERSION, V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION,
 };
 
 /// Exact capability document version consumed by Goals v0.1.
@@ -457,6 +459,10 @@ impl ElementsCapabilitiesDocument {
                 text("elements.change/2.0"),
                 text("elements.change_amendment/1.0"),
                 text("elements.project/1.0"),
+                text(V8_INTENT_ELEMENT_SCHEMA_VERSION),
+                text(V8_INTENT_VIEW_SCHEMA_VERSION),
+                text(V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION),
+                text(V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION),
             ],
             capabilities: vec![ElementsProviderCapability {
                 operation: text("change.resolve"),
@@ -557,6 +563,20 @@ mod tests {
                 .unwrap()
                 .contains(&serde_json::json!("elements.change/2.0"))
         );
+        for version in [
+            V8_INTENT_ELEMENT_SCHEMA_VERSION,
+            V8_INTENT_VIEW_SCHEMA_VERSION,
+            V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION,
+            V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION,
+        ] {
+            assert!(
+                value["record_schema_versions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(version)),
+                "missing advertised v8 schema {version}"
+            );
+        }
         assert_eq!(
             serde_json::from_value::<ElementsCapabilitiesDocument>(value).unwrap(),
             document

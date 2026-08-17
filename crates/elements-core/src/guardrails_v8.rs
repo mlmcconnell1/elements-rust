@@ -114,6 +114,7 @@ pub fn evaluate_v8_guardrail(policy: GuardrailPolicy, context: &V8GuardrailConte
         policy,
         policy_profile: default_v8_policy_profile(),
         reason: reason.into(),
+        severity: None,
     }
 }
 
