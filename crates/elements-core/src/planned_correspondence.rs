@@ -1172,6 +1172,24 @@ mod tests {
             "complete_coverage_no_selector_match"
         );
 
+        selected.selection.as_mut().unwrap().cardinality = MappingCardinality::Any;
+        let legacy_any_absent = resolve_planned_correspondence(
+            &selected,
+            &[
+                observation_at("el:other", "docs/readme.md", DIGEST_A),
+                complete_coverage(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_any_absent.state,
+            ResolvedCorrespondenceState::Missing
+        );
+        assert_eq!(
+            legacy_any_absent.reason.as_str(),
+            "complete_coverage_no_selector_match"
+        );
+
         selected.selection.as_mut().unwrap().cardinality = MappingCardinality::ZeroOrOne;
         let optional_absent = resolve_planned_correspondence(
             &selected,

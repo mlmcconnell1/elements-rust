@@ -294,6 +294,9 @@ pub enum V8Finding {
 #[serde(rename_all = "snake_case")]
 pub enum IntentVersionStatus {
     WorkingUnpinned,
+    ProposedUnpinned,
+    AcceptedUnpinned,
+    HistoricalUnpinned,
     WorkingPinned,
     ProposedPinned,
     AcceptedPinned,
@@ -1717,6 +1720,9 @@ mod tests {
         }
         for value in [
             IntentVersionStatus::WorkingUnpinned,
+            IntentVersionStatus::ProposedUnpinned,
+            IntentVersionStatus::AcceptedUnpinned,
+            IntentVersionStatus::HistoricalUnpinned,
             IntentVersionStatus::WorkingPinned,
             IntentVersionStatus::ProposedPinned,
             IntentVersionStatus::AcceptedPinned,

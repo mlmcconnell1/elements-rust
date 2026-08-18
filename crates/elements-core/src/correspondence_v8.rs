@@ -72,9 +72,6 @@ impl V8ObservedState {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct V8ResolutionOptions {
-    /// Preserve the Specification 7 interpretation of `any` when requested.
-    #[serde(default)]
-    pub legacy_any_non_empty: bool,
     #[serde(default)]
     pub guardrail_context: V8GuardrailContext,
 }
@@ -91,9 +88,6 @@ pub enum V8ResolutionError {
     PinnedVersionMismatch {
         revision_id: String,
         witness: String,
-    },
-    UnsupportedSelector {
-        field: &'static str,
     },
     InvalidInput(String),
 }
@@ -121,12 +115,6 @@ impl std::fmt::Display for V8ResolutionError {
                 formatter,
                 "pinned intent version {revision_id} does not match witness {witness}"
             ),
-            Self::UnsupportedSelector { field } => {
-                write!(
-                    formatter,
-                    "Specification 8 selector field {field} is unsupported"
-                )
-            }
             Self::InvalidInput(message) => formatter.write_str(message),
         }
     }
@@ -171,15 +159,25 @@ fn observed_path(element: &ObservedElementRecord) -> Option<&str> {
         })
 }
 
-fn selector_matches(
-    element: &ObservedElementRecord,
-    expectation: &V8MatchExpectation,
-) -> Result<bool, V8ResolutionError> {
+fn observed_paths(element: &ObservedElementRecord) -> impl Iterator<Item = &str> {
+    element
+        .semantic_locator
+        .iter()
+        .map(|locator| locator.repo_relative_path.as_str())
+        .chain(
+            element
+                .source_fragments
+                .iter()
+                .map(|fragment| fragment.repo_relative_path.as_str()),
+        )
+}
+
+fn selector_matches(element: &ObservedElementRecord, expectation: &V8MatchExpectation) -> bool {
     let Some(selector) = &expectation.selector else {
-        return Ok(true);
+        return true;
     };
     if !selector.tags.is_empty() {
-        return Err(V8ResolutionError::UnsupportedSelector { field: "tags" });
+        return false;
     }
     if !selector.element_kinds.is_empty()
         && !selector
@@ -187,7 +185,7 @@ fn selector_matches(
             .iter()
             .any(|kind| kind == &element.element_kind)
     {
-        return Ok(false);
+        return false;
     }
     if !selector.languages.is_empty()
         && !element.semantic_locator.as_ref().is_some_and(|locator| {
@@ -197,29 +195,27 @@ fn selector_matches(
                 .any(|language| language.as_str() == locator.language)
         })
     {
-        return Ok(false);
+        return false;
     }
     if !selector.path_patterns.is_empty()
-        && !selector.path_patterns.iter().any(|pattern| {
-            observed_path(element).is_some_and(|path| path_matches(pattern.as_str(), path))
-        })
+        && !selector
+            .path_patterns
+            .iter()
+            .any(|pattern| observed_paths(element).any(|path| path_matches(pattern.as_str(), path)))
     {
-        return Ok(false);
+        return false;
     }
-    Ok(true)
+    true
 }
 
-fn matches_expectation(
-    element: &ObservedElementRecord,
-    expectation: &V8MatchExpectation,
-) -> Result<bool, V8ResolutionError> {
+fn matches_expectation(element: &ObservedElementRecord, expectation: &V8MatchExpectation) -> bool {
     if element.element_kind != expectation.element_kind {
-        return Ok(false);
+        return false;
     }
     if let Some(path) = &expectation.repo_relative_path
         && observed_path(element) != Some(path.as_str())
     {
-        return Ok(false);
+        return false;
     }
     if let Some(language) = &expectation.language
         && element
@@ -227,22 +223,115 @@ fn matches_expectation(
             .as_ref()
             .is_none_or(|locator| locator.language != language.as_str())
     {
-        return Ok(false);
+        return false;
     }
     selector_matches(element, expectation)
 }
 
-fn in_scope(path: Option<&str>, scope: Option<&IntentScope>) -> bool {
+fn element_in_scope(element: &ObservedElementRecord, scope: Option<&IntentScope>) -> bool {
     let Some(scope) = scope else { return true };
-    if scope.path_patterns.is_empty() {
-        return true;
+    scope
+        .project_id
+        .as_ref()
+        .is_none_or(|project_id| project_id == &element.applicability.project_id)
+        && scope
+            .repository
+            .as_ref()
+            .is_none_or(|repository| element.applicability.repository.as_ref() == Some(repository))
+        && (scope.element_ids.is_empty() || scope.element_ids.contains(&element.id))
+        && (scope.path_patterns.is_empty()
+            || scope.path_patterns.iter().any(|pattern| {
+                observed_paths(element).any(|path| path_matches(pattern.as_str(), path))
+            }))
+}
+
+fn patterns_may_overlap(left: &str, right: &str) -> bool {
+    left == right
+        || left == "**"
+        || right == "**"
+        || path_matches(left, right)
+        || path_matches(right, left)
+        || left
+            .strip_suffix("/**")
+            .zip(right.strip_suffix("/**"))
+            .is_some_and(|(left, right)| left.starts_with(right) || right.starts_with(left))
+}
+
+fn scopes_may_overlap(left: &IntentScope, right: &IntentScope) -> bool {
+    if left
+        .project_id
+        .as_ref()
+        .zip(right.project_id.as_ref())
+        .is_some_and(|(left, right)| left != right)
+        || left
+            .repository
+            .as_ref()
+            .zip(right.repository.as_ref())
+            .is_some_and(|(left, right)| left != right)
+    {
+        return false;
     }
-    path.is_some_and(|path| {
-        scope
-            .path_patterns
+    if !left.element_ids.is_empty()
+        && !right.element_ids.is_empty()
+        && !left
+            .element_ids
             .iter()
-            .any(|pattern| path_matches(pattern.as_str(), path))
-    })
+            .any(|element_id| right.element_ids.contains(element_id))
+    {
+        return false;
+    }
+    left.path_patterns.is_empty()
+        || right.path_patterns.is_empty()
+        || left.path_patterns.iter().any(|left| {
+            right
+                .path_patterns
+                .iter()
+                .any(|right| patterns_may_overlap(left.as_str(), right.as_str()))
+        })
+}
+
+fn question_may_overlap_observed_scope(
+    planned: &V8PlannedCorrespondence,
+    observed_scope: &IntentScope,
+) -> bool {
+    if !scopes_may_overlap(&planned_scope(planned), observed_scope) {
+        return false;
+    }
+    let selection_paths = if let Some(path) = &planned.match_expectation.repo_relative_path {
+        vec![path.clone()]
+    } else {
+        planned
+            .match_expectation
+            .selector
+            .as_ref()
+            .map_or_else(Vec::new, |selector| selector.path_patterns.clone())
+    };
+    selection_paths.is_empty()
+        || scopes_may_overlap(
+            &IntentScope {
+                path_patterns: selection_paths,
+                ..IntentScope::default()
+            },
+            observed_scope,
+        )
+}
+
+fn validate_observed_state(observed: &V8ObservedState) -> Result<(), V8ResolutionError> {
+    let selected_snapshot = observed
+        .snapshot
+        .as_ref()
+        .or_else(|| observed.elements.first().map(|element| &element.snapshot));
+    if let Some(selected_snapshot) = selected_snapshot
+        && observed
+            .elements
+            .iter()
+            .any(|element| &element.snapshot != selected_snapshot)
+    {
+        return Err(V8ResolutionError::InvalidInput(
+            "observed state contains records outside its selected snapshot".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn candidate(element: &ObservedElementRecord) -> V8CorrespondenceCandidate {
@@ -251,6 +340,34 @@ fn candidate(element: &ObservedElementRecord) -> V8CorrespondenceCandidate {
         revision_id: Some(element.revision_id.clone()),
         content_witness: Some(element.content_witness.clone()),
         repo_relative_path: observed_path(element).and_then(|path| V6Identity::new(path).ok()),
+    }
+}
+
+fn observation_evidence(
+    observed: &V8ObservedState,
+    candidates: &[V8CorrespondenceCandidate],
+) -> V8ObservationEvidence {
+    let snapshot = observed.snapshot.clone().or_else(|| {
+        observed
+            .elements
+            .first()
+            .map(|element| element.snapshot.clone())
+    });
+    V8ObservationEvidence {
+        coverage: observed.coverage,
+        snapshot_id: snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.snapshot_id.clone()),
+        snapshot,
+        candidate_ids: candidates
+            .iter()
+            .map(|candidate| candidate.element_id.clone())
+            .collect(),
+        candidate_witnesses: candidates
+            .iter()
+            .filter_map(|candidate| candidate.content_witness.clone())
+            .collect(),
+        scope: observed.scope.clone(),
     }
 }
 
@@ -271,28 +388,39 @@ fn exact_transition_match(
 fn transition_finding<'a>(
     planned: &V8PlannedCorrespondence,
     observed: &'a V8ObservedState,
+    eligible: &[&'a ObservedElementRecord],
     target: &[&'a ObservedElementRecord],
 ) -> Option<(V8Finding, V8Confidence, Vec<&'a ObservedElementRecord>)> {
     let transition = planned.transition.as_ref()?;
     let sources = std::iter::once(&transition.source)
         .chain(transition.additional_sources.iter())
         .collect::<Vec<_>>();
-    let source_candidates = observed
-        .elements
+    let source_candidates = eligible
         .iter()
         .filter(|element| {
             sources
                 .iter()
                 .any(|source| exact_transition_match(element, source))
         })
+        .copied()
         .collect::<Vec<_>>();
     let output_count = transition
         .expected_output_paths
         .iter()
         .filter(|path| {
-            observed.elements.iter().any(|element| {
+            eligible.iter().any(|element| {
                 observed_path(element) == Some(path.as_str())
                     && element.element_kind == planned.match_expectation.element_kind
+                    && planned
+                        .match_expectation
+                        .language
+                        .as_ref()
+                        .is_none_or(|language| {
+                            element
+                                .semantic_locator
+                                .as_ref()
+                                .is_some_and(|locator| locator.language == language.as_str())
+                        })
             })
         })
         .count();
@@ -337,7 +465,12 @@ fn version_status(element: &V8IntentElement, pinned: bool) -> IntentVersionStatu
     if !pinned {
         return match element.lifecycle {
             WorkingIntentLifecycle::Working => IntentVersionStatus::WorkingUnpinned,
-            _ => IntentVersionStatus::Unknown,
+            WorkingIntentLifecycle::Proposed => IntentVersionStatus::ProposedUnpinned,
+            WorkingIntentLifecycle::Accepted => IntentVersionStatus::AcceptedUnpinned,
+            WorkingIntentLifecycle::Superseded | WorkingIntentLifecycle::Retired => {
+                IntentVersionStatus::HistoricalUnpinned
+            }
+            WorkingIntentLifecycle::Unknown => IntentVersionStatus::Unknown,
         };
     }
     match element.lifecycle {
@@ -366,7 +499,7 @@ fn select_intent<'a>(
         IntentVersionSelection::Pinned {
             revision_id,
             witness,
-            ..
+            object_id,
         } => {
             let mut seen_revision = false;
             let candidates = view.history.get(id).into_iter().flatten().chain(
@@ -377,7 +510,25 @@ fn select_intent<'a>(
             for element in candidates {
                 if element.revision_id == *revision_id {
                     seen_revision = true;
-                    if element.content_witness.as_ref() == Some(witness) {
+                    let exact_object = object_id.as_ref().is_none_or(|object_id| {
+                        view.sources.iter().any(|source| {
+                            matches!(
+                                &source.version,
+                                Some(IntentVersionSelection::Pinned {
+                                    revision_id: source_revision,
+                                    witness: source_witness,
+                                    object_id: Some(source_object),
+                                }) if source_revision == revision_id
+                                    && source_witness == witness
+                                    && source_object == object_id
+                            ) && source.elements.iter().any(|source_element| {
+                                source_element.intent_element_id == element.intent_element_id
+                                    && source_element.revision_id == element.revision_id
+                                    && source_element.content_witness == element.content_witness
+                            })
+                        })
+                    });
+                    if element.content_witness.as_ref() == Some(witness) && exact_object {
                         return Ok((element, true));
                     }
                 }
@@ -427,7 +578,6 @@ fn finding_for_cardinality(
     cardinality: V8Cardinality,
     count: usize,
     observed: &V8ObservedState,
-    legacy_any_non_empty: bool,
     candidates_truncated: bool,
     exact_selection: bool,
 ) -> (V8Finding, V8Confidence) {
@@ -435,7 +585,7 @@ fn finding_for_cardinality(
         return (V8Finding::Conflicting, V8Confidence::Indeterminate);
     }
     match cardinality {
-        V8Cardinality::Any if !legacy_any_non_empty => (
+        V8Cardinality::Any => (
             V8Finding::Matched,
             if exact_selection {
                 V8Confidence::Exact
@@ -448,7 +598,7 @@ fn finding_for_cardinality(
         }
         V8Cardinality::One if count == 1 => (V8Finding::Matched, V8Confidence::Exact),
         V8Cardinality::ZeroOrOne if count <= 1 => (V8Finding::Matched, V8Confidence::Exact),
-        V8Cardinality::OneOrMore | V8Cardinality::Any if count > 0 => (
+        V8Cardinality::OneOrMore if count > 0 => (
             V8Finding::Matched,
             if exact_selection {
                 V8Confidence::Exact
@@ -469,7 +619,7 @@ fn finding_for_cardinality(
 ///
 /// # Errors
 /// Returns a typed error when the requested intent version is unavailable or
-/// mismatched, or when a selector dimension is unsupported.
+/// mismatched, or when the selected observed state is internally inconsistent.
 #[allow(clippy::too_many_lines)]
 pub fn resolve_v8_correspondence(
     view: &EffectiveIntentView,
@@ -478,73 +628,77 @@ pub fn resolve_v8_correspondence(
     options: &V8ResolutionOptions,
 ) -> Result<V8CorrespondenceResult, V8ResolutionError> {
     let (intent, pinned) = select_intent(view, planned)?;
+    validate_observed_state(observed)?;
     if planned
         .match_expectation
         .selector
         .as_ref()
         .is_some_and(|selector| !selector.tags.is_empty())
     {
-        return Err(V8ResolutionError::UnsupportedSelector { field: "tags" });
-    }
-    let planned_scope = planned_scope(planned);
-    if !in_scope(
-        planned
-            .match_expectation
-            .repo_relative_path
-            .as_ref()
-            .map(V6Identity::as_str),
-        observed.scope.as_ref().or(Some(&planned_scope)),
-    ) {
         return Ok(result(
             intent,
             pinned,
-            V8Finding::OutsideScope,
+            V8Finding::Unsupported,
             V8Confidence::Indeterminate,
-            V8ObservationEvidence {
-                coverage: observed.coverage,
-                snapshot: observed.snapshot.clone(),
-                snapshot_id: observed
-                    .snapshot
-                    .as_ref()
-                    .map(|snapshot| snapshot.snapshot_id.clone()),
-                candidate_ids: Vec::new(),
-                candidate_witnesses: Vec::new(),
-                scope: observed.scope.clone(),
-            },
+            observation_evidence(observed, &[]),
             Vec::new(),
             false,
             planned,
             options,
         ));
     }
+    let planned_scope = planned_scope(planned);
+    if observed
+        .scope
+        .as_ref()
+        .is_some_and(|observed_scope| !question_may_overlap_observed_scope(planned, observed_scope))
+    {
+        return Ok(result(
+            intent,
+            pinned,
+            V8Finding::OutsideScope,
+            V8Confidence::Indeterminate,
+            observation_evidence(observed, &[]),
+            Vec::new(),
+            false,
+            planned,
+            options,
+        ));
+    }
+    let eligible = observed
+        .elements
+        .iter()
+        .filter(|element| {
+            element.applicability.project_id == planned.applicability.project_id
+                && element_in_scope(element, Some(&planned_scope))
+                && element_in_scope(element, observed.scope.as_ref())
+        })
+        .collect::<Vec<_>>();
     let mut matching = Vec::new();
     let mut all_ids = BTreeSet::new();
-    for element in &observed.elements {
+    for element in &eligible {
         if !all_ids.insert(element.id.clone()) {
             continue;
         }
-        if element.applicability.project_id != planned.applicability.project_id {
-            continue;
-        }
-        if matches_expectation(element, &planned.match_expectation)? {
-            matching.push(element);
+        if matches_expectation(element, &planned.match_expectation) {
+            matching.push(*element);
         }
     }
     matching.sort_by(|left, right| left.id.cmp(&right.id));
     let candidates_truncated = matching.len() > MAX_V8_CANDIDATES;
+    let matching_count = matching.len();
     matching.truncate(MAX_V8_CANDIDATES);
     let (mut finding, mut confidence) = finding_for_cardinality(
         planned.match_expectation.cardinality,
-        matching.len(),
+        matching_count,
         observed,
-        options.legacy_any_non_empty,
         candidates_truncated,
         planned.match_expectation.repo_relative_path.is_some()
             && planned.match_expectation.selector.is_none(),
     );
     let mut all_candidates = matching.clone();
     if let Some((transition_finding, transition_confidence, transition_candidates)) =
-        transition_finding(planned, observed, &matching)
+        transition_finding(planned, observed, &eligible, &matching)
     {
         finding = transition_finding;
         confidence = transition_confidence;
@@ -559,23 +713,7 @@ pub fn resolve_v8_correspondence(
         .iter()
         .map(|element| candidate(element))
         .collect::<Vec<_>>();
-    let evidence = V8ObservationEvidence {
-        coverage: observed.coverage,
-        snapshot: observed.snapshot.clone(),
-        snapshot_id: observed
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.snapshot_id.clone()),
-        candidate_ids: candidates
-            .iter()
-            .map(|candidate| candidate.element_id.clone())
-            .collect(),
-        candidate_witnesses: candidates
-            .iter()
-            .filter_map(|candidate| candidate.content_witness.clone())
-            .collect(),
-        scope: observed.scope.clone(),
-    };
+    let evidence = observation_evidence(observed, &candidates);
     Ok(result(
         intent,
         pinned,
@@ -641,9 +779,7 @@ impl From<V8ResolutionError> for DomainError {
             V8ResolutionError::IntentUnavailable { .. }
             | V8ResolutionError::PinnedVersionUnavailable { .. } => DomainErrorKind::NotFound,
             V8ResolutionError::PinnedVersionMismatch { .. } => DomainErrorKind::Conflict,
-            V8ResolutionError::UnsupportedSelector { .. } | V8ResolutionError::InvalidInput(_) => {
-                DomainErrorKind::InvalidInput
-            }
+            V8ResolutionError::InvalidInput(_) => DomainErrorKind::InvalidInput,
         };
         DomainError::new(kind, error.to_string(), true)
     }
@@ -790,20 +926,151 @@ mod tests {
             recorded_at: id("2026-08-17T00:00:00Z"),
         }
     }
-    fn view() -> EffectiveIntentView {
+    fn view_with_lifecycle(lifecycle: WorkingIntentLifecycle) -> EffectiveIntentView {
+        let source_kind = if lifecycle == WorkingIntentLifecycle::Accepted {
+            IntentViewSourceKind::Accepted
+        } else {
+            IntentViewSourceKind::Working
+        };
         compose_intent_view(
             &[IntentViewSource {
                 source_id: id("working"),
-                kind: IntentViewSourceKind::Working,
+                kind: source_kind,
                 precedence: 1,
                 version: None,
                 lifecycle: None,
-                elements: vec![intent("src/service.rs", WorkingIntentLifecycle::Working)],
+                elements: vec![intent("src/service.rs", lifecycle)],
                 scope: IntentScope::default(),
             }],
             &IntentViewRequest::default(),
         )
         .unwrap()
+    }
+
+    fn view() -> EffectiveIntentView {
+        view_with_lifecycle(WorkingIntentLifecycle::Working)
+    }
+
+    fn selector_plan(cardinality: V8Cardinality) -> V8PlannedCorrespondence {
+        let mut plan = planned(cardinality);
+        plan.match_expectation.repo_relative_path = None;
+        plan.match_expectation.selector = Some(elements_schema::V8Selector {
+            element_kinds: vec![id("file")],
+            path_patterns: vec![id("src/**")],
+            languages: vec![id("rust")],
+            tags: Vec::new(),
+        });
+        plan
+    }
+
+    fn move_plan() -> V8PlannedCorrespondence {
+        let mut plan = planned(V8Cardinality::One);
+        plan.match_expectation.repo_relative_path = Some(id("src/new.rs"));
+        plan.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Move,
+            group_id: id("transition:service"),
+            source: PlannedSourceMatch {
+                element_kind: id("file"),
+                repo_relative_path: id("src/old.rs"),
+                language: Some(id("rust")),
+            },
+            additional_sources: Vec::new(),
+            expected_output_paths: vec![id("src/new.rs")],
+            legacy_source_policy: None,
+            identity_policy: None,
+        });
+        plan
+    }
+
+    #[test]
+    fn finding_matrix_is_lifecycle_neutral_for_working_and_accepted_content() {
+        let cases = [
+            V8Finding::Matched,
+            V8Finding::Absent,
+            V8Finding::NotYetRealized,
+            V8Finding::Ambiguous,
+            V8Finding::PartiallyRealized,
+            V8Finding::Conflicting,
+            V8Finding::OutsideScope,
+            V8Finding::Unknown,
+            V8Finding::Unsupported,
+        ];
+        for lifecycle in [
+            WorkingIntentLifecycle::Working,
+            WorkingIntentLifecycle::Accepted,
+        ] {
+            for expected in cases {
+                let mut plan = if expected == V8Finding::PartiallyRealized {
+                    move_plan()
+                } else {
+                    planned(V8Cardinality::One)
+                };
+                let mut observed = match expected {
+                    V8Finding::Matched => V8ObservedState::complete(vec![observed_element(
+                        "observed:service",
+                        "src/service.rs",
+                    )]),
+                    V8Finding::Absent | V8Finding::NotYetRealized => {
+                        V8ObservedState::complete(Vec::new())
+                    }
+                    V8Finding::Ambiguous => V8ObservedState::complete(vec![
+                        observed_element("observed:one", "src/service.rs"),
+                        observed_element("observed:two", "src/service.rs"),
+                    ]),
+                    V8Finding::PartiallyRealized => {
+                        V8ObservedState::complete(vec![observed_element(
+                            "observed:old",
+                            "src/old.rs",
+                        )])
+                    }
+                    V8Finding::Conflicting => V8ObservedState {
+                        coverage: ObservationCoverage::Conflicting,
+                        ..V8ObservedState::default()
+                    },
+                    V8Finding::OutsideScope => V8ObservedState {
+                        coverage: ObservationCoverage::Complete,
+                        scope: Some(IntentScope {
+                            path_patterns: vec![id("other/**")],
+                            ..IntentScope::default()
+                        }),
+                        ..V8ObservedState::default()
+                    },
+                    V8Finding::Unknown => V8ObservedState {
+                        coverage: ObservationCoverage::Partial,
+                        ..V8ObservedState::default()
+                    },
+                    V8Finding::Unsupported => {
+                        plan.match_expectation.selector = Some(elements_schema::V8Selector {
+                            element_kinds: Vec::new(),
+                            path_patterns: Vec::new(),
+                            languages: Vec::new(),
+                            tags: vec![id("tag:unsupported")],
+                        });
+                        V8ObservedState::complete(Vec::new())
+                    }
+                };
+                observed.greenfield = expected == V8Finding::NotYetRealized;
+                let result = resolve_v8_correspondence(
+                    &view_with_lifecycle(lifecycle),
+                    &plan,
+                    &observed,
+                    &V8ResolutionOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(result.finding, expected, "lifecycle={lifecycle:?}");
+                assert_eq!(result.intent_lifecycle, lifecycle);
+                assert_eq!(
+                    result.intent_version_status,
+                    if lifecycle == WorkingIntentLifecycle::Working {
+                        IntentVersionStatus::WorkingUnpinned
+                    } else {
+                        IntentVersionStatus::AcceptedUnpinned
+                    }
+                );
+                assert_eq!(result.intent_revision_id, id("revision:1"));
+                assert_eq!(result.intent_content_witness, Some(witness('a')));
+            }
+        }
     }
 
     #[test]
@@ -845,6 +1112,192 @@ mod tests {
     }
 
     #[test]
+    fn scoped_selector_intersects_planned_and_observed_scope_per_candidate() {
+        let mut plan = selector_plan(V8Cardinality::OneOrMore);
+        plan.applicability.repository = Some(id("repository:one"));
+        plan.applicability.scope_element_ids = vec![id("observed:inside")];
+        plan.applicability.scope_path_patterns = vec![id("src/module/**")];
+        let mut inside = observed_element("observed:inside", "src/module/service.rs");
+        inside.applicability.repository = Some(id("repository:one"));
+        let mut wrong_repository = observed_element("observed:wrong-repo", "src/module/other.rs");
+        wrong_repository.applicability.repository = Some(id("repository:two"));
+        let mut state = V8ObservedState::complete(vec![inside, wrong_repository]);
+        state.scope = Some(IntentScope {
+            element_ids: vec![id("observed:inside"), id("observed:wrong-repo")],
+            path_patterns: vec![id("src/module/**")],
+            repository: Some(id("repository:one")),
+            project_id: Some(ProjectId::new("project:one").unwrap()),
+        });
+        let result =
+            resolve_v8_correspondence(&view(), &plan, &state, &V8ResolutionOptions::default())
+                .unwrap();
+        assert_eq!(result.finding, V8Finding::Matched);
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].element_id, id("observed:inside"));
+    }
+
+    #[test]
+    fn selected_snapshot_and_project_bound_all_candidate_and_transition_evidence() {
+        let plan = move_plan();
+        let mut foreign_source = observed_element("observed:foreign", "src/old.rs");
+        foreign_source.applicability.project_id = ProjectId::new("project:two").unwrap();
+        let result = resolve_v8_correspondence(
+            &view(),
+            &plan,
+            &V8ObservedState::complete(vec![foreign_source]),
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(result.finding, V8Finding::Absent);
+        assert!(result.candidates.is_empty());
+        assert!(result.observation.candidate_ids.is_empty());
+
+        let first = observed_element("observed:first", "src/service.rs");
+        let mut second = observed_element("observed:second", "src/service.rs");
+        second.snapshot.snapshot_id = id("snapshot:2");
+        let mixed = V8ObservedState::complete(vec![first.clone(), second]);
+        assert!(matches!(
+            resolve_v8_correspondence(
+                &view(),
+                &planned(V8Cardinality::One),
+                &mixed,
+                &V8ResolutionOptions::default()
+            ),
+            Err(V8ResolutionError::InvalidInput(message))
+                if message.contains("selected snapshot")
+        ));
+
+        let advertised = V8ObservedState {
+            elements: vec![first],
+            coverage: ObservationCoverage::Complete,
+            snapshot: Some(SnapshotWitness {
+                snapshot_id: id("snapshot:other"),
+                content_witness: witness('d'),
+                observed_at: id("2026-08-17T00:00:00Z"),
+                provider_id: id("provider:test"),
+                input_witnesses: Vec::new(),
+            }),
+            scope: None,
+            greenfield: false,
+        };
+        assert!(matches!(
+            resolve_v8_correspondence(
+                &view(),
+                &planned(V8Cardinality::One),
+                &advertised,
+                &V8ResolutionOptions::default()
+            ),
+            Err(V8ResolutionError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn bounded_candidates_preserve_existential_and_proven_cardinality_findings() {
+        let elements = (0..=MAX_V8_CANDIDATES)
+            .map(|index| {
+                observed_element(
+                    &format!("observed:{index:03}"),
+                    &format!("src/generated/{index:03}.rs"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let state = V8ObservedState::complete(elements);
+        let existential = resolve_v8_correspondence(
+            &view(),
+            &selector_plan(V8Cardinality::OneOrMore),
+            &state,
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(existential.finding, V8Finding::Matched);
+        assert!(existential.candidates_truncated);
+        assert_eq!(existential.candidates.len(), MAX_V8_CANDIDATES);
+
+        let unique = resolve_v8_correspondence(
+            &view(),
+            &selector_plan(V8Cardinality::One),
+            &state,
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(unique.finding, V8Finding::Ambiguous);
+        assert!(unique.candidates_truncated);
+    }
+
+    #[test]
+    fn current_and_pinned_versions_report_exact_selected_content() {
+        let mut accepted = view_with_lifecycle(WorkingIntentLifecycle::Accepted);
+        accepted.sources[0].version = Some(IntentVersionSelection::Pinned {
+            revision_id: id("revision:1"),
+            witness: witness('a'),
+            object_id: Some(id("object:service:1")),
+        });
+        let state =
+            V8ObservedState::complete(vec![observed_element("observed:service", "src/service.rs")]);
+        let current = resolve_v8_correspondence(
+            &accepted,
+            &planned(V8Cardinality::One),
+            &state,
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            current.intent_version_status,
+            IntentVersionStatus::AcceptedUnpinned
+        );
+
+        let mut exact_pin = planned(V8Cardinality::One);
+        exact_pin.intent_version = IntentVersionSelection::Pinned {
+            revision_id: id("revision:1"),
+            witness: witness('a'),
+            object_id: Some(id("object:service:1")),
+        };
+        let pinned = resolve_v8_correspondence(
+            &accepted,
+            &exact_pin,
+            &state,
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.intent_version_status,
+            IntentVersionStatus::AcceptedPinned
+        );
+
+        let mut mismatched_witness = exact_pin.clone();
+        mismatched_witness.intent_version = IntentVersionSelection::Pinned {
+            revision_id: id("revision:1"),
+            witness: witness('d'),
+            object_id: Some(id("object:service:1")),
+        };
+        assert!(matches!(
+            resolve_v8_correspondence(
+                &accepted,
+                &mismatched_witness,
+                &state,
+                &V8ResolutionOptions::default()
+            ),
+            Err(V8ResolutionError::PinnedVersionMismatch { .. })
+        ));
+
+        let mut mismatched_object = exact_pin;
+        mismatched_object.intent_version = IntentVersionSelection::Pinned {
+            revision_id: id("revision:1"),
+            witness: witness('a'),
+            object_id: Some(id("intent:other")),
+        };
+        assert!(matches!(
+            resolve_v8_correspondence(
+                &accepted,
+                &mismatched_object,
+                &state,
+                &V8ResolutionOptions::default()
+            ),
+            Err(V8ResolutionError::PinnedVersionMismatch { .. })
+        ));
+    }
+
+    #[test]
     fn cardinality_and_coverage_matrix_is_independent_of_lifecycle() {
         let cases = [
             (
@@ -882,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_candidates_and_unsupported_selectors_are_typed() {
+    fn multiple_candidates_and_unsupported_selectors_are_findings() {
         let mut state = V8ObservedState::complete(vec![
             observed_element("observed:one", "src/service.rs"),
             observed_element("observed:two", "src/service.rs"),
@@ -902,15 +1355,17 @@ mod tests {
             languages: Vec::new(),
             tags: vec![id("tag:unsupported")],
         });
-        assert!(matches!(
+        assert_eq!(
             resolve_v8_correspondence(
                 &view(),
                 &selector_plan,
                 &state,
                 &V8ResolutionOptions::default()
-            ),
-            Err(V8ResolutionError::UnsupportedSelector { field: "tags" })
-        ));
+            )
+            .unwrap()
+            .finding,
+            V8Finding::Unsupported
+        );
         state.scope = Some(IntentScope {
             path_patterns: vec![id("other/**")],
             ..IntentScope::default()
@@ -929,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn any_allows_zero_but_legacy_any_does_not() {
+    fn v8_any_allows_zero_and_pins_are_exact() {
         let mut any = planned(V8Cardinality::Any);
         let observed = V8ObservedState::complete(Vec::new());
         assert_eq!(
@@ -937,16 +1392,6 @@ mod tests {
                 .unwrap()
                 .finding,
             V8Finding::Matched
-        );
-        let options = V8ResolutionOptions {
-            legacy_any_non_empty: true,
-            ..V8ResolutionOptions::default()
-        };
-        assert_eq!(
-            resolve_v8_correspondence(&view(), &any, &observed, &options)
-                .unwrap()
-                .finding,
-            V8Finding::Absent
         );
         any.intent_version = IntentVersionSelection::Pinned {
             revision_id: id("missing"),
@@ -961,21 +1406,7 @@ mod tests {
 
     #[test]
     fn declared_move_reports_partial_without_inventing_cleanup_constraints() {
-        let mut plan = planned(V8Cardinality::One);
-        plan.match_expectation.repo_relative_path = Some(id("src/new.rs"));
-        plan.transition = Some(PlannedCorrespondenceTransition {
-            kind: PlannedCorrespondenceTransitionKind::Move,
-            group_id: id("transition:service"),
-            source: PlannedSourceMatch {
-                element_kind: id("file"),
-                repo_relative_path: id("src/old.rs"),
-                language: Some(id("rust")),
-            },
-            additional_sources: Vec::new(),
-            expected_output_paths: vec![id("src/new.rs")],
-            legacy_source_policy: None,
-            identity_policy: None,
-        });
+        let plan = move_plan();
         let result = resolve_v8_correspondence(
             &view(),
             &plan,
@@ -984,5 +1415,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.finding, V8Finding::PartiallyRealized);
+    }
+
+    #[test]
+    fn split_and_merge_report_only_observed_structured_progress() {
+        let mut split = planned(V8Cardinality::One);
+        split.match_expectation.repo_relative_path = Some(id("src/output-a.rs"));
+        split.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Split,
+            group_id: id("transition:split"),
+            source: PlannedSourceMatch {
+                element_kind: id("file"),
+                repo_relative_path: id("src/old.rs"),
+                language: Some(id("rust")),
+            },
+            additional_sources: Vec::new(),
+            expected_output_paths: vec![id("src/output-a.rs"), id("src/output-b.rs")],
+            legacy_source_policy: None,
+            identity_policy: None,
+        });
+        let split_result = resolve_v8_correspondence(
+            &view(),
+            &split,
+            &V8ObservedState::complete(vec![observed_element(
+                "observed:output-b",
+                "src/output-b.rs",
+            )]),
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(split_result.finding, V8Finding::PartiallyRealized);
+
+        let mut merge = planned(V8Cardinality::One);
+        merge.match_expectation.repo_relative_path = Some(id("src/merged.rs"));
+        merge.transition = Some(PlannedCorrespondenceTransition {
+            kind: PlannedCorrespondenceTransitionKind::Merge,
+            group_id: id("transition:merge"),
+            source: PlannedSourceMatch {
+                element_kind: id("file"),
+                repo_relative_path: id("src/source-a.rs"),
+                language: Some(id("rust")),
+            },
+            additional_sources: vec![PlannedSourceMatch {
+                element_kind: id("file"),
+                repo_relative_path: id("src/source-b.rs"),
+                language: Some(id("rust")),
+            }],
+            expected_output_paths: vec![id("src/merged.rs")],
+            legacy_source_policy: None,
+            identity_policy: None,
+        });
+        let merge_result = resolve_v8_correspondence(
+            &view(),
+            &merge,
+            &V8ObservedState::complete(vec![observed_element(
+                "observed:source-a",
+                "src/source-a.rs",
+            )]),
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(merge_result.finding, V8Finding::PartiallyRealized);
     }
 }
