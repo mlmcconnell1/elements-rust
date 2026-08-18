@@ -1096,6 +1096,29 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_root_binding_does_not_weaken_independent_exact_correspondence() {
+        let view = view();
+        let structure = view.containment_structure(&[id("observed:root-a"), id("observed:root-b")]);
+        assert_eq!(
+            structure.root_binding,
+            crate::intent_view::RootBindingConfidence::Ambiguous
+        );
+
+        let result = resolve_v8_correspondence(
+            &view,
+            &planned(V8Cardinality::One),
+            &V8ObservedState::complete(vec![observed_element(
+                "observed:service",
+                "src/service.rs",
+            )]),
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(result.finding, V8Finding::Matched);
+        assert_eq!(result.confidence, V8Confidence::Exact);
+    }
+
+    #[test]
     fn greenfield_empty_complete_scope_is_not_yet_realized() {
         let mut observed = V8ObservedState::complete(Vec::new());
         observed.greenfield = true;

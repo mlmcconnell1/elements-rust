@@ -4,7 +4,7 @@
 //! v6 authority and can be composed immediately by read-only operations.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -12,11 +12,11 @@ use std::{
 };
 
 use elements_core::intent_view::{
-    EffectiveIntentView, IntentViewError, IntentViewRequest, IntentViewStructure,
-    compose_intent_view,
+    ContainmentEvidenceSource, EffectiveIntentView, IntentStructureFindingKind, IntentViewError,
+    IntentViewRequest, IntentViewStructure, RootBindingInput, compose_intent_view,
 };
 use elements_schema::{
-    IntentViewSource, IntentViewSourceKind, MAX_V8_ELEMENTS, V6Identity,
+    IntentViewSource, IntentViewSourceKind, MAX_V8_ELEMENTS, RootOrigin,
     V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement, validate_v8_intent_element,
 };
 use serde::Serialize;
@@ -48,19 +48,179 @@ pub struct WorkingIntentViewProjection {
     pub view_witness: String,
     pub elements: Vec<V8IntentElement>,
     pub structure: IntentViewStructure,
+    /// Flat, bounded hierarchy rows used by visualization and session
+    /// adapters. Parent and child IDs retain stable identity without recursive
+    /// output or fabricated edges through cycles and ambiguous fragments.
+    pub hierarchy: Vec<WorkingIntentHierarchyItem>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkingIntentHierarchyItem {
+    pub id: String,
+    pub element_id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub raw_path: Option<String>,
+    pub normalized_path: Option<String>,
+    pub parent_id: Option<String>,
+    pub containment_source: ContainmentEvidenceSource,
+    pub root_origin: Option<RootOrigin>,
+    pub child_ids: Vec<String>,
+    pub structural_findings: Vec<IntentStructureFindingKind>,
 }
 
 #[must_use]
 pub fn project_working_intent_view(
     view: &EffectiveIntentView,
-    observed_root_ids: &[V6Identity],
+    root_bindings: &RootBindingInput,
 ) -> WorkingIntentViewProjection {
+    let structure = view.containment_structure_with_bindings(root_bindings);
+    let hierarchy = project_hierarchy(view, &structure);
     WorkingIntentViewProjection {
         schema_version: V8_INTENT_VIEW_SCHEMA_VERSION,
         view_witness: view.view_witness.clone(),
         elements: view.elements.clone(),
-        structure: view.containment_structure(observed_root_ids),
+        structure,
+        hierarchy,
     }
+}
+
+fn project_hierarchy(
+    view: &EffectiveIntentView,
+    structure: &IntentViewStructure,
+) -> Vec<WorkingIntentHierarchyItem> {
+    let root_origins = structure
+        .roots
+        .iter()
+        .map(|root| (root.root_id.as_str(), root.origin))
+        .collect::<BTreeMap<_, _>>();
+    let cycle_ids = projected_cycle_ids(structure);
+    let findings_by_id = structure.findings.iter().fold(
+        BTreeMap::<String, Vec<IntentStructureFindingKind>>::new(),
+        |mut by_id, finding| {
+            for id in &finding.element_ids {
+                let kinds = by_id.entry(id.clone()).or_default();
+                if !kinds.contains(&finding.kind) {
+                    kinds.push(finding.kind);
+                }
+            }
+            by_id
+        },
+    );
+    let evidence_by_id = structure
+        .evidence
+        .iter()
+        .map(|evidence| (evidence.child_id.as_str(), evidence))
+        .collect::<BTreeMap<_, _>>();
+    let mut parent_by_id = BTreeMap::<String, Option<String>>::new();
+    for evidence in &structure.evidence {
+        let parent = (!cycle_ids.contains(&evidence.child_id))
+            .then(|| evidence.normalized_parent_id.clone())
+            .flatten();
+        parent_by_id.insert(evidence.child_id.clone(), parent);
+    }
+    for root in &structure.roots {
+        parent_by_id.entry(root.root_id.clone()).or_insert(None);
+    }
+    let mut children_by_id = BTreeMap::<String, Vec<String>>::new();
+    for (child, parent) in &parent_by_id {
+        if let Some(parent) = parent {
+            children_by_id
+                .entry(parent.clone())
+                .or_default()
+                .push(child.clone());
+        }
+    }
+    let elements_by_id = view
+        .elements
+        .iter()
+        .map(|element| (element.intent_element_id.as_str(), element))
+        .collect::<BTreeMap<_, _>>();
+    let mut rows = parent_by_id
+        .iter()
+        .map(|(id, parent_id)| {
+            let element = elements_by_id.get(id.as_str()).copied();
+            let evidence = evidence_by_id.get(id.as_str()).copied();
+            let root_origin = root_origins.get(id.as_str()).copied();
+            WorkingIntentHierarchyItem {
+                id: id.clone(),
+                element_id: element.map(|value| value.intent_element_id.to_string()),
+                name: element
+                    .and_then(|value| value.name.clone())
+                    .unwrap_or_else(|| {
+                        if root_origin == Some(RootOrigin::Virtual) {
+                            "Working intent".into()
+                        } else {
+                            id.clone()
+                        }
+                    }),
+                kind: element.map_or_else(|| "virtual_root".into(), |value| value.kind.to_string()),
+                raw_path: evidence.and_then(|value| value.raw_path.clone()),
+                normalized_path: evidence.and_then(|value| value.normalized_path.clone()),
+                parent_id: parent_id.clone(),
+                containment_source: evidence.map_or(
+                    if root_origin == Some(RootOrigin::Virtual) {
+                        ContainmentEvidenceSource::Virtual
+                    } else {
+                        ContainmentEvidenceSource::Authored
+                    },
+                    |value| value.source,
+                ),
+                root_origin,
+                child_ids: children_by_id.remove(id).unwrap_or_default(),
+                structural_findings: findings_by_id.get(id).cloned().unwrap_or_default(),
+            }
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        left.parent_id
+            .is_some()
+            .cmp(&right.parent_id.is_some())
+            .then(left.id.cmp(&right.id))
+    });
+    rows
+}
+
+fn projected_cycle_ids(structure: &IntentViewStructure) -> BTreeSet<String> {
+    let parents = structure
+        .evidence
+        .iter()
+        .filter_map(|evidence| {
+            evidence
+                .normalized_parent_id
+                .as_ref()
+                .map(|parent| (evidence.child_id.as_str(), parent.as_str()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let ids = structure
+        .evidence
+        .iter()
+        .map(|evidence| evidence.child_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut complete = BTreeSet::<String>::new();
+    let mut cycles = BTreeSet::<String>::new();
+    for start in &ids {
+        if complete.contains(*start) {
+            continue;
+        }
+        let mut path = Vec::<String>::new();
+        let mut positions = BTreeMap::<String, usize>::new();
+        let mut current = *start;
+        while ids.contains(current) && !complete.contains(current) {
+            if let Some(index) = positions.get(current).copied() {
+                cycles.extend(path[index..].iter().cloned());
+                break;
+            }
+            positions.insert(current.to_owned(), path.len());
+            path.push(current.to_owned());
+            let Some(parent) = parents.get(current) else {
+                break;
+            };
+            current = parent;
+        }
+        complete.extend(path);
+    }
+    cycles
 }
 
 #[derive(Clone, Debug)]
@@ -746,7 +906,7 @@ mod tests {
         let view = workspace
             .view(Vec::new(), &IntentViewRequest::default())
             .unwrap();
-        let projection = project_working_intent_view(&view, &[]);
+        let projection = project_working_intent_view(&view, &RootBindingInput::default());
         assert_eq!(
             projection.structure.roots[0].origin,
             elements_schema::RootOrigin::Virtual
@@ -755,7 +915,115 @@ mod tests {
             projection.structure.evidence[0].source,
             elements_core::intent_view::ContainmentEvidenceSource::Virtual
         );
+        let virtual_root = projection
+            .hierarchy
+            .iter()
+            .find(|item| item.root_origin == Some(elements_schema::RootOrigin::Virtual))
+            .unwrap();
+        assert_eq!(
+            virtual_root.containment_source,
+            ContainmentEvidenceSource::Virtual
+        );
+        assert_eq!(virtual_root.child_ids, ["intent:service"]);
+        let service = projection
+            .hierarchy
+            .iter()
+            .find(|item| item.id == "intent:service")
+            .unwrap();
+        assert_eq!(service.parent_id.as_deref(), Some(virtual_root.id.as_str()));
+        assert_eq!(service.raw_path.as_deref(), Some("src/service.py"));
+        assert_eq!(service.normalized_path.as_deref(), Some("src/service.py"));
         assert!(!workspace.path().exists());
+    }
+
+    #[test]
+    fn projection_localizes_multi_root_fragments_and_exposes_binding_provenance() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = element("revision:1", "src/first");
+        first.intent_element_id = id("intent:first-root");
+        first.explicit_root = true;
+        first.kind = id("codebase");
+        let mut second = element("revision:2", "src/second");
+        second.intent_element_id = id("intent:second-root");
+        second.explicit_root = true;
+        second.kind = id("codebase");
+        let mut fragment = element("revision:3", "src/fragment.py");
+        fragment.intent_element_id = id("intent:fragment");
+        let workspace =
+            WorkingIntentWorkspace::in_memory(root.path(), [first, second, fragment]).unwrap();
+        let view = workspace
+            .view(Vec::new(), &IntentViewRequest::default())
+            .unwrap();
+        let projection = project_working_intent_view(
+            &view,
+            &RootBindingInput {
+                explicit: Vec::new(),
+                observed_candidates: vec![id("observed:only-root")],
+            },
+        );
+        assert_eq!(
+            projection.structure.root_binding,
+            elements_core::intent_view::RootBindingConfidence::Ambiguous
+        );
+        let fragment = projection
+            .hierarchy
+            .iter()
+            .find(|item| item.id == "intent:fragment")
+            .unwrap();
+        assert_eq!(fragment.parent_id, None);
+        assert_eq!(
+            fragment.containment_source,
+            ContainmentEvidenceSource::Inferred
+        );
+        assert!(
+            fragment
+                .structural_findings
+                .contains(&IntentStructureFindingKind::DisconnectedFragment)
+        );
+        assert!(
+            projection
+                .hierarchy
+                .iter()
+                .filter(|item| { item.root_origin == Some(elements_schema::RootOrigin::Explicit) })
+                .count()
+                == 2
+        );
+    }
+
+    #[test]
+    fn projection_breaks_cycle_edges_without_hiding_authored_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let mut left = element("revision:1", "src/left.py");
+        left.intent_element_id = id("intent:left");
+        left.parent_id = Some(id("intent:right"));
+        let mut right = element("revision:2", "src/right.py");
+        right.intent_element_id = id("intent:right");
+        right.parent_id = Some(id("intent:left"));
+        let workspace = WorkingIntentWorkspace::in_memory(root.path(), [left, right]).unwrap();
+        let view = workspace
+            .view(Vec::new(), &IntentViewRequest::default())
+            .unwrap();
+        let projection = project_working_intent_view(&view, &RootBindingInput::default());
+        for id in ["intent:left", "intent:right"] {
+            let row = projection
+                .hierarchy
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap();
+            assert_eq!(row.parent_id, None);
+            assert!(
+                row.structural_findings
+                    .contains(&IntentStructureFindingKind::ContainmentCycle)
+            );
+            let raw = projection
+                .structure
+                .evidence
+                .iter()
+                .find(|evidence| evidence.child_id == id)
+                .unwrap();
+            assert!(raw.raw_parent_id.is_some());
+            assert_eq!(raw.source, ContainmentEvidenceSource::Authored);
+        }
     }
 
     #[test]

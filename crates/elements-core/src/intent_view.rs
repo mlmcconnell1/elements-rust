@@ -10,8 +10,8 @@ use std::{
 
 use elements_schema::{
     IntentScope, IntentVersionSelection, IntentViewConflict, IntentViewConflictKind,
-    IntentViewSource, IntentViewSourceKind, MAX_V8_CONFLICTS, MAX_V8_ELEMENTS, RootOrigin,
-    V6Identity, V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement, V8ValidationReport,
+    IntentViewSource, IntentViewSourceKind, MAX_V8_CANDIDATES, MAX_V8_CONFLICTS, MAX_V8_ELEMENTS,
+    RootOrigin, V6Identity, V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement, V8ValidationReport,
     WorkingIntentLifecycle, validate_v8_intent_sources,
 };
 use serde::Serialize;
@@ -80,6 +80,41 @@ pub enum RootBindingConfidence {
     Indeterminate,
 }
 
+/// Maximum number of typed structural findings returned by one analysis.
+pub const MAX_INTENT_STRUCTURE_FINDINGS: usize = MAX_V8_CONFLICTS;
+/// Maximum related identities retained on one structural finding.
+pub const MAX_INTENT_STRUCTURE_RELATED_IDS: usize = MAX_V8_CANDIDATES;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExplicitRootBinding {
+    pub intent_root_id: V6Identity,
+    pub observed_root_id: V6Identity,
+}
+
+/// Root evidence supplied by an observation adapter. Explicit bindings are
+/// reviewed identity pairs. Candidates are repository-scoped roots from which
+/// a live view may infer a binding only when the choice is unique.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RootBindingInput {
+    pub explicit: Vec<ExplicitRootBinding>,
+    pub observed_candidates: Vec<V6Identity>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootBindingEvidenceSource {
+    Explicit,
+    RepositoryInference,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RootBindingEvidence {
+    pub intent_root_id: String,
+    pub observed_root_id: String,
+    pub confidence: RootBindingConfidence,
+    pub source: RootBindingEvidenceSource,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentStructureFindingKind {
@@ -94,6 +129,7 @@ pub enum IntentStructureFindingKind {
 pub struct IntentStructureFinding {
     pub kind: IntentStructureFindingKind,
     pub element_ids: Vec<String>,
+    pub element_ids_truncated: bool,
     pub message: String,
 }
 
@@ -113,8 +149,11 @@ pub struct ContainmentEvidence {
 pub struct IntentViewStructure {
     pub roots: Vec<IntentViewRoot>,
     pub root_binding: RootBindingConfidence,
+    pub root_bindings: Vec<RootBindingEvidence>,
     pub evidence: Vec<ContainmentEvidence>,
     pub findings: Vec<IntentStructureFinding>,
+    pub total_findings: usize,
+    pub findings_truncated: bool,
 }
 
 impl EffectiveIntentView {
@@ -135,7 +174,23 @@ impl EffectiveIntentView {
     /// element results even when this report contains structural findings.
     #[must_use]
     pub fn containment_structure(&self, observed_root_ids: &[V6Identity]) -> IntentViewStructure {
-        analyze_intent_containment(self, observed_root_ids)
+        analyze_intent_containment(
+            self,
+            &RootBindingInput {
+                explicit: Vec::new(),
+                observed_candidates: observed_root_ids.to_vec(),
+            },
+        )
+    }
+
+    /// Analyze containment with distinct explicit binding records and
+    /// repository-scoped inference candidates.
+    #[must_use]
+    pub fn containment_structure_with_bindings(
+        &self,
+        bindings: &RootBindingInput,
+    ) -> IntentViewStructure {
+        analyze_intent_containment(self, bindings)
     }
 }
 
@@ -160,9 +215,10 @@ fn normalize_path(path: &str) -> String {
 #[allow(clippy::too_many_lines)]
 pub fn analyze_intent_containment(
     view: &EffectiveIntentView,
-    observed_root_ids: &[V6Identity],
+    binding_input: &RootBindingInput,
 ) -> IntentViewStructure {
     let mut findings = Vec::new();
+    let mut total_findings = 0_usize;
     let mut evidence = Vec::new();
     let ids = view
         .elements
@@ -176,45 +232,31 @@ pub fn analyze_intent_containment(
         .map(|element| element.intent_element_id.to_string())
         .collect::<Vec<_>>();
     if explicit_roots.len() > 1 {
-        findings.push(IntentStructureFinding {
-            kind: IntentStructureFindingKind::MultipleRoots,
-            element_ids: explicit_roots.clone(),
-            message: "selected view contains multiple explicit roots".into(),
-        });
+        record_structure_finding(
+            &mut findings,
+            &mut total_findings,
+            IntentStructureFindingKind::MultipleRoots,
+            explicit_roots.clone(),
+            "selected view contains multiple explicit roots",
+        );
     }
-    let binding = if !explicit_roots.is_empty() {
-        if explicit_roots
-            .iter()
-            .all(|root| observed_root_ids.iter().any(|id| id.as_str() == root))
-        {
-            RootBindingConfidence::Exact
-        } else if observed_root_ids.len() > 1 {
-            findings.push(IntentStructureFinding {
-                kind: IntentStructureFindingKind::AmbiguousRootBinding,
-                element_ids: explicit_roots.clone(),
-                message: "explicit roots have multiple possible observed bindings".into(),
-            });
-            RootBindingConfidence::Ambiguous
-        } else {
-            RootBindingConfidence::Indeterminate
-        }
-    } else if observed_root_ids.len() == 1 {
-        RootBindingConfidence::Inferred
-    } else if observed_root_ids.len() > 1 {
-        findings.push(IntentStructureFinding {
-            kind: IntentStructureFindingKind::AmbiguousRootBinding,
-            element_ids: Vec::new(),
-            message: "rootless live view has multiple possible observed roots".into(),
-        });
-        RootBindingConfidence::Ambiguous
-    } else {
-        RootBindingConfidence::Indeterminate
-    };
     let virtual_root = view
         .roots
         .iter()
         .find(|root| root.origin == RootOrigin::Virtual)
         .map(|root| root.root_id.clone());
+    let selected_root_ids = view
+        .roots
+        .iter()
+        .map(|root| root.root_id.clone())
+        .collect::<BTreeSet<_>>();
+    let (binding, root_bindings) = analyze_root_bindings(
+        &explicit_roots,
+        virtual_root.as_deref(),
+        binding_input,
+        &mut findings,
+        &mut total_findings,
+    );
     for element in &view.elements {
         let child_id = element.intent_element_id.to_string();
         let (normalized_parent_id, source) = if let Some(parent) = &element.parent_id {
@@ -224,24 +266,24 @@ pub fn analyze_intent_containment(
                     ContainmentEvidenceSource::Authored,
                 )
             } else {
-                findings.push(IntentStructureFinding {
-                    kind: IntentStructureFindingKind::UnknownParent,
-                    element_ids: vec![child_id.clone(), parent.to_string()],
-                    message: "authored parent is not present in the selected view".into(),
-                });
-                (
-                    Some(
-                        virtual_root
-                            .clone()
-                            .unwrap_or_else(|| "unbound-parent".into()),
-                    ),
-                    ContainmentEvidenceSource::Inferred,
-                )
+                record_structure_finding(
+                    &mut findings,
+                    &mut total_findings,
+                    IntentStructureFindingKind::UnknownParent,
+                    vec![child_id.clone(), parent.to_string()],
+                    "authored parent is not present in the selected view",
+                );
+                (None, ContainmentEvidenceSource::Authored)
             }
         } else if element.explicit_root {
             (None, ContainmentEvidenceSource::Authored)
-        } else if let Some(root) = explicit_roots.first() {
-            (Some(root.clone()), ContainmentEvidenceSource::Inferred)
+        } else if explicit_roots.len() == 1 {
+            (
+                explicit_roots.first().cloned(),
+                ContainmentEvidenceSource::Inferred,
+            )
+        } else if explicit_roots.len() > 1 {
+            (None, ContainmentEvidenceSource::Inferred)
         } else {
             (
                 Some(
@@ -272,44 +314,268 @@ pub fn analyze_intent_containment(
                 .map(|parent| (item.child_id.as_str(), parent.as_str()))
         })
         .collect::<BTreeMap<_, _>>();
-    for start in &ids {
-        let mut seen = BTreeSet::<String>::new();
-        let mut current = start.as_str();
-        while let Some(parent) = parents.get(current) {
-            if !seen.insert(current.to_owned()) {
-                findings.push(IntentStructureFinding {
-                    kind: IntentStructureFindingKind::ContainmentCycle,
-                    element_ids: seen.into_iter().collect(),
-                    message: "authored containment contains a cycle".into(),
-                });
-                break;
-            }
-            current = parent;
-        }
-    }
+    record_containment_cycles(&ids, &parents, &mut findings, &mut total_findings);
     let roots = view.roots.clone();
-    if evidence.iter().any(|item| {
-        item.source == ContainmentEvidenceSource::Inferred && item.raw_parent_id.is_some()
-    }) {
-        findings.push(IntentStructureFinding {
-            kind: IntentStructureFindingKind::DisconnectedFragment,
-            element_ids: evidence
-                .iter()
-                .filter(|item| {
-                    item.source == ContainmentEvidenceSource::Inferred
-                        && item.raw_parent_id.is_some()
-                })
-                .map(|item| item.child_id.clone())
-                .collect(),
-            message: "fragment has no authored path to a selected root".into(),
-        });
+    let disconnected = disconnected_elements(&evidence, &selected_root_ids);
+    if !disconnected.is_empty() {
+        record_structure_finding(
+            &mut findings,
+            &mut total_findings,
+            IntentStructureFindingKind::DisconnectedFragment,
+            disconnected,
+            "fragment has no unambiguous path to a selected root",
+        );
     }
     IntentViewStructure {
         roots,
         root_binding: binding,
+        root_bindings,
         evidence,
         findings,
+        total_findings,
+        findings_truncated: total_findings > MAX_INTENT_STRUCTURE_FINDINGS,
     }
+}
+
+fn record_structure_finding(
+    findings: &mut Vec<IntentStructureFinding>,
+    total_findings: &mut usize,
+    kind: IntentStructureFindingKind,
+    mut element_ids: Vec<String>,
+    message: &str,
+) {
+    *total_findings = total_findings.saturating_add(1);
+    if findings.len() >= MAX_INTENT_STRUCTURE_FINDINGS {
+        return;
+    }
+    element_ids.sort();
+    element_ids.dedup();
+    let element_ids_truncated = element_ids.len() > MAX_INTENT_STRUCTURE_RELATED_IDS;
+    element_ids.truncate(MAX_INTENT_STRUCTURE_RELATED_IDS);
+    findings.push(IntentStructureFinding {
+        kind,
+        element_ids,
+        element_ids_truncated,
+        message: message.into(),
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn analyze_root_bindings(
+    explicit_roots: &[String],
+    virtual_root: Option<&str>,
+    binding_input: &RootBindingInput,
+    findings: &mut Vec<IntentStructureFinding>,
+    total_findings: &mut usize,
+) -> (RootBindingConfidence, Vec<RootBindingEvidence>) {
+    let explicit_root_set = explicit_roots
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let explicit_overflow = binding_input.explicit.len() > MAX_V8_ELEMENTS;
+    let mut supplied = binding_input
+        .explicit
+        .iter()
+        .take(MAX_V8_ELEMENTS)
+        .cloned()
+        .collect::<Vec<_>>();
+    supplied.sort_by(|left, right| {
+        left.intent_root_id
+            .cmp(&right.intent_root_id)
+            .then(left.observed_root_id.cmp(&right.observed_root_id))
+    });
+    supplied.dedup();
+    let supplied_count = supplied.len();
+    let valid = supplied
+        .into_iter()
+        .filter(|binding| explicit_root_set.contains(binding.intent_root_id.as_str()))
+        .collect::<Vec<_>>();
+    if explicit_overflow || valid.len() != supplied_count {
+        record_structure_finding(
+            findings,
+            total_findings,
+            IntentStructureFindingKind::AmbiguousRootBinding,
+            binding_input
+                .explicit
+                .iter()
+                .map(|binding| binding.intent_root_id.to_string())
+                .collect(),
+            "explicit binding input exceeds its bound or references a root outside the selected view",
+        );
+    }
+    if !valid.is_empty() {
+        let by_intent =
+            valid
+                .iter()
+                .fold(BTreeMap::<&str, BTreeSet<&str>>::new(), |mut map, item| {
+                    map.entry(item.intent_root_id.as_str())
+                        .or_default()
+                        .insert(item.observed_root_id.as_str());
+                    map
+                });
+        let by_observed =
+            valid
+                .iter()
+                .fold(BTreeMap::<&str, BTreeSet<&str>>::new(), |mut map, item| {
+                    map.entry(item.observed_root_id.as_str())
+                        .or_default()
+                        .insert(item.intent_root_id.as_str());
+                    map
+                });
+        let exact = !explicit_overflow
+            && valid.len() == supplied_count
+            && by_intent.len() == explicit_roots.len()
+            && by_intent.values().all(|observed| observed.len() == 1)
+            && by_observed.values().all(|intent| intent.len() == 1);
+        if !exact {
+            record_structure_finding(
+                findings,
+                total_findings,
+                IntentStructureFindingKind::AmbiguousRootBinding,
+                explicit_roots.to_vec(),
+                "explicit root bindings are incomplete or conflicting",
+            );
+        }
+        return (
+            if exact {
+                RootBindingConfidence::Exact
+            } else {
+                RootBindingConfidence::Ambiguous
+            },
+            valid
+                .into_iter()
+                .map(|binding| RootBindingEvidence {
+                    intent_root_id: binding.intent_root_id.to_string(),
+                    observed_root_id: binding.observed_root_id.to_string(),
+                    confidence: RootBindingConfidence::Exact,
+                    source: RootBindingEvidenceSource::Explicit,
+                })
+                .collect(),
+        );
+    }
+
+    let mut candidates = BTreeSet::new();
+    for candidate in &binding_input.observed_candidates {
+        candidates.insert(candidate.to_string());
+        if candidates.len() > MAX_V8_CANDIDATES {
+            break;
+        }
+    }
+    let intent_root = if explicit_roots.len() == 1 {
+        explicit_roots.first().map(String::as_str)
+    } else if explicit_roots.is_empty() {
+        virtual_root
+    } else {
+        None
+    };
+    if let (Some(intent_root), 1) = (intent_root, candidates.len()) {
+        return (
+            RootBindingConfidence::Inferred,
+            vec![RootBindingEvidence {
+                intent_root_id: intent_root.into(),
+                observed_root_id: candidates.iter().next().cloned().unwrap_or_default(),
+                confidence: RootBindingConfidence::Inferred,
+                source: RootBindingEvidenceSource::RepositoryInference,
+            }],
+        );
+    }
+    if candidates.len() > 1 || (explicit_roots.len() > 1 && !candidates.is_empty()) {
+        record_structure_finding(
+            findings,
+            total_findings,
+            IntentStructureFindingKind::AmbiguousRootBinding,
+            explicit_roots.to_vec(),
+            "selected roots do not have one unique repository-scoped observed binding",
+        );
+        (RootBindingConfidence::Ambiguous, Vec::new())
+    } else {
+        (RootBindingConfidence::Indeterminate, Vec::new())
+    }
+}
+
+fn record_containment_cycles(
+    ids: &BTreeSet<String>,
+    parents: &BTreeMap<&str, &str>,
+    findings: &mut Vec<IntentStructureFinding>,
+    total_findings: &mut usize,
+) {
+    let mut complete = BTreeSet::<String>::new();
+    for start in ids {
+        if complete.contains(start) {
+            continue;
+        }
+        let mut path = Vec::<String>::new();
+        let mut positions = BTreeMap::<String, usize>::new();
+        let mut current = start.as_str();
+        while ids.contains(current) && !complete.contains(current) {
+            if let Some(index) = positions.get(current).copied() {
+                record_structure_finding(
+                    findings,
+                    total_findings,
+                    IntentStructureFindingKind::ContainmentCycle,
+                    path[index..].to_vec(),
+                    "authored containment contains a cycle",
+                );
+                break;
+            }
+            positions.insert(current.to_owned(), path.len());
+            path.push(current.to_owned());
+            let Some(parent) = parents.get(current) else {
+                break;
+            };
+            current = parent;
+        }
+        complete.extend(path);
+    }
+}
+
+fn disconnected_elements(
+    evidence: &[ContainmentEvidence],
+    roots: &BTreeSet<String>,
+) -> Vec<String> {
+    let by_child = evidence
+        .iter()
+        .map(|item| (item.child_id.as_str(), item))
+        .collect::<BTreeMap<_, _>>();
+    let mut connected = BTreeMap::<String, bool>::new();
+    for item in evidence {
+        if connected.contains_key(&item.child_id) {
+            continue;
+        }
+        let mut path = Vec::<String>::new();
+        let mut local = BTreeSet::<String>::new();
+        let mut current = item.child_id.as_str();
+        let result = loop {
+            if roots.contains(current) {
+                break true;
+            }
+            if let Some(value) = connected.get(current) {
+                break *value;
+            }
+            if !local.insert(current.to_owned()) {
+                break false;
+            }
+            path.push(current.to_owned());
+            let Some(next) = by_child
+                .get(current)
+                .and_then(|entry| entry.normalized_parent_id.as_deref())
+            else {
+                break false;
+            };
+            current = next;
+        };
+        for id in path {
+            connected.insert(id, result);
+        }
+    }
+    evidence
+        .iter()
+        .filter(|item| {
+            !roots.contains(&item.child_id)
+                && !connected.get(&item.child_id).copied().unwrap_or(false)
+        })
+        .map(|item| item.child_id.clone())
+        .collect()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1468,7 +1734,7 @@ mod tests {
             "revision:3",
             WorkingIntentLifecycle::Working,
         );
-        fragment.parent_id = Some(id("intent:missing"));
+        fragment.parent_id = None;
         let view = compose_intent_view(
             &[source(
                 "working",
@@ -1493,6 +1759,16 @@ mod tests {
                 finding.kind == IntentStructureFindingKind::DisconnectedFragment
             })
         );
+        assert_eq!(
+            structure
+                .evidence
+                .iter()
+                .find(|evidence| evidence.child_id == "intent:fragment")
+                .unwrap()
+                .normalized_parent_id,
+            None,
+            "a parentless fragment must not be attached to an arbitrary explicit root"
+        );
     }
 
     #[test]
@@ -1515,8 +1791,18 @@ mod tests {
             &IntentViewRequest::default(),
         )
         .unwrap();
-        let structure = view.containment_structure(&[id("intent:root")]);
+        let structure = view.containment_structure_with_bindings(&RootBindingInput {
+            explicit: vec![ExplicitRootBinding {
+                intent_root_id: id("intent:root"),
+                observed_root_id: id("observed:codebase"),
+            }],
+            observed_candidates: vec![id("observed:codebase")],
+        });
         assert_eq!(structure.root_binding, RootBindingConfidence::Exact);
+        assert_eq!(
+            structure.root_bindings[0].source,
+            RootBindingEvidenceSource::Explicit
+        );
         let child_evidence = structure
             .evidence
             .iter()
@@ -1534,6 +1820,11 @@ mod tests {
                 .iter()
                 .any(|evidence| evidence.child_id == "intent:root"
                     && evidence.normalized_parent_id.is_none())
+        );
+        assert!(
+            !structure.findings.iter().any(|finding| {
+                finding.kind == IntentStructureFindingKind::DisconnectedFragment
+            })
         );
     }
 
@@ -1570,6 +1861,38 @@ mod tests {
     }
 
     #[test]
+    fn explicit_intent_root_with_unique_observed_candidate_is_inferred_not_exact() {
+        let mut root = element_with_id(
+            "intent:root",
+            "root",
+            "revision:1",
+            WorkingIntentLifecycle::Working,
+        );
+        root.explicit_root = true;
+        let view = compose_intent_view(
+            &[source(
+                "working",
+                1,
+                vec![root],
+                IntentViewSourceKind::Working,
+            )],
+            &IntentViewRequest::default(),
+        )
+        .unwrap();
+        let inferred = view.containment_structure(&[id("observed:root")]);
+        assert_eq!(inferred.root_binding, RootBindingConfidence::Inferred);
+        assert_eq!(
+            inferred.root_bindings[0].source,
+            RootBindingEvidenceSource::RepositoryInference
+        );
+        let equal_identity_is_still_inferred = view.containment_structure(&[id("intent:root")]);
+        assert_eq!(
+            equal_identity_is_still_inferred.root_binding,
+            RootBindingConfidence::Inferred
+        );
+    }
+
+    #[test]
     fn unknown_parents_and_cycles_are_typed_structural_findings() {
         let mut left = element("left", "revision:a", WorkingIntentLifecycle::Working);
         left.intent_element_id = id("intent:left");
@@ -1594,6 +1917,15 @@ mod tests {
                 .iter()
                 .any(|finding| finding.kind == IntentStructureFindingKind::ContainmentCycle)
         );
+        assert_eq!(
+            cycle
+                .findings
+                .iter()
+                .filter(|finding| finding.kind == IntentStructureFindingKind::ContainmentCycle)
+                .count(),
+            1,
+            "one authored cycle is reported once rather than once per start node"
+        );
 
         let mut unknown = element("unknown", "revision:3", WorkingIntentLifecycle::Working);
         unknown.intent_element_id = id("intent:unknown");
@@ -1615,5 +1947,100 @@ mod tests {
                 .iter()
                 .any(|finding| finding.kind == IntentStructureFindingKind::UnknownParent)
         );
+        let evidence = structure
+            .evidence
+            .iter()
+            .find(|evidence| evidence.child_id == "intent:unknown")
+            .unwrap();
+        assert_eq!(evidence.raw_parent_id.as_deref(), Some("intent:missing"));
+        assert_eq!(evidence.normalized_parent_id, None);
+        assert_eq!(evidence.source, ContainmentEvidenceSource::Authored);
+    }
+
+    #[test]
+    fn cycle_findings_are_deduplicated_and_bounded() {
+        let mut elements = Vec::new();
+        for index in 0..=MAX_INTENT_STRUCTURE_FINDINGS {
+            let left_id = format!("intent:cycle:{index}:left");
+            let right_id = format!("intent:cycle:{index}:right");
+            let mut left = element_with_id(
+                &left_id,
+                "left",
+                &format!("revision:cycle:{index}:1"),
+                WorkingIntentLifecycle::Working,
+            );
+            let mut right = element_with_id(
+                &right_id,
+                "right",
+                &format!("revision:cycle:{index}:2"),
+                WorkingIntentLifecycle::Working,
+            );
+            left.parent_id = Some(id(&right_id));
+            right.parent_id = Some(id(&left_id));
+            elements.extend([left, right]);
+        }
+        let structure = compose_intent_view(
+            &[source(
+                "working",
+                1,
+                elements,
+                IntentViewSourceKind::Working,
+            )],
+            &IntentViewRequest::default(),
+        )
+        .unwrap()
+        .containment_structure(&[]);
+        assert_eq!(structure.findings.len(), MAX_INTENT_STRUCTURE_FINDINGS);
+        assert!(structure.total_findings > structure.findings.len());
+        assert!(structure.findings_truncated);
+        assert!(
+            structure
+                .findings
+                .iter()
+                .all(|finding| { finding.element_ids.len() <= MAX_INTENT_STRUCTURE_RELATED_IDS })
+        );
+    }
+
+    #[test]
+    fn pinned_accepted_root_history_retains_explicit_binding_semantics() {
+        let mut accepted = element_with_id(
+            "intent:root",
+            "accepted root",
+            "revision:accepted:1",
+            WorkingIntentLifecycle::Accepted,
+        );
+        accepted.explicit_root = true;
+        let accepted_pin = pin(&accepted);
+        let mut working = accepted.clone();
+        working.revision_id = id("revision:working:2");
+        working.content_witness = Some(witness('b'));
+        working.lifecycle = WorkingIntentLifecycle::Working;
+        working.name = Some("working root".into());
+        let view = compose_intent_view(
+            &[
+                source(
+                    "accepted",
+                    0,
+                    vec![accepted.clone()],
+                    IntentViewSourceKind::Accepted,
+                ),
+                source("working", 1, vec![working], IntentViewSourceKind::Working),
+            ],
+            &IntentViewRequest {
+                version: Some(accepted_pin),
+                ..IntentViewRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view.elements, [accepted]);
+        let structure = view.containment_structure_with_bindings(&RootBindingInput {
+            explicit: vec![ExplicitRootBinding {
+                intent_root_id: id("intent:root"),
+                observed_root_id: id("observed:accepted-root"),
+            }],
+            observed_candidates: Vec::new(),
+        });
+        assert_eq!(structure.root_binding, RootBindingConfidence::Exact);
+        assert_eq!(structure.roots[0].origin, RootOrigin::Explicit);
     }
 }
