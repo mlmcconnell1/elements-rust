@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DomainError, DomainErrorKind,
-    guardrails_v8::{V8GuardrailContext, evaluate_v8_guardrail},
+    guardrails_v8::{
+        V8GuardrailContext, default_v8_policy_profile, evaluate_v8_guardrail,
+        v8_guardrail_policy_profile,
+    },
     intent_view::EffectiveIntentView,
 };
 
@@ -74,6 +77,8 @@ impl V8ObservedState {
 pub struct V8ResolutionOptions {
     #[serde(default)]
     pub guardrail_context: V8GuardrailContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_policy_profile: Option<V6Identity>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -635,7 +640,7 @@ pub fn resolve_v8_correspondence(
         .as_ref()
         .is_some_and(|selector| !selector.tags.is_empty())
     {
-        return Ok(result(
+        return result(
             intent,
             pinned,
             V8Finding::Unsupported,
@@ -645,7 +650,7 @@ pub fn resolve_v8_correspondence(
             false,
             planned,
             options,
-        ));
+        );
     }
     let planned_scope = planned_scope(planned);
     if observed
@@ -653,7 +658,7 @@ pub fn resolve_v8_correspondence(
         .as_ref()
         .is_some_and(|observed_scope| !question_may_overlap_observed_scope(planned, observed_scope))
     {
-        return Ok(result(
+        return result(
             intent,
             pinned,
             V8Finding::OutsideScope,
@@ -663,7 +668,7 @@ pub fn resolve_v8_correspondence(
             false,
             planned,
             options,
-        ));
+        );
     }
     let eligible = observed
         .elements
@@ -714,7 +719,7 @@ pub fn resolve_v8_correspondence(
         .map(|element| candidate(element))
         .collect::<Vec<_>>();
     let evidence = observation_evidence(observed, &candidates);
-    Ok(result(
+    result(
         intent,
         pinned,
         finding,
@@ -724,7 +729,7 @@ pub fn resolve_v8_correspondence(
         candidates_truncated,
         planned,
         options,
-    ))
+    )
 }
 
 fn planned_scope(planned: &V8PlannedCorrespondence) -> IntentScope {
@@ -747,16 +752,29 @@ fn result(
     candidates_truncated: bool,
     planned: &V8PlannedCorrespondence,
     options: &V8ResolutionOptions,
-) -> V8CorrespondenceResult {
-    let mut guardrail_context = options.guardrail_context.clone();
-    if guardrail_context.candidate_target_count == 0 {
-        guardrail_context.candidate_target_count = candidates.len();
-    }
+) -> Result<V8CorrespondenceResult, V8ResolutionError> {
+    let profile_id = options
+        .guardrail_policy_profile
+        .clone()
+        .unwrap_or_else(default_v8_policy_profile);
+    let profile = v8_guardrail_policy_profile(&profile_id).ok_or_else(|| {
+        V8ResolutionError::InvalidInput(format!("unknown v8 guardrail policy profile {profile_id}"))
+    })?;
     let policy = planned
         .guardrail_policy
         .unwrap_or(elements_schema::GuardrailPolicy::Informational);
-    let guardrail = evaluate_v8_guardrail(policy, &guardrail_context);
-    V8CorrespondenceResult {
+    let candidate_ids = candidates
+        .iter()
+        .map(|candidate| candidate.element_id.clone())
+        .collect::<Vec<_>>();
+    let guardrail = evaluate_v8_guardrail(
+        profile,
+        policy,
+        &options.guardrail_context,
+        &candidate_ids,
+        candidates_truncated,
+    );
+    Ok(V8CorrespondenceResult {
         schema_version: V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION.into(),
         intent_element_id: intent.intent_element_id.clone(),
         intent_version_status: version_status(intent, pinned),
@@ -770,7 +788,7 @@ fn result(
         guardrail,
         candidates_truncated,
         legacy_projection: Some(legacy_projection(finding)),
-    }
+    })
 }
 
 impl From<V8ResolutionError> for DomainError {
@@ -1069,6 +1087,10 @@ mod tests {
                 );
                 assert_eq!(result.intent_revision_id, id("revision:1"));
                 assert_eq!(result.intent_content_witness, Some(witness('a')));
+                assert_eq!(
+                    result.guardrail.decision,
+                    elements_schema::GuardrailDecision::Allow
+                );
             }
         }
     }
@@ -1476,5 +1498,192 @@ mod tests {
         )
         .unwrap();
         assert_eq!(merge_result.finding, V8Finding::PartiallyRealized);
+    }
+
+    #[test]
+    fn destructive_guardrails_use_resolved_candidate_identities_not_caller_counts() {
+        let mut plan = planned(V8Cardinality::One);
+        plan.guardrail_policy = Some(elements_schema::GuardrailPolicy::Informational);
+        let actual = observed_element("observed:actual", "src/service.rs");
+        let state = V8ObservedState::complete(vec![actual]);
+        let baseline =
+            resolve_v8_correspondence(&view(), &plan, &state, &V8ResolutionOptions::default())
+                .unwrap();
+        let spoofed = resolve_v8_correspondence(
+            &view(),
+            &plan,
+            &state,
+            &V8ResolutionOptions {
+                guardrail_context: V8GuardrailContext {
+                    operation: Some(crate::V8Operation::Delete),
+                    target_identity: Some(id("observed:spoofed")),
+                    ..V8GuardrailContext::default()
+                },
+                ..V8ResolutionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            spoofed.guardrail.decision,
+            elements_schema::GuardrailDecision::Block
+        );
+        assert_eq!(spoofed.finding, baseline.finding);
+        assert_eq!(spoofed.confidence, baseline.confidence);
+        assert_eq!(spoofed.observation, baseline.observation);
+        assert_eq!(spoofed.candidates, baseline.candidates);
+        assert_eq!(spoofed.intent_lifecycle, baseline.intent_lifecycle);
+
+        let exact = resolve_v8_correspondence(
+            &view(),
+            &plan,
+            &state,
+            &V8ResolutionOptions {
+                guardrail_context: V8GuardrailContext {
+                    operation: Some(crate::V8Operation::Delete),
+                    target_identity: Some(id("observed:actual")),
+                    ..V8GuardrailContext::default()
+                },
+                ..V8ResolutionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            exact.guardrail.decision,
+            elements_schema::GuardrailDecision::Allow
+        );
+
+        let ambiguous = V8ObservedState::complete(vec![
+            observed_element("observed:actual", "src/service.rs"),
+            observed_element("observed:other", "src/service.rs"),
+        ]);
+        let result = resolve_v8_correspondence(
+            &view(),
+            &plan,
+            &ambiguous,
+            &V8ResolutionOptions {
+                guardrail_context: V8GuardrailContext {
+                    operation: Some(crate::V8Operation::Delete),
+                    target_identity: Some(id("observed:actual")),
+                    ..V8GuardrailContext::default()
+                },
+                ..V8ResolutionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.finding, V8Finding::Ambiguous);
+        assert_eq!(
+            result.guardrail.decision,
+            elements_schema::GuardrailDecision::Block
+        );
+    }
+
+    #[test]
+    fn application_preserves_hard_safety_under_informational_policy() {
+        let plan = planned(V8Cardinality::One);
+        let state =
+            V8ObservedState::complete(vec![observed_element("observed:service", "src/service.rs")]);
+        let cases = [
+            V8GuardrailContext {
+                identity_collision: true,
+                ..V8GuardrailContext::default()
+            },
+            V8GuardrailContext {
+                protected_accepted_history: true,
+                ..V8GuardrailContext::default()
+            },
+            V8GuardrailContext {
+                required_boundary_violation: true,
+                ..V8GuardrailContext::default()
+            },
+            V8GuardrailContext {
+                structurally_impossible: true,
+                ..V8GuardrailContext::default()
+            },
+        ];
+        for guardrail_context in cases {
+            let result = resolve_v8_correspondence(
+                &view(),
+                &plan,
+                &state,
+                &V8ResolutionOptions {
+                    guardrail_context,
+                    ..V8ResolutionOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                result.guardrail.decision,
+                elements_schema::GuardrailDecision::Block
+            );
+        }
+
+        let counterexample =
+            resolve_v8_correspondence(&view(), &plan, &state, &V8ResolutionOptions::default())
+                .unwrap();
+        assert_eq!(
+            counterexample.guardrail.decision,
+            elements_schema::GuardrailDecision::Allow
+        );
+    }
+
+    #[test]
+    fn application_selects_only_advertised_policy_profiles() {
+        let mut plan = planned(V8Cardinality::One);
+        plan.guardrail_policy = Some(elements_schema::GuardrailPolicy::Advisory);
+        let state =
+            V8ObservedState::complete(vec![observed_element("observed:service", "src/service.rs")]);
+        let context = V8GuardrailContext {
+            review_required: true,
+            ..V8GuardrailContext::default()
+        };
+        let default = resolve_v8_correspondence(
+            &view(),
+            &plan,
+            &state,
+            &V8ResolutionOptions {
+                guardrail_context: context.clone(),
+                ..V8ResolutionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            default.guardrail.decision,
+            elements_schema::GuardrailDecision::Advise
+        );
+        assert_eq!(
+            default.guardrail.policy_profile,
+            crate::default_v8_policy_profile()
+        );
+
+        let protected_profile = id(crate::guardrails_v8::V8_PROTECTED_REVIEW_POLICY_PROFILE);
+        let protected = resolve_v8_correspondence(
+            &view(),
+            &plan,
+            &state,
+            &V8ResolutionOptions {
+                guardrail_context: context.clone(),
+                guardrail_policy_profile: Some(protected_profile.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            protected.guardrail.decision,
+            elements_schema::GuardrailDecision::Block
+        );
+        assert_eq!(protected.guardrail.policy_profile, protected_profile);
+
+        assert!(matches!(
+            resolve_v8_correspondence(
+                &view(),
+                &plan,
+                &state,
+                &V8ResolutionOptions {
+                    guardrail_context: context,
+                    guardrail_policy_profile: Some(id("elements.policy.unknown/1.0")),
+                },
+            ),
+            Err(V8ResolutionError::InvalidInput(message))
+                if message.contains("unknown v8 guardrail policy profile")
+        ));
     }
 }

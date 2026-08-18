@@ -34,7 +34,9 @@ pub use correspondence_v8::{
 };
 pub use graph::{ArchitectureGraph, GraphEdge, RelationKind};
 pub use guardrails_v8::{
-    V8GuardrailContext, V8Operation, default_v8_policy_profile, evaluate_v8_guardrail,
+    V8GuardrailCondition, V8GuardrailContext, V8GuardrailEffect, V8GuardrailPolicyProfile,
+    V8GuardrailRule, V8Operation, default_v8_policy_profile, evaluate_v8_guardrail,
+    v8_guardrail_policy_profile, v8_guardrail_policy_profiles,
 };
 pub use intent_scaffold_coverage::evaluate_intent_scaffold_coverage;
 pub use lineage::*;
