@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Cursor,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
 };
 
@@ -56,6 +56,7 @@ pub const DOCTOR_DETECTOR_CODES: &[&str] = &[
     "v6.schema_error",
     "working_intent.decode_error",
     "working_intent.duplicate_identity",
+    "working_intent.bound_exceeded",
     "working_intent.schema_error",
 ];
 
@@ -176,8 +177,9 @@ pub fn audit(
         true,
     )?;
     audit.scan_v6_file(&elements.join("elements.v6.jsonl"), "authority", false)?;
-    audit
-        .scan_working_intent(&elements.join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE))?;
+    audit.scan_working_intent(
+        &repository_root.join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE),
+    )?;
     audit.cross_validate();
 
     let mut findings = audit.findings;
@@ -615,9 +617,10 @@ impl<'a> Audit<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // Keep bounded decoding and detector-specific findings together.
     fn scan_working_intent(&mut self, path: &Path) -> Result<(), MachineError> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(MachineError::new(
@@ -627,12 +630,67 @@ impl<'a> Audit<'a> {
                 ));
             }
         };
+        let mut bytes = Vec::new();
+        file.take((crate::working_intent::MAX_WORKING_INTENT_STORE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                MachineError::new(
+                    ErrorKind::Internal,
+                    format!("read working intent {}: {error}", path.display()),
+                    true,
+                )
+            })?;
+        if bytes.len() > crate::working_intent::MAX_WORKING_INTENT_STORE_BYTES {
+            self.add(
+                "working_intent.bound_exceeded",
+                DoctorSeverity::Error,
+                format!(
+                    "working intent exceeds {} encoded bytes",
+                    crate::working_intent::MAX_WORKING_INTENT_STORE_BYTES
+                ),
+                Some(path),
+                None,
+                None,
+                BTreeMap::new(),
+            );
+            return Ok(());
+        }
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                self.add(
+                    "working_intent.decode_error",
+                    DoctorSeverity::Error,
+                    format!("working intent is not UTF-8: {error}"),
+                    Some(path),
+                    None,
+                    None,
+                    BTreeMap::new(),
+                );
+                return Ok(());
+            }
+        };
         let mut identities = BTreeSet::new();
         for (line_index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
             self.count("working_intent", 1);
+            if line.len() > crate::working_intent::MAX_WORKING_INTENT_ELEMENT_BYTES {
+                self.add(
+                    "working_intent.bound_exceeded",
+                    DoctorSeverity::Error,
+                    format!(
+                        "working intent element exceeds {} encoded bytes",
+                        crate::working_intent::MAX_WORKING_INTENT_ELEMENT_BYTES
+                    ),
+                    Some(path),
+                    Some(line_index + 1),
+                    None,
+                    BTreeMap::new(),
+                );
+                continue;
+            }
             let element = match serde_json::from_str::<V8IntentElement>(line) {
                 Ok(element) => element,
                 Err(error) => {

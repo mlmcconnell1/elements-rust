@@ -825,9 +825,21 @@ fn validate_artifact(format: StorageFormat, bytes: &[u8]) -> Result<ArtifactVali
             Ok((records.len(), None, None))
         }
         StorageFormat::WorkingIntentJsonl => {
+            if bytes.len() > crate::working_intent::MAX_WORKING_INTENT_STORE_BYTES {
+                return Err(format!(
+                    "working intent exceeds {} encoded bytes",
+                    crate::working_intent::MAX_WORKING_INTENT_STORE_BYTES
+                ));
+            }
             let lines = json_lines(bytes)?;
             let mut identities = BTreeSet::new();
             for line in &lines {
+                if line.len() > crate::working_intent::MAX_WORKING_INTENT_ELEMENT_BYTES {
+                    return Err(format!(
+                        "working intent element exceeds {} encoded bytes",
+                        crate::working_intent::MAX_WORKING_INTENT_ELEMENT_BYTES
+                    ));
+                }
                 let element: V8IntentElement =
                     serde_json::from_str(line).map_err(|error| error.to_string())?;
                 if !identities.insert(element.intent_element_id.to_string()) {
