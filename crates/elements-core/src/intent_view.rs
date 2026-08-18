@@ -14,7 +14,7 @@ use elements_schema::{
     RootOrigin, V6Identity, V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement, V8ValidationReport,
     WorkingIntentLifecycle, validate_v8_intent_sources,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const TERMINAL_LIFECYCLES: [elements_schema::WorkingIntentLifecycle; 2] = [
@@ -29,7 +29,7 @@ pub struct IntentViewRequest {
     pub include_history: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ViewAssemblyEntry {
     pub intent_element_id: String,
     pub selected_revision_id: String,
@@ -43,7 +43,7 @@ pub struct ViewAssemblyEntry {
     pub tombstoned: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IntentViewRoot {
     pub root_id: String,
     pub origin: RootOrigin,
@@ -63,7 +63,7 @@ pub struct EffectiveIntentView {
     pub view_witness: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainmentEvidenceSource {
     Authored,
@@ -71,7 +71,7 @@ pub enum ContainmentEvidenceSource {
     Virtual,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootBindingConfidence {
     Exact,
@@ -100,14 +100,14 @@ pub struct RootBindingInput {
     pub observed_candidates: Vec<V6Identity>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootBindingEvidenceSource {
     Explicit,
     RepositoryInference,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RootBindingEvidence {
     pub intent_root_id: String,
     pub observed_root_id: String,
@@ -115,7 +115,7 @@ pub struct RootBindingEvidence {
     pub source: RootBindingEvidenceSource,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentStructureFindingKind {
     MultipleRoots,
@@ -125,7 +125,7 @@ pub enum IntentStructureFindingKind {
     AmbiguousRootBinding,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IntentStructureFinding {
     pub kind: IntentStructureFindingKind,
     pub element_ids: Vec<String>,
@@ -135,7 +135,7 @@ pub struct IntentStructureFinding {
 
 /// Raw and normalized path evidence are retained together.  The normalized
 /// path is only a comparison aid and never replaces authored bytes.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ContainmentEvidence {
     pub child_id: String,
     pub raw_parent_id: Option<String>,
@@ -145,7 +145,7 @@ pub struct ContainmentEvidence {
     pub source: ContainmentEvidenceSource,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IntentViewStructure {
     pub roots: Vec<IntentViewRoot>,
     pub root_binding: RootBindingConfidence,

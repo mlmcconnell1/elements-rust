@@ -27,7 +27,7 @@ use crate::{
 
 /// The observed input is explicit so an empty greenfield snapshot is distinct
 /// from an unavailable or partially observed snapshot.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct V8ObservedState {
     pub elements: Vec<ObservedElementRecord>,
     pub coverage: ObservationCoverage,
