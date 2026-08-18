@@ -85,7 +85,7 @@ pub const MAX_INTENT_STRUCTURE_FINDINGS: usize = MAX_V8_CONFLICTS;
 /// Maximum related identities retained on one structural finding.
 pub const MAX_INTENT_STRUCTURE_RELATED_IDS: usize = MAX_V8_CANDIDATES;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExplicitRootBinding {
     pub intent_root_id: V6Identity,
     pub observed_root_id: V6Identity,
@@ -94,7 +94,7 @@ pub struct ExplicitRootBinding {
 /// Root evidence supplied by an observation adapter. Explicit bindings are
 /// reviewed identity pairs. Candidates are repository-scoped roots from which
 /// a live view may infer a binding only when the choice is unique.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RootBindingInput {
     pub explicit: Vec<ExplicitRootBinding>,
     pub observed_candidates: Vec<V6Identity>,

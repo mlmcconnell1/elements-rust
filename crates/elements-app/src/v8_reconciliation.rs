@@ -122,11 +122,20 @@ pub struct V8IntentViewEvidence {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct V8ReconciliationInputs {
+    pub planned: Vec<V8PlannedCorrespondence>,
+    pub options: V8ResolutionOptions,
+    pub page: V8BatchPageRequest,
+    pub root_bindings: RootBindingInput,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct V8ReconciliationBundle {
     pub schema_version: String,
     pub bundle_id: V6Identity,
     pub view: V8IntentViewEvidence,
     pub observation: V8ObservedState,
+    pub inputs: V8ReconciliationInputs,
     pub report: V8ReconciliationReport,
     pub content_witness: ContentWitness,
 }
@@ -148,7 +157,7 @@ pub fn planned_correspondences_for_view(
             ))
             .expect("view element identity produces correspondence identity"),
             intent_element_id: element.intent_element_id.clone(),
-            intent_version: elements_schema::IntentVersionSelection::Current,
+            intent_version: selected_intent_version(view, element),
             applicability: applicability.clone(),
             match_expectation: elements_schema::V8MatchExpectation {
                 element_kind: element.kind.clone(),
@@ -162,6 +171,35 @@ pub fn planned_correspondences_for_view(
             guardrail_policy: None,
         })
         .collect()
+}
+
+fn selected_intent_version(
+    view: &EffectiveIntentView,
+    element: &elements_schema::V8IntentElement,
+) -> elements_schema::IntentVersionSelection {
+    let Some(assembly) = view.assembly.iter().find(|entry| {
+        entry.intent_element_id == element.intent_element_id.as_str() && entry.selected_pinned
+    }) else {
+        return elements_schema::IntentVersionSelection::Current;
+    };
+    let Some(content_witness) = element.content_witness.clone() else {
+        return elements_schema::IntentVersionSelection::Current;
+    };
+    let object_id = view
+        .sources
+        .iter()
+        .find(|source| source.source_id.as_str() == assembly.selected_source_id)
+        .and_then(|source| match &source.version {
+            Some(elements_schema::IntentVersionSelection::Pinned { object_id, .. }) => {
+                object_id.clone()
+            }
+            Some(elements_schema::IntentVersionSelection::Current) | None => None,
+        });
+    elements_schema::IntentVersionSelection::Pinned {
+        revision_id: element.revision_id.clone(),
+        witness: content_witness,
+        object_id,
+    }
 }
 
 /// Reconcile every element in a selected view without requiring a separately
@@ -277,11 +315,15 @@ pub fn build_v8_bundle(
     root_bindings: &RootBindingInput,
     pin: Option<&IntentPin>,
 ) -> Result<V8ReconciliationBundle, MachineError> {
+    if let Some(pin) = pin {
+        validate_pin_for_view(view, pin)?;
+    }
     let report = reconcile_v8(view, planned, observed, options, page, root_bindings)?;
-    let working_unpinned = view.assembly.iter().any(|entry| {
-        entry.selected_source_kind == elements_schema::IntentViewSourceKind::Working
-            && !entry.selected_pinned
-    });
+    let working_unpinned = pin.is_none()
+        && view.assembly.iter().any(|entry| {
+            entry.selected_source_kind == elements_schema::IntentViewSourceKind::Working
+                && !entry.selected_pinned
+        });
     let evidence = V8IntentViewEvidence {
         view_witness: view.view_witness.clone(),
         pinned: pin.is_some(),
@@ -294,20 +336,37 @@ pub fn build_v8_bundle(
             .collect(),
         working_unpinned,
     };
-    let bundle_id = identity(
-        "v8-reconciliation-bundle",
-        &(view.view_witness.as_str(), &report.batch.counts),
-    );
+    let inputs = V8ReconciliationInputs {
+        planned: planned.to_vec(),
+        options: options.clone(),
+        page: page.clone(),
+        root_bindings: root_bindings.clone(),
+    };
     let mut bundle = V8ReconciliationBundle {
         schema_version: V8_RECONCILIATION_BUNDLE_SCHEMA_VERSION.into(),
-        bundle_id,
+        bundle_id: V6Identity::new("v8-reconciliation-bundle:pending")
+            .expect("pending v8 bundle identity"),
         view: evidence,
         observation: observed.clone(),
+        inputs,
         report,
         content_witness: zero_witness(),
     };
+    bundle.bundle_id = expected_bundle_id(&bundle);
     bundle.content_witness = witness(&bundle_without_witness(&bundle));
     Ok(bundle)
+}
+
+fn validate_pin_for_view(view: &EffectiveIntentView, pin: &IntentPin) -> Result<(), MachineError> {
+    let expected = IntentPin::from_view(view, pin.provenance.clone());
+    if pin != &expected {
+        return Err(MachineError::new(
+            ErrorKind::Conflict,
+            "supplied intent pin does not reproduce the selected intent view",
+            true,
+        ));
+    }
+    Ok(())
 }
 
 /// Explicitly persist one disposable bundle using create-new semantics.
@@ -315,6 +374,7 @@ pub fn write_v8_bundle(
     repository_root: &Path,
     bundle: &V8ReconciliationBundle,
 ) -> Result<(), MachineError> {
+    validate_v8_bundle(bundle)?;
     let path = repository_root.join(DEFAULT_V8_RECONCILIATION_BUNDLE);
     if path.exists() {
         return Err(MachineError::new(
@@ -347,9 +407,7 @@ pub fn explain_v8_bundle(path: &Path) -> Result<V8ReconciliationReport, MachineE
         .map_err(|error| crate::io_machine_error("read v8 reconciliation bundle", path, &error))?;
     let bundle: V8ReconciliationBundle = serde_json::from_slice(&bytes)
         .map_err(|error| invalid(format!("decode v8 reconciliation bundle: {error}")))?;
-    if bundle.content_witness != witness(&bundle_without_witness(&bundle)) {
-        return Err(invalid("v8 reconciliation bundle content witness mismatch"));
-    }
+    validate_v8_bundle(&bundle)?;
     Ok(bundle.report)
 }
 
@@ -359,6 +417,7 @@ pub fn retain_v8_bundle(
     repository_root: &Path,
     bundle: &V8ReconciliationBundle,
 ) -> Result<&'static str, MachineError> {
+    validate_v8_bundle(bundle)?;
     let path = repository_root.join(DEFAULT_V8_RETAINED_CHECKPOINTS);
     let existing = match fs::read(&path) {
         Ok(bytes) => std::str::from_utf8(&bytes)
@@ -379,6 +438,9 @@ pub fn retain_v8_bundle(
             ));
         }
     };
+    for previous in &existing {
+        validate_v8_bundle(previous)?;
+    }
     if let Some(previous) = existing
         .iter()
         .find(|value| value.bundle_id == bundle.bundle_id)
@@ -424,9 +486,7 @@ pub fn explain_retained_v8_bundle(
         let bundle: V8ReconciliationBundle = serde_json::from_str(line)
             .map_err(|error| invalid(format!("decode v8 checkpoint: {error}")))?;
         if &bundle.bundle_id == bundle_id {
-            if bundle.content_witness != witness(&bundle_without_witness(&bundle)) {
-                return Err(invalid("v8 checkpoint content witness mismatch"));
-            }
+            validate_v8_bundle(&bundle)?;
             return Ok(bundle.report);
         }
     }
@@ -488,6 +548,32 @@ fn bundle_without_witness(bundle: &V8ReconciliationBundle) -> V8ReconciliationBu
     copy
 }
 
+fn expected_bundle_id(bundle: &V8ReconciliationBundle) -> V6Identity {
+    identity(
+        "v8-reconciliation-bundle",
+        &(
+            bundle.schema_version.as_str(),
+            &bundle.view,
+            &bundle.observation,
+            &bundle.inputs,
+            &bundle.report,
+        ),
+    )
+}
+
+fn validate_v8_bundle(bundle: &V8ReconciliationBundle) -> Result<(), MachineError> {
+    if bundle.schema_version != V8_RECONCILIATION_BUNDLE_SCHEMA_VERSION {
+        return Err(invalid("unsupported v8 reconciliation bundle schema"));
+    }
+    if bundle.bundle_id != expected_bundle_id(bundle) {
+        return Err(invalid("v8 reconciliation bundle identity mismatch"));
+    }
+    if bundle.content_witness != witness(&bundle_without_witness(bundle)) {
+        return Err(invalid("v8 reconciliation bundle content witness mismatch"));
+    }
+    Ok(())
+}
+
 fn witness<T: Serialize>(value: &T) -> ContentWitness {
     let bytes = serde_json::to_vec(value).expect("v8 evidence serializes");
     let mut digest = Sha256::new();
@@ -511,57 +597,96 @@ fn invalid(message: impl Into<String>) -> MachineError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elements_core::intent_view::{IntentViewRequest, compose_intent_view};
-    use elements_schema::{IntentViewSource, IntentViewSourceKind, V8Finding};
+    use elements_core::{
+        guardrails_v8::V8Operation,
+        intent_view::{IntentViewRequest, compose_intent_view},
+    };
+    use elements_schema::{
+        IntentVersionSelection, IntentViewSource, IntentViewSourceKind, V8Finding,
+        WorkingIntentLifecycle,
+    };
     use serde_json::json;
 
     fn witness(fill: char) -> String {
         format!("sha256:{}", fill.to_string().repeat(64))
     }
 
-    fn view() -> EffectiveIntentView {
-        let element = serde_json::from_value(json!({
+    fn intent(
+        intent_id: &str,
+        revision_id: &str,
+        content_fill: char,
+        lifecycle: &str,
+        path: &str,
+    ) -> elements_schema::V8IntentElement {
+        serde_json::from_value(json!({
             "schema_version": "elements.intent-element/8.0",
             "record_type": "intent_element",
-            "intent_element_id": "intent:a",
-            "revision_id": "intent-revision:a:1",
-            "content_witness": witness('a'),
-            "lifecycle": "working",
+            "intent_element_id": intent_id,
+            "revision_id": revision_id,
+            "content_witness": witness(content_fill),
+            "lifecycle": lifecycle,
             "project_id": "project:test",
             "kind": "file",
-            "name": "a",
-            "repo_relative_path": "src/a.rs",
+            "name": intent_id,
+            "repo_relative_path": path,
             "language": "rust",
             "content": {"origin": "authored"},
             "recorded_at": "2026-08-18T00:00:00Z"
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn source(
+        source_id: &str,
+        kind: IntentViewSourceKind,
+        precedence: u32,
+        elements: Vec<elements_schema::V8IntentElement>,
+    ) -> IntentViewSource {
+        IntentViewSource {
+            source_id: V6Identity::new(source_id).unwrap(),
+            kind,
+            precedence,
+            version: None,
+            lifecycle: None,
+            elements,
+            scope: elements_schema::IntentScope::default(),
+        }
+    }
+
+    fn compose(sources: &[IntentViewSource], request: &IntentViewRequest) -> EffectiveIntentView {
+        compose_intent_view(sources, request).unwrap()
+    }
+
+    fn view() -> EffectiveIntentView {
         compose_intent_view(
-            &[IntentViewSource {
-                source_id: V6Identity::new("working:intent").unwrap(),
-                kind: IntentViewSourceKind::Working,
-                precedence: 1,
-                version: None,
-                lifecycle: None,
-                elements: vec![element],
-                scope: elements_schema::IntentScope::default(),
-            }],
+            &[source(
+                "working:intent",
+                IntentViewSourceKind::Working,
+                1,
+                vec![intent(
+                    "intent:a",
+                    "intent-revision:a:1",
+                    'a',
+                    "working",
+                    "src/a.rs",
+                )],
+            )],
             &IntentViewRequest::default(),
         )
         .unwrap()
     }
 
-    fn planned() -> V8PlannedCorrespondence {
+    fn planned_for(intent_id: &str, path: &str) -> V8PlannedCorrespondence {
         serde_json::from_value(json!({
             "schema_version": "elements.planned-correspondence/2.0",
             "record_type": "planned_correspondence",
-            "planned_correspondence_id": "planned:a",
-            "intent_element_id": "intent:a",
+            "planned_correspondence_id": format!("planned:{intent_id}"),
+            "intent_element_id": intent_id,
             "intent_version": {"mode": "current"},
             "applicability": {"project_id": "project:test"},
             "match": {
                 "element_kind": "file",
-                "repo_relative_path": "src/a.rs",
+                "repo_relative_path": path,
                 "language": "rust",
                 "cardinality": "one"
             }
@@ -569,28 +694,45 @@ mod tests {
         .unwrap()
     }
 
+    fn planned() -> V8PlannedCorrespondence {
+        planned_for("intent:a", "src/a.rs")
+    }
+
+    fn observed_element(
+        element_id: &str,
+        path: &str,
+        content_fill: char,
+    ) -> elements_schema::ObservedElementRecord {
+        serde_json::from_value(json!({
+            "schema_version": "elements.graph/2.0",
+            "record_type": "observed_element",
+            "id": element_id,
+            "revision_id": format!("observed-revision:{element_id}:1"),
+            "element_kind": "file",
+            "content_witness": witness(content_fill),
+            "semantic_locator": {"repo_relative_path": path, "language": "rust"},
+            "snapshot": {
+                "snapshot_id": "snapshot:test",
+                "content_witness": witness('c'),
+                "observed_at": "2026-08-18T00:00:00Z",
+                "provider_id": "provider:test"
+            },
+            "applicability": {"project_id": "project:test"},
+            "provenance": {"kind": "observed", "actor": "provider:test"},
+            "recorded_at": "2026-08-18T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
     fn observed() -> V8ObservedState {
-        V8ObservedState::complete(vec![
-            serde_json::from_value(json!({
-                "schema_version": "elements.graph/2.0",
-                "record_type": "observed_element",
-                "id": "observed:a",
-                "revision_id": "observed-revision:a:1",
-                "element_kind": "file",
-                "content_witness": witness('b'),
-                "semantic_locator": {"repo_relative_path": "src/a.rs", "language": "rust"},
-                "snapshot": {
-                    "snapshot_id": "snapshot:test",
-                    "content_witness": witness('c'),
-                    "observed_at": "2026-08-18T00:00:00Z",
-                    "provider_id": "provider:test"
-                },
-                "applicability": {"project_id": "project:test"},
-                "provenance": {"kind": "observed", "actor": "provider:test"},
-                "recorded_at": "2026-08-18T00:00:00Z"
-            }))
-            .unwrap(),
-        ])
+        V8ObservedState::complete(vec![observed_element("observed:a", "src/a.rs", 'b')])
+    }
+
+    fn provenance() -> crate::intent_pinning::IntentPinProvenance {
+        crate::intent_pinning::IntentPinProvenance {
+            actor: V6Identity::new("actor:test").unwrap(),
+            pinned_at: V6Identity::new("2026-08-18T00:00:00Z").unwrap(),
+        }
     }
 
     #[test]
@@ -641,6 +783,94 @@ mod tests {
     }
 
     #[test]
+    fn continuations_are_stale_when_any_request_binding_changes() {
+        let selected = view();
+        let planned = vec![planned(), planned()];
+        let observed = observed();
+        let first = resolve_v8_correspondence_batch(
+            &selected,
+            &planned,
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 1,
+            },
+        )
+        .unwrap();
+        let token = first.continuation.unwrap();
+        let page = || V8BatchPageRequest {
+            continuation: Some(token.clone()),
+            limit: 1,
+        };
+
+        let changed_view = compose(
+            &[source(
+                "working:replacement",
+                IntentViewSourceKind::Working,
+                1,
+                selected.elements.clone(),
+            )],
+            &IntentViewRequest::default(),
+        );
+        let changed_observation =
+            V8ObservedState::complete(vec![observed_element("observed:a", "src/a.rs", 'd')]);
+        let mut changed_scope = planned.clone();
+        changed_scope[0].applicability.scope_path_patterns =
+            vec![V6Identity::new("src/**").unwrap()];
+        let changed_policy = V8ResolutionOptions {
+            guardrail_context: elements_core::guardrails_v8::V8GuardrailContext {
+                operation: Some(V8Operation::Observe),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        for error in [
+            resolve_v8_correspondence_batch(
+                &changed_view,
+                &planned,
+                &observed,
+                &V8ResolutionOptions::default(),
+                &page(),
+            ),
+            resolve_v8_correspondence_batch(
+                &selected,
+                &planned,
+                &changed_observation,
+                &V8ResolutionOptions::default(),
+                &page(),
+            ),
+            resolve_v8_correspondence_batch(
+                &selected,
+                &changed_scope,
+                &observed,
+                &V8ResolutionOptions::default(),
+                &page(),
+            ),
+            resolve_v8_correspondence_batch(
+                &selected,
+                &planned,
+                &observed,
+                &changed_policy,
+                &page(),
+            ),
+            resolve_v8_correspondence_batch(
+                &selected,
+                &planned,
+                &observed,
+                &V8ResolutionOptions::default(),
+                &V8BatchPageRequest {
+                    continuation: Some(token),
+                    limit: 2,
+                },
+            ),
+        ] {
+            assert_eq!(error.unwrap_err().kind, ErrorKind::StaleState);
+        }
+    }
+
+    #[test]
     fn empty_greenfield_state_returns_not_yet_realized_without_acceptance() {
         let view = view();
         let result = resolve_v8_correspondence_batch(
@@ -662,6 +892,202 @@ mod tests {
         assert_eq!(
             result.results[0].intent_lifecycle,
             elements_schema::WorkingIntentLifecycle::Working
+        );
+    }
+
+    #[test]
+    fn proposed_intent_is_reconciled_without_a_lifecycle_gate() {
+        let proposed = compose(
+            &[source(
+                "working:proposed",
+                IntentViewSourceKind::Working,
+                1,
+                vec![intent(
+                    "intent:a",
+                    "intent-revision:a:proposed",
+                    'a',
+                    "proposed",
+                    "src/a.rs",
+                )],
+            )],
+            &IntentViewRequest::default(),
+        );
+        let report = reconcile_selected_view(
+            &proposed,
+            &serde_json::from_value(json!({"project_id": "project:test"})).unwrap(),
+            &observed(),
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+        assert_eq!(report.batch.results[0].finding, V8Finding::Matched);
+        assert_eq!(
+            report.batch.results[0].intent_version_status,
+            elements_schema::IntentVersionStatus::ProposedUnpinned
+        );
+    }
+
+    #[test]
+    fn reconciliation_covers_empty_and_partially_realized_greenfield_views() {
+        let empty = compose(&[], &IntentViewRequest::default());
+        let empty_report = reconcile_selected_view(
+            &empty,
+            &serde_json::from_value(json!({"project_id": "project:test"})).unwrap(),
+            &V8ObservedState {
+                coverage: elements_schema::ObservationCoverage::Complete,
+                greenfield: true,
+                ..V8ObservedState::default()
+            },
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+        assert_eq!(empty_report.batch.counts.total, 0);
+        assert!(empty_report.batch.results.is_empty());
+
+        let partial_view = compose(
+            &[source(
+                "working:greenfield",
+                IntentViewSourceKind::Working,
+                1,
+                vec![
+                    intent(
+                        "intent:a",
+                        "intent-revision:a:1",
+                        'a',
+                        "working",
+                        "src/a.rs",
+                    ),
+                    intent(
+                        "intent:b",
+                        "intent-revision:b:1",
+                        'b',
+                        "working",
+                        "src/b.rs",
+                    ),
+                ],
+            )],
+            &IntentViewRequest::default(),
+        );
+        let mut partial_observation = observed();
+        partial_observation.greenfield = true;
+        let report = reconcile_selected_view(
+            &partial_view,
+            &serde_json::from_value(json!({"project_id": "project:test"})).unwrap(),
+            &partial_observation,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+        assert_eq!(report.batch.counts.total, 2);
+        assert_eq!(report.batch.counts.by_finding["matched"], 1);
+        assert_eq!(report.batch.counts.by_finding["notyetrealized"], 1);
+    }
+
+    #[test]
+    fn accepted_base_overlay_and_pinned_history_select_the_exact_revision() {
+        let accepted = source(
+            "accepted:base",
+            IntentViewSourceKind::Accepted,
+            1,
+            vec![intent(
+                "intent:a",
+                "intent-revision:a:accepted",
+                'a',
+                "accepted",
+                "src/accepted.rs",
+            )],
+        );
+        let working = source(
+            "working:overlay",
+            IntentViewSourceKind::Working,
+            2,
+            vec![intent(
+                "intent:a",
+                "intent-revision:a:working",
+                'b',
+                "working",
+                "src/working.rs",
+            )],
+        );
+        let live = compose(
+            &[accepted.clone(), working.clone()],
+            &IntentViewRequest::default(),
+        );
+        let live_report = reconcile_selected_view(
+            &live,
+            &serde_json::from_value(json!({"project_id": "project:test"})).unwrap(),
+            &V8ObservedState::complete(vec![observed_element(
+                "observed:working",
+                "src/working.rs",
+                'd',
+            )]),
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            live_report.batch.results[0].intent_revision_id,
+            V6Identity::new("intent-revision:a:working").unwrap()
+        );
+        assert_eq!(
+            live_report.batch.results[0].intent_version_status,
+            elements_schema::IntentVersionStatus::WorkingUnpinned
+        );
+
+        let mut historical = accepted;
+        historical.elements[0].lifecycle = WorkingIntentLifecycle::Superseded;
+        let historical_view = compose(
+            &[historical, working],
+            &IntentViewRequest {
+                version: Some(IntentVersionSelection::Pinned {
+                    revision_id: V6Identity::new("intent-revision:a:accepted").unwrap(),
+                    witness: ContentWitness::new(witness('a')).unwrap(),
+                    object_id: None,
+                }),
+                include_history: true,
+                ..IntentViewRequest::default()
+            },
+        );
+        let historical_report = reconcile_selected_view(
+            &historical_view,
+            &serde_json::from_value(json!({"project_id": "project:test"})).unwrap(),
+            &V8ObservedState::complete(vec![observed_element(
+                "observed:accepted",
+                "src/accepted.rs",
+                'e',
+            )]),
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            historical_report.batch.results[0].intent_revision_id,
+            V6Identity::new("intent-revision:a:accepted").unwrap()
+        );
+        assert_eq!(
+            historical_report.batch.results[0].intent_version_status,
+            elements_schema::IntentVersionStatus::HistoricalPinned
         );
     }
 
@@ -692,5 +1118,154 @@ mod tests {
         );
         let explained = explain_retained_v8_bundle(root.path(), &bundle.bundle_id).unwrap();
         assert_eq!(explained.batch.counts.total, 1);
+    }
+
+    #[test]
+    fn bundles_accept_only_the_exact_pin_for_the_selected_view() {
+        let selected = view();
+        let observed = observed();
+        let pin = IntentPin::from_view(&selected, provenance());
+        assert_eq!(pin.view().unwrap(), selected);
+        let bundle = build_v8_bundle(
+            &selected,
+            &[planned()],
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+            Some(&pin),
+        )
+        .unwrap();
+        assert!(bundle.view.pinned);
+        assert!(!bundle.view.working_unpinned);
+        assert_eq!(bundle.view.pin_id.as_deref(), Some(pin.pin_id.as_str()));
+
+        let mut mismatches = Vec::new();
+        let mut wrong_witness = pin.clone();
+        wrong_witness.view_witness = ContentWitness::new(witness('f')).unwrap();
+        mismatches.push(wrong_witness);
+        let mut wrong_object = pin.clone();
+        wrong_object.object_id = V6Identity::new("intent-object:wrong").unwrap();
+        mismatches.push(wrong_object);
+        let mut wrong_content = pin;
+        wrong_content.elements[0].content = json!({"origin": "different"});
+        mismatches.push(wrong_content);
+
+        for mismatch in mismatches {
+            let error = build_v8_bundle(
+                &selected,
+                &[planned()],
+                &observed,
+                &V8ResolutionOptions::default(),
+                &V8BatchPageRequest {
+                    continuation: None,
+                    limit: 8,
+                },
+                &RootBindingInput::default(),
+                Some(&mismatch),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Conflict);
+        }
+    }
+
+    #[test]
+    fn bundle_identity_binds_observation_policy_page_and_result_evidence() {
+        let selected = view();
+        let planned = vec![planned()];
+        let observed = observed();
+        let build = |observed: &V8ObservedState, options: &V8ResolutionOptions, limit: usize| {
+            build_v8_bundle(
+                &selected,
+                &planned,
+                observed,
+                options,
+                &V8BatchPageRequest {
+                    continuation: None,
+                    limit,
+                },
+                &RootBindingInput::default(),
+                None,
+            )
+            .unwrap()
+        };
+        let baseline = build(&observed, &V8ResolutionOptions::default(), 8);
+        let changed_observation =
+            V8ObservedState::complete(vec![observed_element("observed:a", "src/a.rs", 'd')]);
+        let observed_bundle = build(&changed_observation, &V8ResolutionOptions::default(), 8);
+        let changed_policy = V8ResolutionOptions {
+            guardrail_context: elements_core::guardrails_v8::V8GuardrailContext {
+                operation: Some(V8Operation::Observe),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let policy_bundle = build(&observed, &changed_policy, 8);
+        let page_bundle = build(&observed, &V8ResolutionOptions::default(), 9);
+
+        assert_ne!(baseline.bundle_id, observed_bundle.bundle_id);
+        assert_ne!(baseline.bundle_id, policy_bundle.bundle_id);
+        assert_ne!(baseline.bundle_id, page_bundle.bundle_id);
+        assert_eq!(baseline.report, policy_bundle.report);
+        assert_eq!(baseline.report, page_bundle.report);
+
+        let mut forged_result = baseline.clone();
+        forged_result.report.batch.results[0].finding = V8Finding::Absent;
+        forged_result.content_witness = super::witness(&bundle_without_witness(&forged_result));
+        assert!(validate_v8_bundle(&forged_result).is_err());
+    }
+
+    #[test]
+    fn reconcile_bundle_visualization_and_explanation_do_not_write_intent_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let acceptance_path = root
+            .path()
+            .join(crate::intent_pinning::DEFAULT_INTENT_ACCEPTANCE_STORE);
+        fs::create_dir_all(acceptance_path.parent().unwrap()).unwrap();
+        fs::write(&acceptance_path, b"existing accepted authority\n").unwrap();
+        let authority_before = fs::read(&acceptance_path).unwrap();
+        let selected = view();
+        let observed = observed();
+        let report = reconcile_selected_view(
+            &selected,
+            &serde_json::from_value(json!({"project_id": "project:test"})).unwrap(),
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+        assert_eq!(report.view_witness, selected.view_witness);
+        let bundle = build_v8_bundle(
+            &selected,
+            &[planned()],
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+            None,
+        )
+        .unwrap();
+        write_v8_bundle(root.path(), &bundle).unwrap();
+        assert_eq!(retain_v8_bundle(root.path(), &bundle).unwrap(), "retained");
+        let explained =
+            explain_v8_bundle(&root.path().join(DEFAULT_V8_RECONCILIATION_BUNDLE)).unwrap();
+        assert_eq!(explained, bundle.report);
+        assert_eq!(fs::read(&acceptance_path).unwrap(), authority_before);
+        assert!(
+            !root
+                .path()
+                .join(crate::intent_pinning::DEFAULT_INTENT_PIN_STORE)
+                .exists()
+        );
     }
 }
