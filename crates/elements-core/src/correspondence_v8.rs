@@ -623,7 +623,7 @@ fn result(
         intent_element_id: intent.intent_element_id.clone(),
         intent_version_status: version_status(intent, pinned),
         intent_lifecycle: intent.lifecycle,
-        intent_revision_id: Some(intent.revision_id.clone()),
+        intent_revision_id: intent.revision_id.clone(),
         intent_content_witness: intent.content_witness.clone(),
         finding,
         confidence,

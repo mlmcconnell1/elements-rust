@@ -34,6 +34,7 @@ pub const MAX_V8_STRING_BYTES: usize = 16 * 1024;
 pub const MAX_V8_ROOTS: usize = MAX_V8_ELEMENTS;
 pub const MAX_V8_SOURCE_IDS: usize = MAX_V8_SCOPES;
 pub const MAX_V8_EXTENSIONS: usize = MAX_V8_SCOPES;
+pub const MAX_V8_INPUT_WITNESSES: usize = MAX_V8_SCOPES;
 
 /// Lifecycle is a selection/presentation property, never resolver eligibility.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -413,8 +414,7 @@ pub struct V8CorrespondenceResult {
     pub intent_element_id: V6Identity,
     pub intent_version_status: IntentVersionStatus,
     pub intent_lifecycle: WorkingIntentLifecycle,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent_revision_id: Option<V6Identity>,
+    pub intent_revision_id: V6Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_content_witness: Option<ContentWitness>,
     pub finding: V8Finding,
@@ -494,6 +494,27 @@ fn check_json(value: &Value, field: &'static str, report: &mut V8ValidationRepor
     }
 }
 
+fn check_repo_relative_path(
+    path: &V6Identity,
+    field: &'static str,
+    report: &mut V8ValidationReport,
+) {
+    check_identity(path, field, report);
+    let value = path.as_str();
+    if value.starts_with('/')
+        || value.contains('\\')
+        || value
+            .split('/')
+            .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
+    {
+        report.issues.push(V8ValidationIssue {
+            code: "v8.invalid_scope",
+            field,
+            message: "path must be normalized and repository-relative".into(),
+        });
+    }
+}
+
 fn check_scope(scope: &IntentScope, report: &mut V8ValidationReport) {
     if scope.element_ids.len() > MAX_V8_SCOPES {
         report.issues.push(V8ValidationIssue {
@@ -513,17 +534,7 @@ fn check_scope(scope: &IntentScope, report: &mut V8ValidationReport) {
         check_identity(id, "scope.element_ids", report);
     }
     for pattern in &scope.path_patterns {
-        check_identity(pattern, "scope.path_patterns", report);
-        if pattern.as_str().starts_with('/')
-            || pattern.as_str().starts_with("../")
-            || pattern.as_str().contains("/../")
-        {
-            report.issues.push(V8ValidationIssue {
-                code: "v8.invalid_scope",
-                field: "scope.path_patterns",
-                message: "scope path must be repository-relative".into(),
-            });
-        }
+        check_repo_relative_path(pattern, "scope.path_patterns", report);
     }
     if let Some(repository) = &scope.repository {
         check_identity(repository, "scope.repository", report);
@@ -550,17 +561,10 @@ fn check_selector(selector: &V8Selector, field: &'static str, report: &mut V8Val
     }
     for (dimension, ids) in values {
         for id in ids {
-            check_identity(id, field, report);
-            if dimension == "path_patterns"
-                && (id.as_str().starts_with('/')
-                    || id.as_str().starts_with("../")
-                    || id.as_str().contains("/../"))
-            {
-                report.issues.push(V8ValidationIssue {
-                    code: "v8.invalid_scope",
-                    field,
-                    message: "selector path must be repository-relative".into(),
-                });
+            if dimension == "path_patterns" {
+                check_repo_relative_path(id, field, report);
+            } else {
+                check_identity(id, field, report);
             }
         }
     }
@@ -626,17 +630,7 @@ fn check_applicability(applicability: &ApplicabilityContext, report: &mut V8Vali
         check_identity(id, "applicability.scope_element_ids", report);
     }
     for path in &applicability.scope_path_patterns {
-        check_identity(path, "applicability.scope_path_patterns", report);
-        if path.as_str().starts_with('/')
-            || path.as_str().starts_with("../")
-            || path.as_str().contains("/../")
-        {
-            report.issues.push(V8ValidationIssue {
-                code: "v8.invalid_scope",
-                field: "applicability.scope_path_patterns",
-                message: "scope path must be repository-relative".into(),
-            });
-        }
+        check_repo_relative_path(path, "applicability.scope_path_patterns", report);
     }
     if applicability.build_features.len() > MAX_V8_SELECTOR_VALUES {
         report.issues.push(V8ValidationIssue {
@@ -661,6 +655,23 @@ fn check_applicability(applicability: &ApplicabilityContext, report: &mut V8Vali
     for key in applicability.extensions.keys() {
         check_text(key, "applicability.extensions.key", report);
     }
+    if let Some(interval) = &applicability.runtime_interval {
+        check_identity(
+            &interval.start,
+            "applicability.runtime_interval.start",
+            report,
+        );
+        if let Some(end) = &interval.end {
+            check_identity(end, "applicability.runtime_interval.end", report);
+            if end < &interval.start {
+                report.issues.push(V8ValidationIssue {
+                    code: "v8.invalid_scope",
+                    field: "applicability.runtime_interval.end",
+                    message: "runtime interval end must not precede start".into(),
+                });
+            }
+        }
+    }
 }
 
 fn check_source_match(
@@ -669,17 +680,7 @@ fn check_source_match(
     report: &mut V8ValidationReport,
 ) {
     check_identity(&source.element_kind, field, report);
-    check_identity(&source.repo_relative_path, field, report);
-    if source.repo_relative_path.as_str().starts_with('/')
-        || source.repo_relative_path.as_str().starts_with("../")
-        || source.repo_relative_path.as_str().contains("/../")
-    {
-        report.issues.push(V8ValidationIssue {
-            code: "v8.invalid_scope",
-            field,
-            message: "path must be repository-relative".into(),
-        });
-    }
+    check_repo_relative_path(&source.repo_relative_path, field, report);
     if let Some(language) = &source.language {
         check_identity(language, field, report);
     }
@@ -708,15 +709,75 @@ fn check_transition(transition: &PlannedCorrespondenceTransition, report: &mut V
         });
     }
     for path in &transition.expected_output_paths {
-        check_identity(path, "transition.expected_output_paths", report);
-        if path.as_str().starts_with('/')
-            || path.as_str().starts_with("../")
-            || path.as_str().contains("/../")
+        check_repo_relative_path(path, "transition.expected_output_paths", report);
+    }
+}
+
+fn check_view_roots(view: &V8IntentView, report: &mut V8ValidationReport) {
+    if view.roots.len() > MAX_V8_ROOTS {
+        report.issues.push(V8ValidationIssue {
+            code: "v8.bound_exceeded",
+            field: "roots",
+            message: format!("root count exceeds {MAX_V8_ROOTS}"),
+        });
+    }
+    if view.roots.is_empty() {
+        report.issues.push(V8ValidationIssue {
+            code: "v8.invalid_root",
+            field: "roots",
+            message: "selected views require an explicit, inferred, or virtual root".into(),
+        });
+    }
+    if view
+        .roots
+        .iter()
+        .any(|root| root.origin == RootOrigin::Explicit)
+        && view
+            .roots
+            .iter()
+            .any(|root| root.origin == RootOrigin::Virtual)
+    {
+        report.issues.push(V8ValidationIssue {
+            code: "v8.invalid_root",
+            field: "roots",
+            message: "virtual roots are only valid when the view has no explicit root".into(),
+        });
+    }
+    for root in &view.roots {
+        check_identity(&root.root_id, "roots.root_id", report);
+        if let Some(element_id) = &root.element_id {
+            check_identity(element_id, "roots.element_id", report);
+        }
+        match root.origin {
+            RootOrigin::Explicit if root.element_id.is_none() => {
+                report.issues.push(V8ValidationIssue {
+                    code: "v8.invalid_root",
+                    field: "roots.element_id",
+                    message: "explicit roots require an intent element identity".into(),
+                });
+            }
+            RootOrigin::Virtual if root.element_id.is_some() => {
+                report.issues.push(V8ValidationIssue {
+                    code: "v8.invalid_root",
+                    field: "roots.element_id",
+                    message: "virtual roots must not claim an authored intent element".into(),
+                });
+            }
+            _ => {}
+        }
+        if root.origin == RootOrigin::Explicit
+            && root.element_id.as_ref().is_some_and(|root_element_id| {
+                !view.elements.iter().any(|element| {
+                    element.intent_element_id == *root_element_id && element.explicit_root
+                })
+            })
         {
             report.issues.push(V8ValidationIssue {
-                code: "v8.invalid_scope",
-                field: "transition.expected_output_paths",
-                message: "path must be repository-relative".into(),
+                code: "v8.invalid_root",
+                field: "roots.element_id",
+                message:
+                    "explicit root element must be present and marked explicit in the selected view"
+                        .into(),
             });
         }
     }
@@ -748,16 +809,18 @@ pub fn validate_v8_intent_element(element: &V8IntentElement) -> V8ValidationRepo
     if let Some(project_id) = &element.project_id {
         check_project_id(project_id, "project_id", &mut report);
     }
-    if element.repo_relative_path.as_ref().is_some_and(|path| {
-        path.as_str().starts_with('/')
+    if let Some(path) = &element.repo_relative_path {
+        check_identity(path, "repo_relative_path", &mut report);
+        if path.as_str().starts_with('/')
             || path.as_str().starts_with("../")
             || path.as_str().contains("/../")
-    }) {
-        report.issues.push(V8ValidationIssue {
-            code: "v8.invalid_scope",
-            field: "repo_relative_path",
-            message: "repository path must be repository-relative".into(),
-        });
+        {
+            report.issues.push(V8ValidationIssue {
+                code: "v8.invalid_scope",
+                field: "repo_relative_path",
+                message: "authored repository path must remain repository-relative".into(),
+            });
+        }
     }
     if element
         .name
@@ -860,7 +923,7 @@ pub fn validate_v8_planned_correspondence(planned: &V8PlannedCorrespondence) -> 
         &mut report,
     );
     if let Some(path) = &planned.match_expectation.repo_relative_path {
-        check_identity(path, "match.repo_relative_path", &mut report);
+        check_repo_relative_path(path, "match.repo_relative_path", &mut report);
     }
     if let Some(language) = &planned.match_expectation.language {
         check_identity(language, "match.language", &mut report);
@@ -918,19 +981,7 @@ pub fn validate_v8_intent_view(view: &V8IntentView) -> V8ValidationReport {
             .issues
             .extend(validate_v8_intent_element(element).issues);
     }
-    if view.roots.len() > MAX_V8_ROOTS {
-        report.issues.push(V8ValidationIssue {
-            code: "v8.bound_exceeded",
-            field: "roots",
-            message: format!("root count exceeds {MAX_V8_ROOTS}"),
-        });
-    }
-    for root in &view.roots {
-        check_identity(&root.root_id, "roots.root_id", &mut report);
-        if let Some(element_id) = &root.element_id {
-            check_identity(element_id, "roots.element_id", &mut report);
-        }
-    }
+    check_view_roots(view, &mut report);
     if let Some(scope) = &view.scope {
         check_scope(scope, &mut report);
     }
@@ -956,11 +1007,18 @@ pub fn validate_v8_intent_view(view: &V8IntentView) -> V8ValidationReport {
                 message: "returned must equal the element count and not exceed total".into(),
             });
         }
-        if truncation.returned > MAX_V8_ELEMENTS || truncation.total > MAX_V8_ELEMENTS {
+        if truncation.truncated != (truncation.returned < truncation.total) {
+            report.issues.push(V8ValidationIssue {
+                code: "v8.invalid_truncation",
+                field: "truncation.truncated",
+                message: "truncated must report whether total exceeds returned".into(),
+            });
+        }
+        if truncation.returned > MAX_V8_ELEMENTS {
             report.issues.push(V8ValidationIssue {
                 code: "v8.bound_exceeded",
                 field: "truncation",
-                message: format!("truncation count exceeds {MAX_V8_ELEMENTS}"),
+                message: format!("returned count exceeds {MAX_V8_ELEMENTS}"),
             });
         }
     }
@@ -976,6 +1034,23 @@ pub fn validate_v8_observation_evidence(evidence: &V8ObservationEvidence) -> V8V
             "observation.snapshot.snapshot_id",
             &mut report,
         );
+        check_identity(
+            &snapshot.observed_at,
+            "observation.snapshot.observed_at",
+            &mut report,
+        );
+        check_identity(
+            &snapshot.provider_id,
+            "observation.snapshot.provider_id",
+            &mut report,
+        );
+        if snapshot.input_witnesses.len() > MAX_V8_INPUT_WITNESSES {
+            report.issues.push(V8ValidationIssue {
+                code: "v8.bound_exceeded",
+                field: "observation.snapshot.input_witnesses",
+                message: format!("snapshot input witness count exceeds {MAX_V8_INPUT_WITNESSES}"),
+            });
+        }
     }
     if let Some(snapshot_id) = &evidence.snapshot_id {
         check_identity(snapshot_id, "observation.snapshot_id", &mut report);
@@ -1019,17 +1094,7 @@ pub fn validate_v8_correspondence_candidate(
         check_identity(revision, "candidates.revision_id", &mut report);
     }
     if let Some(path) = &candidate.repo_relative_path {
-        check_identity(path, "candidates.repo_relative_path", &mut report);
-        if path.as_str().starts_with('/')
-            || path.as_str().starts_with("../")
-            || path.as_str().contains("/../")
-        {
-            report.issues.push(V8ValidationIssue {
-                code: "v8.invalid_scope",
-                field: "candidates.repo_relative_path",
-                message: "candidate path must be repository-relative".into(),
-            });
-        }
+        check_repo_relative_path(path, "candidates.repo_relative_path", &mut report);
     }
     report
 }
@@ -1085,30 +1150,24 @@ pub fn validate_v8_correspondence_result(result: &V8CorrespondenceResult) -> V8V
         });
     }
     check_identity(&result.intent_element_id, "intent_element_id", &mut report);
-    if let Some(revision_id) = &result.intent_revision_id {
-        check_identity(revision_id, "intent_revision_id", &mut report);
-    }
+    check_identity(
+        &result.intent_revision_id,
+        "intent_revision_id",
+        &mut report,
+    );
     if matches!(
         result.intent_version_status,
         IntentVersionStatus::WorkingPinned
             | IntentVersionStatus::ProposedPinned
             | IntentVersionStatus::AcceptedPinned
             | IntentVersionStatus::HistoricalPinned
-    ) {
-        if result.intent_revision_id.is_none() {
-            report.issues.push(V8ValidationIssue {
-                code: "v8.missing_pinned_identity",
-                field: "intent_revision_id",
-                message: "pinned results require an exact revision identity".into(),
-            });
-        }
-        if result.intent_content_witness.is_none() {
-            report.issues.push(V8ValidationIssue {
-                code: "v8.missing_pinned_witness",
-                field: "intent_content_witness",
-                message: "pinned results require an exact content witness".into(),
-            });
-        }
+    ) && result.intent_content_witness.is_none()
+    {
+        report.issues.push(V8ValidationIssue {
+            code: "v8.missing_pinned_witness",
+            field: "intent_content_witness",
+            message: "pinned results require an exact content witness".into(),
+        });
     }
     report
         .issues
@@ -1321,6 +1380,108 @@ mod tests {
         }
     }
 
+    fn scope() -> IntentScope {
+        IntentScope {
+            element_ids: vec![identity("intent:service")],
+            path_patterns: vec![identity("src/**/*.rs")],
+            repository: Some(identity("repository:service")),
+            project_id: Some(ProjectId::new("project:service").unwrap()),
+        }
+    }
+
+    fn applicability() -> ApplicabilityContext {
+        serde_json::from_value(serde_json::json!({
+            "project_id": "project:service",
+            "repository": "repository:service",
+            "scope_element_ids": ["intent:service"],
+            "scope_path_patterns": ["src/**/*.rs"],
+            "runtime_interval": {
+                "start": "2026-08-17T00:00:00Z",
+                "end": "2026-08-17T01:00:00Z"
+            }
+        }))
+        .unwrap()
+    }
+
+    fn planned(intent_version: IntentVersionSelection) -> V8PlannedCorrespondence {
+        V8PlannedCorrespondence {
+            schema_version: V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+            record_type: "planned_correspondence".into(),
+            planned_correspondence_id: identity("planned-correspondence:service"),
+            intent_element_id: identity("intent:service"),
+            intent_version,
+            applicability: applicability(),
+            match_expectation: V8MatchExpectation {
+                element_kind: identity("file"),
+                repo_relative_path: Some(identity("src/service.rs")),
+                language: Some(identity("rust")),
+                selector: Some(V8Selector {
+                    element_kinds: vec![identity("file")],
+                    path_patterns: vec![identity("src/**/*.rs")],
+                    languages: vec![identity("rust")],
+                    tags: vec![identity("role:service")],
+                }),
+                cardinality: V8Cardinality::Any,
+            },
+            transition: None,
+            advisory: Some("Keep the service in the domain package.".into()),
+            guardrail_policy: Some(GuardrailPolicy::Advisory),
+        }
+    }
+
+    fn snapshot() -> SnapshotWitness {
+        SnapshotWitness {
+            snapshot_id: identity("snapshot:42"),
+            content_witness: witness('c'),
+            observed_at: identity("2026-08-17T00:00:00Z"),
+            provider_id: identity("provider:elements"),
+            input_witnesses: vec![witness('d')],
+        }
+    }
+
+    fn result(
+        intent_version_status: IntentVersionStatus,
+        intent_content_witness: Option<ContentWitness>,
+    ) -> V8CorrespondenceResult {
+        V8CorrespondenceResult {
+            schema_version: V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION.into(),
+            intent_element_id: identity("intent:service"),
+            intent_version_status,
+            intent_lifecycle: WorkingIntentLifecycle::Working,
+            intent_revision_id: identity("revision:service:1"),
+            intent_content_witness,
+            finding: V8Finding::Matched,
+            confidence: V8Confidence::Exact,
+            observation: V8ObservationEvidence {
+                coverage: ObservationCoverage::Complete,
+                snapshot: Some(snapshot()),
+                snapshot_id: Some(identity("snapshot:42")),
+                candidate_ids: vec![identity("source:service")],
+                candidate_witnesses: vec![witness('e')],
+                scope: Some(scope()),
+            },
+            candidates: vec![V8CorrespondenceCandidate {
+                element_id: identity("source:service"),
+                revision_id: Some(identity("source-revision:service:1")),
+                content_witness: Some(witness('e')),
+                repo_relative_path: Some(identity("src/service.rs")),
+            }],
+            guardrail: V8Guardrail {
+                decision: GuardrailDecision::Allow,
+                policy: GuardrailPolicy::Informational,
+                policy_profile: default_guardrail_profile(),
+                reason: "exact read-only match".into(),
+                severity: Some(identity("info")),
+            },
+            candidates_truncated: false,
+            legacy_projection: Some(V8LegacyProjection {
+                schema_version: V8_LEGACY_PROJECTION_SCHEMA_VERSION.into(),
+                state: V7LegacyFinding::Satisfied,
+                projection: "derived_v7_read_projection".into(),
+            }),
+        }
+    }
+
     #[test]
     fn v8_element_round_trips_and_validates() {
         let value = element();
@@ -1349,6 +1510,59 @@ mod tests {
     }
 
     #[test]
+    fn current_and_pinned_planned_records_round_trip_and_validate() {
+        for version in [
+            IntentVersionSelection::Current,
+            IntentVersionSelection::Pinned {
+                revision_id: identity("revision:service:1"),
+                witness: witness('a'),
+                object_id: Some(identity("object:service:1")),
+            },
+        ] {
+            let value = planned(version);
+            let encoded = serde_json::to_string(&value).unwrap();
+            assert_eq!(decode_v8_planned_correspondence(&encoded).unwrap(), value);
+            assert!(validate_v8_planned_correspondence(&value).is_valid());
+        }
+    }
+
+    #[test]
+    fn current_and_pinned_results_require_exact_content_identity() {
+        let current = result(IntentVersionStatus::WorkingUnpinned, None);
+        let current_encoded = serde_json::to_string(&current).unwrap();
+        assert_eq!(
+            decode_v8_correspondence_result(&current_encoded).unwrap(),
+            current
+        );
+
+        let pinned = result(IntentVersionStatus::WorkingPinned, Some(witness('a')));
+        let pinned_encoded = serde_json::to_string(&pinned).unwrap();
+        assert_eq!(
+            decode_v8_correspondence_result(&pinned_encoded).unwrap(),
+            pinned
+        );
+
+        let missing_revision = serde_json::to_value(&current)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.as_str() != "intent_revision_id")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        assert!(
+            serde_json::from_value::<V8CorrespondenceResult>(Value::Object(missing_revision))
+                .is_err()
+        );
+
+        let invalid_pinned = result(IntentVersionStatus::WorkingPinned, None);
+        assert_eq!(
+            validate_v8_correspondence_result(&invalid_pinned).issues[0].code,
+            "v8.missing_pinned_witness"
+        );
+    }
+
+    #[test]
     fn unknown_lifecycle_remains_readable() {
         let mut value = serde_json::to_value(element()).unwrap();
         value["lifecycle"] = serde_json::json!("vendor_future");
@@ -1366,6 +1580,37 @@ mod tests {
             validate_v8_intent_element(&value).issues[0].code,
             "v8.bound_exceeded"
         );
+
+        let mut evidence = result(IntentVersionStatus::WorkingUnpinned, None).observation;
+        evidence.snapshot.as_mut().unwrap().input_witnesses =
+            vec![witness('f'); MAX_V8_INPUT_WITNESSES + 1];
+        assert_eq!(
+            validate_v8_observation_evidence(&evidence).issues[0].field,
+            "observation.snapshot.input_witnesses"
+        );
+
+        let mut oversized_interval = planned(IntentVersionSelection::Current);
+        oversized_interval
+            .applicability
+            .runtime_interval
+            .as_mut()
+            .unwrap()
+            .start = identity(&"s".repeat(MAX_V8_STRING_BYTES + 1));
+        assert!(
+            validate_v8_planned_correspondence(&oversized_interval)
+                .issues
+                .iter()
+                .any(|issue| issue.field == "applicability.runtime_interval.start")
+        );
+
+        let mut invalid_path = planned(IntentVersionSelection::Current);
+        invalid_path.match_expectation.repo_relative_path = Some(identity("src/../service.rs"));
+        assert!(
+            validate_v8_planned_correspondence(&invalid_path)
+                .issues
+                .iter()
+                .any(|issue| issue.field == "match.repo_relative_path")
+        );
     }
 
     #[test]
@@ -1381,6 +1626,13 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     #[test]
     fn every_recommended_v8_enum_value_round_trips() {
+        for value in [IntentVersionMode::Current, IntentVersionMode::Pinned] {
+            assert_eq!(
+                serde_json::from_value::<IntentVersionMode>(serde_json::to_value(value).unwrap())
+                    .unwrap(),
+                value
+            );
+        }
         for value in [
             WorkingIntentLifecycle::Working,
             WorkingIntentLifecycle::Proposed,
@@ -1526,6 +1778,18 @@ mod tests {
                 value
             );
         }
+        for value in [
+            V7LegacyFinding::Satisfied,
+            V7LegacyFinding::Missing,
+            V7LegacyFinding::Ambiguous,
+            V7LegacyFinding::Indeterminate,
+        ] {
+            assert_eq!(
+                serde_json::from_value::<V7LegacyFinding>(serde_json::to_value(value).unwrap())
+                    .unwrap(),
+                value
+            );
+        }
     }
 
     #[test]
@@ -1533,6 +1797,7 @@ mod tests {
         let fixture = r#"{
           "schema_version": "elements.correspondence-result/8.0",
           "intent_element_id": "intent:account-service",
+          "intent_revision_id": "intent-revision:account-service:working-42",
           "intent_version_status": "working_unpinned",
           "intent_lifecycle": "working",
           "finding": "matched",
@@ -1551,7 +1816,10 @@ mod tests {
           }
         }"#;
         let result = decode_v8_correspondence_result(fixture).unwrap();
-        assert_eq!(result.intent_revision_id, None);
+        assert_eq!(
+            result.intent_revision_id,
+            identity("intent-revision:account-service:working-42")
+        );
         assert_eq!(
             result.observation.snapshot_id,
             Some(identity("snapshot:42"))
@@ -1565,6 +1833,8 @@ mod tests {
 
     #[test]
     fn nested_v8_contracts_validate_and_decode() {
+        let mut rooted_element = element();
+        rooted_element.explicit_root = true;
         let view = V8IntentView {
             schema_version: V8_INTENT_VIEW_SCHEMA_VERSION.into(),
             view_id: identity("view:working"),
@@ -1578,10 +1848,10 @@ mod tests {
                     object_id: Some(identity("object:service:1")),
                 }),
                 lifecycle: Some(WorkingIntentLifecycle::Working),
-                elements: vec![element()],
-                scope: IntentScope::default(),
+                elements: vec![rooted_element.clone()],
+                scope: scope(),
             }],
-            elements: vec![element()],
+            elements: vec![rooted_element],
             conflicts: vec![IntentViewConflict {
                 kind: IntentViewConflictKind::DuplicateIdentity,
                 identity: identity("intent:service"),
@@ -1589,21 +1859,88 @@ mod tests {
                 message: "example conflict".into(),
             }],
             roots: vec![V8ViewRoot {
-                root_id: identity("virtual-root:1"),
-                origin: RootOrigin::Virtual,
-                element_id: None,
+                root_id: identity("intent:service"),
+                origin: RootOrigin::Explicit,
+                element_id: Some(identity("intent:service")),
             }],
-            scope: Some(IntentScope::default()),
+            scope: Some(scope()),
             view_witness: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .into(),
             truncation: Some(V8ViewTruncation {
-                truncated: false,
+                truncated: true,
                 returned: 1,
-                total: 1,
+                total: MAX_V8_ELEMENTS + 1,
             }),
         };
         let encoded = serde_json::to_string(&view).unwrap();
         assert_eq!(decode_v8_intent_view(&encoded).unwrap(), view);
         assert!(validate_v8_intent_view(&view).is_valid());
+
+        let mut virtual_view = view.clone();
+        virtual_view.view_id = identity("view:virtual");
+        virtual_view.elements[0].explicit_root = false;
+        virtual_view.sources[0].elements[0].explicit_root = false;
+        virtual_view.roots = vec![V8ViewRoot {
+            root_id: identity("virtual-root:1"),
+            origin: RootOrigin::Virtual,
+            element_id: None,
+        }];
+        let encoded = serde_json::to_string(&virtual_view).unwrap();
+        assert_eq!(decode_v8_intent_view(&encoded).unwrap(), virtual_view);
+        assert!(validate_v8_intent_view(&virtual_view).is_valid());
+
+        let mut false_truncation = view;
+        false_truncation.truncation.as_mut().unwrap().truncated = false;
+        assert!(
+            validate_v8_intent_view(&false_truncation)
+                .issues
+                .iter()
+                .any(|issue| issue.field == "truncation.truncated")
+        );
+    }
+
+    #[test]
+    fn evidence_candidates_guardrails_and_legacy_projections_round_trip() {
+        let value = result(IntentVersionStatus::WorkingPinned, Some(witness('a')));
+        let encoded = serde_json::to_string(&value).unwrap();
+        assert_eq!(decode_v8_correspondence_result(&encoded).unwrap(), value);
+        assert!(validate_v8_correspondence_result(&value).is_valid());
+
+        let evidence = value.observation.clone();
+        assert_eq!(
+            decode_v8_observation_evidence(&serde_json::to_string(&evidence).unwrap()).unwrap(),
+            evidence
+        );
+        let candidate = value.candidates[0].clone();
+        assert_eq!(
+            decode_v8_correspondence_candidate(&serde_json::to_string(&candidate).unwrap())
+                .unwrap(),
+            candidate
+        );
+        let guardrail = value.guardrail.clone();
+        assert_eq!(
+            decode_v8_guardrail(&serde_json::to_string(&guardrail).unwrap()).unwrap(),
+            guardrail
+        );
+        let projection = value.legacy_projection.unwrap();
+        assert_eq!(
+            decode_v8_legacy_projection(&serde_json::to_string(&projection).unwrap()).unwrap(),
+            projection
+        );
+    }
+
+    #[test]
+    fn v6_and_v7_fixtures_remain_byte_stable() {
+        const V6_GOLDEN: &str =
+            include_str!("../../../testdata/specification-v6/wire-contracts.jsonl");
+        const V7_FIXTURE: &str = r#"{"schema_version":"elements.planned-correspondence/1.0","record_type":"planned_correspondence","planned_correspondence_id":"planned-correspondence:service","planned_assertion_id":"plan:service","applicability":{"project_id":"project:service"},"match":{"element_kind":"file","repo_relative_path":"src/service.rs","language":"rust"},"advisory":"Keep the service in the domain package."}"#;
+        for fixture in V6_GOLDEN.lines().filter(|line| !line.trim().is_empty()) {
+            let decoded = crate::decode_v6_record(fixture).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), fixture);
+        }
+
+        let decoded: crate::PlannedCorrespondence = serde_json::from_str(V7_FIXTURE).unwrap();
+        assert!(decoded.validate().is_ok());
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), V7_FIXTURE);
     }
 }

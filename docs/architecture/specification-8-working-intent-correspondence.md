@@ -469,6 +469,7 @@ result.
 {
   "schema_version": "elements.correspondence-result/8.0",
   "intent_element_id": "intent:account-service",
+  "intent_revision_id": "intent-revision:account-service:working-42",
   "intent_version_status": "working_unpinned",
   "intent_lifecycle": "working",
   "finding": "matched",

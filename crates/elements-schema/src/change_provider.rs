@@ -5,7 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     ElementChangeId, ElementId, IntentLifecycle, NonBlankText, PlannedElementKind, ProjectId,
     V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION, V8_INTENT_ELEMENT_SCHEMA_VERSION,
-    V8_INTENT_VIEW_SCHEMA_VERSION, V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION,
+    V8_INTENT_VIEW_SCHEMA_VERSION, V8_LEGACY_PROJECTION_SCHEMA_VERSION,
+    V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION,
 };
 
 /// Exact capability document version consumed by Goals v0.1.
@@ -463,6 +464,7 @@ impl ElementsCapabilitiesDocument {
                 text(V8_INTENT_VIEW_SCHEMA_VERSION),
                 text(V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION),
                 text(V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION),
+                text(V8_LEGACY_PROJECTION_SCHEMA_VERSION),
             ],
             capabilities: vec![ElementsProviderCapability {
                 operation: text("change.resolve"),
@@ -568,6 +570,7 @@ mod tests {
             V8_INTENT_VIEW_SCHEMA_VERSION,
             V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION,
             V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION,
+            V8_LEGACY_PROJECTION_SCHEMA_VERSION,
         ] {
             assert!(
                 value["record_schema_versions"]

@@ -2431,12 +2431,8 @@ mod tests {
         assert_eq!(document.registry_schema_version, REGISTRY_SCHEMA_VERSION);
         assert_eq!(document.schema_manifests.len(), 1);
         assert_eq!(
-            document.schema_manifests[0].record_schema_versions["planned_correspondence"],
-            elements_schema::V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION
-        );
-        assert_eq!(
-            document.schema_manifests[0].record_schema_versions["correspondence_result"],
-            elements_schema::V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION
+            document.schema_manifests[0],
+            elements_schema::v8_schema_manifest()
         );
         assert_eq!(document.operations.len(), operations().len());
         assert_eq!(
