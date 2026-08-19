@@ -9,8 +9,14 @@
     "architecture.assertion.list": {"params": "ArchitectureAssertionListParams", "result": "ArchitectureAssertionQueryResult"},
     "architecture.assertion.show": {"params": "ArchitectureAssertionShowParams", "result": "ArchitectureAssertionQueryResult"},
     "architecture.explain": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
+    "architecture.intent.view": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
+    "architecture.intent.derive": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
+    "architecture.intent.pin": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
+    "architecture.intent.accept": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
+    "architecture.correspondence.resolve": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
+    "architecture.correspondence.resolve_batch": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
     "architecture.lens.list": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
-    "architecture.reconcile": {"params": "AnalysisParams", "result": "ReconciliationProjectionResult"},
+    "architecture.reconcile": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
     "architecture.reconciliation.checkpoint.list": {"params": "RetainedCheckpointListParams", "result": "RetainedCheckpointListResult"},
     "architecture.reconciliation.list": {"params": "ArchitectureReconciliationListParams", "result": "ArchitectureReconciliationListResult"},
     "change.inspect": {"params": "ElementChangeParams", "result": "ElementChangeResult"},
@@ -70,6 +76,12 @@
       "methods": ["workflow/proposeArchitecture", "workflow/reviewArchitectureProposal", "workflow/reconcile", "workflow/explainViolation", "workflow/showLens"],
       "capabilities": ["workflows_v6.propose_architecture", "workflows_v6.review_architecture_proposal", "workflows_v6.reconcile", "workflows_v6.explain_violation", "workflows_v6.show_lens"],
       "when_unavailable": "method_not_found:unsupported_protocol_method"
+    },
+    "specification_8_working_intent": {
+      "since_version": {"major": 1, "minor": 2},
+      "methods": ["architecture.intent.view", "architecture.intent.derive", "architecture.intent.pin", "architecture.intent.accept", "architecture.correspondence.resolve", "architecture.correspondence.resolve_batch", "architecture.reconcile"],
+      "capability": "structural_operations",
+      "when_unavailable": "method_not_found:unsupported_protocol_method"
     }
   },
   "events": {
@@ -91,6 +103,8 @@
     "StructuralOperationAlias": ["name", "hidden", "deprecated"],
     "V6WorkflowParams": ["session_id", "revision?", "request", "v6_records?", "change_records?"],
     "V6WorkflowResult": ["revision", "data:elements.workflow/2.0"],
+    "WorkingIntentParams": ["session_id", "revision?", "request"],
+    "WorkingIntentResult": ["revision", "data:registered operation output contract"],
     "WorkflowAuthority": ["provider", "authoritative_record_families", "causal_metadata_record_families", "unsupported_authority_claims"],
     "ArchitectureAssertionAuthority": ["v6_records", "change_records?"],
     "ArchitectureAssertionFilters": ["parent_id?", "lifecycle?", "presentation_kind?", "relationship_constraint?", "evidence_state?"],

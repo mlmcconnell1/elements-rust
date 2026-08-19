@@ -582,8 +582,6 @@ impl<W: Write, P: Write> Server<W, P> {
             revision: u64,
             #[serde(default)]
             request: Option<Value>,
-            #[serde(default)]
-            save: bool,
         }
 
         let params: Params = parse(message.params)?;
@@ -619,7 +617,7 @@ impl<W: Write, P: Write> Server<W, P> {
                     )
                 })?;
                 serde_json::to_value(
-                    elements_app::working_intent_workflow::derive(&root, &request, params.save)
+                    elements_app::working_intent_workflow::derive(&root, &request)
                         .map_err(machine_io)?,
                 )
             }
@@ -4053,6 +4051,134 @@ mod tests {
             data.details.as_ref().unwrap(),
             &serde_json::to_value(&expected.details).unwrap()
         );
+    }
+
+    #[test]
+    fn working_intent_session_matches_canonical_view_and_derive_results() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        let scaffold = root.path().join(elements_app::DEFAULT_SCAFFOLD);
+        fs::write(
+            &scaffold,
+            concat!(
+                "{\"record_type\":\"model\",\"id\":\"model:session\",\"name\":\"session\",\"version\":\"0.1.0\"}\n",
+                "{\"record_type\":\"element\",\"id\":\"file:session\",\"kind\":\"file\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"session.rs\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let element = serde_json::from_value(json!({
+            "schema_version": "elements.intent-element/8.0",
+            "record_type": "intent_element",
+            "intent_element_id": "intent:session",
+            "revision_id": "revision:session:1",
+            "content_witness": format!("sha256:{}", "a".repeat(64)),
+            "lifecycle": "working",
+            "kind": "semantic/service",
+            "name": "session",
+            "content": {"purpose": "transport parity"},
+            "recorded_at": "2026-08-19T00:00:00Z"
+        }))
+        .unwrap();
+        let mut workspace =
+            elements_app::working_intent::WorkingIntentWorkspace::in_memory(root.path(), [element])
+                .unwrap();
+        workspace
+            .replace_all(workspace.elements().to_vec())
+            .unwrap();
+
+        let derive_value = json!({
+            "request": {
+                "schema_version": "elements.as-built-working-derivation/1.0",
+                "derivation_id": "derivation:session",
+                "policy": {
+                    "policy_id": "policy:as-built",
+                    "policy_version": "policy:as-built:1",
+                    "source_scope": {
+                        "scope_id": "scope:source",
+                        "production_sources": "include",
+                        "tests": "exclude",
+                        "generated_code": "exclude",
+                        "third_party_code": "exclude",
+                        "unsupported_languages": "omit"
+                    }
+                }
+            },
+            "save": false
+        });
+        let legacy_derive_value = derive_value["request"].clone();
+        let replies = replies_in(
+            &[
+                request(
+                    1,
+                    method::INITIALIZE,
+                    json!({
+                        "protocol_name": protocol::PROTOCOL_NAME,
+                        "supported_versions": protocol::SUPPORTED_VERSIONS,
+                        "client": {"name": "specification-8-test", "version": "1"},
+                        "capabilities": {}
+                    }),
+                ),
+                request(2, method::OPEN, json!({"input": scaffold})),
+                request(
+                    3,
+                    protocol::canonical_method::ARCHITECTURE_INTENT_VIEW,
+                    json!({"session_id": "session-1", "revision": 1, "request": {}}),
+                ),
+                request(
+                    4,
+                    protocol::canonical_method::ARCHITECTURE_INTENT_DERIVE,
+                    json!({
+                        "session_id": "session-1",
+                        "revision": 1,
+                        "request": derive_value
+                    }),
+                ),
+                request(
+                    5,
+                    protocol::canonical_method::ARCHITECTURE_INTENT_DERIVE,
+                    json!({
+                        "session_id": "session-1",
+                        "revision": 1,
+                        "request": legacy_derive_value,
+                        "save": true
+                    }),
+                ),
+            ],
+            root.path().to_path_buf(),
+        );
+        let reply = |id| {
+            replies
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+        let direct_view = elements_app::working_intent_workflow::view(
+            root.path(),
+            &elements_app::working_intent_workflow::WorkingIntentViewRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            reply(3).result.as_ref().unwrap()["data"],
+            serde_json::to_value(direct_view).unwrap()
+        );
+        let canonical_derive = serde_json::from_value(derive_value).unwrap();
+        let direct_derive =
+            elements_app::working_intent_workflow::derive(root.path(), &canonical_derive).unwrap();
+        assert_eq!(
+            reply(4).result.as_ref().unwrap()["data"],
+            serde_json::to_value(direct_derive).unwrap()
+        );
+        let incompatible = reply(5).error.as_ref().unwrap();
+        assert_eq!(incompatible.code, error_code::INVALID_PARAMS);
+        assert_eq!(incompatible.data.as_ref().unwrap().kind, "invalid_params");
     }
 
     #[test]

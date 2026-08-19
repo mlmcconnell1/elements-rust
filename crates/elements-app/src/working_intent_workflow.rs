@@ -71,6 +71,18 @@ pub struct WorkingIntentViewRequest {
     pub pin_id: Option<V6Identity>,
 }
 
+/// Canonical derive request shared by CLI, session, and provider transports.
+///
+/// `save` belongs to the logical operation contract because it changes the
+/// operation from a read-only preview into a write to working-intent storage.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkingIntentDeriveRequest {
+    pub request: AsBuiltWorkingDerivationRequest,
+    #[serde(default)]
+    pub save: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkingIntentResolveRequest {
@@ -177,11 +189,12 @@ pub fn view(
 
 pub fn derive(
     repository_root: &Path,
-    request: &AsBuiltWorkingDerivationRequest,
-    save: bool,
+    request: &WorkingIntentDeriveRequest,
 ) -> Result<WorkingIntentDeriveResponse, MachineError> {
-    let plan = crate::as_built_working::plan_as_built_working_intent(repository_root, request)?;
-    let saved = save
+    let plan =
+        crate::as_built_working::plan_as_built_working_intent(repository_root, &request.request)?;
+    let saved = request
+        .save
         .then(|| crate::as_built_working::save_as_built_working_intent(repository_root, &plan))
         .transpose()?;
     Ok(WorkingIntentDeriveResponse {
@@ -427,6 +440,29 @@ mod tests {
         }
     }
 
+    fn derive_request(save: bool) -> WorkingIntentDeriveRequest {
+        WorkingIntentDeriveRequest {
+            request: serde_json::from_value(json!({
+                "schema_version": "elements.as-built-working-derivation/1.0",
+                "derivation_id": "derivation:transport-test",
+                "policy": {
+                    "policy_id": "policy:as-built",
+                    "policy_version": "policy:as-built:1",
+                    "source_scope": {
+                        "scope_id": "scope:source",
+                        "production_sources": "include",
+                        "tests": "exclude",
+                        "generated_code": "exclude",
+                        "third_party_code": "exclude",
+                        "unsupported_languages": "omit"
+                    }
+                }
+            }))
+            .unwrap(),
+            save,
+        }
+    }
+
     #[test]
     fn view_reads_working_intent_without_accepted_authority() {
         let root = tempdir().unwrap();
@@ -440,6 +476,32 @@ mod tests {
             WorkingIntentLifecycle::Working
         );
         assert!(!snapshot.content_witness.is_empty());
+    }
+
+    #[test]
+    fn derive_request_carries_the_write_selector_and_preview_remains_write_free() {
+        let root = tempdir().unwrap();
+        let request = derive_request(false);
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["save"], false);
+        assert!(encoded.get("request").is_some());
+
+        let preview = derive(root.path(), &request).unwrap();
+        assert!(preview.saved.is_none());
+        assert!(
+            !root
+                .path()
+                .join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE)
+                .exists()
+        );
+
+        let saved = derive(root.path(), &derive_request(true)).unwrap();
+        assert!(saved.saved.is_some());
+        assert!(
+            root.path()
+                .join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE)
+                .exists()
+        );
     }
 
     #[test]

@@ -195,9 +195,8 @@ impl OperationId {
             | Self::ArchitectureIntentPin
             | Self::ArchitectureIntentAccept
             | Self::ArchitectureCorrespondenceResolve
-            | Self::ArchitectureCorrespondenceResolveBatch => {
-                ApplicationService::WorkingIntentWorkflow
-            }
+            | Self::ArchitectureCorrespondenceResolveBatch
+            | Self::ArchitectureReconcile => ApplicationService::WorkingIntentWorkflow,
             Self::ArchitectureAssertionList
             | Self::ArchitectureAssertionShow
             | Self::ArchitectureCorrespondenceApply
@@ -211,7 +210,6 @@ impl OperationId {
             | Self::ArchitectureCorrespondenceSupersede
             | Self::ArchitectureLensList
             | Self::ArchitectureObservationCoverageList
-            | Self::ArchitectureReconcile
             | Self::ArchitectureReconciliationList
             | Self::ArchitectureRelationshipList
             | Self::ArchitectureDoctor
@@ -399,6 +397,20 @@ impl OperationBounds {
             maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
             maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
             supports_continuation: true,
+        }
+    }
+
+    const fn bounded_collection(maximum_items: usize) -> Self {
+        Self {
+            default_items: if DEFAULT_PAGE_ITEMS < maximum_items {
+                DEFAULT_PAGE_ITEMS
+            } else {
+                maximum_items
+            },
+            maximum_items,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: false,
         }
     }
 
@@ -1019,9 +1031,11 @@ static OPERATIONS: &[OperationDescriptor] = &[
         OperationId::ArchitectureIntentDerive,
         crate::working_intent_workflow::WORKING_INTENT_DERIVE_REQUEST_SCHEMA,
         crate::working_intent_workflow::WORKING_INTENT_DERIVE_RESPONSE_SCHEMA,
-        MutabilityClass::Preview,
-        OperationBounds::collection(),
-        FreshnessPolicy::DetectAndReport,
+        MutabilityClass::GuardedMutation,
+        OperationBounds::bounded_collection(
+            crate::as_built_baseline::MAX_AS_BUILT_BASELINE_ASSERTIONS,
+        ),
+        FreshnessPolicy::RequireCurrent,
         EvidenceCapability::Intrinsic,
         &[
             binding(Transport::DirectCli, "intent", Some("derive")),
@@ -1050,7 +1064,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         crate::working_intent_workflow::WORKING_INTENT_VIEW_REQUEST_SCHEMA,
         crate::working_intent_workflow::WORKING_INTENT_VIEW_RESPONSE_SCHEMA,
         MutabilityClass::ReadOnly,
-        OperationBounds::collection(),
+        OperationBounds::bounded_collection(elements_schema::MAX_V8_ELEMENTS),
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Intrinsic,
         &[
@@ -1392,8 +1406,8 @@ static OPERATIONS: &[OperationDescriptor] = &[
     ),
     descriptor(
         OperationId::ArchitectureReconcile,
-        "elements.architecture.reconcile.request/1.0",
-        "elements.architecture.reconcile.response/1.0",
+        crate::working_intent_workflow::WORKING_INTENT_RECONCILE_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_RECONCILE_RESPONSE_SCHEMA,
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::DetectAndReport,
@@ -2527,6 +2541,43 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn specification_8_capabilities_match_the_canonical_workflow_contracts() {
+        let derive = operation("architecture.intent.derive").unwrap();
+        assert_eq!(
+            derive.application_service,
+            ApplicationService::WorkingIntentWorkflow
+        );
+        assert_eq!(derive.mutability, MutabilityClass::GuardedMutation);
+        assert_eq!(derive.freshness, FreshnessPolicy::RequireCurrent);
+        assert_eq!(
+            derive.bounds.maximum_items,
+            crate::as_built_baseline::MAX_AS_BUILT_BASELINE_ASSERTIONS
+        );
+        assert!(!derive.bounds.supports_continuation);
+        assert_eq!(
+            derive.input_contract.as_str(),
+            crate::working_intent_workflow::WORKING_INTENT_DERIVE_REQUEST_SCHEMA
+        );
+
+        let reconcile = operation("architecture.reconcile").unwrap();
+        assert_eq!(
+            reconcile.application_service,
+            ApplicationService::WorkingIntentWorkflow
+        );
+        assert_eq!(
+            reconcile.input_contract.as_str(),
+            crate::working_intent_workflow::WORKING_INTENT_RECONCILE_REQUEST_SCHEMA
+        );
+        assert_eq!(
+            reconcile.output_contract.as_str(),
+            crate::working_intent_workflow::WORKING_INTENT_RECONCILE_RESPONSE_SCHEMA
+        );
+        let view = operation("architecture.intent.view").unwrap();
+        assert_eq!(view.bounds.maximum_items, elements_schema::MAX_V8_ELEMENTS);
+        assert!(!view.bounds.supports_continuation);
     }
 
     #[test]

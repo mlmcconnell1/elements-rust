@@ -325,9 +325,7 @@ pub enum RosettaOperationRequest {
     },
     #[serde(rename = "architecture.intent.derive")]
     WorkingIntentDerive {
-        request: Box<crate::as_built_working::AsBuiltWorkingDerivationRequest>,
-        #[serde(default)]
-        save: bool,
+        request: Box<working_intent_workflow::WorkingIntentDeriveRequest>,
     },
     #[serde(rename = "architecture.intent.pin")]
     WorkingIntentPin {
@@ -740,7 +738,7 @@ fn authoritative_result(
             })?;
             serialize(working_intent_workflow::view(root, request.as_ref())?)
         }
-        RosettaOperationRequest::WorkingIntentDerive { request, save } => {
+        RosettaOperationRequest::WorkingIntentDerive { request } => {
             let root = context.repository_root.as_deref().ok_or_else(|| {
                 MachineError::new(
                     ErrorKind::Unsupported,
@@ -748,11 +746,7 @@ fn authoritative_result(
                     true,
                 )
             })?;
-            serialize(working_intent_workflow::derive(
-                root,
-                request.as_ref(),
-                *save,
-            )?)
+            serialize(working_intent_workflow::derive(root, request.as_ref())?)
         }
         RosettaOperationRequest::WorkingIntentPin { request } => {
             let root = context.repository_root.as_deref().ok_or_else(|| {
@@ -1296,6 +1290,99 @@ mod tests {
         assert_eq!(
             incompatible.degradation.unwrap().code,
             "provider_contract_incompatible"
+        );
+    }
+
+    #[test]
+    fn working_intent_provider_matches_canonical_view_and_derive_results() {
+        let (root, _) = context();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let context =
+            DatasetContext::load(Some(&root.path().join(DEFAULT_SCAFFOLD)), root.path()).unwrap();
+        let element = serde_json::from_value(serde_json::json!({
+            "schema_version": "elements.intent-element/8.0",
+            "record_type": "intent_element",
+            "intent_element_id": "intent:provider",
+            "revision_id": "revision:provider:1",
+            "content_witness": format!("sha256:{}", "a".repeat(64)),
+            "lifecycle": "working",
+            "kind": "semantic/service",
+            "name": "provider",
+            "content": {"purpose": "transport parity"},
+            "recorded_at": "2026-08-19T00:00:00Z"
+        }))
+        .unwrap();
+        let mut workspace =
+            crate::working_intent::WorkingIntentWorkspace::in_memory(root.path(), [element])
+                .unwrap();
+        workspace
+            .replace_all(workspace.elements().to_vec())
+            .unwrap();
+
+        let view_request = provider_request(&serde_json::json!({
+            "operation": "architecture.intent.view",
+            "request": {}
+        }));
+        let direct_view = working_intent_workflow::view(
+            root.path(),
+            &working_intent_workflow::WorkingIntentViewRequest::default(),
+        )
+        .unwrap();
+        let provider_view = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &view_request,
+        );
+        assert_eq!(
+            provider_view.output_value,
+            Some(serde_json::to_value(direct_view).unwrap())
+        );
+
+        let derive_value = serde_json::json!({
+            "request": {
+                "schema_version": "elements.as-built-working-derivation/1.0",
+                "derivation_id": "derivation:provider",
+                "policy": {
+                    "policy_id": "policy:as-built",
+                    "policy_version": "policy:as-built:1",
+                    "source_scope": {
+                        "scope_id": "scope:source",
+                        "production_sources": "include",
+                        "tests": "exclude",
+                        "generated_code": "exclude",
+                        "third_party_code": "exclude",
+                        "unsupported_languages": "omit"
+                    }
+                }
+            },
+            "save": false
+        });
+        let derive_request = provider_request(&serde_json::json!({
+            "operation": "architecture.intent.derive",
+            "request": derive_value
+        }));
+        let canonical_request = serde_json::from_value(derive_value).unwrap();
+        let direct_derive =
+            working_intent_workflow::derive(root.path(), &canonical_request).unwrap();
+        let provider_derive = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &derive_request,
+        );
+        assert_eq!(
+            provider_derive.output_value,
+            Some(serde_json::to_value(direct_derive).unwrap())
         );
     }
 

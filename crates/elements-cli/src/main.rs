@@ -563,6 +563,17 @@ struct IntentViewCli {
     /// Select the Specification 8 working-intent view instead of legacy records.
     #[arg(long)]
     working_intent: bool,
+    /// Typed Specification 8 view selector; valid with --working-intent.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "working_intent",
+        conflicts_with = "stdin"
+    )]
+    input: Option<PathBuf>,
+    /// Read a typed Specification 8 view selector from stdin.
+    #[arg(long, requires = "working_intent", conflicts_with = "input")]
+    stdin: bool,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
 }
@@ -5764,8 +5775,13 @@ fn run_primary_intent(
                     working_directory,
                 )?;
             let root = primary_gate_root(&options.repo, working_directory);
-            let response =
-                arch_app::working_intent_workflow::derive(&root, &request, options.save)?;
+            let response = arch_app::working_intent_workflow::derive(
+                &root,
+                &arch_app::working_intent_workflow::WorkingIntentDeriveRequest {
+                    request,
+                    save: options.save,
+                },
+            )?;
             write_primary_json(&response, stdout)
         }
         PrimaryIntentCommand::Pin(options) => {
@@ -7617,10 +7633,14 @@ fn run_intent_view(
         } else {
             cwd.join(cli.repo)
         };
-        return match arch_app::working_intent_workflow::view(
-            &root,
-            &arch_app::working_intent_workflow::WorkingIntentViewRequest::default(),
-        ) {
+        let request = match (cli.input.as_deref(), cli.stdin) {
+            (None, false) => arch_app::working_intent_workflow::WorkingIntentViewRequest::default(),
+            (input, stdin) => match read_primary_gate_request(input, stdin, cwd) {
+                Ok(request) => request,
+                Err(error) => return mutation_error(stderr, &error.message),
+            },
+        };
+        return match arch_app::working_intent_workflow::view(&root, &request) {
             Ok(response) => write_json_stdout(stdout, stderr, &response),
             Err(error) => mutation_error(stderr, &error.message),
         };
@@ -9623,6 +9643,105 @@ mod tests {
         );
         assert_eq!(fs::read(ledger_path).unwrap(), original);
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn specification_8_cli_matches_canonical_view_and_derive_results() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
+        let element = serde_json::from_value(serde_json::json!({
+            "schema_version": "elements.intent-element/8.0",
+            "record_type": "intent_element",
+            "intent_element_id": "intent:cli",
+            "revision_id": "revision:cli:1",
+            "content_witness": format!("sha256:{}", "a".repeat(64)),
+            "lifecycle": "working",
+            "kind": "semantic/service",
+            "name": "cli",
+            "content": {"purpose": "transport parity"},
+            "recorded_at": "2026-08-19T00:00:00Z"
+        }))
+        .unwrap();
+        let mut workspace =
+            arch_app::working_intent::WorkingIntentWorkspace::in_memory(root.path(), [element])
+                .unwrap();
+        workspace
+            .replace_all(workspace.elements().to_vec())
+            .unwrap();
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "view", "--working-intent", "--repo", ".",],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert!(stderr.is_empty());
+        let direct_view = arch_app::working_intent_workflow::view(
+            root.path(),
+            &arch_app::working_intent_workflow::WorkingIntentViewRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
+            serde_json::to_value(direct_view).unwrap()
+        );
+
+        let derive_request = serde_json::json!({
+            "schema_version": "elements.as-built-working-derivation/1.0",
+            "derivation_id": "derivation:cli",
+            "policy": {
+                "policy_id": "policy:as-built",
+                "policy_version": "policy:as-built:1",
+                "source_scope": {
+                    "scope_id": "scope:source",
+                    "production_sources": "include",
+                    "tests": "exclude",
+                    "generated_code": "exclude",
+                    "third_party_code": "exclude",
+                    "unsupported_languages": "omit"
+                }
+            }
+        });
+        fs::write(
+            root.path().join("derive.json"),
+            serde_json::to_vec(&derive_request).unwrap(),
+        )
+        .unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "derive",
+                    "--repo",
+                    ".",
+                    "--input",
+                    "derive.json",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let direct_derive = arch_app::working_intent_workflow::derive(
+            root.path(),
+            &arch_app::working_intent_workflow::WorkingIntentDeriveRequest {
+                request: serde_json::from_value(derive_request).unwrap(),
+                save: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
+            serde_json::to_value(direct_derive).unwrap()
+        );
     }
 
     #[test]
