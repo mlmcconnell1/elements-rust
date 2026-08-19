@@ -9,8 +9,8 @@ use std::{
 use elements_core::{
     CompositionResolution, IntentContext, MappingResolution, PlannedResolution,
     PlannedResolutionState, RealizationFreshness, ReconciliationCategory, ReconciliationFinding,
-    ReconciliationState, current_planned_elements, intent, planned_revision_counts,
-    resolve_planned_elements,
+    ReconciliationState, current_planned_elements, intent, live_planning_lifecycle,
+    planned_revision_counts, resolve_planned_elements,
 };
 use elements_schema::{
     IntentLifecycle, IntentRecord, MappingCardinality, MappingRequirement, PlannedElementKind,
@@ -754,7 +754,7 @@ fn primary_realization_view(
                 | IntentLifecycle::Superseded
         ) {
         "not_applicable"
-    } else if element.lifecycle != IntentLifecycle::Accepted {
+    } else if !live_planning_lifecycle(element.lifecycle) {
         "not_evaluated"
     } else {
         match resolution.map(|value| value.state) {
@@ -888,7 +888,7 @@ fn mapping_evidence(mapping: &elements_schema::ObservedMapping) -> Vec<MappingEv
 }
 
 fn node_status(lifecycle: IntentLifecycle, resolution: Option<&PlannedResolution>) -> String {
-    if lifecycle != IntentLifecycle::Accepted {
+    if !live_planning_lifecycle(lifecycle) {
         return "not_evaluated_lifecycle".into();
     }
     resolution.map_or_else(
@@ -934,9 +934,7 @@ fn node_conformance(
     findings: &[ReconciliationFinding],
     id: &str,
 ) -> PlanConformance {
-    if lifecycle != IntentLifecycle::Accepted
-        || realization == RealizationExpectation::NotApplicable
-    {
+    if !live_planning_lifecycle(lifecycle) || realization == RealizationExpectation::NotApplicable {
         return PlanConformance::NotEvaluated;
     }
     if findings.iter().any(|finding| {
@@ -974,9 +972,7 @@ fn relationship_conformance(
     realization: RealizationExpectation,
     finding: Option<&ReconciliationFinding>,
 ) -> PlanConformance {
-    if lifecycle != IntentLifecycle::Accepted
-        || realization == RealizationExpectation::NotApplicable
-    {
+    if !live_planning_lifecycle(lifecycle) || realization == RealizationExpectation::NotApplicable {
         return PlanConformance::NotEvaluated;
     }
     match finding.map(|value| value.state) {
@@ -1181,7 +1177,7 @@ mod tests {
                 .iter()
                 .map(|node| node.id.as_str())
                 .collect::<Vec<_>>(),
-            ["plan:concept", "plan:future"]
+            ["plan:concept", "plan:future", "plan:later"]
         );
         assert!(mismatches.nodes.iter().any(|node| {
             node.mismatch_reasons
@@ -1225,9 +1221,10 @@ mod tests {
         .unwrap();
         assert_eq!(deferred.nodes.len(), 1);
         assert!(deferred.advisories.is_empty());
+        assert_eq!(deferred.nodes[0].resolution_status, "unmapped");
         assert_eq!(
-            deferred.nodes[0].resolution_status,
-            "not_evaluated_lifecycle"
+            deferred.nodes[0].conformance,
+            PlanConformance::Underspecified
         );
     }
 
@@ -1297,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn inactive_lifecycles_never_emit_actionable_advisory() {
+    fn live_unaccepted_lifecycles_are_actionable_while_terminal_history_is_not() {
         let root = tempfile::tempdir().unwrap();
         let context = context(root.path());
         fs::write(
@@ -1319,17 +1316,25 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(response.total, 0);
-        assert!(response.advisories.is_empty());
-        for id in ["plan:proposed", "plan:deferred", "plan:superseded"] {
+        assert_eq!(response.total, 2);
+        assert_eq!(response.advisories.len(), 1);
+        for id in ["plan:proposed", "plan:deferred"] {
             let detail = plan_node(&context, &IntentEvaluationOptions::default(), id).unwrap();
-            assert!(!detail.node.actionable, "{id}");
-            assert!(detail.advisories.is_empty(), "{id}");
+            assert!(detail.node.actionable, "{id}");
+            assert_eq!(detail.advisories.len(), 1, "{id}");
         }
+        let superseded = plan_node(
+            &context,
+            &IntentEvaluationOptions::default(),
+            "plan:superseded",
+        )
+        .unwrap();
+        assert!(!superseded.node.actionable);
+        assert!(superseded.advisories.is_empty());
     }
 
     #[test]
-    fn plan_status_reports_when_every_item_is_not_evaluated() {
+    fn proposed_only_plan_is_evaluated_without_review_gate() {
         let root = tempfile::tempdir().unwrap();
         let context = context(root.path());
         fs::write(
@@ -1343,17 +1348,19 @@ mod tests {
             &PlanOptions::default(),
         )
         .unwrap();
-        assert_eq!(response.status, "not_evaluated");
-        assert_eq!(response.awaiting_review_count, 1);
-        assert_eq!(response.reasons[0].code, "proposed_intent_awaiting_review");
-        assert_eq!(response.actions[0].code, "review_lifecycle_promotion");
-        assert!(response.actions[0].requires_human_approval);
-        assert_eq!(response.nodes[0].conformance, PlanConformance::NotEvaluated);
+        assert_eq!(response.status, "evaluated");
+        assert_eq!(response.awaiting_review_count, 0);
+        assert!(response.reasons.is_empty());
+        assert!(response.actions.is_empty());
+        assert_eq!(
+            response.nodes[0].conformance,
+            PlanConformance::Underspecified
+        );
         assert_eq!(
             plan_node(&context, &IntentEvaluationOptions::default(), "plan:later")
                 .unwrap()
                 .status,
-            "not_evaluated"
+            "evaluated"
         );
     }
 
@@ -1454,8 +1461,8 @@ mod tests {
             .iter()
             .find(|node| node.id == "plan:package")
             .unwrap();
-        assert_eq!(package.resolution_status, "not_evaluated_lifecycle");
-        assert!(package.observed_ids.is_empty());
+        assert_eq!(package.resolution_status, "indeterminate");
+        assert_eq!(package.observed_ids, ["pkg:app"]);
         let api = response
             .nodes
             .iter()

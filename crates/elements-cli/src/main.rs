@@ -1283,7 +1283,7 @@ struct PrimaryPlannedCorrespondenceTemplateCli {
     /// Project applicability identity.
     #[arg(long)]
     project_id: String,
-    /// Repository used to discover the current accepted assertion anchor.
+    /// Repository used to discover the current assertion and pin it when accepted.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Exact normalized repository-relative target path.
@@ -5431,17 +5431,26 @@ fn build_primary_planned_correspondence_template(
                     assertion_id.as_str()
                 ))
             })?;
-            if assertion.project_id != project_id
-                || assertion.lifecycle != arch_schema::AssertionLifecycle::Accepted
-            {
+            if assertion.project_id != project_id {
                 return Err(invalid(
-                    "planned correspondence template requires a current accepted assertion in the requested project",
+                    "planned correspondence template requires a current assertion in the requested project",
                 ));
             }
-            (
-                Some(assertion.id.clone()),
-                Some(assertion.content_witness.clone()),
-            )
+            match assertion.lifecycle {
+                arch_schema::AssertionLifecycle::Accepted => (
+                    Some(assertion.id.clone()),
+                    Some(assertion.content_witness.clone()),
+                ),
+                arch_schema::AssertionLifecycle::Proposed
+                | arch_schema::AssertionLifecycle::Deferred => (None, None),
+                arch_schema::AssertionLifecycle::Withdrawn
+                | arch_schema::AssertionLifecycle::NotApplicable
+                | arch_schema::AssertionLifecycle::Superseded => {
+                    return Err(invalid(
+                        "planned correspondence template cannot target a terminal current assertion",
+                    ));
+                }
+            }
         }
         _ => unreachable!("paired assertion anchor options were checked above"),
     };

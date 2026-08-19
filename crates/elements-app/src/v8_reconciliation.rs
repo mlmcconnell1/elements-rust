@@ -12,16 +12,30 @@
     clippy::missing_panics_doc
 )]
 
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
 
 use elements_core::{
     V8ObservedState, V8ResolutionOptions,
-    intent_view::{EffectiveIntentView, IntentViewStructure, RootBindingInput},
+    intent_view::{
+        EffectiveIntentView, IntentViewRequest, IntentViewStructure, RootBindingInput,
+        compose_intent_view,
+    },
+    planned_assertions::RetainedAssertions,
     resolve_v8_correspondence,
 };
 use elements_schema::{
-    ContentWitness, V6Identity, V8_INTENT_VIEW_SCHEMA_VERSION, V8CorrespondenceResult,
-    V8PlannedCorrespondence,
+    ApplicabilityContext, AssertionEndpoint, AssertionLifecycle, ContentWitness, CoverageState,
+    IntentScope, IntentVersionSelection, IntentViewSource, IntentViewSourceKind,
+    MappingCardinality, ObservationCoverage, PlannedArchitectureAssertion, PlannedAssertionTarget,
+    PlannedCorrespondenceLifecycle, PlannedCorrespondenceRevision, SnapshotWitness, V6Identity,
+    V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8_INTENT_VIEW_SCHEMA_VERSION,
+    V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION, V8Cardinality, V8CorrespondenceResult,
+    V8IntentElement, V8MatchExpectation, V8PlannedCorrespondence, V8Selector,
+    WorkingIntentLifecycle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,13 +50,22 @@ pub const DEFAULT_V8_RETAINED_CHECKPOINTS: &str =
     ".elements/elements.v8-reconciliation-checkpoints.jsonl";
 pub const MAX_V8_BATCH_PAGE: usize = 128;
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct V8BatchPageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
     #[serde(default = "default_page_limit")]
     pub limit: usize,
+}
+
+impl Default for V8BatchPageRequest {
+    fn default() -> Self {
+        Self {
+            continuation: None,
+            limit: default_page_limit(),
+        }
+    }
 }
 
 const fn default_page_limit() -> usize {
@@ -140,6 +163,467 @@ pub struct V8ReconciliationBundle {
     pub content_witness: ContentWitness,
 }
 
+/// Read-only compatibility projection of retained v6/v7 authority into the
+/// lifecycle-neutral v8 evaluator. The source records remain byte-for-byte
+/// untouched and continue to be available through their native operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegacyV8Inputs {
+    pub view: EffectiveIntentView,
+    pub planned: Vec<V8PlannedCorrespondence>,
+}
+
+/// Compose current v6 planned-node heads and retained accepted history into a
+/// v8 intent view, then translate active current v7 plans without discarding
+/// exact assertion pins.
+pub fn legacy_v6_v7_inputs(
+    records: &[V6Record],
+    revisions: &[PlannedCorrespondenceRevision],
+    request: &IntentViewRequest,
+) -> Result<LegacyV8Inputs, MachineError> {
+    let sources = legacy_v6_intent_sources(records)?;
+    let view = compose_intent_view(&sources, request)
+        .map_err(|error| invalid(format!("compose legacy v6 intent view: {error}")))?;
+    let planned = legacy_v7_planned_correspondences(revisions)?;
+    Ok(LegacyV8Inputs { view, planned })
+}
+
+/// Decode immutable v6 node assertions as v8 view sources. Accepted revisions
+/// form a pinned base; current proposed/deferred revisions form an ordinary
+/// overlay; terminal current heads become non-authoritative tombstones.
+pub fn legacy_v6_intent_sources(
+    records: &[V6Record],
+) -> Result<Vec<IntentViewSource>, MachineError> {
+    let assertions = records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::PlannedAssertion(value) => Some(value.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if assertions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let retained = RetainedAssertions::try_from_records(assertions.clone())?;
+    let current = retained
+        .current_revisions()
+        .map(|assertion| (assertion.assertion_id.to_string(), assertion))
+        .collect::<BTreeMap<_, _>>();
+    let parents = legacy_v6_parent_ids(current.values().copied())?;
+
+    let mut accepted = assertions
+        .iter()
+        .filter(|assertion| {
+            assertion.lifecycle == AssertionLifecycle::Accepted
+                && matches!(assertion.target, PlannedAssertionTarget::Node { .. })
+        })
+        .map(|assertion| legacy_v6_element(assertion, &parents, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    accepted.sort_by(|left, right| {
+        left.intent_element_id
+            .cmp(&right.intent_element_id)
+            .then(left.recorded_at.cmp(&right.recorded_at))
+            .then(left.revision_id.cmp(&right.revision_id))
+    });
+
+    let mut overlay = current
+        .values()
+        .filter(|assertion| {
+            assertion.lifecycle != AssertionLifecycle::Accepted
+                && matches!(assertion.target, PlannedAssertionTarget::Node { .. })
+        })
+        .map(|assertion| {
+            let terminal = matches!(
+                assertion.lifecycle,
+                AssertionLifecycle::Withdrawn
+                    | AssertionLifecycle::NotApplicable
+                    | AssertionLifecycle::Superseded
+            );
+            legacy_v6_element(assertion, &parents, terminal)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    overlay.sort_by(|left, right| left.intent_element_id.cmp(&right.intent_element_id));
+
+    let mut sources = Vec::new();
+    if !accepted.is_empty() {
+        sources.push(IntentViewSource {
+            source_id: V6Identity::new("legacy-v6-accepted-base")
+                .expect("static v6 compatibility source identity"),
+            kind: IntentViewSourceKind::Accepted,
+            precedence: 0,
+            version: None,
+            lifecycle: Some(WorkingIntentLifecycle::Accepted),
+            elements: accepted,
+            scope: IntentScope::default(),
+        });
+    }
+    if !overlay.is_empty() {
+        sources.push(IntentViewSource {
+            source_id: V6Identity::new("legacy-v6-current-overlay")
+                .expect("static v6 compatibility source identity"),
+            kind: IntentViewSourceKind::Working,
+            precedence: 1,
+            version: Some(IntentVersionSelection::Current),
+            lifecycle: None,
+            elements: overlay,
+            scope: IntentScope::default(),
+        });
+    }
+    Ok(sources)
+}
+
+fn legacy_v6_element(
+    assertion: &PlannedArchitectureAssertion,
+    parents: &BTreeMap<String, V6Identity>,
+    tombstone: bool,
+) -> Result<V8IntentElement, MachineError> {
+    let PlannedAssertionTarget::Node {
+        name,
+        description,
+        element_kind,
+        ..
+    } = &assertion.target
+    else {
+        return Err(invalid(
+            "only v6 node assertions can become v8 intent elements",
+        ));
+    };
+    let lifecycle = if tombstone {
+        WorkingIntentLifecycle::Working
+    } else {
+        match assertion.lifecycle {
+            AssertionLifecycle::Accepted => WorkingIntentLifecycle::Accepted,
+            AssertionLifecycle::Proposed | AssertionLifecycle::Deferred => {
+                WorkingIntentLifecycle::Proposed
+            }
+            AssertionLifecycle::Withdrawn
+            | AssertionLifecycle::NotApplicable
+            | AssertionLifecycle::Superseded => WorkingIntentLifecycle::Retired,
+        }
+    };
+    let mut extensions = BTreeMap::new();
+    extensions.insert(
+        "legacy_v6_lifecycle".into(),
+        serde_json::to_value(assertion.lifecycle)
+            .map_err(|error| invalid(format!("encode v6 lifecycle: {error}")))?,
+    );
+    extensions.insert(
+        "legacy_v6_assertion".into(),
+        serde_json::to_value(assertion)
+            .map_err(|error| invalid(format!("encode v6 assertion: {error}")))?,
+    );
+    Ok(V8IntentElement {
+        schema_version: V8_INTENT_ELEMENT_SCHEMA_VERSION.into(),
+        record_type: "intent_element".into(),
+        intent_element_id: assertion.assertion_id.clone(),
+        revision_id: assertion.id.clone(),
+        content_witness: Some(assertion.content_witness.clone()),
+        lifecycle,
+        project_id: Some(assertion.project_id.clone()),
+        parent_id: parents.get(assertion.assertion_id.as_str()).cloned(),
+        explicit_root: element_kind.as_str() == "semantic/codebase",
+        kind: element_kind.clone(),
+        name: Some(name.to_string()),
+        repo_relative_path: None,
+        language: None,
+        selector: Some(V8Selector {
+            element_kinds: vec![element_kind.clone()],
+            path_patterns: Vec::new(),
+            languages: Vec::new(),
+            tags: Vec::new(),
+        }),
+        scope: IntentScope {
+            project_id: Some(assertion.project_id.clone()),
+            ..IntentScope::default()
+        },
+        tombstone,
+        content: serde_json::json!({
+            "description": description,
+            "rationale": assertion.rationale,
+            "target": assertion.target,
+        }),
+        recorded_at: assertion.recorded_at.to_string(),
+        extensions,
+    })
+}
+
+fn legacy_v6_parent_ids<'a>(
+    assertions: impl IntoIterator<Item = &'a PlannedArchitectureAssertion>,
+) -> Result<BTreeMap<String, V6Identity>, MachineError> {
+    let mut candidates = BTreeMap::<String, BTreeSet<V6Identity>>::new();
+    for assertion in assertions {
+        if !matches!(
+            assertion.lifecycle,
+            AssertionLifecycle::Proposed
+                | AssertionLifecycle::Accepted
+                | AssertionLifecycle::Deferred
+        ) {
+            continue;
+        }
+        let pair = match &assertion.target {
+            PlannedAssertionTarget::Placement {
+                ancestor,
+                descendant,
+                match_semantics: elements_schema::PlacementMatch::Direct,
+                ..
+            } => endpoint_id(descendant).zip(endpoint_id(ancestor)),
+            PlannedAssertionTarget::Relationship {
+                source,
+                target,
+                relationship_type_id: Some(relationship),
+                strength: elements_schema::AssertionStrength::Required,
+                match_semantics: elements_schema::RelationshipMatch::Direct,
+                ..
+            } if relationship.as_str() == "elements.core/semantic_member_of" => {
+                endpoint_id(source).zip(endpoint_id(target))
+            }
+            _ => None,
+        };
+        if let Some((child, parent)) = pair {
+            candidates
+                .entry(child.to_string())
+                .or_default()
+                .insert(parent.clone());
+        }
+    }
+    let mut parents = BTreeMap::new();
+    for (child, values) in candidates {
+        if values.len() != 1 {
+            return Err(invalid(format!(
+                "legacy v6 current view has ambiguous parents for {child}"
+            )));
+        }
+        parents.insert(child, values.into_iter().next().expect("one parent"));
+    }
+    Ok(parents)
+}
+
+fn endpoint_id(endpoint: &AssertionEndpoint) -> Option<&V6Identity> {
+    match endpoint {
+        AssertionEndpoint::PlannedElement(value) => Some(&value.planned_element_id),
+        AssertionEndpoint::Selector(_) => None,
+    }
+}
+
+/// Translate active current v7 plans to the v8 read contract. Exact v7
+/// assertion revision/witness anchors remain exact pins; unpinned records use
+/// the current selected v8 intent element.
+#[allow(clippy::too_many_lines)] // Lossless v7 field mapping keeps all compatibility checks together.
+pub fn legacy_v7_planned_correspondences(
+    revisions: &[PlannedCorrespondenceRevision],
+) -> Result<Vec<V8PlannedCorrespondence>, MachineError> {
+    let mut histories = BTreeMap::<String, Vec<&PlannedCorrespondenceRevision>>::new();
+    for revision in revisions {
+        revision
+            .validate()
+            .map_err(|error| invalid(format!("validate v7 planned correspondence: {error}")))?;
+        histories
+            .entry(revision.planned_correspondence_id.to_string())
+            .or_default()
+            .push(revision);
+    }
+    let mut current = Vec::new();
+    for history in histories.values_mut() {
+        history.sort_by_key(|revision| revision.revision);
+        for (index, revision) in history.iter().enumerate() {
+            let expected = (index + 1) as u64;
+            if revision.revision != expected {
+                return Err(invalid("v7 planned correspondence revision gap"));
+            }
+            if let Some(previous) = index.checked_sub(1).map(|prior| history[prior])
+                && (revision.previous_revision_id.as_ref() != Some(&previous.revision_id)
+                    || revision.previous_content_witness.as_ref()
+                        != Some(&previous.content_witness))
+            {
+                return Err(invalid(
+                    "v7 planned correspondence predecessor does not match retained history",
+                ));
+            }
+        }
+        if let Some(revision) = history.last() {
+            current.push(*revision);
+        }
+    }
+    let mut planned = Vec::new();
+    for revision in current {
+        if revision
+            .record
+            .lifecycle
+            .is_some_and(|lifecycle| lifecycle != PlannedCorrespondenceLifecycle::Active)
+        {
+            continue;
+        }
+        let version = match (
+            &revision.record.planned_assertion_revision_id,
+            &revision.record.planned_assertion_witness,
+        ) {
+            (Some(revision_id), Some(witness)) => IntentVersionSelection::Pinned {
+                revision_id: revision_id.clone(),
+                witness: witness.clone(),
+                object_id: None,
+            },
+            (None, None) => IntentVersionSelection::Current,
+            _ => {
+                return Err(invalid(
+                    "v7 assertion pin must contain both revision and witness",
+                ));
+            }
+        };
+        let selector = revision
+            .record
+            .selection
+            .as_ref()
+            .map(|selection| {
+                if !selection.selector.semantic_locators.is_empty() {
+                    return Err(invalid(
+                        "v7 semantic-locator selectors require the native v7 resolver",
+                    ));
+                }
+                if selection.selector.path_patterns.len() > 1 {
+                    return Err(invalid(
+                        "v7 conjunctive multi-path selectors require the native v7 resolver",
+                    ));
+                }
+                if selection.selector.element_kinds.len() != 1
+                    || selection.selector.element_kinds[0]
+                        != revision.record.match_expectation.element_kind
+                {
+                    return Err(invalid(
+                        "v7 broad-kind selectors require the native v7 resolver",
+                    ));
+                }
+                Ok(V8Selector {
+                    element_kinds: selection.selector.element_kinds.clone(),
+                    path_patterns: selection.selector.path_patterns.clone(),
+                    languages: revision
+                        .record
+                        .match_expectation
+                        .language
+                        .clone()
+                        .into_iter()
+                        .collect(),
+                    tags: selection.selector.tags.clone(),
+                })
+            })
+            .transpose()?;
+        let cardinality =
+            revision
+                .record
+                .selection
+                .as_ref()
+                .map_or(V8Cardinality::One, |selection| {
+                    match selection.cardinality {
+                        MappingCardinality::One => V8Cardinality::One,
+                        MappingCardinality::OneOrMore => V8Cardinality::OneOrMore,
+                        MappingCardinality::ZeroOrOne => V8Cardinality::ZeroOrOne,
+                        MappingCardinality::Any => V8Cardinality::Any,
+                    }
+                });
+        planned.push(V8PlannedCorrespondence {
+            schema_version: V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+            record_type: "planned_correspondence".into(),
+            planned_correspondence_id: revision.record.planned_correspondence_id.clone(),
+            intent_element_id: revision.record.planned_assertion_id.clone(),
+            intent_version: version,
+            applicability: revision.record.applicability.clone(),
+            match_expectation: V8MatchExpectation {
+                element_kind: revision.record.match_expectation.element_kind.clone(),
+                repo_relative_path: revision
+                    .record
+                    .selection
+                    .is_none()
+                    .then(|| revision.record.match_expectation.repo_relative_path.clone()),
+                language: revision.record.match_expectation.language.clone(),
+                selector,
+                cardinality,
+            },
+            transition: revision.record.transition.clone(),
+            advisory: revision.record.advisory.clone(),
+            guardrail_policy: None,
+        });
+    }
+    planned.sort_by(|left, right| {
+        left.planned_correspondence_id
+            .cmp(&right.planned_correspondence_id)
+    });
+    Ok(planned)
+}
+
+/// Select one exact native-v6 observation population for the v8 evaluator.
+/// Coverage remains a separate dimension and an empty complete population is
+/// represented as greenfield rather than as unavailable evidence.
+pub fn legacy_v6_observed_state(
+    records: &[V6Record],
+    applicability: &ApplicabilityContext,
+    snapshot: &SnapshotWitness,
+) -> V8ObservedState {
+    let mut observed = BTreeMap::new();
+    for element in records.iter().filter_map(|record| match record {
+        V6Record::ObservedElement(value)
+            if value.snapshot == *snapshot
+                && value.applicability.project_id == applicability.project_id =>
+        {
+            Some(value)
+        }
+        _ => None,
+    }) {
+        observed
+            .entry(element.id.to_string())
+            .and_modify(|current: &mut &elements_schema::ObservedElementRecord| {
+                if (
+                    element.recorded_at.as_str(),
+                    element.revision_id.as_str(),
+                    element.content_witness.as_str(),
+                ) > (
+                    current.recorded_at.as_str(),
+                    current.revision_id.as_str(),
+                    current.content_witness.as_str(),
+                ) {
+                    *current = element;
+                }
+            })
+            .or_insert(element);
+    }
+    let mut saw_partial = false;
+    let mut saw_complete = false;
+    for state in records.iter().filter_map(|record| match record {
+        V6Record::ObservationCoverage(value)
+            if value.snapshot == *snapshot
+                && value.applicability == *applicability
+                && value.relationship_type_id.is_none()
+                && value.relationship_family_id.is_none() =>
+        {
+            Some(value.state)
+        }
+        _ => None,
+    }) {
+        match state {
+            CoverageState::Complete => saw_complete = true,
+            CoverageState::Partial | CoverageState::Indeterminate => saw_partial = true,
+            CoverageState::NotObserved | CoverageState::NotApplicable => {}
+        }
+    }
+    let elements = observed.into_values().cloned().collect::<Vec<_>>();
+    let coverage = if saw_complete {
+        ObservationCoverage::Complete
+    } else if saw_partial || !elements.is_empty() {
+        ObservationCoverage::Partial
+    } else {
+        ObservationCoverage::Missing
+    };
+    V8ObservedState {
+        greenfield: coverage == ObservationCoverage::Complete && elements.is_empty(),
+        elements,
+        coverage,
+        snapshot: Some(snapshot.clone()),
+        scope: Some(IntentScope {
+            element_ids: applicability.scope_element_ids.clone(),
+            path_patterns: applicability.scope_path_patterns.clone(),
+            repository: applicability.repository.clone(),
+            project_id: Some(applicability.project_id.clone()),
+        }),
+    }
+}
+
 /// Build the correspondence population directly from the selected view. The
 /// generated records are ephemeral selectors; they are not accepted intent.
 pub fn planned_correspondences_for_view(
@@ -178,7 +662,10 @@ fn selected_intent_version(
     element: &elements_schema::V8IntentElement,
 ) -> elements_schema::IntentVersionSelection {
     let Some(assembly) = view.assembly.iter().find(|entry| {
-        entry.intent_element_id == element.intent_element_id.as_str() && entry.selected_pinned
+        entry.intent_element_id == element.intent_element_id.as_str()
+            && (entry.selected_pinned
+                || entry.selected_source_kind == elements_schema::IntentViewSourceKind::Accepted
+                || element.lifecycle == WorkingIntentLifecycle::Accepted)
     }) else {
         return elements_schema::IntentVersionSelection::Current;
     };
@@ -606,8 +1093,10 @@ mod tests {
         intent_view::{IntentViewRequest, compose_intent_view},
     };
     use elements_schema::{
-        IntentVersionSelection, IntentViewSource, IntentViewSourceKind, V8Finding,
-        WorkingIntentLifecycle,
+        AssertionLifecycle, ContentWitness, IntentVersionSelection, IntentViewSource,
+        IntentViewSourceKind, PlannedArchitectureAssertion, PlannedCorrespondence,
+        PlannedCorrespondenceRevision, V6Record, V8Finding, WorkingIntentLifecycle,
+        compute_planned_correspondence_witness, compute_v6_content_witness, decode_v6_record,
     };
     use serde_json::json;
 
@@ -737,6 +1226,267 @@ mod tests {
             actor: V6Identity::new("actor:test").unwrap(),
             pinned_at: V6Identity::new("2026-08-18T00:00:00Z").unwrap(),
         }
+    }
+
+    fn v6_compatibility_records() -> Vec<V6Record> {
+        let line = include_str!("../../../testdata/specification-v6/wire-contracts.jsonl")
+            .lines()
+            .find(|line| line.contains("assertion-revision:system:1"))
+            .unwrap();
+        let V6Record::PlannedAssertion(accepted) = decode_v6_record(line).unwrap() else {
+            unreachable!()
+        };
+        let mut proposed = accepted.clone();
+        proposed.id = V6Identity::new("assertion-revision:proposed-file:1").unwrap();
+        proposed.assertion_id = V6Identity::new("plan:proposed-file").unwrap();
+        proposed.lifecycle = AssertionLifecycle::Proposed;
+        proposed.lifecycle_decision = None;
+        proposed.recorded_at = V6Identity::new("2026-08-19T00:00:00Z").unwrap();
+        proposed.target = serde_json::from_value(json!({
+            "kind": "node",
+            "name": "Proposed file",
+            "element_kind": "file",
+            "direct_realization": "required"
+        }))
+        .unwrap();
+        proposed.content_witness = ContentWitness::new(witness('0')).unwrap();
+        proposed.content_witness =
+            compute_v6_content_witness(&V6Record::PlannedAssertion(proposed.clone())).unwrap();
+        vec![
+            V6Record::PlannedAssertion(accepted),
+            V6Record::PlannedAssertion(proposed),
+        ]
+    }
+
+    fn v7_revision(
+        stable_id: &str,
+        assertion_id: &str,
+        pin: Option<(&str, &ContentWitness)>,
+        path: &str,
+        kind: &str,
+    ) -> PlannedCorrespondenceRevision {
+        let mut record: PlannedCorrespondence = serde_json::from_value(json!({
+            "schema_version": "elements.planned-correspondence/1.0",
+            "record_type": "planned_correspondence",
+            "planned_correspondence_id": stable_id,
+            "planned_assertion_id": assertion_id,
+            "applicability": {"project_id": "project:test"},
+            "match": {
+                "element_kind": kind,
+                "repo_relative_path": path,
+                "language": "rust"
+            }
+        }))
+        .unwrap();
+        if let Some((revision_id, witness)) = pin {
+            record.planned_assertion_revision_id = Some(V6Identity::new(revision_id).unwrap());
+            record.planned_assertion_witness = Some(witness.clone());
+        }
+        let content_witness = compute_planned_correspondence_witness(&record).unwrap();
+        PlannedCorrespondenceRevision {
+            record_type: "planned_correspondence_revision".into(),
+            schema_version: "elements.planned-correspondence/1.0".into(),
+            planned_correspondence_id: record.planned_correspondence_id.clone(),
+            revision_id: V6Identity::new(format!("revision:{stable_id}:1")).unwrap(),
+            revision: 1,
+            content_witness,
+            previous_revision_id: None,
+            previous_content_witness: None,
+            record,
+        }
+    }
+
+    fn v6_assertion<'a>(records: &'a [V6Record], id: &str) -> &'a PlannedArchitectureAssertion {
+        records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::PlannedAssertion(assertion) if assertion.assertion_id.as_str() == id => {
+                    Some(assertion)
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn v6_proposed_and_unpinned_v7_records_are_live_without_mutating_legacy_bytes() {
+        let records = v6_compatibility_records();
+        let before = serde_json::to_vec(&records).unwrap();
+        let revision = v7_revision(
+            "planned:proposed-file",
+            "plan:proposed-file",
+            None,
+            "src/proposed.rs",
+            "file",
+        );
+        let inputs = legacy_v6_v7_inputs(
+            &records,
+            std::slice::from_ref(&revision),
+            &IntentViewRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(before, serde_json::to_vec(&records).unwrap());
+        assert_eq!(inputs.view.elements.len(), 2);
+        assert_eq!(
+            inputs.planned[0].intent_version,
+            IntentVersionSelection::Current
+        );
+
+        let observed = V8ObservedState::complete(vec![observed_element(
+            "observed:proposed-file",
+            "src/proposed.rs",
+            'd',
+        )]);
+        let batch = resolve_v8_correspondence_batch(
+            &inputs.view,
+            &inputs.planned,
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(batch.results[0].finding, V8Finding::Matched);
+        assert_eq!(
+            batch.results[0]
+                .legacy_projection
+                .as_ref()
+                .unwrap()
+                .projection,
+            "derived_v7_read_projection"
+        );
+        assert_eq!(
+            batch.results[0].intent_version_status,
+            elements_schema::IntentVersionStatus::ProposedUnpinned
+        );
+
+        let applicability = serde_json::from_value(json!({"project_id": "project:test"})).unwrap();
+        let generated = planned_correspondences_for_view(&inputs.view, &applicability);
+        assert!(generated.iter().any(|planned| {
+            planned.intent_element_id.as_str() == "plan:system"
+                && matches!(
+                    planned.intent_version,
+                    IntentVersionSelection::Pinned { .. }
+                )
+        }));
+    }
+
+    #[test]
+    fn exact_v7_pins_preserve_typed_unavailable_and_mismatch_failures() {
+        let records = v6_compatibility_records();
+        let accepted = v6_assertion(&records, "plan:system");
+        let valid = v7_revision(
+            "planned:system",
+            "plan:system",
+            Some((accepted.id.as_str(), &accepted.content_witness)),
+            "src/system.rs",
+            "semantic/codebase",
+        );
+        let inputs = legacy_v6_v7_inputs(
+            &records,
+            std::slice::from_ref(&valid),
+            &IntentViewRequest::default(),
+        )
+        .unwrap();
+        let mut system = observed_element("observed:system", "src/system.rs", 'e');
+        system.element_kind = V6Identity::new("semantic/codebase").unwrap();
+        let observed = V8ObservedState::complete(vec![system]);
+        let valid_batch = resolve_v8_correspondence_batch(
+            &inputs.view,
+            &inputs.planned,
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            valid_batch.results[0].intent_version_status,
+            elements_schema::IntentVersionStatus::AcceptedPinned
+        );
+
+        let missing = v7_revision(
+            "planned:missing",
+            "plan:system",
+            Some(("assertion-revision:missing:1", &accepted.content_witness)),
+            "src/system.rs",
+            "semantic/codebase",
+        );
+        let missing = legacy_v7_planned_correspondences(&[missing]).unwrap();
+        let error = resolve_v8_correspondence_batch(
+            &inputs.view,
+            &missing,
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+
+        let wrong_witness = ContentWitness::new(witness('f')).unwrap();
+        let mismatch = v7_revision(
+            "planned:mismatch",
+            "plan:system",
+            Some((accepted.id.as_str(), &wrong_witness)),
+            "src/system.rs",
+            "semantic/codebase",
+        );
+        let mismatch = legacy_v7_planned_correspondences(&[mismatch]).unwrap();
+        let error = resolve_v8_correspondence_batch(
+            &inputs.view,
+            &mismatch,
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+    }
+
+    #[test]
+    fn live_comparison_acceptance_filter_inventory_is_empty() {
+        fn production(source: &str) -> &str {
+            source.split("#[cfg(test)]").next().unwrap_or(source)
+        }
+        let live_consumers = [
+            (
+                "legacy reconciliation",
+                production(include_str!(
+                    "../../elements-core/src/analysis/reconciliation.rs"
+                )),
+            ),
+            (
+                "robot reconciliation",
+                production(include_str!("robot_reconcile.rs")),
+            ),
+            ("robot planning", production(include_str!("robot_plan.rs"))),
+            (
+                "change provider",
+                production(include_str!("change_provider.rs")),
+            ),
+            (
+                "session adapter",
+                production(include_str!("../../elements-session-server/src/lib.rs")),
+            ),
+        ];
+        for (name, source) in live_consumers {
+            for forbidden in [
+                "lifecycle == IntentLifecycle::Accepted",
+                "lifecycle != IntentLifecycle::Accepted",
+            ] {
+                assert!(
+                    !source.contains(forbidden),
+                    "{name} still contains accepted-only live eligibility: {forbidden}"
+                );
+            }
+        }
+
+        // These remaining filters are deliberately native historical
+        // semantics: v6 normative projections and exact v7 assertion pins.
+        let native_v6 = production(include_str!("workflow_v6.rs"));
+        assert!(native_v6.contains("assertion.lifecycle != AssertionLifecycle::Accepted"));
+        let native_v7 = production(include_str!(
+            "../../elements-core/src/planned_correspondence.rs"
+        ));
+        assert!(native_v7.contains("assertion.lifecycle == AssertionLifecycle::Accepted"));
     }
 
     #[test]

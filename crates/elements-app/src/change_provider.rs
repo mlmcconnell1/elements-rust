@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
-use elements_core::change_ledger::{EffectiveElementChange, ElementChangeLedger};
+use elements_core::{
+    change_ledger::{EffectiveElementChange, ElementChangeLedger},
+    live_planning_lifecycle,
+};
 use elements_schema::{
     ChangeApplicabilityStatus, ChangeResolutionFreshness, ElementChangeLedgerRecord,
     ElementChangeOutcome, ElementChangeResolutionDocument, ElementId, ElementsCapabilitiesDocument,
@@ -841,7 +844,7 @@ fn planned_realization_state(
     ) {
         return PlannedElementRealizationState::NotApplicable;
     }
-    if node.lifecycle != IntentLifecycle::Accepted {
+    if !live_planning_lifecycle(node.lifecycle) {
         return PlannedElementRealizationState::NotEvaluated;
     }
     match node.resolution_status.as_str() {

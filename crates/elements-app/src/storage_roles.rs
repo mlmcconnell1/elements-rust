@@ -15,9 +15,10 @@ use elements_core::{
     registry::{Entry as RegistryEntry, Registry},
 };
 use elements_schema::{
-    Annotation, ContentWitness, ElementChangeLedgerRecord, ProjectMetadata,
-    RetainedReconciliationCheckpointBatch, V6Record, V8IntentElement, decode_v6_record,
-    validate_retained_checkpoint_history, validate_v6_records, validate_v8_intent_element,
+    Annotation, ContentWitness, ElementChangeLedgerRecord, PlannedCorrespondenceRevision,
+    ProjectMetadata, RetainedReconciliationCheckpointBatch, V6Record, V8IntentElement,
+    decode_v6_record, validate_retained_checkpoint_history, validate_v6_records,
+    validate_v8_intent_element,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,6 +55,7 @@ pub enum StorageFormat {
     ChangeLedgerJsonl,
     RetainedCheckpointJsonl,
     WorkingIntentJsonl,
+    PlannedCorrespondenceV7Jsonl,
     Jsonl,
     Json,
     OpaqueText,
@@ -220,7 +222,7 @@ pub fn storage_manifest() -> StorageManifest {
             "planned_correspondence_v7",
             crate::planned_correspondence_gate::DEFAULT_PLANNED_CORRESPONDENCE_STORE,
             StorageRole::AuthoredRetainedArchitecture,
-            StorageFormat::Jsonl,
+            StorageFormat::PlannedCorrespondenceV7Jsonl,
             true,
             false,
             false,
@@ -852,6 +854,48 @@ fn validate_artifact(format: StorageFormat, bytes: &[u8]) -> Result<ArtifactVali
             }
             Ok((lines.len(), None, None))
         }
+        StorageFormat::PlannedCorrespondenceV7Jsonl => {
+            let lines = json_lines(bytes)?;
+            let revisions = lines
+                .iter()
+                .map(|line| {
+                    let revision: PlannedCorrespondenceRevision =
+                        serde_json::from_str(line).map_err(|error| error.to_string())?;
+                    revision.validate()?;
+                    Ok(revision)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut revision_ids = BTreeSet::new();
+            let mut histories = BTreeMap::<String, Vec<&PlannedCorrespondenceRevision>>::new();
+            for revision in &revisions {
+                if !revision_ids.insert(revision.revision_id.to_string()) {
+                    return Err("planned v7 revision identity is duplicated".into());
+                }
+                histories
+                    .entry(revision.planned_correspondence_id.to_string())
+                    .or_default()
+                    .push(revision);
+            }
+            for history in histories.values_mut() {
+                history.sort_by_key(|revision| revision.revision);
+                for (index, revision) in history.iter().enumerate() {
+                    let expected = (index + 1) as u64;
+                    if revision.revision != expected {
+                        return Err("planned v7 correspondence revision gap".into());
+                    }
+                    if let Some(previous) = index.checked_sub(1).map(|prior| history[prior])
+                        && (revision.previous_revision_id.as_ref() != Some(&previous.revision_id)
+                            || revision.previous_content_witness.as_ref()
+                                != Some(&previous.content_witness))
+                    {
+                        return Err(
+                            "planned v7 correspondence predecessor does not match history".into(),
+                        );
+                    }
+                }
+            }
+            Ok((revisions.len(), None, None))
+        }
         StorageFormat::ScaffoldJsonl | StorageFormat::Jsonl => {
             let lines = json_lines(bytes)?;
             for line in &lines {
@@ -1044,6 +1088,11 @@ fn invalid(message: impl Into<String>) -> MachineError {
 
 #[cfg(test)]
 mod tests {
+    use elements_schema::{
+        ApplicabilityContext, PLANNED_CORRESPONDENCE_SCHEMA_VERSION, PlannedCorrespondence,
+        PlannedSourceMatch, V6Identity, compute_planned_correspondence_witness,
+    };
+
     use super::*;
 
     fn write(root: &Path, relative: &str, bytes: &[u8]) {
@@ -1058,6 +1107,42 @@ mod tests {
             .iter()
             .find(|artifact| artifact.artifact_id == id)
             .unwrap()
+    }
+
+    fn planned_v7_revision() -> PlannedCorrespondenceRevision {
+        let record = PlannedCorrespondence {
+            schema_version: PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+            record_type: "planned_correspondence".into(),
+            planned_correspondence_id: V6Identity::new("planned-correspondence:storage-test")
+                .unwrap(),
+            planned_assertion_id: V6Identity::new("plan:storage-test").unwrap(),
+            lifecycle: None,
+            planned_assertion_revision_id: None,
+            planned_assertion_witness: None,
+            applicability: serde_json::from_value::<ApplicabilityContext>(serde_json::json!({
+                "project_id": "project:test"
+            }))
+            .unwrap(),
+            match_expectation: PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("src/lib.rs").unwrap(),
+                language: Some(V6Identity::new("rust").unwrap()),
+            },
+            selection: None,
+            transition: None,
+            advisory: None,
+        };
+        PlannedCorrespondenceRevision {
+            record_type: "planned_correspondence_revision".into(),
+            schema_version: PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+            planned_correspondence_id: record.planned_correspondence_id.clone(),
+            revision_id: V6Identity::new("planned-correspondence-revision:storage-test:1").unwrap(),
+            revision: 1,
+            content_witness: compute_planned_correspondence_witness(&record).unwrap(),
+            previous_revision_id: None,
+            previous_content_witness: None,
+            record,
+        }
     }
 
     #[test]
@@ -1137,6 +1222,25 @@ mod tests {
         assert_eq!(continuity.rename_continuity_count, 1);
         assert_eq!(continuity.fingerprinted_identity_count, 1);
         assert_eq!(registry.role, StorageRole::PersistentStructuralIdentity);
+    }
+
+    #[test]
+    fn planned_v7_storage_is_validated_without_collapsing_ambiguous_history() {
+        let revision = planned_v7_revision();
+        let line = serde_json::to_string(&revision).unwrap();
+        let valid = validate_artifact(
+            StorageFormat::PlannedCorrespondenceV7Jsonl,
+            format!("{line}\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(valid.0, 1);
+
+        let error = validate_artifact(
+            StorageFormat::PlannedCorrespondenceV7Jsonl,
+            format!("{line}\n{line}\n").as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(error, "planned v7 revision identity is duplicated");
     }
 
     #[test]

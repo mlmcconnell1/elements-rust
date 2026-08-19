@@ -10,8 +10,8 @@ use std::{
 use elements_core::{jsonl, planned_assertions::assertion_lifecycle_policy};
 use elements_schema::{
     AssertionEndpoint, AssertionLifecycle, AssertionLifecycleDecisionKind, PlannedAssertionTarget,
-    V6Record, V6ValidationCode, V8IntentElement, decode_v6_record, validate_v6_records,
-    validate_v8_intent_element,
+    PlannedCorrespondenceRevision, V6Record, V6ValidationCode, V8IntentElement,
+    WorkingIntentLifecycle, decode_v6_record, validate_v6_records, validate_v8_intent_element,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -43,6 +43,16 @@ pub const DOCTOR_DETECTOR_CODES: &[&str] = &[
     "planned_assertion.retained_validation",
     "planned_assertion.target_identity_changed",
     "planned_assertion.terminal_reopened",
+    "planned_correspondence_v7.ambiguous_revision",
+    "planned_correspondence_v7.dangling_intent",
+    "planned_correspondence_v7.decode_error",
+    "planned_correspondence_v7.invalid_utf8",
+    "planned_correspondence_v7.pin_not_accepted",
+    "planned_correspondence_v7.pinned_version_mismatch",
+    "planned_correspondence_v7.pinned_version_unavailable",
+    "planned_correspondence_v7.predecessor_mismatch",
+    "planned_correspondence_v7.revision_gap",
+    "planned_correspondence_v7.schema_error",
     "project_metadata.decode_error",
     "registry.decode_error",
     "registry.duplicate_identity",
@@ -133,6 +143,13 @@ struct LocatedRecord {
 }
 
 #[derive(Clone, Debug)]
+struct LocatedV7Revision {
+    record: PlannedCorrespondenceRevision,
+    source_path: PathBuf,
+    line: usize,
+}
+
+#[derive(Clone, Debug)]
 struct FindingDraft {
     finding: DoctorFinding,
     sort_key: String,
@@ -180,6 +197,10 @@ pub fn audit(
     audit.scan_working_intent(
         &repository_root.join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE),
     )?;
+    audit.scan_planned_correspondence_v7(
+        &repository_root
+            .join(crate::planned_correspondence_gate::DEFAULT_PLANNED_CORRESPONDENCE_STORE),
+    )?;
     audit.cross_validate();
 
     let mut findings = audit.findings;
@@ -220,6 +241,8 @@ struct Audit<'a> {
     v6_records: Vec<LocatedRecord>,
     assertion_records: Vec<LocatedRecord>,
     correspondence_records: Vec<LocatedRecord>,
+    planned_v7_records: Vec<LocatedV7Revision>,
+    working_intent_ids: BTreeSet<String>,
     observed_element_ids: BTreeSet<String>,
     scaffold_ids: BTreeSet<String>,
     scaffold_element_ids: BTreeSet<String>,
@@ -237,6 +260,8 @@ impl<'a> Audit<'a> {
             v6_records: Vec::new(),
             assertion_records: Vec::new(),
             correspondence_records: Vec::new(),
+            planned_v7_records: Vec::new(),
+            working_intent_ids: BTreeSet::new(),
             observed_element_ids: BTreeSet::new(),
             scaffold_ids: BTreeSet::new(),
             scaffold_element_ids: BTreeSet::new(),
@@ -717,6 +742,15 @@ impl<'a> Audit<'a> {
                     BTreeMap::new(),
                 );
             }
+            if !element.tombstone
+                && !matches!(
+                    element.lifecycle,
+                    WorkingIntentLifecycle::Retired | WorkingIntentLifecycle::Superseded
+                )
+            {
+                self.working_intent_ids
+                    .insert(element.intent_element_id.to_string());
+            }
             if let Some(issue) = validate_v8_intent_element(&element).issues.first() {
                 self.add(
                     "working_intent.schema_error",
@@ -732,6 +766,92 @@ impl<'a> Audit<'a> {
         Ok(())
     }
 
+    fn scan_planned_correspondence_v7(&mut self, path: &Path) -> Result<(), MachineError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(MachineError::new(
+                    ErrorKind::Internal,
+                    format!("read planned v7 correspondence {}: {error}", path.display()),
+                    true,
+                ));
+            }
+        };
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                self.add(
+                    "planned_correspondence_v7.invalid_utf8",
+                    DoctorSeverity::Error,
+                    format!("planned v7 correspondence is not UTF-8: {error}"),
+                    Some(path),
+                    None,
+                    None,
+                    BTreeMap::new(),
+                );
+                return Ok(());
+            }
+        };
+        let mut exact_revisions = BTreeMap::<String, (u64, String)>::new();
+        for (line_index, line) in text.lines().enumerate() {
+            let line_number = line_index + 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            self.count("planned_correspondence_v7", 1);
+            let revision = match serde_json::from_str::<PlannedCorrespondenceRevision>(line) {
+                Ok(revision) => revision,
+                Err(error) => {
+                    self.add(
+                        "planned_correspondence_v7.decode_error",
+                        DoctorSeverity::Error,
+                        format!("planned v7 correspondence line is malformed: {error}"),
+                        Some(path),
+                        Some(line_number),
+                        None,
+                        BTreeMap::new(),
+                    );
+                    continue;
+                }
+            };
+            if let Err(error) = revision.validate() {
+                self.add(
+                    "planned_correspondence_v7.schema_error",
+                    DoctorSeverity::Error,
+                    error,
+                    Some(path),
+                    Some(line_number),
+                    Some(revision.revision_id.to_string()),
+                    BTreeMap::new(),
+                );
+                continue;
+            }
+            let stable_id = revision.planned_correspondence_id.to_string();
+            if let Some((_previous_revision, _previous_witness)) = exact_revisions.insert(
+                revision.revision_id.to_string(),
+                (revision.revision, revision.content_witness.to_string()),
+            ) {
+                self.add(
+                    "planned_correspondence_v7.ambiguous_revision",
+                    DoctorSeverity::Error,
+                    "planned v7 revision identity is duplicated",
+                    Some(path),
+                    Some(line_number),
+                    Some(revision.revision_id.to_string()),
+                    BTreeMap::from([("planned_correspondence_id".into(), stable_id.into())]),
+                );
+                continue;
+            }
+            self.planned_v7_records.push(LocatedV7Revision {
+                record: revision,
+                source_path: path.to_path_buf(),
+                line: line_number,
+            });
+        }
+        Ok(())
+    }
+
     fn cross_validate(&mut self) {
         let records = self
             .v6_records
@@ -741,6 +861,7 @@ impl<'a> Audit<'a> {
         self.schema_validate(&records);
         self.assertion_validate();
         self.correspondence_validate();
+        self.planned_correspondence_v7_validate();
         self.reference_validate();
         let assertions = self
             .assertion_records
@@ -784,6 +905,156 @@ impl<'a> Audit<'a> {
                 record_id,
                 BTreeMap::new(),
             );
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // Pin and history diagnostics retain exact source locations.
+    fn planned_correspondence_v7_validate(&mut self) {
+        let assertion_by_revision = self
+            .assertion_records
+            .iter()
+            .filter_map(|located| match &located.record {
+                V6Record::PlannedAssertion(assertion) => {
+                    Some((assertion.id.to_string(), assertion.clone()))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        let assertion_ids = assertion_by_revision
+            .values()
+            .fold(
+                BTreeMap::<String, &elements_schema::PlannedArchitectureAssertion>::new(),
+                |mut current, assertion| {
+                    current
+                        .entry(assertion.assertion_id.to_string())
+                        .and_modify(|selected| {
+                            if assertion.revision > selected.revision {
+                                *selected = assertion;
+                            }
+                        })
+                        .or_insert(assertion);
+                    current
+                },
+            )
+            .into_values()
+            .filter(|assertion| {
+                matches!(assertion.target, PlannedAssertionTarget::Node { .. })
+                    && matches!(
+                        assertion.lifecycle,
+                        AssertionLifecycle::Proposed
+                            | AssertionLifecycle::Accepted
+                            | AssertionLifecycle::Deferred
+                    )
+            })
+            .map(|assertion| assertion.assertion_id.to_string())
+            .chain(self.working_intent_ids.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        let records = self.planned_v7_records.clone();
+        let mut histories = BTreeMap::<String, Vec<LocatedV7Revision>>::new();
+        for located in records {
+            histories
+                .entry(located.record.planned_correspondence_id.to_string())
+                .or_default()
+                .push(located);
+        }
+        for (stable_id, mut history) in histories {
+            history.sort_by_key(|located| located.record.revision);
+            for (expected, located) in (1_u64..).zip(&history) {
+                if located.record.revision != expected {
+                    self.add(
+                        "planned_correspondence_v7.revision_gap",
+                        DoctorSeverity::Error,
+                        "planned v7 correspondence revisions are not contiguous",
+                        Some(&located.source_path),
+                        Some(located.line),
+                        Some(located.record.revision_id.to_string()),
+                        BTreeMap::from([("expected_revision".into(), json_u64(expected))]),
+                    );
+                }
+            }
+            for pair in history.windows(2) {
+                let previous = &pair[0].record;
+                let current = &pair[1];
+                if current.record.previous_revision_id.as_ref() != Some(&previous.revision_id)
+                    || current.record.previous_content_witness.as_ref()
+                        != Some(&previous.content_witness)
+                {
+                    self.add(
+                        "planned_correspondence_v7.predecessor_mismatch",
+                        DoctorSeverity::Error,
+                        "planned v7 correspondence predecessor does not match retained history",
+                        Some(&current.source_path),
+                        Some(current.line),
+                        Some(current.record.revision_id.to_string()),
+                        BTreeMap::new(),
+                    );
+                }
+            }
+            let Some(current) = history.last() else {
+                continue;
+            };
+            let planned = &current.record.record;
+            if planned.planned_assertion_revision_id.is_none()
+                && !assertion_ids.contains(planned.planned_assertion_id.as_str())
+            {
+                self.add(
+                    "planned_correspondence_v7.dangling_intent",
+                    DoctorSeverity::Error,
+                    "planned v7 correspondence points to unavailable v6/v8 intent",
+                    Some(&current.source_path),
+                    Some(current.line),
+                    Some(stable_id.clone()),
+                    BTreeMap::from([(
+                        "planned_assertion_id".into(),
+                        planned.planned_assertion_id.to_string().into(),
+                    )]),
+                );
+            }
+            if let (Some(revision_id), Some(witness)) = (
+                &planned.planned_assertion_revision_id,
+                &planned.planned_assertion_witness,
+            ) {
+                match assertion_by_revision.get(revision_id.as_str()) {
+                    None => self.add(
+                        "planned_correspondence_v7.pinned_version_unavailable",
+                        DoctorSeverity::Error,
+                        "planned v7 correspondence pins an unavailable assertion revision",
+                        Some(&current.source_path),
+                        Some(current.line),
+                        Some(stable_id.clone()),
+                        BTreeMap::from([("revision_id".into(), revision_id.to_string().into())]),
+                    ),
+                    Some(assertion)
+                        if assertion.assertion_id != planned.planned_assertion_id
+                            || assertion.content_witness != *witness =>
+                    {
+                        self.add(
+                            "planned_correspondence_v7.pinned_version_mismatch",
+                            DoctorSeverity::Error,
+                            "planned v7 correspondence assertion pin does not match retained content",
+                            Some(&current.source_path),
+                            Some(current.line),
+                            Some(stable_id.clone()),
+                            BTreeMap::from([("revision_id".into(), revision_id.to_string().into())]),
+                        );
+                    }
+                    Some(assertion) if assertion.lifecycle != AssertionLifecycle::Accepted => {
+                        self.add(
+                            "planned_correspondence_v7.pin_not_accepted",
+                            DoctorSeverity::Error,
+                            "exact v7 assertion pins retain accepted-authority semantics",
+                            Some(&current.source_path),
+                            Some(current.line),
+                            Some(stable_id.clone()),
+                            BTreeMap::from([(
+                                "revision_id".into(),
+                                revision_id.to_string().into(),
+                            )]),
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
         }
     }
 
@@ -1378,6 +1649,11 @@ fn related_location(records: &[LocatedRecord], message: &str) -> Option<(PathBuf
 mod tests {
     use std::fs;
 
+    use elements_schema::{
+        ApplicabilityContext, ContentWitness, PLANNED_CORRESPONDENCE_SCHEMA_VERSION,
+        PlannedCorrespondence, PlannedSourceMatch, V6Identity,
+        compute_planned_correspondence_witness,
+    };
     use serde_json::json;
 
     use super::*;
@@ -1436,6 +1712,44 @@ mod tests {
             .collect()
     }
 
+    fn pinned_v7_revision(assertion_witness: &str) -> PlannedCorrespondenceRevision {
+        let record = PlannedCorrespondence {
+            schema_version: PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+            record_type: "planned_correspondence".into(),
+            planned_correspondence_id: V6Identity::new("planned-correspondence:doctor-test")
+                .unwrap(),
+            planned_assertion_id: V6Identity::new("plan:system").unwrap(),
+            lifecycle: None,
+            planned_assertion_revision_id: Some(
+                V6Identity::new("assertion-revision:system:1").unwrap(),
+            ),
+            planned_assertion_witness: Some(ContentWitness::new(assertion_witness).unwrap()),
+            applicability: serde_json::from_value::<ApplicabilityContext>(serde_json::json!({
+                "project_id": "project:test"
+            }))
+            .unwrap(),
+            match_expectation: PlannedSourceMatch {
+                element_kind: V6Identity::new("file").unwrap(),
+                repo_relative_path: V6Identity::new("src/lib.rs").unwrap(),
+                language: Some(V6Identity::new("rust").unwrap()),
+            },
+            selection: None,
+            transition: None,
+            advisory: None,
+        };
+        PlannedCorrespondenceRevision {
+            record_type: "planned_correspondence_revision".into(),
+            schema_version: PLANNED_CORRESPONDENCE_SCHEMA_VERSION.into(),
+            planned_correspondence_id: record.planned_correspondence_id.clone(),
+            revision_id: V6Identity::new("planned-correspondence-revision:doctor-test:1").unwrap(),
+            revision: 1,
+            content_witness: compute_planned_correspondence_witness(&record).unwrap(),
+            previous_revision_id: None,
+            previous_content_witness: None,
+            record,
+        }
+    }
+
     #[test]
     fn healthy_non_empty_authorities_report_complete_record_family_counts() {
         let root = fixture();
@@ -1468,6 +1782,46 @@ mod tests {
         assert_eq!(report.scanned_counts["observation_coverage"], 1);
         assert_eq!(report.scanned_counts["relationship_type_definitions"], 1);
         assert_eq!(report.scanned_counts["reconciliations"], 1);
+    }
+
+    #[test]
+    fn mixed_v6_v7_audit_preserves_bytes_and_reports_exact_pin_mismatch() {
+        const ACCEPTED_WITNESS: &str =
+            "sha256:acae41cc4d20efe1fddcee6ce4c980eba327c5d73da9920e8dc16c2de98b3f22";
+        let root = fixture();
+        let v6_path = authority(root.path(), "elements.v6.jsonl");
+        let v7_path = authority(root.path(), "elements.planned-correspondence.jsonl");
+        write_records(&v6_path, &[wire_record("planned_architecture_assertion")]);
+        fs::write(
+            &v7_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&pinned_v7_revision(ACCEPTED_WITNESS)).unwrap()
+            ),
+        )
+        .unwrap();
+        let v6_before = fs::read(&v6_path).unwrap();
+        let v7_before = fs::read(&v7_path).unwrap();
+
+        let healthy = report(root.path());
+        assert!(healthy.ok, "unexpected findings: {:?}", healthy.findings);
+        assert_eq!(healthy.scanned_counts["planned_correspondence_v7"], 1);
+        assert_eq!(fs::read(&v6_path).unwrap(), v6_before);
+        assert_eq!(fs::read(&v7_path).unwrap(), v7_before);
+
+        fs::write(
+            &v7_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&pinned_v7_revision(&format!("sha256:{}", "0".repeat(64))))
+                    .unwrap()
+            ),
+        )
+        .unwrap();
+        let mismatched_before = fs::read(&v7_path).unwrap();
+        let mismatched = report(root.path());
+        assert!(codes(&mismatched).contains("planned_correspondence_v7.pinned_version_mismatch"));
+        assert_eq!(fs::read(&v7_path).unwrap(), mismatched_before);
     }
 
     #[test]

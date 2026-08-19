@@ -152,6 +152,19 @@ pub struct ReconciliationResult {
     pub not_applicable_intent_ids: Vec<String>,
 }
 
+/// Whether a legacy planned record belongs to the implicit current live view.
+///
+/// The legacy intent format has no explicit view selector. Specification 8
+/// therefore treats every nonterminal current head as comparable while
+/// retaining terminal heads as presentation/history only.
+#[must_use]
+pub const fn live_planning_lifecycle(lifecycle: IntentLifecycle) -> bool {
+    matches!(
+        lifecycle,
+        IntentLifecycle::Proposed | IntentLifecycle::Accepted | IntentLifecycle::Deferred
+    )
+}
+
 /// Return one current planned record per stable living planned identity.
 ///
 /// Legacy records have one effective revision. Specification 5.0 histories
@@ -226,11 +239,11 @@ pub fn reconcile(
     let inactive_planned = current_records
         .iter()
         .filter_map(|record| match *record {
-            IntentRecord::PlannedElement(value) if value.lifecycle != IntentLifecycle::Accepted => {
+            IntentRecord::PlannedElement(value) if !live_planning_lifecycle(value.lifecycle) => {
                 Some(value.stable_id())
             }
             IntentRecord::PlannedRelationship(value)
-                if value.lifecycle != IntentLifecycle::Accepted =>
+                if !live_planning_lifecycle(value.lifecycle) =>
             {
                 Some(value.common.id.as_str())
             }
@@ -255,7 +268,7 @@ pub fn reconcile(
         .filter_map(|record| match *record {
             IntentRecord::PlannedElement(value)
                 if applicability.applies(value.stable_id())
-                    && value.lifecycle == IntentLifecycle::Accepted =>
+                    && live_planning_lifecycle(value.lifecycle) =>
             {
                 Some((value.stable_id().to_owned(), value))
             }
@@ -298,7 +311,7 @@ pub fn reconcile(
                         .collect(),
                 ));
             }
-            IntentRecord::PlannedElement(plan) if plan.lifecycle == IntentLifecycle::Accepted => {
+            IntentRecord::PlannedElement(plan) if live_planning_lifecycle(plan.lifecycle) => {
                 let resolution = &planned_resolutions[plan.stable_id()];
                 findings.push(evaluate_planned_element(
                     plan,
@@ -324,7 +337,7 @@ pub fn reconcile(
                 }
             }
             IntentRecord::PlannedRelationship(relationship)
-                if relationship.lifecycle == IntentLifecycle::Accepted =>
+                if live_planning_lifecycle(relationship.lifecycle) =>
             {
                 findings.push(evaluate_planned_relationship(
                     model,
@@ -1034,8 +1047,8 @@ fn resolve_supporting_evidence(
     observed.into_iter().collect()
 }
 
-/// Resolve every accepted, applicable planned element with the same layer and
-/// applicability semantics used by [`reconcile`].
+/// Resolve every current live, applicable planned element with the same layer
+/// and applicability semantics used by [`reconcile`].
 #[must_use]
 pub fn resolve_planned_elements(
     model: &ArchitectureModel,
@@ -1070,7 +1083,7 @@ pub fn resolve_planned_elements(
     let evaluated_ids = planned_elements
         .values()
         .filter(|value| {
-            value.lifecycle == IntentLifecycle::Accepted && applicability.applies(value.stable_id())
+            live_planning_lifecycle(value.lifecycle) && applicability.applies(value.stable_id())
         })
         .map(|value| value.stable_id().to_owned())
         .collect::<Vec<_>>();
@@ -1155,7 +1168,7 @@ fn resolve_planned_element_tree(
         composition
             .required_child_ids
             .push(child.stable_id().to_owned());
-        if child.lifecycle != IntentLifecycle::Accepted {
+        if !live_planning_lifecycle(child.lifecycle) {
             composition
                 .indeterminate_child_ids
                 .push(child.stable_id().to_owned());
@@ -1219,7 +1232,7 @@ fn apply_primary_overlap(
     for (plan_id, plan) in plans {
         if !plan.is_v5()
             || plan.plan_kind != Some(PlannedElementKind::Concrete)
-            || plan.lifecycle != IntentLifecycle::Accepted
+            || !live_planning_lifecycle(plan.lifecycle)
         {
             continue;
         }

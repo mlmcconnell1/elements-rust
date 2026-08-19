@@ -6554,13 +6554,14 @@ mod tests {
         assert_eq!(actionable["items"][0]["conformance"], "gap");
         assert_eq!(actionable["items"][0]["actionable"], true);
         let proposed_package = reply(9).result.as_ref().unwrap();
+        assert_eq!(proposed_package["data"]["mappings"][0]["status"], "matched");
+        assert_eq!(proposed_package["data"]["lifecycle"], "proposed");
         assert_eq!(
-            proposed_package["data"]["mappings"][0]["status"],
-            "not_evaluated"
-        );
-        assert_eq!(
-            proposed_package["data"]["mappings"][0]["observed_ids"],
-            json!([])
+            proposed_package["data"]["mappings"][0]["observed_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
         let composed_parent = reply(10).result.as_ref().unwrap();
         assert_eq!(composed_parent["data"]["realization"], "composed");

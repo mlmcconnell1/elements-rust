@@ -4,11 +4,11 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use elements_core::{
     IntentContext, RealizationFreshness, ReconciliationFinding, ReconciliationResult,
-    ReconciliationState, current_planned_elements, intent, reconcile,
+    ReconciliationState, intent, reconcile,
 };
 use elements_schema::{
-    INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS, IntentLifecycle, IntentRecord,
-    IntentScaffoldCoverageInput, IntentScaffoldObservationCoverage, IntentScaffoldObservationState,
+    INTENT_SCAFFOLD_COVERAGE_MAX_FINDINGS, IntentRecord, IntentScaffoldCoverageInput,
+    IntentScaffoldObservationCoverage, IntentScaffoldObservationState,
 };
 use serde::Serialize;
 
@@ -222,42 +222,13 @@ pub(crate) fn realization_freshness(context: &DatasetContext) -> RealizationFres
 }
 
 pub(crate) fn evaluation_guidance(
-    records: &[IntentRecord],
-    evaluated: bool,
+    _records: &[IntentRecord],
+    _evaluated: bool,
 ) -> (usize, Vec<EvaluationReason>, Vec<EvaluationAction>) {
-    if evaluated {
-        return (0, Vec::new(), Vec::new());
-    }
-    let awaiting_review_count = current_planned_elements(records)
-        .values()
-        .filter(|value| value.lifecycle == IntentLifecycle::Proposed)
-        .count()
-        + records
-            .iter()
-            .filter(|record| {
-                matches!(
-                    record,
-                    IntentRecord::PlannedRelationship(value)
-                        if value.lifecycle == IntentLifecycle::Proposed
-                )
-            })
-            .count();
-    if awaiting_review_count == 0 {
-        return (0, Vec::new(), Vec::new());
-    }
-    (
-        awaiting_review_count,
-        vec![EvaluationReason {
-            code: "proposed_intent_awaiting_review",
-            message: "proposed planned intent is review-only and does not participate in conformance",
-            count: awaiting_review_count,
-        }],
-        vec![EvaluationAction {
-            code: "review_lifecycle_promotion",
-            command: "elr intent promotion --all-proposed",
-            requires_human_approval: true,
-        }],
-    )
+    // Retained response fields remain for wire compatibility, but lifecycle
+    // review is no longer a prerequisite or suggested remedy for a read-only
+    // comparison. Applicability and evidence explain an empty evaluation.
+    (0, Vec::new(), Vec::new())
 }
 
 /// Return enforceable reconciliation failures for policy-oriented consumers.
@@ -361,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn inapplicable_intent_is_explicitly_not_evaluated() {
+    fn inapplicable_intent_remains_explicit_while_proposed_intent_is_live() {
         let root = tempfile::tempdir().unwrap();
         let context = context(root.path());
         fs::write(
@@ -381,11 +352,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(result.status, "not_evaluated");
-        assert_eq!(result.awaiting_review_count, 1);
-        assert_eq!(result.reasons[0].code, "proposed_intent_awaiting_review");
-        assert!(result.actions[0].requires_human_approval);
-        assert!(result.result.evaluated_intent_ids.is_empty());
+        assert_eq!(result.status, "evaluated");
+        assert_eq!(result.awaiting_review_count, 0);
+        assert!(result.reasons.is_empty());
+        assert!(result.actions.is_empty());
+        assert_eq!(result.result.evaluated_intent_ids, ["plan:later"]);
         assert_eq!(result.result.not_applicable_intent_ids, ["owner"]);
     }
 }

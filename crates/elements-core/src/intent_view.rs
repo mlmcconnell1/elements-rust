@@ -842,6 +842,7 @@ pub fn compose_intent_view(
         source.elements.sort_by(|left, right| {
             left.intent_element_id
                 .cmp(&right.intent_element_id)
+                .then(left.recorded_at.cmp(&right.recorded_at))
                 .then(left.revision_id.cmp(&right.revision_id))
                 .then_with(|| canonical_bytes(left).cmp(&canonical_bytes(right)))
         });
@@ -888,6 +889,28 @@ pub fn compose_intent_view(
             }
             if let Some((_, _, current_source, current_precedence, _)) = selected.get(&id) {
                 if *current_precedence == source.precedence {
+                    // Accepted and historical sources may carry an immutable
+                    // revision history for one stable identity. Their
+                    // deterministic retained order selects the latest active
+                    // revision while preserving every revision in `history`.
+                    if *current_source == source.source_id
+                        && matches!(
+                            source.kind,
+                            IntentViewSourceKind::Accepted | IntentViewSourceKind::Historical
+                        )
+                    {
+                        selected.insert(
+                            id,
+                            (
+                                element.clone(),
+                                source.kind,
+                                source.source_id.clone(),
+                                source.precedence,
+                                explicitly_pinned,
+                            ),
+                        );
+                        continue;
+                    }
                     add_conflict(
                         &mut conflicts,
                         IntentViewConflict {
