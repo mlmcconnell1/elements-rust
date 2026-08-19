@@ -28,9 +28,10 @@ pub const DEFAULT_INTENT_ACCEPTANCE_STORE: &str = ".elements/elements.intent-acc
 pub const INTENT_PIN_SCHEMA_VERSION: &str = "elements.intent-pin/1.0";
 pub const INTENT_ACCEPTANCE_SCHEMA_VERSION: &str = "elements.intent-acceptance/1.0";
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentReviewProfile {
+    #[default]
     Lightweight,
     Protected,
 }
@@ -101,6 +102,7 @@ pub struct IntentAcceptanceRecord {
     pub predecessor_pin_id: Option<V6Identity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_authority_witness: Option<ContentWitness>,
+    pub record_witness: ContentWitness,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,13 +151,10 @@ impl From<IntentPinError> for MachineError {
 impl IntentPin {
     #[must_use]
     pub fn from_view(view: &EffectiveIntentView, provenance: IntentPinProvenance) -> Self {
-        let object_id = identity(
-            "intent-object",
-            &(view.view_witness.as_str(), &view.elements),
-        );
+        let object_id = intent_object_id(view);
         let pin_id = identity(
             "intent-pin",
-            &(object_id.as_str(), view.view_witness.as_str()),
+            &(object_id.as_str(), view.view_witness.as_str(), &provenance),
         );
         Self {
             schema_version: INTENT_PIN_SCHEMA_VERSION.into(),
@@ -197,8 +196,33 @@ impl IntentPin {
             scope: self.scope.clone(),
             view_witness: self.view_witness.to_string(),
         };
-        if view.view_witness != self.view_witness.as_str() {
-            return Err(invalid("intent pin has an invalid view witness"));
+        let actual_witness = view.expected_view_witness();
+        if actual_witness != self.view_witness.as_str() {
+            return Err(IntentPinError::WitnessMismatch {
+                pin_id: self.pin_id.to_string(),
+                expected: self.view_witness.to_string(),
+                actual: actual_witness,
+            }
+            .into());
+        }
+        let object_id = intent_object_id(&view);
+        if object_id != self.object_id {
+            return Err(invalid(
+                "intent pin object identity does not match its retained content",
+            ));
+        }
+        let pin_id = identity(
+            "intent-pin",
+            &(
+                object_id.as_str(),
+                self.view_witness.as_str(),
+                &self.provenance,
+            ),
+        );
+        if pin_id != self.pin_id {
+            return Err(invalid(
+                "intent pin identity does not match its retained content and provenance",
+            ));
         }
         Ok(view)
     }
@@ -215,8 +239,19 @@ pub fn pin_intent_view(
             "cannot pin an intent view with unresolved conflicts",
         ));
     }
+    let actual_witness = view.expected_view_witness();
+    if actual_witness != view.view_witness {
+        return Err(IntentPinError::WitnessMismatch {
+            pin_id: "unretained-current-view".into(),
+            expected: view.view_witness.clone(),
+            actual: actual_witness,
+        }
+        .into());
+    }
     let pin = IntentPin::from_view(view, provenance);
+    pin.view()?;
     let path = repository_root.join(DEFAULT_INTENT_PIN_STORE);
+    let _lock = crate::intent_set_transaction_gate::acquire_lock(&path)?;
     let existing = read_pins(&path)?;
     if let Some(found) = existing.iter().find(|record| record.pin_id == pin.pin_id) {
         if found != &pin {
@@ -265,13 +300,28 @@ pub fn reproduce_intent_pin(
     pin.view()
 }
 
+/// Returns the latest accepted authority after validating the complete pin
+/// and acceptance histories. Repositories that never use acceptance return
+/// `None` and do not acquire a protected profile implicitly.
+pub fn current_intent_acceptance(
+    repository_root: &Path,
+) -> Result<Option<IntentAcceptanceRecord>, MachineError> {
+    let pins = read_pins(&repository_root.join(DEFAULT_INTENT_PIN_STORE))?;
+    let records = read_acceptances(&repository_root.join(DEFAULT_INTENT_ACCEPTANCE_STORE))?;
+    validate_acceptance_history(&pins, &records)?;
+    Ok(records.last().cloned())
+}
+
 /// Attach governance evidence to an exact pin. The pin bytes are never edited.
 pub fn accept_intent_pin(
     repository_root: &Path,
     request: &IntentAcceptanceRequest,
 ) -> Result<IntentAcceptanceRecord, MachineError> {
-    let pin = read_pins(&repository_root.join(DEFAULT_INTENT_PIN_STORE))?
-        .into_iter()
+    let path = repository_root.join(DEFAULT_INTENT_ACCEPTANCE_STORE);
+    let _lock = crate::intent_set_transaction_gate::acquire_lock(&path)?;
+    let pins = read_pins(&repository_root.join(DEFAULT_INTENT_PIN_STORE))?;
+    let pin = pins
+        .iter()
         .find(|pin| pin.pin_id == request.pin_id)
         .ok_or_else(|| IntentPinError::Missing {
             pin_id: request.pin_id.to_string(),
@@ -284,44 +334,22 @@ pub fn accept_intent_pin(
         }
         .into());
     }
-    if request.profile == IntentReviewProfile::Protected
-        && (request.predecessor_pin_id.is_none() || request.current_authority_witness.is_none())
-    {
-        return Err(invalid(
-            "protected intent acceptance requires predecessor and current-authority witnesses",
-        ));
-    }
-    if request.profile == IntentReviewProfile::Protected {
-        let predecessor_id = request
-            .predecessor_pin_id
-            .as_ref()
-            .expect("protected predecessor was checked above");
-        let predecessor = read_pins(&repository_root.join(DEFAULT_INTENT_PIN_STORE))?
-            .into_iter()
-            .find(|value| value.pin_id == *predecessor_id)
-            .ok_or_else(|| IntentPinError::Missing {
-                pin_id: predecessor_id.to_string(),
-            })?;
-        if request.current_authority_witness.as_ref() != Some(&predecessor.view_witness) {
-            return Err(invalid(
-                "protected intent acceptance current-authority witness does not match the predecessor pin",
-            ));
-        }
-    }
-    let record = IntentAcceptanceRecord {
+    let mut record = IntentAcceptanceRecord {
         schema_version: INTENT_ACCEPTANCE_SCHEMA_VERSION.into(),
         record_type: "intent_acceptance".into(),
-        pin_id: pin.pin_id,
-        view_witness: pin.view_witness,
+        pin_id: pin.pin_id.clone(),
+        view_witness: pin.view_witness.clone(),
         profile: request.profile,
         actor: request.actor.clone(),
         decided_at: request.decided_at.clone(),
         rationale: request.rationale.clone(),
         predecessor_pin_id: request.predecessor_pin_id.clone(),
         current_authority_witness: request.current_authority_witness.clone(),
+        record_witness: zero_witness(),
     };
-    let path = repository_root.join(DEFAULT_INTENT_ACCEPTANCE_STORE);
+    record.record_witness = acceptance_record_witness(&record);
     let existing = read_acceptances(&path)?;
+    validate_acceptance_history(&pins, &existing)?;
     if let Some(previous) = existing.iter().find(|value| value.pin_id == record.pin_id) {
         if previous == &record {
             return Ok(record);
@@ -330,16 +358,107 @@ pub fn accept_intent_pin(
             "intent pin already has a different acceptance decision",
         ));
     }
+    if request.profile == IntentReviewProfile::Protected {
+        let predecessor_id = request.predecessor_pin_id.as_ref().ok_or_else(|| {
+            invalid("protected intent acceptance requires an exact predecessor pin")
+        })?;
+        let authority_witness = request.current_authority_witness.as_ref().ok_or_else(|| {
+            invalid("protected intent acceptance requires a current-authority witness")
+        })?;
+        let current = existing.last().ok_or_else(|| {
+            stale("protected intent acceptance has no current accepted authority")
+        })?;
+        if predecessor_id != &current.pin_id {
+            return Err(stale(
+                "protected intent acceptance predecessor is not the current accepted authority",
+            ));
+        }
+        if authority_witness != &current.view_witness {
+            return Err(stale(
+                "protected intent acceptance current-authority witness is stale",
+            ));
+        }
+    }
     append_jsonl(&path, &record)?;
     Ok(record)
 }
 
 fn read_pins(path: &Path) -> Result<Vec<IntentPin>, MachineError> {
-    read_jsonl(path, "intent pin")
+    let pins: Vec<IntentPin> = read_jsonl(path, "intent pin")?;
+    for (index, pin) in pins.iter().enumerate() {
+        pin.view()?;
+        if pins[..index]
+            .iter()
+            .any(|previous| previous.pin_id == pin.pin_id)
+        {
+            return Err(invalid(
+                "intent pin store contains a duplicate pin identity",
+            ));
+        }
+    }
+    Ok(pins)
 }
 
 fn read_acceptances(path: &Path) -> Result<Vec<IntentAcceptanceRecord>, MachineError> {
-    read_jsonl(path, "intent acceptance")
+    let records: Vec<IntentAcceptanceRecord> = read_jsonl(path, "intent acceptance")?;
+    for record in &records {
+        if record.schema_version != INTENT_ACCEPTANCE_SCHEMA_VERSION
+            || record.record_type != "intent_acceptance"
+        {
+            return Err(invalid("unsupported intent acceptance record"));
+        }
+        if record.record_witness != acceptance_record_witness(record) {
+            return Err(invalid(
+                "intent acceptance record witness does not match its content",
+            ));
+        }
+    }
+    Ok(records)
+}
+
+fn validate_acceptance_history(
+    pins: &[IntentPin],
+    records: &[IntentAcceptanceRecord],
+) -> Result<(), MachineError> {
+    let mut current: Option<&IntentAcceptanceRecord> = None;
+    for (index, record) in records.iter().enumerate() {
+        let pin = pins
+            .iter()
+            .find(|pin| pin.pin_id == record.pin_id)
+            .ok_or_else(|| IntentPinError::Missing {
+                pin_id: record.pin_id.to_string(),
+            })?;
+        if pin.view_witness != record.view_witness {
+            return Err(IntentPinError::WitnessMismatch {
+                pin_id: pin.pin_id.to_string(),
+                expected: record.view_witness.to_string(),
+                actual: pin.view_witness.to_string(),
+            }
+            .into());
+        }
+        if records[..index]
+            .iter()
+            .any(|previous| previous.pin_id == record.pin_id)
+        {
+            return Err(invalid(
+                "intent acceptance history contains duplicate decisions for one pin",
+            ));
+        }
+        if record.profile == IntentReviewProfile::Protected {
+            let previous = current.ok_or_else(|| {
+                invalid("protected intent acceptance has no predecessor authority")
+            })?;
+            if record.predecessor_pin_id.as_ref() != Some(&previous.pin_id)
+                || record.current_authority_witness.as_ref() != Some(&previous.view_witness)
+            {
+                return Err(invalid(
+                    "protected intent acceptance does not continue the exact authority history",
+                ));
+            }
+        }
+        current = Some(record);
+    }
+    Ok(())
 }
 
 fn read_jsonl<T: for<'de> Deserialize<'de>>(
@@ -386,6 +505,49 @@ fn append_jsonl<T: Serialize>(path: &Path, value: &T) -> Result<(), MachineError
         .map_err(|error| crate::io_machine_error("append intent governance", path, &error))
 }
 
+fn intent_object_id(view: &EffectiveIntentView) -> V6Identity {
+    identity(
+        "intent-object",
+        &(
+            view.schema_version,
+            &view.sources,
+            &view.elements,
+            &view.history,
+            &view.assembly,
+            &view.conflicts,
+            &view.roots,
+            &view.scope,
+            &view.view_witness,
+        ),
+    )
+}
+
+fn acceptance_record_witness(record: &IntentAcceptanceRecord) -> ContentWitness {
+    let mut digest = Sha256::new();
+    digest.update(b"elements.specification-8.intent-acceptance/1\0");
+    digest.update(
+        serde_json::to_vec(&(
+            &record.schema_version,
+            &record.record_type,
+            &record.pin_id,
+            &record.view_witness,
+            record.profile,
+            &record.actor,
+            &record.decided_at,
+            &record.rationale,
+            &record.predecessor_pin_id,
+            &record.current_authority_witness,
+        ))
+        .expect("intent acceptance witness input serializes"),
+    );
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize()))
+        .expect("intent acceptance witness")
+}
+
+fn zero_witness() -> ContentWitness {
+    ContentWitness::new(format!("sha256:{}", "0".repeat(64))).expect("zero witness")
+}
+
 fn identity(prefix: &str, value: &impl Serialize) -> V6Identity {
     let bytes = serde_json::to_vec(value).expect("pin identity input serializes");
     let mut digest = Sha256::new();
@@ -398,6 +560,10 @@ fn invalid(message: impl Into<String>) -> MachineError {
     MachineError::new(ErrorKind::InvalidInput, message.into(), false)
 }
 
+fn stale(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::StaleState, message.into(), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,24 +572,24 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    fn view() -> EffectiveIntentView {
+    fn view_revision(revision: &str, content_fill: char) -> EffectiveIntentView {
         let element = serde_json::from_value(json!({
             "schema_version": "elements.intent-element/8.0",
             "record_type": "intent_element",
             "intent_element_id": "intent:pin",
-            "revision_id": "intent-revision:pin:1",
-            "content_witness": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revision_id": revision,
+            "content_witness": format!("sha256:{}", content_fill.to_string().repeat(64)),
             "lifecycle": "working",
             "project_id": "project:test",
             "kind": "file",
             "name": "pin",
-            "content": {"origin": "authored"},
+            "content": {"revision": revision},
             "recorded_at": "2026-08-18T00:00:00Z"
         }))
         .unwrap();
         compose_intent_view(
             &[IntentViewSource {
-                source_id: V6Identity::new("working:pin").unwrap(),
+                source_id: V6Identity::new(format!("working:{revision}")).unwrap(),
                 kind: IntentViewSourceKind::Working,
                 precedence: 1,
                 version: None,
@@ -436,6 +602,35 @@ mod tests {
         .unwrap()
     }
 
+    fn view() -> EffectiveIntentView {
+        view_revision("intent-revision:pin:1", 'a')
+    }
+
+    fn provenance(actor: &str, pinned_at: &str) -> IntentPinProvenance {
+        IntentPinProvenance {
+            actor: V6Identity::new(actor).unwrap(),
+            pinned_at: V6Identity::new(pinned_at).unwrap(),
+        }
+    }
+
+    fn acceptance_request(
+        receipt: &IntentPinReceipt,
+        profile: IntentReviewProfile,
+        predecessor: Option<&IntentPinReceipt>,
+        decided_at: &str,
+    ) -> IntentAcceptanceRequest {
+        IntentAcceptanceRequest {
+            pin_id: receipt.pin_id.clone(),
+            expected_view_witness: receipt.view_witness.clone(),
+            profile,
+            actor: V6Identity::new("reviewer:test").unwrap(),
+            decided_at: V6Identity::new(decided_at).unwrap(),
+            rationale: V6Identity::new("review exact pinned view").unwrap(),
+            predecessor_pin_id: predecessor.map(|value| value.pin_id.clone()),
+            current_authority_witness: predecessor.map(|value| value.view_witness.clone()),
+        }
+    }
+
     #[test]
     fn pin_reproduces_without_acceptance_and_acceptance_preserves_pin_bytes() {
         let root = tempdir().unwrap();
@@ -443,10 +638,7 @@ mod tests {
         let receipt = pin_intent_view(
             root.path(),
             &view,
-            IntentPinProvenance {
-                actor: V6Identity::new("agent:test").unwrap(),
-                pinned_at: V6Identity::new("2026-08-18T00:00:00Z").unwrap(),
-            },
+            provenance("agent:test", "2026-08-18T00:00:00Z"),
         )
         .unwrap();
         let path = root.path().join(DEFAULT_INTENT_PIN_STORE);
@@ -480,5 +672,187 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(mismatch.kind, ErrorKind::Conflict);
+    }
+
+    #[test]
+    fn reproduction_rejects_tampered_effective_content_and_missing_pins() {
+        let root = tempdir().unwrap();
+        let selected = view();
+        let receipt = pin_intent_view(
+            root.path(),
+            &selected,
+            provenance("agent:test", "2026-08-18T00:00:00Z"),
+        )
+        .unwrap();
+        let path = root.path().join(DEFAULT_INTENT_PIN_STORE);
+        let original = fs::read(&path).unwrap();
+        let retained: IntentPin = serde_json::from_slice(&original).unwrap();
+
+        let mut altered_element = retained.clone();
+        altered_element.elements[0].content = json!({"origin": "tampered"});
+        let mut altered_source = retained.clone();
+        altered_source.sources[0].precedence += 1;
+        let mut altered_assembly = retained;
+        altered_assembly.assembly[0].selected_source_precedence += 1;
+        for altered in [altered_element, altered_source, altered_assembly] {
+            let mut bytes = serde_json::to_vec(&altered).unwrap();
+            bytes.push(b'\n');
+            fs::write(&path, bytes).unwrap();
+            let error = reproduce_intent_pin(root.path(), &receipt.pin_id, &receipt.view_witness)
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Conflict);
+        }
+        fs::write(&path, original).unwrap();
+
+        let missing = reproduce_intent_pin(
+            root.path(),
+            &V6Identity::new("intent-pin:missing").unwrap(),
+            &receipt.view_witness,
+        )
+        .unwrap_err();
+        assert_eq!(missing.kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn protected_acceptance_compares_against_the_actual_current_authority() {
+        assert_eq!(
+            IntentReviewProfile::default(),
+            IntentReviewProfile::Lightweight
+        );
+        let root = tempdir().unwrap();
+        let first = pin_intent_view(
+            root.path(),
+            &view_revision("intent-revision:pin:1", 'a'),
+            provenance("agent:first", "2026-08-18T00:00:00Z"),
+        )
+        .unwrap();
+        let second = pin_intent_view(
+            root.path(),
+            &view_revision("intent-revision:pin:2", 'b'),
+            provenance("agent:second", "2026-08-18T00:01:00Z"),
+        )
+        .unwrap();
+        let unrelated = pin_intent_view(
+            root.path(),
+            &view_revision("intent-revision:pin:unrelated", 'c'),
+            provenance("agent:unrelated", "2026-08-18T00:02:00Z"),
+        )
+        .unwrap();
+        accept_intent_pin(
+            root.path(),
+            &acceptance_request(
+                &first,
+                IntentReviewProfile::Lightweight,
+                None,
+                "2026-08-18T00:03:00Z",
+            ),
+        )
+        .unwrap();
+        let authority_path = root.path().join(DEFAULT_INTENT_ACCEPTANCE_STORE);
+        let first_authority = fs::read(&authority_path).unwrap();
+
+        let stale_predecessor = accept_intent_pin(
+            root.path(),
+            &acceptance_request(
+                &second,
+                IntentReviewProfile::Protected,
+                Some(&unrelated),
+                "2026-08-18T00:04:00Z",
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(stale_predecessor.kind, ErrorKind::StaleState);
+        assert_eq!(fs::read(&authority_path).unwrap(), first_authority);
+
+        let mut stale_witness = acceptance_request(
+            &second,
+            IntentReviewProfile::Protected,
+            Some(&first),
+            "2026-08-18T00:05:00Z",
+        );
+        stale_witness.current_authority_witness = Some(unrelated.view_witness.clone());
+        let stale_witness = accept_intent_pin(root.path(), &stale_witness).unwrap_err();
+        assert_eq!(stale_witness.kind, ErrorKind::StaleState);
+        assert_eq!(fs::read(&authority_path).unwrap(), first_authority);
+
+        let second_record = accept_intent_pin(
+            root.path(),
+            &acceptance_request(
+                &second,
+                IntentReviewProfile::Protected,
+                Some(&first),
+                "2026-08-18T00:06:00Z",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            current_intent_acceptance(root.path()).unwrap(),
+            Some(second_record)
+        );
+        let second_authority = fs::read(&authority_path).unwrap();
+
+        let stale_after_advance = accept_intent_pin(
+            root.path(),
+            &acceptance_request(
+                &unrelated,
+                IntentReviewProfile::Protected,
+                Some(&first),
+                "2026-08-18T00:07:00Z",
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(stale_after_advance.kind, ErrorKind::StaleState);
+        assert_eq!(fs::read(authority_path).unwrap(), second_authority);
+    }
+
+    #[test]
+    fn protected_policy_is_opt_in_and_failed_gate_writes_no_authority() {
+        let protected_root = tempdir().unwrap();
+        let protected_pin = pin_intent_view(
+            protected_root.path(),
+            &view(),
+            provenance("agent:protected", "2026-08-18T00:00:00Z"),
+        )
+        .unwrap();
+        let error = accept_intent_pin(
+            protected_root.path(),
+            &acceptance_request(
+                &protected_pin,
+                IntentReviewProfile::Protected,
+                Some(&protected_pin),
+                "2026-08-18T00:01:00Z",
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
+        assert!(
+            !protected_root
+                .path()
+                .join(DEFAULT_INTENT_ACCEPTANCE_STORE)
+                .exists()
+        );
+
+        let lightweight_root = tempdir().unwrap();
+        let lightweight_pin = pin_intent_view(
+            lightweight_root.path(),
+            &view(),
+            provenance("agent:lightweight", "2026-08-18T00:00:00Z"),
+        )
+        .unwrap();
+        accept_intent_pin(
+            lightweight_root.path(),
+            &acceptance_request(
+                &lightweight_pin,
+                IntentReviewProfile::default(),
+                None,
+                "2026-08-18T00:01:00Z",
+            ),
+        )
+        .unwrap();
+        assert!(
+            current_intent_acceptance(lightweight_root.path())
+                .unwrap()
+                .is_some()
+        );
     }
 }

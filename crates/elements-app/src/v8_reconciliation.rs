@@ -597,6 +597,10 @@ fn invalid(message: impl Into<String>) -> MachineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intent_pinning::{
+        DEFAULT_INTENT_PIN_STORE, IntentAcceptanceRequest, IntentReviewProfile, accept_intent_pin,
+        pin_intent_view, reproduce_intent_pin,
+    };
     use elements_core::{
         guardrails_v8::V8Operation,
         intent_view::{IntentViewRequest, compose_intent_view},
@@ -997,7 +1001,9 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn accepted_base_overlay_and_pinned_history_select_the_exact_revision() {
+        let root = tempfile::tempdir().unwrap();
         let accepted = source(
             "accepted:base",
             IntentViewSourceKind::Accepted,
@@ -1010,6 +1016,27 @@ mod tests {
                 "src/accepted.rs",
             )],
         );
+        let accepted_view = compose(
+            std::slice::from_ref(&accepted),
+            &IntentViewRequest::default(),
+        );
+        let accepted_pin = pin_intent_view(root.path(), &accepted_view, provenance()).unwrap();
+        let pin_path = root.path().join(DEFAULT_INTENT_PIN_STORE);
+        let accepted_bytes = fs::read(&pin_path).unwrap();
+        accept_intent_pin(
+            root.path(),
+            &IntentAcceptanceRequest {
+                pin_id: accepted_pin.pin_id.clone(),
+                expected_view_witness: accepted_pin.view_witness.clone(),
+                profile: IntentReviewProfile::Lightweight,
+                actor: V6Identity::new("reviewer:test").unwrap(),
+                decided_at: V6Identity::new("2026-08-18T00:01:00Z").unwrap(),
+                rationale: V6Identity::new("accept base intent").unwrap(),
+                predecessor_pin_id: None,
+                current_authority_witness: None,
+            },
+        )
+        .unwrap();
         let working = source(
             "working:overlay",
             IntentViewSourceKind::Working,
@@ -1050,6 +1077,14 @@ mod tests {
             live_report.batch.results[0].intent_version_status,
             elements_schema::IntentVersionStatus::WorkingUnpinned
         );
+        assert_eq!(fs::read(&pin_path).unwrap(), accepted_bytes);
+        let reproduced = reproduce_intent_pin(
+            root.path(),
+            &accepted_pin.pin_id,
+            &accepted_pin.view_witness,
+        )
+        .unwrap();
+        assert_eq!(reproduced, accepted_view);
 
         let mut historical = accepted;
         historical.elements[0].lifecycle = WorkingIntentLifecycle::Superseded;

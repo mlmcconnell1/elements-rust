@@ -169,6 +169,24 @@ impl EffectiveIntentView {
             .find(|element| element.intent_element_id.as_str() == identity)
     }
 
+    /// Recomputes the canonical witness over this view's effective content.
+    ///
+    /// This deliberately excludes `history`, which is explanatory source
+    /// history rather than selected effective content, and `view_witness`
+    /// itself. Durable containers that retain history should bind it with
+    /// their own whole-object identity in addition to this witness.
+    #[must_use]
+    pub fn expected_view_witness(&self) -> String {
+        witness(&(
+            &self.sources,
+            &self.elements,
+            &self.assembly,
+            &self.roots,
+            &self.conflicts,
+            &self.scope,
+        ))
+    }
+
     /// Analyze containment for this selected view without creating or
     /// persisting parentage.  Correspondence callers may use the independent
     /// element results even when this report contains structural findings.
@@ -977,15 +995,7 @@ pub fn compose_intent_view(
         });
     }
     roots.sort_by(|left, right| left.root_id.cmp(&right.root_id));
-    let view_witness = witness(&(
-        &ordered,
-        elements.clone(),
-        &assembly,
-        &roots,
-        &conflicts,
-        request.scope.clone(),
-    ));
-    Ok(EffectiveIntentView {
+    let mut view = EffectiveIntentView {
         schema_version: V8_INTENT_VIEW_SCHEMA_VERSION,
         sources: ordered,
         elements,
@@ -994,8 +1004,10 @@ pub fn compose_intent_view(
         conflicts,
         roots,
         scope: request.scope.clone(),
-        view_witness,
-    })
+        view_witness: String::new(),
+    };
+    view.view_witness = view.expected_view_witness();
+    Ok(view)
 }
 
 #[cfg(test)]
