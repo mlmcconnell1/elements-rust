@@ -17,7 +17,7 @@ use std::{
 };
 
 use elements_schema::{
-    ContentWitness, IntentScope, ObservedElementRecord, ObservedRelationshipRecord,
+    ContentWitness, IntentScope, ObservedElementRecord, ObservedRelationshipRecord, ProjectId,
     SnapshotWitness, V6Identity, V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8IntentElement,
     V8Selector, WorkingIntentLifecycle, v8_content_witness,
 };
@@ -122,21 +122,44 @@ pub fn plan_from_observations(
     relationships: &[ObservedRelationshipRecord],
     request: &AsBuiltWorkingDerivationRequest,
 ) -> Result<AsBuiltWorkingDerivationPlan, MachineError> {
-    if request.schema_version != AS_BUILT_WORKING_DERIVATION_SCHEMA_VERSION {
-        return Err(invalid("unsupported as-built working derivation schema"));
-    }
-    if request.max_elements == 0 || request.max_elements > elements_schema::MAX_V8_ELEMENTS {
-        return Err(invalid(
-            "as-built working derivation max_elements is outside bounds",
-        ));
-    }
+    validate_request(request)?;
     let mut sorted = observations.to_vec();
     sorted.sort_by(|left, right| left.id.cmp(&right.id));
+    if sorted.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        return Err(invalid(
+            "as-built working derivation contains duplicate observed element identities",
+        ));
+    }
     let source_snapshot = sorted.first().map(|element| element.snapshot.clone());
-    let reproducible = source_snapshot.is_some()
-        && sorted
-            .iter()
-            .all(|element| Some(&element.snapshot) == source_snapshot.as_ref());
+    if sorted
+        .iter()
+        .any(|element| Some(&element.snapshot) != source_snapshot.as_ref())
+    {
+        return Err(invalid(
+            "as-built working derivation requires one exact observation snapshot",
+        ));
+    }
+    let project_id = sorted
+        .first()
+        .map(|element| element.applicability.project_id.clone());
+    if sorted
+        .iter()
+        .any(|element| Some(&element.applicability.project_id) != project_id.as_ref())
+    {
+        return Err(invalid(
+            "as-built working observations disagree on project identity",
+        ));
+    }
+    let mut sorted_relationships = relationships.to_vec();
+    sorted_relationships.sort_by(|left, right| left.id.cmp(&right.id));
+    if sorted_relationships
+        .windows(2)
+        .any(|pair| pair[0].id == pair[1].id)
+    {
+        return Err(invalid(
+            "as-built working derivation contains duplicate observed relationship identities",
+        ));
+    }
     let selected_ids = sorted
         .iter()
         .filter(|element| selected(element, request))
@@ -163,30 +186,29 @@ pub fn plan_from_observations(
         return Err(invalid("as-built working derivation exceeds max_elements")
             .with_detail("selected", selected_ids.len().to_string()));
     }
-    let mut parent_by_child = BTreeMap::new();
-    for relationship in relationships.iter().filter(|relationship| {
-        relationship.relationship_type_id.as_str() == "elements.core/source_contains"
-            || relationship.relationship_type_id.as_str() == "elements.core/lexically_declares"
-    }) {
-        if selected_ids.contains(&relationship.source_element_id)
-            && selected_ids.contains(&relationship.target_element_id)
-        {
-            parent_by_child.insert(
-                relationship.target_element_id.clone(),
-                relationship.source_element_id.clone(),
-            );
-        }
-    }
     let by_id = sorted
         .iter()
         .map(|element| (element.id.clone(), element))
         .collect::<BTreeMap<_, _>>();
+    let parent_by_child = containment_parents(
+        &by_id,
+        &sorted_relationships,
+        source_snapshot.as_ref(),
+        project_id.as_ref(),
+    )?;
+    let reproducible = source_snapshot.is_some()
+        && selected_ids.iter().all(|id| {
+            by_id.get(id).is_some_and(|element| {
+                element.element_kind.as_str() == "codebase"
+                    || selected_parent(id, &selected_ids, &parent_by_child).is_some()
+            })
+        });
     let mut elements = Vec::new();
     for id in &selected_ids {
         let observed = by_id.get(id).expect("selected observation exists");
         let current_intent_id = intent_id(observed);
-        let parent_id = parent_by_child
-            .get(id)
+        let parent_id = selected_parent(id, &selected_ids, &parent_by_child)
+            .as_ref()
             .and_then(|parent| by_id.get(parent))
             .map(|parent| intent_id(parent));
         let path = observed.semantic_locator.as_ref().and_then(|locator| {
@@ -218,12 +240,10 @@ pub fn plan_from_observations(
             "derivation_policy_version".into(),
             json!(request.policy.policy_version),
         );
-        if let Some(snapshot) = &source_snapshot {
-            extensions.insert(
-                "source_snapshot".into(),
-                serde_json::to_value(snapshot).expect("snapshot serializes"),
-            );
-        }
+        extensions.insert(
+            "source_snapshot".into(),
+            serde_json::to_value(&observed.snapshot).expect("snapshot serializes"),
+        );
         let content = json!({
             "origin": "as_built",
             "observed_element_id": observed.id,
@@ -270,7 +290,7 @@ pub fn plan_from_observations(
         elements.push(element);
     }
     elements.sort_by(|left, right| left.intent_element_id.cmp(&right.intent_element_id));
-    let source_content_witness = content_witness(&(sorted, relationships));
+    let source_content_witness = content_witness(&(sorted, sorted_relationships));
     let mut plan = AsBuiltWorkingDerivationPlan {
         schema_version: AS_BUILT_WORKING_DERIVATION_SCHEMA_VERSION,
         record_type: "as_built_working_derivation",
@@ -294,6 +314,128 @@ pub fn save_as_built_working_intent(
 ) -> Result<crate::working_intent::WorkingIntentSnapshot, MachineError> {
     let mut workspace = WorkingIntentWorkspace::load(repository_root)?;
     workspace.replace_all(plan.elements.clone())
+}
+
+fn validate_request(request: &AsBuiltWorkingDerivationRequest) -> Result<(), MachineError> {
+    if request.schema_version != AS_BUILT_WORKING_DERIVATION_SCHEMA_VERSION {
+        return Err(invalid("unsupported as-built working derivation schema"));
+    }
+    if request.max_elements == 0 || request.max_elements > elements_schema::MAX_V8_ELEMENTS {
+        return Err(invalid(
+            "as-built working derivation max_elements is outside bounds",
+        ));
+    }
+    let mut kinds = request.include_element_kinds.clone();
+    kinds.sort();
+    if kinds.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid(
+            "as-built working include_element_kinds must be unique",
+        ));
+    }
+    for pattern in &request.policy.source_scope.path_patterns {
+        glob::Pattern::new(pattern.as_str()).map_err(|error| {
+            invalid(format!(
+                "invalid as-built working source scope pattern {pattern}: {error}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn is_containment_relationship(relationship: &ObservedRelationshipRecord) -> bool {
+    matches!(
+        relationship.relationship_type_id.as_str(),
+        "elements.core/source_contains" | "elements.core/lexically_declares"
+    )
+}
+
+fn containment_parents(
+    elements: &BTreeMap<V6Identity, &ObservedElementRecord>,
+    relationships: &[ObservedRelationshipRecord],
+    snapshot: Option<&SnapshotWitness>,
+    project_id: Option<&ProjectId>,
+) -> Result<BTreeMap<V6Identity, V6Identity>, MachineError> {
+    let mut parents = BTreeMap::new();
+    for relationship in relationships
+        .iter()
+        .filter(|relationship| is_containment_relationship(relationship))
+    {
+        if !elements.contains_key(&relationship.source_element_id)
+            || !elements.contains_key(&relationship.target_element_id)
+        {
+            return Err(invalid(format!(
+                "as-built containment relationship {} references an unknown observed element",
+                relationship.id
+            )));
+        }
+        if Some(&relationship.snapshot) != snapshot {
+            return Err(invalid(format!(
+                "as-built containment relationship {} disagrees on observation snapshot",
+                relationship.id
+            )));
+        }
+        if Some(&relationship.applicability.project_id) != project_id {
+            return Err(invalid(format!(
+                "as-built containment relationship {} disagrees on project identity",
+                relationship.id
+            )));
+        }
+        if relationship.source_element_id == relationship.target_element_id {
+            return Err(invalid(format!(
+                "as-built containment relationship {} is self-referential",
+                relationship.id
+            )));
+        }
+        if elements
+            .get(&relationship.target_element_id)
+            .is_some_and(|element| element.element_kind.as_str() == "codebase")
+        {
+            return Err(invalid(format!(
+                "observed codebase root {} has a containment parent",
+                relationship.target_element_id
+            )));
+        }
+        if parents
+            .insert(
+                relationship.target_element_id.clone(),
+                relationship.source_element_id.clone(),
+            )
+            .is_some()
+        {
+            return Err(invalid(format!(
+                "observed element {} has multiple containment parents",
+                relationship.target_element_id
+            )));
+        }
+    }
+    for start in parents.keys() {
+        let mut visited = BTreeSet::new();
+        let mut current = start;
+        while let Some(parent) = parents.get(current) {
+            if !visited.insert(current.clone()) {
+                return Err(invalid(format!(
+                    "observed containment contains a cycle at {start}"
+                )));
+            }
+            current = parent;
+        }
+    }
+    Ok(parents)
+}
+
+fn selected_parent(
+    child: &V6Identity,
+    selected_ids: &BTreeSet<V6Identity>,
+    parent_by_child: &BTreeMap<V6Identity, V6Identity>,
+) -> Option<V6Identity> {
+    let mut current = child;
+    while let Some(parent) = parent_by_child.get(current) {
+        if selected_ids.contains(parent) {
+            return Some(parent.clone());
+        }
+        current = parent;
+    }
+    None
 }
 
 fn selected(element: &ObservedElementRecord, request: &AsBuiltWorkingDerivationRequest) -> bool {
@@ -325,7 +467,9 @@ fn selected(element: &ObservedElementRecord, request: &AsBuiltWorkingDerivationR
             .path_patterns
             .iter()
             .any(|pattern| {
-                glob::Pattern::new(pattern.as_str()).is_ok_and(|pattern| pattern.matches(path))
+                glob::Pattern::new(pattern.as_str())
+                    .expect("scope patterns validated")
+                    .matches(path)
             })
     }) || element.element_kind.as_str() == "codebase"
 }
@@ -359,8 +503,17 @@ fn invalid(message: impl Into<String>) -> MachineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elements_core::{
+        V8ObservedState, V8ResolutionOptions,
+        intent_view::{IntentViewRequest, RootBindingInput},
+    };
+    use elements_schema::{ObservationCoverage, V8Finding};
     use serde_json::json;
     use tempfile::tempdir;
+
+    fn witness(fill: char) -> String {
+        format!("sha256:{}", fill.to_string().repeat(64))
+    }
 
     fn request() -> AsBuiltWorkingDerivationRequest {
         serde_json::from_value(json!({
@@ -404,6 +557,54 @@ mod tests {
         .unwrap()
     }
 
+    fn observed(id: &str, kind: &str, path: &str, content_fill: char) -> ObservedElementRecord {
+        serde_json::from_value(json!({
+            "schema_version": "elements.graph/2.0",
+            "record_type": "observed_element",
+            "id": id,
+            "revision_id": format!("observed-revision:{id}:1"),
+            "element_kind": kind,
+            "name": id,
+            "semantic_locator": {
+                "repo_relative_path": path,
+                "language": "rust"
+            },
+            "content_witness": witness(content_fill),
+            "snapshot": {
+                "snapshot_id": "snapshot:test",
+                "content_witness": witness('b'),
+                "observed_at": "2026-08-18T00:00:00Z",
+                "provider_id": "provider:test"
+            },
+            "applicability": {"project_id": "project:test"},
+            "provenance": {"kind": "observed", "actor": "provider:test"},
+            "recorded_at": "2026-08-18T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    fn relationship(
+        id: &str,
+        parent: &ObservedElementRecord,
+        child: &ObservedElementRecord,
+    ) -> ObservedRelationshipRecord {
+        serde_json::from_value(json!({
+            "schema_version": "elements.graph/2.0",
+            "record_type": "observed_relationship",
+            "id": id,
+            "revision_id": format!("observed-revision:{id}:1"),
+            "source_element_id": parent.id,
+            "target_element_id": child.id,
+            "relationship_type_id": "elements.core/source_contains",
+            "content_witness": witness('c'),
+            "snapshot": parent.snapshot,
+            "applicability": parent.applicability,
+            "provenance": {"kind": "observed", "actor": "provider:test"},
+            "recorded_at": "2026-08-18T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn derivation_is_deterministic_and_only_explicit_save_writes_working_state() {
         let root = tempdir().unwrap();
@@ -422,5 +623,257 @@ mod tests {
                 .exists()
         );
         assert!(!root.path().join(".elements/elements.v6.jsonl").exists());
+    }
+
+    #[test]
+    fn relationship_order_is_canonical_and_scoped_children_keep_selected_ancestry() {
+        let root = observed("observed:root", "codebase", "", 'a');
+        let directory = observed("observed:directory", "directory", "src", 'd');
+        let file = observed("observed:file", "file", "src/lib.rs", 'e');
+        let relationships = vec![
+            relationship("relationship:root-directory", &root, &directory),
+            relationship("relationship:directory-file", &directory, &file),
+        ];
+        let mut scoped = request();
+        scoped.include_element_kinds = vec![V6Identity::new("file").unwrap()];
+
+        let first = plan_from_observations(
+            &[file.clone(), root.clone(), directory.clone()],
+            &relationships,
+            &scoped,
+        )
+        .unwrap();
+        let second = plan_from_observations(
+            &[directory, root, file],
+            &relationships.into_iter().rev().collect::<Vec<_>>(),
+            &scoped,
+        )
+        .unwrap();
+
+        assert_eq!(first, second);
+        assert!(first.reproducible);
+        assert_eq!(first.elements.len(), 2);
+        assert_eq!(
+            first
+                .elements
+                .iter()
+                .find(|element| element.kind.as_str() == "file")
+                .unwrap()
+                .parent_id
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "intent:as-built:observed:root"
+        );
+        assert_eq!(first.omissions[0].reason, "excluded_by_kind");
+    }
+
+    #[test]
+    fn incomplete_containment_provenance_is_reported_but_remains_usable() {
+        let repository = tempdir().unwrap();
+        let root = observed("observed:root", "codebase", "", 'a');
+        let file = observed("observed:file", "file", "src/lib.rs", 'e');
+        let plan = plan_from_observations(&[root, file], &[], &request()).unwrap();
+
+        assert!(!plan.reproducible);
+        assert_eq!(plan.elements.len(), 2);
+        assert!(
+            plan.elements
+                .iter()
+                .all(|element| element.extensions.contains_key("source_snapshot"))
+        );
+        save_as_built_working_intent(repository.path(), &plan).unwrap();
+        assert_eq!(
+            WorkingIntentWorkspace::load(repository.path())
+                .unwrap()
+                .elements()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn conflicting_observation_provenance_is_rejected() {
+        let root = observed("observed:root", "codebase", "", 'a');
+        let mut other_snapshot = observed("observed:file", "file", "src/lib.rs", 'e');
+        other_snapshot.snapshot.snapshot_id = V6Identity::new("snapshot:other").unwrap();
+        let error =
+            plan_from_observations(&[root.clone(), other_snapshot], &[], &request()).unwrap_err();
+        assert!(error.message.contains("one exact observation snapshot"));
+
+        let first_parent = observed("observed:first", "directory", "src", 'd');
+        let second_parent = observed("observed:second", "directory", "other", 'f');
+        let child = observed("observed:child", "file", "src/lib.rs", 'e');
+        let error = plan_from_observations(
+            &[
+                root,
+                first_parent.clone(),
+                second_parent.clone(),
+                child.clone(),
+            ],
+            &[
+                relationship("relationship:first-child", &first_parent, &child),
+                relationship("relationship:second-child", &second_parent, &child),
+            ],
+            &request(),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("multiple containment parents"));
+    }
+
+    #[test]
+    fn invalid_relationship_evidence_is_rejected() {
+        let root = observed("observed:root", "codebase", "", 'a');
+        let file = observed("observed:file", "file", "src/lib.rs", 'e');
+        let elements = [root.clone(), file.clone()];
+
+        let mut wrong_snapshot = relationship("relationship:wrong-snapshot", &root, &file);
+        wrong_snapshot.snapshot.snapshot_id = V6Identity::new("snapshot:other").unwrap();
+        let mut wrong_project = relationship("relationship:wrong-project", &root, &file);
+        wrong_project.applicability.project_id =
+            serde_json::from_value(json!("project:other")).unwrap();
+        let mut unknown_endpoint = relationship("relationship:unknown-endpoint", &root, &file);
+        unknown_endpoint.target_element_id = V6Identity::new("observed:missing").unwrap();
+
+        for (relationship, expected) in [
+            (wrong_snapshot, "observation snapshot"),
+            (wrong_project, "project identity"),
+            (unknown_endpoint, "unknown observed element"),
+        ] {
+            let error = plan_from_observations(&elements, &[relationship], &request()).unwrap_err();
+            assert!(error.message.contains(expected), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn invalid_scope_pattern_is_rejected_instead_of_silently_omitting_content() {
+        let mut invalid_request = request();
+        invalid_request.policy.source_scope.path_patterns = vec![V6Identity::new("src/[").unwrap()];
+        let error = plan_from_observations(&[observation()], &[], &invalid_request).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("invalid as-built working source scope pattern")
+        );
+    }
+
+    #[test]
+    fn derived_working_intent_can_be_edited_and_reconciled_without_acceptance() {
+        let repository = tempdir().unwrap();
+        let root = observed("observed:root", "codebase", "", 'a');
+        let file = observed("observed:file", "file", "src/lib.rs", 'e');
+        let plan = plan_from_observations(
+            &[root.clone(), file.clone()],
+            &[relationship("relationship:root-file", &root, &file)],
+            &request(),
+        )
+        .unwrap();
+        save_as_built_working_intent(repository.path(), &plan).unwrap();
+
+        let mut workspace = WorkingIntentWorkspace::load(repository.path()).unwrap();
+        let mut edited = workspace
+            .elements()
+            .into_iter()
+            .find(|element| element.kind.as_str() == "file")
+            .unwrap();
+        edited.revision_id = V6Identity::new("intent-revision:edited:1").unwrap();
+        edited.repo_relative_path = Some(V6Identity::new("src/renamed.rs").unwrap());
+        edited.selector.as_mut().unwrap().path_patterns =
+            vec![V6Identity::new("src/renamed.rs").unwrap()];
+        edited.content = json!({"origin": "authored_edit"});
+        edited.content_witness = v8_content_witness(&(
+            &edited.intent_element_id,
+            &edited.revision_id,
+            &edited.content,
+        ));
+        workspace.upsert(edited).unwrap();
+
+        let view = workspace
+            .view(Vec::new(), &IntentViewRequest::default())
+            .unwrap();
+        let applicability = root.applicability.clone();
+        let report = crate::v8_reconciliation::reconcile_selected_view(
+            &view,
+            &applicability,
+            &V8ObservedState::complete(vec![root, file]),
+            &V8ResolutionOptions::default(),
+            &crate::v8_reconciliation::V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+        assert_eq!(report.batch.counts.total, 2);
+        assert!(
+            report
+                .batch
+                .results
+                .iter()
+                .any(|result| result.finding == V8Finding::Absent)
+        );
+        assert!(
+            !repository
+                .path()
+                .join(".elements/elements.v6.jsonl")
+                .exists()
+        );
+        assert!(
+            !repository
+                .path()
+                .join(".elements/elements.review-packets.jsonl")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn empty_repository_accepts_authored_working_intent_through_the_same_pipeline() {
+        let repository = tempdir().unwrap();
+        let preview = plan_from_observations(&[], &[], &request()).unwrap();
+        assert!(preview.elements.is_empty());
+        assert!(!preview.reproducible);
+        assert!(!repository.path().join(".elements").exists());
+
+        let mut authored = observed("observed:authored-template", "file", "src/new.rs", 'a');
+        authored.id = V6Identity::new("observed:authored-template").unwrap();
+        let mut element = plan_from_observations(&[authored], &[], &request())
+            .unwrap()
+            .elements
+            .remove(0);
+        element.intent_element_id = V6Identity::new("intent:authored:new-file").unwrap();
+        element.revision_id = V6Identity::new("intent-revision:authored:new-file:1").unwrap();
+        element.parent_id = None;
+        element.extensions.clear();
+        element
+            .extensions
+            .insert("origin".into(), json!("authored"));
+        element.content = json!({"origin": "authored"});
+        element.content_witness = v8_content_witness(&(
+            &element.intent_element_id,
+            &element.revision_id,
+            &element.content,
+        ));
+        let mut workspace = WorkingIntentWorkspace::load(repository.path()).unwrap();
+        workspace.upsert(element).unwrap();
+        let view = workspace
+            .view(Vec::new(), &IntentViewRequest::default())
+            .unwrap();
+        let report = crate::v8_reconciliation::reconcile_selected_view(
+            &view,
+            &serde_json::from_value(json!({"project_id": "project:test"})).unwrap(),
+            &V8ObservedState {
+                coverage: ObservationCoverage::Complete,
+                greenfield: true,
+                ..V8ObservedState::default()
+            },
+            &V8ResolutionOptions::default(),
+            &crate::v8_reconciliation::V8BatchPageRequest {
+                continuation: None,
+                limit: 8,
+            },
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+        assert_eq!(report.batch.results[0].finding, V8Finding::NotYetRealized);
     }
 }

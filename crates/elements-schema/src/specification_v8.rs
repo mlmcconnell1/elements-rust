@@ -124,7 +124,6 @@ pub struct V8Selector {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct V8IntentElement {
     pub schema_version: String,
     pub record_type: String,
