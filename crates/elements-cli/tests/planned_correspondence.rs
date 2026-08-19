@@ -1,8 +1,8 @@
 use std::{fs, path::Path, process::Command, time::Instant};
 
 use elements_schema::{
-    CoverageState, PlannedCorrespondence, V6Record, compute_planned_correspondence_witness,
-    compute_v6_content_witness, decode_v6_record,
+    CoverageState, PlannedCorrespondence, PlannedCorrespondenceRevision, V6Identity, V6Record,
+    compute_planned_correspondence_witness, compute_v6_content_witness, decode_v6_record,
 };
 
 fn run(root: &Path, arguments: &[&str]) -> std::process::Output {
@@ -1385,4 +1385,108 @@ fn invalid_expected_paths_fail_before_resolution() {
     assert!(!output.status.success());
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"]["kind"], "invalid_input");
+}
+
+#[test]
+fn working_resolve_batch_cli_uses_retained_unpinned_v7_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let elements = root.path().join(".elements");
+    fs::create_dir_all(&elements).unwrap();
+    let working = serde_json::json!({
+        "schema_version": "elements.intent-element/8.0",
+        "record_type": "intent_element",
+        "intent_element_id": "intent:service",
+        "revision_id": "revision:service:1",
+        "content_witness": format!("sha256:{}", "a".repeat(64)),
+        "lifecycle": "working",
+        "kind": "semantic/service",
+        "name": "service",
+        "repo_relative_path": "src/service.rs",
+        "language": "rust",
+        "content": {"purpose": "test"},
+        "recorded_at": "2026-08-19T00:00:00Z"
+    });
+    fs::write(
+        elements.join("elements.working-intent.jsonl"),
+        format!("{}\n", serde_json::to_string(&working).unwrap()),
+    )
+    .unwrap();
+    let record: PlannedCorrespondence = serde_json::from_value(serde_json::json!({
+        "schema_version": "elements.planned-correspondence/1.0",
+        "record_type": "planned_correspondence",
+        "planned_correspondence_id": "planned:retained-service",
+        "planned_assertion_id": "intent:service",
+        "applicability": {"project_id": "project:test"},
+        "match": {
+            "element_kind": "semantic/service",
+            "repo_relative_path": "src/retained-service.rs",
+            "language": "rust"
+        }
+    }))
+    .unwrap();
+    let revision = PlannedCorrespondenceRevision {
+        record_type: "planned_correspondence_revision".into(),
+        schema_version: "elements.planned-correspondence/1.0".into(),
+        planned_correspondence_id: record.planned_correspondence_id.clone(),
+        revision_id: V6Identity::new("revision:retained-service:1").unwrap(),
+        revision: 1,
+        content_witness: compute_planned_correspondence_witness(&record).unwrap(),
+        previous_revision_id: None,
+        previous_content_witness: None,
+        record,
+    };
+    let retained_path = elements.join("elements.planned-correspondence.jsonl");
+    fs::write(
+        &retained_path,
+        format!("{}\n", serde_json::to_string(&revision).unwrap()),
+    )
+    .unwrap();
+    let retained_before = fs::read(&retained_path).unwrap();
+    let batch = serde_json::json!({
+        "applicability": {"project_id": "project:test"},
+        "observed": {
+            "greenfield": false,
+            "coverage": "complete",
+            "elements": [{
+                "schema_version": "elements.graph/2.0",
+                "record_type": "observed_element",
+                "id": "observed:retained-service",
+                "revision_id": "observed-revision:retained-service:1",
+                "element_kind": "semantic/service",
+                "content_witness": format!("sha256:{}", "b".repeat(64)),
+                "semantic_locator": {
+                    "repo_relative_path": "src/retained-service.rs",
+                    "language": "rust"
+                },
+                "snapshot": {
+                    "snapshot_id": "snapshot:test",
+                    "content_witness": format!("sha256:{}", "c".repeat(64)),
+                    "observed_at": "2026-08-19T00:00:00Z",
+                    "provider_id": "provider:test"
+                },
+                "applicability": {"project_id": "project:test"},
+                "provenance": {"kind": "observed", "actor": "provider:test"},
+                "recorded_at": "2026-08-19T00:00:00Z"
+            }]
+        }
+    });
+    fs::write(
+        root.path().join("batch.json"),
+        serde_json::to_vec_pretty(&batch).unwrap(),
+    )
+    .unwrap();
+
+    let output = run(
+        root.path(),
+        &["correspondence", "resolve-batch", "--input", "batch.json"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["response"]["counts"]["total"], 1);
+    assert_eq!(response["response"]["results"][0]["finding"], "matched");
+    assert_eq!(fs::read(retained_path).unwrap(), retained_before);
 }

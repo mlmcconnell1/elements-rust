@@ -59,7 +59,7 @@ pub struct PlannedCorrespondenceApplyResponse {
 pub fn load_planned_correspondence_revisions(
     repository_root: &Path,
 ) -> Result<Vec<PlannedCorrespondenceRevision>, MachineError> {
-    let revisions = read_revisions(&read_optional(&store_path(repository_root))?)?;
+    let revisions = load_planned_correspondence_history(repository_root)?;
     let mut current = std::collections::BTreeMap::new();
     for revision in revisions {
         current
@@ -72,6 +72,18 @@ pub fn load_planned_correspondence_revisions(
             .or_insert(revision);
     }
     Ok(current.into_values().collect())
+}
+
+/// Loads the complete append-only v7 revision history for compatibility reads.
+/// Missing storage is an honest empty set; malformed present storage fails.
+///
+/// # Errors
+///
+/// Returns an error when the retained v7 store is unreadable or malformed.
+pub fn load_planned_correspondence_history(
+    repository_root: &Path,
+) -> Result<Vec<PlannedCorrespondenceRevision>, MachineError> {
+    read_revisions(&read_optional(&store_path(repository_root))?)
 }
 
 /// Builds an exact write-free v7 revision append plan.

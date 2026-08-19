@@ -29,7 +29,7 @@ use crate::{
     },
     v8_reconciliation::{
         V8BatchPageRequest, V8BatchResponse, V8ReconciliationReport,
-        planned_correspondences_for_view, reconcile_selected_view, resolve_v8_correspondence_batch,
+        planned_correspondences_for_repository_view, reconcile_v8, resolve_v8_correspondence_batch,
     },
     working_intent::{WorkingIntentSnapshot, WorkingIntentWorkspace},
 };
@@ -197,12 +197,28 @@ pub fn resolve(
     request: &WorkingIntentResolveRequest,
 ) -> Result<WorkingIntentResolveResponse, MachineError> {
     let view = select_view(repository_root, &request.view)?;
-    let planned = planned_correspondences_for_view(&view, &request.applicability)
-        .into_iter()
-        .find(|planned| planned.intent_element_id == request.intent_element_id)
+    let mut matching = planned_correspondences_for_repository_view(
+        repository_root,
+        &view,
+        &request.applicability,
+    )?
+    .into_iter()
+    .filter(|planned| planned.intent_element_id == request.intent_element_id);
+    let planned = matching
+        .next()
         .ok_or_else(|| not_found("intent element", request.intent_element_id.as_str()))?;
+    if matching.next().is_some() {
+        return Err(MachineError::new(
+            ErrorKind::Conflict,
+            format!(
+                "intent element {} has multiple retained correspondences; use correspondence.resolve_batch",
+                request.intent_element_id
+            ),
+            false,
+        ));
+    }
     let result = resolve_v8_correspondence(&view, &planned, &request.observed, &request.options)
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| MachineError::from(elements_core::DomainError::from(error)))?;
     Ok(WorkingIntentResolveResponse {
         schema_version: WORKING_INTENT_RESOLVE_RESPONSE_SCHEMA,
         operation: "correspondence.resolve",
@@ -216,7 +232,11 @@ pub fn resolve_batch(
     request: &WorkingIntentBatchRequest,
 ) -> Result<WorkingIntentBatchResponse, MachineError> {
     let view = select_view(repository_root, &request.view)?;
-    let planned = planned_correspondences_for_view(&view, &request.applicability);
+    let planned = planned_correspondences_for_repository_view(
+        repository_root,
+        &view,
+        &request.applicability,
+    )?;
     let response = resolve_v8_correspondence_batch(
         &view,
         &planned,
@@ -236,9 +256,14 @@ pub fn reconcile(
     request: &WorkingIntentReconcileRequest,
 ) -> Result<WorkingIntentReconcileResponse, MachineError> {
     let view = select_view(repository_root, &request.view)?;
-    let report = reconcile_selected_view(
+    let planned = planned_correspondences_for_repository_view(
+        repository_root,
         &view,
         &request.applicability,
+    )?;
+    let report = reconcile_v8(
+        &view,
+        &planned,
         &request.observed,
         &request.options,
         &request.page,
@@ -342,8 +367,9 @@ fn invalid(message: impl Into<String>) -> MachineError {
 mod tests {
     use super::*;
     use elements_schema::{
-        ContentWitness, IntentScope, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8IntentElement,
-        WorkingIntentLifecycle,
+        ContentWitness, IntentScope, PlannedCorrespondence, PlannedCorrespondenceRevision,
+        V8_INTENT_ELEMENT_SCHEMA_VERSION, V8Finding, V8IntentElement, WorkingIntentLifecycle,
+        compute_planned_correspondence_witness,
     };
     use serde_json::json;
     use tempfile::tempdir;
@@ -374,6 +400,33 @@ mod tests {
         }
     }
 
+    fn retained_v7(path: &str) -> PlannedCorrespondenceRevision {
+        let record: PlannedCorrespondence = serde_json::from_value(json!({
+            "schema_version": "elements.planned-correspondence/1.0",
+            "record_type": "planned_correspondence",
+            "planned_correspondence_id": "planned:retained-service",
+            "planned_assertion_id": "intent:service",
+            "applicability": {"project_id": "project:test"},
+            "match": {
+                "element_kind": "semantic/service",
+                "repo_relative_path": path,
+                "language": "rust"
+            }
+        }))
+        .unwrap();
+        PlannedCorrespondenceRevision {
+            record_type: "planned_correspondence_revision".into(),
+            schema_version: "elements.planned-correspondence/1.0".into(),
+            planned_correspondence_id: record.planned_correspondence_id.clone(),
+            revision_id: V6Identity::new("revision:retained-service:1").unwrap(),
+            revision: 1,
+            content_witness: compute_planned_correspondence_witness(&record).unwrap(),
+            previous_revision_id: None,
+            previous_content_witness: None,
+            record,
+        }
+    }
+
     #[test]
     fn view_reads_working_intent_without_accepted_authority() {
         let root = tempdir().unwrap();
@@ -387,5 +440,100 @@ mod tests {
             WorkingIntentLifecycle::Working
         );
         assert!(!snapshot.content_witness.is_empty());
+    }
+
+    #[test]
+    fn resolve_batch_operation_uses_retained_unpinned_v7_without_mutating_it() {
+        let root = tempdir().unwrap();
+        let mut workspace = WorkingIntentWorkspace::in_memory(root.path(), [element()]).unwrap();
+        workspace.replace_all(vec![element()]).unwrap();
+        let retained = retained_v7("src/retained-service.rs");
+        let retained_path = root
+            .path()
+            .join(crate::planned_correspondence_gate::DEFAULT_PLANNED_CORRESPONDENCE_STORE);
+        fs::write(
+            &retained_path,
+            format!("{}\n", serde_json::to_string(&retained).unwrap()),
+        )
+        .unwrap();
+        let retained_before = fs::read(&retained_path).unwrap();
+        let observed = serde_json::from_value(json!({
+            "greenfield": false,
+            "coverage": "complete",
+            "elements": [{
+                "schema_version": "elements.graph/2.0",
+                "record_type": "observed_element",
+                "id": "observed:retained-service",
+                "revision_id": "observed-revision:retained-service:1",
+                "element_kind": "semantic/service",
+                "content_witness": format!("sha256:{}", "b".repeat(64)),
+                "semantic_locator": {
+                    "repo_relative_path": "src/retained-service.rs",
+                    "language": "rust"
+                },
+                "snapshot": {
+                    "snapshot_id": "snapshot:test",
+                    "content_witness": format!("sha256:{}", "c".repeat(64)),
+                    "observed_at": "2026-08-19T00:00:00Z",
+                    "provider_id": "provider:test"
+                },
+                "applicability": {"project_id": "project:test"},
+                "provenance": {"kind": "observed", "actor": "provider:test"},
+                "recorded_at": "2026-08-19T00:00:00Z"
+            }]
+        }))
+        .unwrap();
+        let response = resolve_batch(
+            root.path(),
+            &WorkingIntentBatchRequest {
+                applicability: serde_json::from_value(json!({"project_id": "project:test"}))
+                    .unwrap(),
+                observed,
+                options: V8ResolutionOptions::default(),
+                page: V8BatchPageRequest::default(),
+                view: WorkingIntentViewRequest::default(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(response.response.counts.total, 1);
+        assert_eq!(response.response.results[0].finding, V8Finding::Matched);
+        assert_eq!(fs::read(retained_path).unwrap(), retained_before);
+    }
+
+    #[test]
+    fn resolve_operation_preserves_typed_unavailable_v7_pin_failure() {
+        let root = tempdir().unwrap();
+        let mut workspace = WorkingIntentWorkspace::in_memory(root.path(), [element()]).unwrap();
+        workspace.replace_all(vec![element()]).unwrap();
+        let mut retained = retained_v7("src/retained-service.rs");
+        retained.record.planned_assertion_revision_id =
+            Some(V6Identity::new("revision:service:missing").unwrap());
+        retained.record.planned_assertion_witness = element().content_witness;
+        retained.content_witness =
+            compute_planned_correspondence_witness(&retained.record).unwrap();
+        let retained_path = root
+            .path()
+            .join(crate::planned_correspondence_gate::DEFAULT_PLANNED_CORRESPONDENCE_STORE);
+        fs::write(
+            retained_path,
+            format!("{}\n", serde_json::to_string(&retained).unwrap()),
+        )
+        .unwrap();
+
+        let error = resolve(
+            root.path(),
+            &WorkingIntentResolveRequest {
+                intent_element_id: V6Identity::new("intent:service").unwrap(),
+                applicability: serde_json::from_value(json!({"project_id": "project:test"}))
+                    .unwrap(),
+                observed: V8ObservedState::complete(Vec::new()),
+                options: V8ResolutionOptions::default(),
+                view: WorkingIntentViewRequest::default(),
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::NotFound);
     }
 }

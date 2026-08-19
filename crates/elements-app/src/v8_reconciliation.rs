@@ -657,6 +657,37 @@ pub fn planned_correspondences_for_view(
         .collect()
 }
 
+/// Merge retained active v7 correspondences with ephemeral fallbacks for
+/// selected intent elements that have no retained mapping. The retained store
+/// remains read-only and its complete history is validated before current
+/// heads are projected.
+pub fn planned_correspondences_for_repository_view(
+    repository_root: &Path,
+    view: &EffectiveIntentView,
+    applicability: &elements_schema::ApplicabilityContext,
+) -> Result<Vec<V8PlannedCorrespondence>, MachineError> {
+    let history =
+        crate::planned_correspondence_gate::load_planned_correspondence_history(repository_root)?;
+    let mut retained = legacy_v7_planned_correspondences(&history)?
+        .into_iter()
+        .filter(|planned| planned.applicability.project_id == applicability.project_id)
+        .collect::<Vec<_>>();
+    let retained_intent_ids = retained
+        .iter()
+        .map(|planned| planned.intent_element_id.clone())
+        .collect::<BTreeSet<_>>();
+    retained.extend(
+        planned_correspondences_for_view(view, applicability)
+            .into_iter()
+            .filter(|planned| !retained_intent_ids.contains(&planned.intent_element_id)),
+    );
+    retained.sort_by(|left, right| {
+        left.planned_correspondence_id
+            .cmp(&right.planned_correspondence_id)
+    });
+    Ok(retained)
+}
+
 fn selected_intent_version(
     view: &EffectiveIntentView,
     element: &elements_schema::V8IntentElement,
