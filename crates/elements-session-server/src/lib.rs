@@ -90,6 +90,16 @@ fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
         OperationId::ArchitectureAssertionShow => {
             Some(canonical_method::ARCHITECTURE_ASSERTION_SHOW)
         }
+        OperationId::ArchitectureIntentView => Some(canonical_method::ARCHITECTURE_INTENT_VIEW),
+        OperationId::ArchitectureIntentDerive => Some(canonical_method::ARCHITECTURE_INTENT_DERIVE),
+        OperationId::ArchitectureIntentPin => Some(canonical_method::ARCHITECTURE_INTENT_PIN),
+        OperationId::ArchitectureIntentAccept => Some(canonical_method::ARCHITECTURE_INTENT_ACCEPT),
+        OperationId::ArchitectureCorrespondenceResolve => {
+            Some(canonical_method::ARCHITECTURE_CORRESPONDENCE_RESOLVE)
+        }
+        OperationId::ArchitectureCorrespondenceResolveBatch => {
+            Some(canonical_method::ARCHITECTURE_CORRESPONDENCE_RESOLVE_BATCH)
+        }
         OperationId::ArchitectureExplain => Some(canonical_method::ARCHITECTURE_EXPLAIN),
         OperationId::ArchitectureIntentSetAddRootPlan
         | OperationId::ArchitectureIntentSetReplacePlan
@@ -562,6 +572,123 @@ impl<W: Write, P: Write> Server<W, P> {
         }
     }
 
+    fn working_intent_session(&mut self, message: Message, route: &str) -> io::Result<()> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            session_id: String,
+            #[serde(default)]
+            revision: u64,
+            #[serde(default)]
+            request: Option<Value>,
+            #[serde(default)]
+            save: bool,
+        }
+
+        let params: Params = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        let root = self.context()?.repository_root.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "working intent requires a repository-backed session",
+            )
+        })?;
+        let request = params.request.unwrap_or(Value::Object(Default::default()));
+        let value = match route {
+            canonical_method::ARCHITECTURE_INTENT_VIEW => {
+                let request = serde_json::from_value(request).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid working-intent view request: {error}"),
+                    )
+                })?;
+                serde_json::to_value(
+                    elements_app::working_intent_workflow::view(&root, &request)
+                        .map_err(machine_io)?,
+                )
+            }
+            canonical_method::ARCHITECTURE_INTENT_DERIVE => {
+                let request = serde_json::from_value(request).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid working-intent derive request: {error}"),
+                    )
+                })?;
+                serde_json::to_value(
+                    elements_app::working_intent_workflow::derive(&root, &request, params.save)
+                        .map_err(machine_io)?,
+                )
+            }
+            canonical_method::ARCHITECTURE_INTENT_PIN => {
+                let request = serde_json::from_value(request).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid working-intent pin request: {error}"),
+                    )
+                })?;
+                serde_json::to_value(
+                    elements_app::working_intent_workflow::pin(&root, &request)
+                        .map_err(machine_io)?,
+                )
+            }
+            canonical_method::ARCHITECTURE_INTENT_ACCEPT => {
+                let request = serde_json::from_value(request).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid working-intent accept request: {error}"),
+                    )
+                })?;
+                serde_json::to_value(
+                    elements_app::working_intent_workflow::accept(&root, &request)
+                        .map_err(machine_io)?,
+                )
+            }
+            canonical_method::ARCHITECTURE_CORRESPONDENCE_RESOLVE => {
+                let request = serde_json::from_value(request).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid working correspondence request: {error}"),
+                    )
+                })?;
+                serde_json::to_value(
+                    elements_app::working_intent_workflow::resolve(&root, &request)
+                        .map_err(machine_io)?,
+                )
+            }
+            canonical_method::ARCHITECTURE_CORRESPONDENCE_RESOLVE_BATCH => {
+                let request = serde_json::from_value(request).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid working correspondence batch request: {error}"),
+                    )
+                })?;
+                serde_json::to_value(
+                    elements_app::working_intent_workflow::resolve_batch(&root, &request)
+                        .map_err(machine_io)?,
+                )
+            }
+            canonical_method::ARCHITECTURE_RECONCILE => {
+                let request = serde_json::from_value(request).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid working-intent reconcile request: {error}"),
+                    )
+                })?;
+                serde_json::to_value(
+                    elements_app::working_intent_workflow::reconcile(&root, &request)
+                        .map_err(machine_io)?,
+                )
+            }
+            _ => unreachable!("unknown working-intent session route"),
+        }
+        .map_err(io::Error::other)?;
+        self.result(
+            message.id,
+            json!({"revision": self.revision, "data": value}),
+        )
+    }
+
     #[allow(clippy::too_many_lines)] // Keeping the wire dispatch table together makes coverage auditable.
     fn handle_inner(&mut self, message: Message) -> io::Result<bool> {
         let Some(name) = message.method.as_deref() else {
@@ -722,6 +849,15 @@ impl<W: Write, P: Write> Server<W, P> {
             | "architecture.intent_set.transaction.plan" => {
                 let method_name = dispatch_name.to_owned();
                 self.intent_set_transaction(message, &method_name)?;
+            }
+            canonical_method::ARCHITECTURE_INTENT_VIEW
+            | canonical_method::ARCHITECTURE_INTENT_DERIVE
+            | canonical_method::ARCHITECTURE_INTENT_PIN
+            | canonical_method::ARCHITECTURE_INTENT_ACCEPT
+            | canonical_method::ARCHITECTURE_CORRESPONDENCE_RESOLVE
+            | canonical_method::ARCHITECTURE_CORRESPONDENCE_RESOLVE_BATCH => {
+                let method_name = dispatch_name.to_owned();
+                self.working_intent_session(message, &method_name)?;
             }
             method::V6_PROPOSE_ARCHITECTURE
             | method::V6_REVIEW_ARCHITECTURE_PROPOSAL
@@ -1601,6 +1737,14 @@ impl<W: Write, P: Write> Server<W, P> {
                 )?;
             }
             method::RECONCILE => {
+                if message
+                    .params
+                    .as_ref()
+                    .is_some_and(|params| params.get("request").is_some())
+                {
+                    self.working_intent_session(message, canonical_method::ARCHITECTURE_RECONCILE)?;
+                    return Ok(false);
+                }
                 let p: AnalysisParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
@@ -4133,6 +4277,12 @@ mod tests {
                 .all(|operation| operation["operation_id"] != "architecture.mutation.apply")
         );
         for operation_id in [
+            "architecture.intent.view",
+            "architecture.intent.derive",
+            "architecture.intent.pin",
+            "architecture.intent.accept",
+            "architecture.correspondence.resolve",
+            "architecture.correspondence.resolve_batch",
             "architecture.intent_set.add_root.plan",
             "architecture.intent_set.replace.plan",
             "architecture.as_built.bootstrap.plan",

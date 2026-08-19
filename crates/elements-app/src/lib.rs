@@ -69,6 +69,7 @@ pub mod v6_migration;
 pub mod v8_reconciliation;
 pub mod workflow_v6;
 pub mod working_intent;
+pub mod working_intent_workflow;
 
 pub const DEFAULT_SCAFFOLD: &str = ".elements/elements.scaffold.jsonl";
 

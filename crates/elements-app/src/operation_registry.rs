@@ -26,11 +26,17 @@ pub const MAX_CAPABILITY_DISCOVERY_BYTES: usize = 256 * 1024;
 pub enum OperationId {
     ArchitectureAssertionList,
     ArchitectureAssertionShow,
+    ArchitectureIntentView,
+    ArchitectureIntentDerive,
+    ArchitectureIntentPin,
+    ArchitectureIntentAccept,
     ArchitectureCorrespondenceApply,
     ArchitectureCorrespondenceApprove,
     ArchitectureCorrespondenceCandidates,
     ArchitectureCorrespondenceList,
     ArchitectureCorrespondencePlan,
+    ArchitectureCorrespondenceResolve,
+    ArchitectureCorrespondenceResolveBatch,
     ArchitecturePlannedCorrespondenceTemplate,
     ArchitectureCorrespondenceResolvePlanned,
     ArchitectureCorrespondenceResolvePlannedBatch,
@@ -92,11 +98,19 @@ impl OperationId {
         match self {
             Self::ArchitectureAssertionList => "architecture.assertion.list",
             Self::ArchitectureAssertionShow => "architecture.assertion.show",
+            Self::ArchitectureIntentView => "architecture.intent.view",
+            Self::ArchitectureIntentDerive => "architecture.intent.derive",
+            Self::ArchitectureIntentPin => "architecture.intent.pin",
+            Self::ArchitectureIntentAccept => "architecture.intent.accept",
             Self::ArchitectureCorrespondenceApply => "architecture.correspondence.apply",
             Self::ArchitectureCorrespondenceApprove => "architecture.correspondence.approve",
             Self::ArchitectureCorrespondenceCandidates => "architecture.correspondence.candidates",
             Self::ArchitectureCorrespondenceList => "architecture.correspondence.list",
             Self::ArchitectureCorrespondencePlan => "architecture.correspondence.plan",
+            Self::ArchitectureCorrespondenceResolve => "architecture.correspondence.resolve",
+            Self::ArchitectureCorrespondenceResolveBatch => {
+                "architecture.correspondence.resolve_batch"
+            }
             Self::ArchitecturePlannedCorrespondenceTemplate => {
                 "architecture.planned_correspondence.template"
             }
@@ -176,6 +190,14 @@ impl OperationId {
 
     const fn application_service(self) -> ApplicationService {
         match self {
+            Self::ArchitectureIntentView
+            | Self::ArchitectureIntentDerive
+            | Self::ArchitectureIntentPin
+            | Self::ArchitectureIntentAccept
+            | Self::ArchitectureCorrespondenceResolve
+            | Self::ArchitectureCorrespondenceResolveBatch => {
+                ApplicationService::WorkingIntentWorkflow
+            }
             Self::ArchitectureAssertionList
             | Self::ArchitectureAssertionShow
             | Self::ArchitectureCorrespondenceApply
@@ -308,6 +330,7 @@ pub enum ApplicationService {
     RobotRead,
     Scaffold,
     WorkflowV6,
+    WorkingIntentWorkflow,
 }
 
 impl ApplicationService {
@@ -330,6 +353,7 @@ impl ApplicationService {
             Self::RobotRead => "robot_read",
             Self::Scaffold => "scaffold",
             Self::WorkflowV6 => "workflow_v6",
+            Self::WorkingIntentWorkflow => "working_intent_workflow",
         }
     }
 }
@@ -820,6 +844,56 @@ static OPERATIONS: &[OperationDescriptor] = &[
         &[],
     ),
     descriptor(
+        OperationId::ArchitectureCorrespondenceResolve,
+        crate::working_intent_workflow::WORKING_INTENT_RESOLVE_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_RESOLVE_RESPONSE_SCHEMA,
+        MutabilityClass::ReadOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "correspondence", Some("resolve")),
+            binding(
+                Transport::Session,
+                "architecture.correspondence.resolve",
+                None,
+            ),
+            binding(
+                Transport::Provider,
+                "architecture.correspondence.resolve",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureCorrespondenceResolveBatch,
+        crate::working_intent_workflow::WORKING_INTENT_BATCH_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_BATCH_RESPONSE_SCHEMA,
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(
+                Transport::DirectCli,
+                "correspondence",
+                Some("resolve-batch"),
+            ),
+            binding(
+                Transport::Session,
+                "architecture.correspondence.resolve_batch",
+                None,
+            ),
+            binding(
+                Transport::Provider,
+                "architecture.correspondence.resolve_batch",
+                None,
+            ),
+        ],
+        &[],
+    ),
+    descriptor(
         OperationId::ArchitectureCorrespondenceResolvePlanned,
         "elements.planned-correspondence/1.0",
         "elements.resolved-correspondence/1.0",
@@ -891,6 +965,21 @@ static OPERATIONS: &[OperationDescriptor] = &[
         &[alias(Transport::Session, "workflow/explainViolation", None)],
     ),
     descriptor(
+        OperationId::ArchitectureIntentAccept,
+        crate::working_intent_workflow::WORKING_INTENT_ACCEPT_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_ACCEPT_RESPONSE_SCHEMA,
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent", Some("accept")),
+            binding(Transport::Session, "architecture.intent.accept", None),
+            binding(Transport::Provider, "architecture.intent.accept", None),
+        ],
+        &[],
+    ),
+    descriptor(
         OperationId::ArchitectureIntentAdditionApply,
         "elements.atomic-intent-addition.apply.request/1.0",
         "elements.atomic-intent-addition.apply.response/1.0",
@@ -923,6 +1012,51 @@ static OPERATIONS: &[OperationDescriptor] = &[
                 "architecture.intent.addition.plan",
                 None,
             ),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentDerive,
+        crate::working_intent_workflow::WORKING_INTENT_DERIVE_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_DERIVE_RESPONSE_SCHEMA,
+        MutabilityClass::Preview,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent", Some("derive")),
+            binding(Transport::Session, "architecture.intent.derive", None),
+            binding(Transport::Provider, "architecture.intent.derive", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentPin,
+        crate::working_intent_workflow::WORKING_INTENT_PIN_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_PIN_RESPONSE_SCHEMA,
+        MutabilityClass::AppendOnly,
+        OperationBounds::single(),
+        FreshnessPolicy::RecordedWitness,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent", Some("pin")),
+            binding(Transport::Session, "architecture.intent.pin", None),
+            binding(Transport::Provider, "architecture.intent.pin", None),
+        ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentView,
+        crate::working_intent_workflow::WORKING_INTENT_VIEW_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_VIEW_RESPONSE_SCHEMA,
+        MutabilityClass::ReadOnly,
+        OperationBounds::collection(),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[
+            binding(Transport::DirectCli, "intent", Some("view")),
+            binding(Transport::Session, "architecture.intent.view", None),
+            binding(Transport::Provider, "architecture.intent.view", None),
         ],
         &[],
     ),
@@ -2069,6 +2203,48 @@ pub fn capability_document_for(
                     "v6 correspondence or physical-placement disagreement is returned as a typed conflict",
                 ],
             },
+            CapabilityRecipe {
+                recipe_id: "working-intent.live-correspondence",
+                description: "Inspect, derive, resolve, reconcile, pin, and optionally accept working intent without requiring accepted authority.",
+                steps: vec![
+                    CapabilityRecipeStep {
+                        sequence: 1,
+                        operation_id: "architecture.intent.view",
+                        purpose: "Select the current or explicitly pinned effective intent view, including lifecycle, roots, overlays, and conflicts.",
+                        required_before: vec![],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 2,
+                        operation_id: "architecture.correspondence.resolve_batch",
+                        purpose: "Resolve the selected view with full aggregate counts and bounded detail rows.",
+                        required_before: vec!["architecture.intent.view"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 3,
+                        operation_id: "architecture.reconcile",
+                        purpose: "Return correspondence, containment, transition, coverage, confidence, and guardrail evidence for the selected view.",
+                        required_before: vec!["architecture.intent.view"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 4,
+                        operation_id: "architecture.intent.pin",
+                        purpose: "Create an immutable reproducible view witness without accepting intent.",
+                        required_before: vec!["architecture.intent.view"],
+                    },
+                    CapabilityRecipeStep {
+                        sequence: 5,
+                        operation_id: "architecture.intent.accept",
+                        purpose: "Optionally attach an attributable acceptance decision to an exact pin.",
+                        required_before: vec!["architecture.intent.pin"],
+                    },
+                ],
+                decision_boundaries: vec![
+                    "working and proposed lifecycle values remain eligible for read-only resolution",
+                    "reads and derivation do not create accepted authority",
+                    "pinning and acceptance are separate append-only decisions",
+                    "aggregate counts cover the complete selected population even when detail rows are paged",
+                ],
+            },
         ],
         lifecycle_policy: elements_core::planned_assertions::assertion_lifecycle_policy_capability(
         ),
@@ -2158,13 +2334,19 @@ mod tests {
         "architecture.correspondence.candidates",
         "architecture.correspondence.list",
         "architecture.correspondence.plan",
+        "architecture.correspondence.resolve",
+        "architecture.correspondence.resolve_batch",
         "architecture.correspondence.resolve_planned",
         "architecture.correspondence.resolve_planned_batch",
         "architecture.correspondence.supersede",
         "architecture.doctor",
         "architecture.explain",
+        "architecture.intent.accept",
         "architecture.intent.addition.apply",
         "architecture.intent.addition.plan",
+        "architecture.intent.derive",
+        "architecture.intent.pin",
+        "architecture.intent.view",
         "architecture.intent.withdrawal.apply",
         "architecture.intent.withdrawal.candidates",
         "architecture.intent.withdrawal.plan",

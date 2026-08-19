@@ -64,6 +64,13 @@ pub mod method {
 pub mod canonical_method {
     pub const ARCHITECTURE_ASSERTION_LIST: &str = "architecture.assertion.list";
     pub const ARCHITECTURE_ASSERTION_SHOW: &str = "architecture.assertion.show";
+    pub const ARCHITECTURE_INTENT_VIEW: &str = "architecture.intent.view";
+    pub const ARCHITECTURE_INTENT_DERIVE: &str = "architecture.intent.derive";
+    pub const ARCHITECTURE_INTENT_PIN: &str = "architecture.intent.pin";
+    pub const ARCHITECTURE_INTENT_ACCEPT: &str = "architecture.intent.accept";
+    pub const ARCHITECTURE_CORRESPONDENCE_RESOLVE: &str = "architecture.correspondence.resolve";
+    pub const ARCHITECTURE_CORRESPONDENCE_RESOLVE_BATCH: &str =
+        "architecture.correspondence.resolve_batch";
     pub const ARCHITECTURE_EXPLAIN: &str = "architecture.explain";
     pub const ARCHITECTURE_LENS_LIST: &str = "architecture.lens.list";
     pub const ARCHITECTURE_RECONCILE: &str = "architecture.reconcile";

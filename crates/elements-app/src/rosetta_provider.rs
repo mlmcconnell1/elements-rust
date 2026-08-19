@@ -24,6 +24,7 @@ use crate::{
         StructuralProjectionRequest, StructuralResponseEnvelope, project_structural_result,
     },
     workflow_v6::{self, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem, WorkflowRequest},
+    working_intent_workflow,
 };
 
 pub const ROSETTA_PROVIDER_CONTRACT_VERSION: &str = "elements.rosetta-structural-provider/1.0";
@@ -37,6 +38,10 @@ pub const MAX_IMPACT_DEPTH: usize = 16;
 
 const SUPPORTED_OPERATIONS: &[OperationId] = &[
     OperationId::ArchitectureAssertionList,
+    OperationId::ArchitectureIntentView,
+    OperationId::ArchitectureCorrespondenceResolve,
+    OperationId::ArchitectureCorrespondenceResolveBatch,
+    OperationId::ArchitectureReconcile,
     OperationId::ArchitectureExplain,
     OperationId::ArchitectureReconciliationCheckpointList,
     OperationId::ArchitectureReconciliationList,
@@ -313,6 +318,37 @@ pub enum RosettaOperationRequest {
         #[serde(default)]
         workflow_continuation: Option<String>,
     },
+    #[serde(rename = "architecture.intent.view")]
+    WorkingIntentView {
+        #[serde(default)]
+        request: Box<working_intent_workflow::WorkingIntentViewRequest>,
+    },
+    #[serde(rename = "architecture.intent.derive")]
+    WorkingIntentDerive {
+        request: Box<crate::as_built_working::AsBuiltWorkingDerivationRequest>,
+        #[serde(default)]
+        save: bool,
+    },
+    #[serde(rename = "architecture.intent.pin")]
+    WorkingIntentPin {
+        request: Box<working_intent_workflow::WorkingIntentPinRequest>,
+    },
+    #[serde(rename = "architecture.intent.accept")]
+    WorkingIntentAccept {
+        request: Box<working_intent_workflow::WorkingIntentAcceptRequest>,
+    },
+    #[serde(rename = "architecture.correspondence.resolve")]
+    WorkingCorrespondenceResolve {
+        request: Box<working_intent_workflow::WorkingIntentResolveRequest>,
+    },
+    #[serde(rename = "architecture.correspondence.resolve_batch")]
+    WorkingCorrespondenceResolveBatch {
+        request: Box<working_intent_workflow::WorkingIntentBatchRequest>,
+    },
+    #[serde(rename = "architecture.reconcile")]
+    WorkingReconcile {
+        request: Box<working_intent_workflow::WorkingIntentReconcileRequest>,
+    },
 }
 
 impl RosettaOperationRequest {
@@ -330,6 +366,17 @@ impl RosettaOperationRequest {
             }
             Self::RetainedExplanation { .. } => OperationId::ArchitectureExplain,
             Self::ChangeProvenance { .. } => OperationId::ChangeInspect,
+            Self::WorkingIntentView { .. } => OperationId::ArchitectureIntentView,
+            Self::WorkingIntentDerive { .. } => OperationId::ArchitectureIntentDerive,
+            Self::WorkingIntentPin { .. } => OperationId::ArchitectureIntentPin,
+            Self::WorkingIntentAccept { .. } => OperationId::ArchitectureIntentAccept,
+            Self::WorkingCorrespondenceResolve { .. } => {
+                OperationId::ArchitectureCorrespondenceResolve
+            }
+            Self::WorkingCorrespondenceResolveBatch { .. } => {
+                OperationId::ArchitectureCorrespondenceResolveBatch
+            }
+            Self::WorkingReconcile { .. } => OperationId::ArchitectureReconcile,
         }
     }
 }
@@ -360,6 +407,8 @@ pub struct RosettaProviderResponse {
     /// Recorded-exact retained history output, independent of structural freshness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retained_output: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_value: Option<Value>,
 }
 
 /// Execute one read-only provider operation over supplied Elements authorities.
@@ -398,6 +447,23 @@ pub fn execute(
             Some("provide or generate the Elements scaffold".into()),
         );
     };
+    if is_working_intent_operation(&request.operation) {
+        let value = match authoritative_result(context, dataset, &request.operation) {
+            Ok(value) => value,
+            Err(error) => return from_machine_error(operation_id, &error),
+        };
+        let (state, degradation) = freshness_degradation(context);
+        return RosettaProviderResponse {
+            schema_version: ROSETTA_PROVIDER_CONTRACT_VERSION,
+            operation_id: operation_id.into(),
+            state,
+            authority: RosettaAuthorityBoundary::default(),
+            degradation,
+            output: None,
+            retained_output: None,
+            output_value: Some(value),
+        };
+    }
     let authoritative = match authoritative_result(context, dataset, &request.operation) {
         Ok(result) => result,
         Err(error) => return from_machine_error(operation_id, &error),
@@ -426,7 +492,21 @@ pub fn execute(
         degradation,
         output: Some(output),
         retained_output: None,
+        output_value: None,
     }
+}
+
+fn is_working_intent_operation(request: &RosettaOperationRequest) -> bool {
+    matches!(
+        request,
+        RosettaOperationRequest::WorkingIntentView { .. }
+            | RosettaOperationRequest::WorkingIntentDerive { .. }
+            | RosettaOperationRequest::WorkingIntentPin { .. }
+            | RosettaOperationRequest::WorkingIntentAccept { .. }
+            | RosettaOperationRequest::WorkingCorrespondenceResolve { .. }
+            | RosettaOperationRequest::WorkingCorrespondenceResolveBatch { .. }
+            | RosettaOperationRequest::WorkingReconcile { .. }
+    )
 }
 
 fn retained_response(
@@ -506,6 +586,7 @@ fn current_retained_response(operation_id: &str, value: Value) -> RosettaProvide
         degradation: None,
         output: None,
         retained_output: Some(value),
+        output_value: None,
     }
 }
 
@@ -649,6 +730,83 @@ fn authoritative_result(
             None,
             workflow_continuation.as_deref(),
         ),
+        RosettaOperationRequest::WorkingIntentView { request } => {
+            let root = context.repository_root.as_deref().ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::Unsupported,
+                    "working intent requires an available repository",
+                    true,
+                )
+            })?;
+            serialize(working_intent_workflow::view(root, request.as_ref())?)
+        }
+        RosettaOperationRequest::WorkingIntentDerive { request, save } => {
+            let root = context.repository_root.as_deref().ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::Unsupported,
+                    "working intent derivation requires an available repository",
+                    true,
+                )
+            })?;
+            serialize(working_intent_workflow::derive(
+                root,
+                request.as_ref(),
+                *save,
+            )?)
+        }
+        RosettaOperationRequest::WorkingIntentPin { request } => {
+            let root = context.repository_root.as_deref().ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::Unsupported,
+                    "working intent pinning requires an available repository",
+                    true,
+                )
+            })?;
+            serialize(working_intent_workflow::pin(root, request.as_ref())?)
+        }
+        RosettaOperationRequest::WorkingIntentAccept { request } => {
+            let root = context.repository_root.as_deref().ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::Unsupported,
+                    "working intent acceptance requires an available repository",
+                    true,
+                )
+            })?;
+            serialize(working_intent_workflow::accept(root, request.as_ref())?)
+        }
+        RosettaOperationRequest::WorkingCorrespondenceResolve { request } => {
+            let root = context.repository_root.as_deref().ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::Unsupported,
+                    "working correspondence requires an available repository",
+                    true,
+                )
+            })?;
+            serialize(working_intent_workflow::resolve(root, request.as_ref())?)
+        }
+        RosettaOperationRequest::WorkingCorrespondenceResolveBatch { request } => {
+            let root = context.repository_root.as_deref().ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::Unsupported,
+                    "working correspondence requires an available repository",
+                    true,
+                )
+            })?;
+            serialize(working_intent_workflow::resolve_batch(
+                root,
+                request.as_ref(),
+            )?)
+        }
+        RosettaOperationRequest::WorkingReconcile { request } => {
+            let root = context.repository_root.as_deref().ok_or_else(|| {
+                MachineError::new(
+                    ErrorKind::Unsupported,
+                    "working reconciliation requires an available repository",
+                    true,
+                )
+            })?;
+            serialize(working_intent_workflow::reconcile(root, request.as_ref())?)
+        }
         RosettaOperationRequest::RetainedCheckpointHistory { .. }
         | RosettaOperationRequest::RetainedExplanation { .. } => Err(MachineError::new(
             ErrorKind::Internal,
@@ -885,6 +1043,7 @@ fn degraded(
         }),
         output: None,
         retained_output: None,
+        output_value: None,
     }
 }
 

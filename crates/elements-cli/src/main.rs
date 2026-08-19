@@ -560,6 +560,11 @@ struct IntentViewCli {
     record_types: Vec<String>,
     #[arg(long)]
     limit: Option<usize>,
+    /// Select the Specification 8 working-intent view instead of legacy records.
+    #[arg(long)]
+    working_intent: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -820,6 +825,8 @@ enum PrimaryCommand {
     Doctor(PrimaryDoctorCli),
     /// Author, inspect, and validate semantic annotations for observed Elements.
     Enrich(EnrichCli),
+    /// Inspect, derive, pin, and optionally accept Specification 8 working intent.
+    Intent(PrimaryIntentCli),
     /// Summarize structure, dependency components, and statically declared packaging entry points.
     Summary(PrimaryReadCli),
     /// Resolve one exact Element ID or repository-relative path.
@@ -1180,6 +1187,10 @@ enum PrimaryCorrespondenceCommand {
     PlannedTemplate(Box<PrimaryPlannedCorrespondenceTemplateCli>),
     /// Resolve one planned correspondence against current observations without writing.
     ResolvePlanned(PrimaryCorrespondenceResolvePlannedCli),
+    /// Resolve one current or pinned working-intent element without requiring acceptance.
+    Resolve(PrimaryWorkingIntentRequestCli),
+    /// Resolve the selected working-intent view in a bounded batch.
+    ResolveBatch(PrimaryWorkingIntentRequestCli),
     /// Resolve every current retained planned correspondence in one bounded batch.
     ResolvePlannedBatch(PrimaryCorrespondenceResolvePlannedBatchCli),
     /// Build and optionally retain an exact append plan for a reviewed v7 revision.
@@ -1196,6 +1207,77 @@ enum PrimaryCorrespondenceCommand {
     Approve(PrimaryCorrespondenceApproveCli),
     /// Apply an accepted retained plan with exact compare-and-set validation.
     Apply(PrimaryCorrespondenceApplyCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryIntentCli {
+    #[command(subcommand)]
+    command: PrimaryIntentCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimaryIntentCommand {
+    /// Construct the effective current or explicitly pinned intent view.
+    View(PrimaryIntentViewCli),
+    /// Preview or save working intent derived from current observations.
+    Derive(PrimaryIntentDeriveCli),
+    /// Pin the selected working-intent view without accepting it.
+    Pin(PrimaryIntentMutationCli),
+    /// Accept one exact previously pinned working-intent view.
+    Accept(PrimaryIntentMutationCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryIntentViewCli {
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    input: Option<PathBuf>,
+    #[arg(long, conflicts_with = "input")]
+    stdin: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryIntentDeriveCli {
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Publish the derived records into mutable working intent storage.
+    #[arg(long)]
+    save: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryIntentMutationCli {
+    #[arg(long, value_name = "PATH", required = true)]
+    input: PathBuf,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryWorkingIntentRequestCli {
+    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    input: Option<PathBuf>,
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    stdin: bool,
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Clone, Debug, Parser)]
+struct PrimaryIntentDeriveCompatCli {
+    #[command(flatten)]
+    options: PrimaryIntentDeriveCli,
+}
+
+#[derive(Clone, Debug, Parser)]
+struct PrimaryIntentMutationCompatCli {
+    #[command(flatten)]
+    options: PrimaryIntentMutationCli,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1761,6 +1843,9 @@ struct PrimaryWorkflowArtifactsCli {
 
 #[derive(Clone, Debug, Args)]
 struct PrimaryReconcileCli {
+    /// Use the Specification 8 working-intent view and lifecycle-neutral evaluator.
+    #[arg(long)]
+    working_intent: bool,
     /// Strict elements.workflow/2.0 reconcile request (expert override).
     #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
     input: Option<PathBuf>,
@@ -3369,6 +3454,13 @@ fn run_primary_reconcile(
     working_directory: &Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
+    if options.working_intent {
+        let request: arch_app::working_intent_workflow::WorkingIntentReconcileRequest =
+            read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+        let root = primary_workflow_artifact_root(&options.artifacts, working_directory);
+        let response = arch_app::working_intent_workflow::reconcile(&root, &request)?;
+        return write_primary_json(&response, stdout);
+    }
     if options.retain {
         return run_primary_retain(options, working_directory, stdout);
     }
@@ -5646,6 +5738,72 @@ fn build_primary_planned_correspondence_template(
     Ok(revision)
 }
 
+fn run_primary_intent(
+    options: &PrimaryIntentCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    match &options.command {
+        PrimaryIntentCommand::View(options) => {
+            let root = primary_gate_root(&options.repo, working_directory);
+            let request = match (options.input.as_deref(), options.stdin) {
+                (None, false) => {
+                    arch_app::working_intent_workflow::WorkingIntentViewRequest::default()
+                }
+                (input, stdin) => read_primary_gate_request(input, stdin, working_directory)?,
+            };
+            let response = arch_app::working_intent_workflow::view(&root, &request)?;
+            write_primary_json(&response, stdout)
+        }
+        PrimaryIntentCommand::Derive(options) => {
+            let request: arch_app::as_built_working::AsBuiltWorkingDerivationRequest =
+                read_primary_gate_request(
+                    options.input.as_deref(),
+                    options.stdin,
+                    working_directory,
+                )?;
+            let root = primary_gate_root(&options.repo, working_directory);
+            let response =
+                arch_app::working_intent_workflow::derive(&root, &request, options.save)?;
+            write_primary_json(&response, stdout)
+        }
+        PrimaryIntentCommand::Pin(options) => {
+            let request: arch_app::working_intent_workflow::WorkingIntentPinRequest =
+                read_primary_gate_request(Some(&options.input), false, working_directory)?;
+            let root = primary_gate_root(&options.repo, working_directory);
+            let response = arch_app::working_intent_workflow::pin(&root, &request)?;
+            write_primary_json(&response, stdout)
+        }
+        PrimaryIntentCommand::Accept(options) => {
+            let request: arch_app::working_intent_workflow::WorkingIntentAcceptRequest =
+                read_primary_gate_request(Some(&options.input), false, working_directory)?;
+            let root = primary_gate_root(&options.repo, working_directory);
+            let response = arch_app::working_intent_workflow::accept(&root, &request)?;
+            write_primary_json(&response, stdout)
+        }
+    }
+}
+
+fn run_primary_working_intent_correspondence(
+    batch: bool,
+    options: &PrimaryWorkingIntentRequestCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let root = primary_gate_root(&options.repo, working_directory);
+    if !batch {
+        let request: arch_app::working_intent_workflow::WorkingIntentResolveRequest =
+            read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+        let response = arch_app::working_intent_workflow::resolve(&root, &request)?;
+        write_primary_json(&response, stdout)
+    } else {
+        let request: arch_app::working_intent_workflow::WorkingIntentBatchRequest =
+            read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+        let response = arch_app::working_intent_workflow::resolve_batch(&root, &request)?;
+        write_primary_json(&response, stdout)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_primary_correspondence(
     options: &PrimaryCorrespondenceCli,
@@ -5653,7 +5811,22 @@ fn run_primary_correspondence(
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
     use arch_app::correspondence_workflow as correspondence;
+    if let PrimaryCorrespondenceCommand::Resolve(options) = &options.command {
+        return run_primary_working_intent_correspondence(
+            false,
+            options,
+            working_directory,
+            stdout,
+        );
+    }
+    if let PrimaryCorrespondenceCommand::ResolveBatch(options) = &options.command {
+        return run_primary_working_intent_correspondence(true, options, working_directory, stdout);
+    }
     match &options.command {
+        PrimaryCorrespondenceCommand::Resolve(_)
+        | PrimaryCorrespondenceCommand::ResolveBatch(_) => {
+            unreachable!("working-intent correspondence commands were dispatched above")
+        }
         PrimaryCorrespondenceCommand::Candidates(options) => {
             if options.limit == 0 || options.limit > 1000 {
                 return Err(invalid(
@@ -6486,6 +6659,12 @@ fn run_primary(
             };
             return run_enrich(options, working_directory, stdout, stderr);
         }
+        PrimaryCommand::Intent(options) => {
+            return match run_primary_intent(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Capabilities(options) => {
             return match run_primary_capabilities(options, working_directory, stdout) {
                 Ok(()) => ExitStatus::Success,
@@ -6740,6 +6919,7 @@ fn run_primary(
     };
     let initialized = match command {
         PrimaryCommand::Enrich(_)
+        | PrimaryCommand::Intent(_)
         | PrimaryCommand::Capabilities(_)
         | PrimaryCommand::Doctor(_)
         | PrimaryCommand::ReviewPacket(_) => {
@@ -7023,6 +7203,9 @@ fn run_intent(
         "validate" => run_intent_validate(arguments, cwd, stdout, stderr),
         "resolve" => run_intent_resolve(arguments, cwd, stdout, stderr),
         "view" => run_intent_view(arguments, cwd, stdout, stderr),
+        "derive" => run_primary_intent_derive_compat(arguments, cwd, stdout, stderr),
+        "pin" => run_primary_intent_pin_compat(arguments, cwd, stdout, stderr),
+        "accept" => run_primary_intent_accept_compat(arguments, cwd, stdout, stderr),
         "import" => run_intent_import(arguments, cwd, stdout, stderr),
         "upsert" => run_intent_upsert(arguments, cwd, stdout, stderr),
         "mapping" => run_intent_mapping(arguments, cwd, stdout, stderr),
@@ -7313,7 +7496,7 @@ fn write_change_mutation_response(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate an intent file or input stream\n  resolve              Resolve one stable planned Element through the read-only provider contract\n  view                 Inspect filtered intent records\n  import               Atomically merge an intent batch\n  upsert               Atomically insert or replace one intent record\n  mapping              Suggest a deterministic mapping from an observed element\n  promotion            Generate a read-only proposed-to-accepted review proposal\n  promote              Apply an explicitly approved, digest-bound proposal\n  migrate-v4           Validate and migrate legacy intent with retained recovery bytes\n  migration-check      Verify the deterministic v4 migration and report\n  migration-audit-v5   Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n  migration-v6-audit   Audit exact retained v5 sources against explicit v6 destinations\n  migration-v6-apply   Apply one exact reviewed audit to append-only v6 destinations\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage canonical planned architecture intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate an intent file or input stream\n  resolve              Resolve one stable planned Element through the read-only provider contract\n  view                 Inspect filtered intent records; add --working-intent for the live v8 view\n  derive               Preview or save Specification 8 working intent from observations\n  pin                  Pin a Specification 8 working-intent view without accepting it\n  accept               Accept one exact Specification 8 intent pin\n  import               Atomically merge an intent batch\n  upsert               Atomically insert or replace one intent record\n  mapping              Suggest a deterministic mapping from an observed element\n  promotion            Generate a read-only proposed-to-accepted review proposal\n  promote              Apply an explicitly approved, digest-bound proposal\n  migrate-v4           Validate and migrate legacy intent with retained recovery bytes\n  migration-check      Verify the deterministic v4 migration and report\n  migration-audit-v5   Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n  migration-v6-audit   Audit exact retained v5 sources against explicit v6 destinations\n  migration-v6-apply   Apply one exact reviewed audit to append-only v6 destinations\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn run_intent_resolve(
@@ -7427,6 +7610,20 @@ fn run_intent_view(
         Ok(cli) => cli,
         Err(error) => return clap_status(&error, stdout, stderr),
     };
+    if cli.working_intent {
+        let root = if cli.repo.is_absolute() {
+            cli.repo
+        } else {
+            cwd.join(cli.repo)
+        };
+        return match arch_app::working_intent_workflow::view(
+            &root,
+            &arch_app::working_intent_workflow::WorkingIntentViewRequest::default(),
+        ) {
+            Ok(response) => write_json_stdout(stdout, stderr, &response),
+            Err(error) => mutation_error(stderr, &error.message),
+        };
+    }
     match arch_app::intent_mutation::view_intent(
         &intent_path(&cli.file, cwd),
         &arch_app::intent_mutation::ViewOptions {
@@ -7436,6 +7633,72 @@ fn run_intent_view(
         },
     ) {
         Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_primary_intent_derive_compat(
+    arguments: Vec<OsString>,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match PrimaryIntentDeriveCompatCli::try_parse_from(arguments) {
+        Ok(cli) => cli.options,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    match run_primary_intent(
+        &PrimaryIntentCli {
+            command: PrimaryIntentCommand::Derive(cli),
+        },
+        cwd,
+        stdout,
+    ) {
+        Ok(()) => ExitStatus::Success,
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_primary_intent_pin_compat(
+    arguments: Vec<OsString>,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match PrimaryIntentMutationCompatCli::try_parse_from(arguments) {
+        Ok(cli) => cli.options,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    match run_primary_intent(
+        &PrimaryIntentCli {
+            command: PrimaryIntentCommand::Pin(cli),
+        },
+        cwd,
+        stdout,
+    ) {
+        Ok(()) => ExitStatus::Success,
+        Err(error) => mutation_error(stderr, &error.message),
+    }
+}
+
+fn run_primary_intent_accept_compat(
+    arguments: Vec<OsString>,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> ExitStatus {
+    let cli = match PrimaryIntentMutationCompatCli::try_parse_from(arguments) {
+        Ok(cli) => cli.options,
+        Err(error) => return clap_status(&error, stdout, stderr),
+    };
+    match run_primary_intent(
+        &PrimaryIntentCli {
+            command: PrimaryIntentCommand::Accept(cli),
+        },
+        cwd,
+        stdout,
+    ) {
+        Ok(()) => ExitStatus::Success,
         Err(error) => mutation_error(stderr, &error.message),
     }
 }
