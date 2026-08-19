@@ -4176,6 +4176,26 @@ mod tests {
             elements_app::working_intent::WorkingIntentWorkspace::in_memory(root.path(), [element])
                 .unwrap();
         workspace.replace_all(workspace.elements().clone()).unwrap();
+        let pin = elements_app::working_intent_workflow::pin(
+            root.path(),
+            &elements_app::working_intent_workflow::WorkingIntentPinRequest {
+                view: elements_app::working_intent_workflow::WorkingIntentViewRequest::default(),
+                provenance: elements_app::intent_pinning::IntentPinProvenance {
+                    actor: elements_schema::V6Identity::new("agent:session-test").unwrap(),
+                    pinned_at: elements_schema::V6Identity::new("2026-08-19T00:01:00Z").unwrap(),
+                },
+            },
+        )
+        .unwrap();
+        let mismatched_view = json!({
+            "pin_id": pin.pin_id,
+            "version": {
+                "mode": "pinned",
+                "revision_id": "intent-pin:unrelated",
+                "witness": pin.view_witness,
+                "object_id": pin.object_id
+            }
+        });
 
         let derive_value = json!({
             "request": {
@@ -4234,6 +4254,15 @@ mod tests {
                         "save": true
                     }),
                 ),
+                request(
+                    6,
+                    protocol::canonical_method::ARCHITECTURE_INTENT_VIEW,
+                    json!({
+                        "session_id": "session-1",
+                        "revision": 1,
+                        "request": mismatched_view
+                    }),
+                ),
             ],
             root.path().to_path_buf(),
         );
@@ -4262,6 +4291,10 @@ mod tests {
         let incompatible = reply(5).error.as_ref().unwrap();
         assert_eq!(incompatible.code, error_code::INVALID_PARAMS);
         assert_eq!(incompatible.data.as_ref().unwrap().kind, "invalid_params");
+        let mismatch = reply(6).error.as_ref().unwrap();
+        assert_eq!(mismatch.code, elements_app::ErrorKind::Conflict.code());
+        assert_eq!(mismatch.data.as_ref().unwrap().kind, "conflict");
+        assert!(mismatch.message.contains("revision mismatch"));
     }
 
     #[test]

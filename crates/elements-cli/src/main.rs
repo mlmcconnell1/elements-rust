@@ -9646,6 +9646,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn specification_8_cli_matches_canonical_view_and_derive_results() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join(".elements")).unwrap();
@@ -9687,6 +9688,58 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
             serde_json::to_value(direct_view).unwrap()
+        );
+
+        let pin = arch_app::working_intent_workflow::pin(
+            root.path(),
+            &arch_app::working_intent_workflow::WorkingIntentPinRequest {
+                view: arch_app::working_intent_workflow::WorkingIntentViewRequest::default(),
+                provenance: arch_app::intent_pinning::IntentPinProvenance {
+                    actor: arch_schema::V6Identity::new("agent:cli-test").unwrap(),
+                    pinned_at: arch_schema::V6Identity::new("2026-08-19T00:01:00Z").unwrap(),
+                },
+            },
+        )
+        .unwrap();
+        let mismatched_view = serde_json::json!({
+            "pin_id": pin.pin_id,
+            "version": {
+                "mode": "pinned",
+                "revision_id": "intent-pin:unrelated",
+                "witness": pin.view_witness,
+                "object_id": pin.object_id
+            }
+        });
+        fs::write(
+            root.path().join("mismatched-view.json"),
+            serde_json::to_vec(&mismatched_view).unwrap(),
+        )
+        .unwrap();
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "view",
+                    "--working-intent",
+                    "--repo",
+                    ".",
+                    "--input",
+                    "mismatched-view.json",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8(stderr.clone())
+                .unwrap()
+                .contains("revision mismatch")
         );
 
         let derive_request = serde_json::json!({

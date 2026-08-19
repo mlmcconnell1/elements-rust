@@ -25,7 +25,7 @@ use crate::{
     as_built_working::{AsBuiltWorkingDerivationPlan, AsBuiltWorkingDerivationRequest},
     intent_pinning::{
         IntentAcceptanceRecord, IntentAcceptanceRequest, IntentPinProvenance, IntentPinReceipt,
-        accept_intent_pin, pin_intent_view, reproduce_intent_pin,
+        accept_intent_pin, pin_intent_view, reproduce_selected_intent_pin,
     },
     v8_reconciliation::{
         V8BatchPageRequest, V8BatchResponse, V8ReconciliationReport,
@@ -309,11 +309,10 @@ fn select_view(
     request: &WorkingIntentViewRequest,
 ) -> Result<EffectiveIntentView, MachineError> {
     if let Some(pin_id) = &request.pin_id {
-        let witness = match &request.version {
-            Some(IntentVersionSelection::Pinned { witness, .. }) => witness.clone(),
-            _ => return Err(invalid("pinned intent views require version.mode=pinned")),
+        let Some(selection @ IntentVersionSelection::Pinned { .. }) = &request.version else {
+            return Err(invalid("pinned intent views require version.mode=pinned"));
         };
-        return reproduce_intent_pin(repository_root, pin_id, &witness);
+        return reproduce_selected_intent_pin(repository_root, pin_id, selection);
     }
     if matches!(request.version, Some(IntentVersionSelection::Pinned { .. })) {
         return Err(invalid(
@@ -597,5 +596,39 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn view_rejects_a_pinned_version_naming_an_unrelated_revision() {
+        let root = tempdir().unwrap();
+        let mut workspace = WorkingIntentWorkspace::in_memory(root.path(), [element()]).unwrap();
+        workspace.replace_all(vec![element()]).unwrap();
+        let pin = pin(
+            root.path(),
+            &WorkingIntentPinRequest {
+                view: WorkingIntentViewRequest::default(),
+                provenance: crate::intent_pinning::IntentPinProvenance {
+                    actor: V6Identity::new("agent:test").unwrap(),
+                    pinned_at: V6Identity::new("2026-08-19T00:01:00Z").unwrap(),
+                },
+            },
+        )
+        .unwrap();
+        let error = view(
+            root.path(),
+            &WorkingIntentViewRequest {
+                version: Some(IntentVersionSelection::Pinned {
+                    revision_id: V6Identity::new("intent-pin:unrelated").unwrap(),
+                    witness: pin.view_witness,
+                    object_id: Some(pin.object_id),
+                }),
+                pin_id: Some(pin.pin_id),
+                ..WorkingIntentViewRequest::default()
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(error.message.contains("revision mismatch"));
     }
 }

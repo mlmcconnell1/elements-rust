@@ -693,10 +693,7 @@ fn selected_intent_version(
     element: &elements_schema::V8IntentElement,
 ) -> elements_schema::IntentVersionSelection {
     let Some(assembly) = view.assembly.iter().find(|entry| {
-        entry.intent_element_id == element.intent_element_id.as_str()
-            && (entry.selected_pinned
-                || entry.selected_source_kind == elements_schema::IntentViewSourceKind::Accepted
-                || element.lifecycle == WorkingIntentLifecycle::Accepted)
+        entry.intent_element_id == element.intent_element_id.as_str() && entry.selected_pinned
     }) else {
         return elements_schema::IntentVersionSelection::Current;
     };
@@ -1200,6 +1197,35 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn mutable_accepted_labels_do_not_manufacture_pinned_versions() {
+        let accepted_element = intent(
+            "intent:mutable-accepted",
+            "intent-revision:mutable-accepted:1",
+            'a',
+            "accepted",
+            "src/accepted.rs",
+        );
+        for kind in [
+            IntentViewSourceKind::Working,
+            IntentViewSourceKind::Accepted,
+        ] {
+            let selected = compose(
+                &[source(
+                    "mutable:accepted",
+                    kind,
+                    1,
+                    vec![accepted_element.clone()],
+                )],
+                &IntentViewRequest::default(),
+            );
+            let applicability =
+                serde_json::from_value(json!({"project_id": "project:test"})).unwrap();
+            let planned = planned_correspondences_for_view(&selected, &applicability);
+            assert_eq!(planned[0].intent_version, IntentVersionSelection::Current);
+        }
+    }
+
     fn planned_for(intent_id: &str, path: &str) -> V8PlannedCorrespondence {
         serde_json::from_value(json!({
             "schema_version": "elements.planned-correspondence/2.0",
@@ -1396,10 +1422,7 @@ mod tests {
         let generated = planned_correspondences_for_view(&inputs.view, &applicability);
         assert!(generated.iter().any(|planned| {
             planned.intent_element_id.as_str() == "plan:system"
-                && matches!(
-                    planned.intent_version,
-                    IntentVersionSelection::Pinned { .. }
-                )
+                && planned.intent_version == IntentVersionSelection::Current
         }));
     }
 

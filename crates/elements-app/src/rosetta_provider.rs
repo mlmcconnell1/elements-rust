@@ -1294,6 +1294,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn working_intent_provider_matches_canonical_view_and_derive_results() {
         let (root, _) = context();
         assert!(
@@ -1343,6 +1344,47 @@ mod tests {
         assert_eq!(
             provider_view.output_value,
             Some(serde_json::to_value(direct_view).unwrap())
+        );
+
+        let pin = working_intent_workflow::pin(
+            root.path(),
+            &working_intent_workflow::WorkingIntentPinRequest {
+                view: working_intent_workflow::WorkingIntentViewRequest::default(),
+                provenance: crate::intent_pinning::IntentPinProvenance {
+                    actor: elements_schema::V6Identity::new("agent:provider-test").unwrap(),
+                    pinned_at: elements_schema::V6Identity::new("2026-08-19T00:01:00Z").unwrap(),
+                },
+            },
+        )
+        .unwrap();
+        let mismatched_view = provider_request(&serde_json::json!({
+            "operation": "architecture.intent.view",
+            "request": {
+                "pin_id": pin.pin_id,
+                "version": {
+                    "mode": "pinned",
+                    "revision_id": "intent-pin:unrelated",
+                    "witness": pin.view_witness,
+                    "object_id": pin.object_id
+                }
+            }
+        }));
+        let mismatch = execute(
+            RosettaProviderDataset {
+                context: Some(&context),
+                ..RosettaProviderDataset::default()
+            },
+            &mismatched_view,
+        );
+        assert_eq!(mismatch.state, RosettaProviderState::Incompatible);
+        assert_eq!(mismatch.degradation.as_ref().unwrap().code, "conflict");
+        assert!(
+            mismatch
+                .degradation
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("revision mismatch")
         );
 
         let derive_value = serde_json::json!({

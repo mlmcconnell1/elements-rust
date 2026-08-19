@@ -15,8 +15,8 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 
 use elements_core::intent_view::{EffectiveIntentView, IntentViewRoot, ViewAssemblyEntry};
 use elements_schema::{
-    ContentWitness, IntentScope, IntentViewConflict, IntentViewSource, V6Identity,
-    V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement,
+    ContentWitness, IntentScope, IntentVersionSelection, IntentViewConflict, IntentViewSource,
+    V6Identity, V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -115,6 +115,16 @@ pub enum IntentPinError {
         expected: String,
         actual: String,
     },
+    RevisionMismatch {
+        pin_id: String,
+        expected: String,
+        actual: String,
+    },
+    ObjectMismatch {
+        pin_id: String,
+        expected: String,
+        actual: String,
+    },
     Invalid(String),
 }
 
@@ -130,6 +140,22 @@ impl std::fmt::Display for IntentPinError {
                 f,
                 "intent pin {pin_id} witness mismatch: expected {expected}, found {actual}"
             ),
+            Self::RevisionMismatch {
+                pin_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "intent pin {pin_id} revision mismatch: expected {expected}, found {actual}"
+            ),
+            Self::ObjectMismatch {
+                pin_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "intent pin {pin_id} object mismatch: expected {expected}, found {actual}"
+            ),
             Self::Invalid(message) => f.write_str(message),
         }
     }
@@ -139,12 +165,47 @@ impl std::error::Error for IntentPinError {}
 
 impl From<IntentPinError> for MachineError {
     fn from(error: IntentPinError) -> Self {
-        let kind = match error {
+        let kind = match &error {
             IntentPinError::Missing { .. } => ErrorKind::NotFound,
-            IntentPinError::WitnessMismatch { .. } => ErrorKind::Conflict,
+            IntentPinError::WitnessMismatch { .. }
+            | IntentPinError::RevisionMismatch { .. }
+            | IntentPinError::ObjectMismatch { .. } => ErrorKind::Conflict,
             IntentPinError::Invalid(_) => ErrorKind::InvalidInput,
         };
-        MachineError::new(kind, error.to_string(), true)
+        let machine = MachineError::new(kind, error.to_string(), true);
+        match error {
+            IntentPinError::Missing { pin_id } => machine
+                .with_detail("selector_dimension", "pin_id")
+                .with_detail("pin_id", pin_id),
+            IntentPinError::WitnessMismatch {
+                pin_id,
+                expected,
+                actual,
+            } => machine
+                .with_detail("selector_dimension", "witness")
+                .with_detail("pin_id", pin_id)
+                .with_detail("requested", expected)
+                .with_detail("actual", actual),
+            IntentPinError::RevisionMismatch {
+                pin_id,
+                expected,
+                actual,
+            } => machine
+                .with_detail("selector_dimension", "revision_id")
+                .with_detail("pin_id", pin_id)
+                .with_detail("requested", expected)
+                .with_detail("actual", actual),
+            IntentPinError::ObjectMismatch {
+                pin_id,
+                expected,
+                actual,
+            } => machine
+                .with_detail("selector_dimension", "object_id")
+                .with_detail("pin_id", pin_id)
+                .with_detail("requested", expected)
+                .with_detail("actual", actual),
+            IntentPinError::Invalid(_) => machine,
+        }
     }
 }
 
@@ -293,6 +354,61 @@ pub fn reproduce_intent_pin(
         return Err(IntentPinError::WitnessMismatch {
             pin_id: pin_id.to_string(),
             expected: expected_witness.to_string(),
+            actual: pin.view_witness.to_string(),
+        }
+        .into());
+    }
+    pin.view()
+}
+
+/// Reproduce the exact pin named by every pinned-version selector dimension.
+///
+/// At the view boundary the immutable pin is the selected revision, while its
+/// `object_id` identifies the stable content object. Element revision selectors
+/// belong to individual planned correspondences and must not be accepted here.
+pub fn reproduce_selected_intent_pin(
+    repository_root: &Path,
+    pin_id: &V6Identity,
+    selection: &IntentVersionSelection,
+) -> Result<EffectiveIntentView, MachineError> {
+    let IntentVersionSelection::Pinned {
+        revision_id,
+        witness,
+        object_id,
+    } = selection
+    else {
+        return Err(invalid(
+            "intent pin reproduction requires version.mode=pinned",
+        ));
+    };
+    let pin = read_pins(&repository_root.join(DEFAULT_INTENT_PIN_STORE))?
+        .into_iter()
+        .find(|pin| pin.pin_id == *pin_id)
+        .ok_or_else(|| IntentPinError::Missing {
+            pin_id: pin_id.to_string(),
+        })?;
+    if pin.pin_id != *revision_id {
+        return Err(IntentPinError::RevisionMismatch {
+            pin_id: pin_id.to_string(),
+            expected: revision_id.to_string(),
+            actual: pin.pin_id.to_string(),
+        }
+        .into());
+    }
+    if let Some(expected_object_id) = object_id
+        && pin.object_id != *expected_object_id
+    {
+        return Err(IntentPinError::ObjectMismatch {
+            pin_id: pin_id.to_string(),
+            expected: expected_object_id.to_string(),
+            actual: pin.object_id.to_string(),
+        }
+        .into());
+    }
+    if pin.view_witness != *witness {
+        return Err(IntentPinError::WitnessMismatch {
+            pin_id: pin_id.to_string(),
+            expected: witness.to_string(),
             actual: pin.view_witness.to_string(),
         }
         .into());
@@ -672,6 +788,73 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(mismatch.kind, ErrorKind::Conflict);
+    }
+
+    #[test]
+    fn selected_pin_reproduction_validates_every_selector_dimension() {
+        let root = tempdir().unwrap();
+        let receipt = pin_intent_view(
+            root.path(),
+            &view(),
+            provenance("agent:test", "2026-08-18T00:00:00Z"),
+        )
+        .unwrap();
+        let exact = IntentVersionSelection::Pinned {
+            revision_id: receipt.pin_id.clone(),
+            witness: receipt.view_witness.clone(),
+            object_id: Some(receipt.object_id.clone()),
+        };
+        reproduce_selected_intent_pin(root.path(), &receipt.pin_id, &exact).unwrap();
+
+        let cases = [
+            (
+                "revision",
+                IntentVersionSelection::Pinned {
+                    revision_id: V6Identity::new("intent-pin:unrelated").unwrap(),
+                    witness: receipt.view_witness.clone(),
+                    object_id: Some(receipt.object_id.clone()),
+                },
+            ),
+            (
+                "object",
+                IntentVersionSelection::Pinned {
+                    revision_id: receipt.pin_id.clone(),
+                    witness: receipt.view_witness.clone(),
+                    object_id: Some(V6Identity::new("intent-object:unrelated").unwrap()),
+                },
+            ),
+            (
+                "witness",
+                IntentVersionSelection::Pinned {
+                    revision_id: receipt.pin_id.clone(),
+                    witness: ContentWitness::new(format!("sha256:{}", "b".repeat(64))).unwrap(),
+                    object_id: Some(receipt.object_id.clone()),
+                },
+            ),
+        ];
+        for (dimension, selection) in cases {
+            let error = reproduce_selected_intent_pin(root.path(), &receipt.pin_id, &selection)
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Conflict, "{dimension}");
+            assert!(error.message.contains(dimension), "{dimension}: {error:?}");
+            assert_eq!(
+                error.details["selector_dimension"],
+                match dimension {
+                    "revision" => "revision_id",
+                    "object" => "object_id",
+                    value => value,
+                }
+            );
+        }
+
+        let missing = reproduce_selected_intent_pin(
+            root.path(),
+            &V6Identity::new("intent-pin:missing").unwrap(),
+            &exact,
+        )
+        .unwrap_err();
+        assert_eq!(missing.kind, ErrorKind::NotFound);
+        assert_eq!(missing.details["selector_dimension"], "pin_id");
     }
 
     #[test]
