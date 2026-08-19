@@ -1842,6 +1842,7 @@ struct PrimaryWorkflowArtifactsCli {
 }
 
 #[derive(Clone, Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 struct PrimaryReconcileCli {
     /// Use the Specification 8 working-intent view and lifecycle-neutral evaluator.
     #[arg(long)]
@@ -5791,15 +5792,15 @@ fn run_primary_working_intent_correspondence(
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
     let root = primary_gate_root(&options.repo, working_directory);
-    if !batch {
-        let request: arch_app::working_intent_workflow::WorkingIntentResolveRequest =
-            read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
-        let response = arch_app::working_intent_workflow::resolve(&root, &request)?;
-        write_primary_json(&response, stdout)
-    } else {
+    if batch {
         let request: arch_app::working_intent_workflow::WorkingIntentBatchRequest =
             read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
         let response = arch_app::working_intent_workflow::resolve_batch(&root, &request)?;
+        write_primary_json(&response, stdout)
+    } else {
+        let request: arch_app::working_intent_workflow::WorkingIntentResolveRequest =
+            read_primary_gate_request(options.input.as_deref(), options.stdin, working_directory)?;
+        let response = arch_app::working_intent_workflow::resolve(&root, &request)?;
         write_primary_json(&response, stdout)
     }
 }

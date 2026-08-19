@@ -1,8 +1,8 @@
 # Current Elements lifecycle workflows
 
-Status: current primary-CLI guide for Specification 6 architecture workflows.
-Compatibility `intent`, `enrich`, robot, automation, and task-interpretation
-surfaces are not part of these workflows.
+Status: current primary-CLI guide for Specification 8 working-intent and
+architecture workflows. The retained v6 assertion lifecycle remains available
+as a governed compatibility workflow below.
 
 This guide assumes `elements-rust`, `jq`, and `rg` are installed. Commands run
 from the repository being managed unless a command supplies `--repo`.
@@ -29,6 +29,69 @@ architecture merely because extraction found it, and the lack of a planned
 assertion does not prohibit it. Conversely, no result may claim confirmed absence
 without sufficiently current, complete coverage for the exact bounded scope and
 relationship type being evaluated.
+
+## Current-view-first working intent
+
+For new planning and comparison work, start with the current effective intent
+view. Working and proposed intent are eligible for read-only correspondence
+before any acceptance decision exists. Brownfield derivation, greenfield
+authoring, reconciliation, and visualization use the same resolver; acceptance
+is optional pinning and governance, not a bootstrap prerequisite.
+
+Inspect the view without creating an intent or acceptance record:
+
+```bash
+elr intent view --repo .
+```
+
+To derive editable as-built working intent, first prepare the strict request
+for the selected source scope, then preview it. Add `--save` only when the
+working overlay should be published:
+
+```bash
+elr intent derive --repo . --input working-derivation.json
+elr intent derive --repo . --input working-derivation.json --save
+elr intent view --repo .
+```
+
+Resolve or reconcile the selected working view with an explicit observation
+state. The following complete empty state is a runnable greenfield example;
+replace `elements` with the observed records for a brownfield or partial
+scope:
+
+```json
+{
+  "applicability": {"project_id": "project:my-project"},
+  "observed": {
+    "elements": [],
+    "coverage": "complete",
+    "greenfield": true
+  },
+  "page": {"limit": 32}
+}
+```
+
+```bash
+elr correspondence resolve-batch --repo . --input working-state.json
+elr reconcile --working-intent --repo . --input working-state.json
+```
+
+Read-only view, resolution, reconciliation, derivation preview, and scaffold
+refresh never silently accept intent. If reproducibility is needed, pin the
+current view explicitly; accept that pin only when a governance decision is
+required:
+
+```bash
+elr intent pin --repo . --input pin-current-view.json
+elr intent accept --repo . --input accept-exact-pin.json
+```
+
+The Specification 7.2 as-built bootstrap path remains available as an optional
+reviewed import for teams that require accepted historical authority. It is
+not required for useful brownfield correspondence, greenfield progression,
+working edits, virtual-root visualization, or reconciliation. See the
+[Specification 8 conformance evidence](reviews/specification-8-conformance.md)
+for the scenario and requirement-level test map.
 
 ## Planned-assertion identity and lifecycle policy
 

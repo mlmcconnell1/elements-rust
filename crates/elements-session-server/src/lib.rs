@@ -572,6 +572,7 @@ impl<W: Write, P: Write> Server<W, P> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn working_intent_session(&mut self, message: Message, route: &str) -> io::Result<()> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -594,7 +595,9 @@ impl<W: Write, P: Write> Server<W, P> {
                 "working intent requires a repository-backed session",
             )
         })?;
-        let request = params.request.unwrap_or(Value::Object(Default::default()));
+        let request = params
+            .request
+            .unwrap_or(Value::Object(serde_json::Map::default()));
         let value = match route {
             canonical_method::ARCHITECTURE_INTENT_VIEW => {
                 let request = serde_json::from_value(request).map_err(|error| {

@@ -1319,6 +1319,7 @@ mod tests {
             "src/proposed.rs",
             "file",
         );
+        let v7_before = serde_json::to_vec(&revision).unwrap();
         let inputs = legacy_v6_v7_inputs(
             &records,
             std::slice::from_ref(&revision),
@@ -1326,6 +1327,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(before, serde_json::to_vec(&records).unwrap());
+        assert_eq!(v7_before, serde_json::to_vec(&revision).unwrap());
         assert_eq!(inputs.view.elements.len(), 2);
         assert_eq!(
             inputs.planned[0].intent_version,
@@ -1682,6 +1684,115 @@ mod tests {
         assert_eq!(
             report.batch.results[0].intent_version_status,
             elements_schema::IntentVersionStatus::ProposedUnpinned
+        );
+    }
+
+    #[test]
+    fn specification_8_scenarios_share_one_lifecycle_neutral_resolver() {
+        let selected = compose(
+            &[source(
+                "working:scenario-matrix",
+                IntentViewSourceKind::Working,
+                1,
+                vec![
+                    intent(
+                        "intent:a",
+                        "intent-revision:a:working",
+                        'a',
+                        "working",
+                        "src/a.rs",
+                    ),
+                    intent(
+                        "intent:b",
+                        "intent-revision:b:working",
+                        'b',
+                        "working",
+                        "src/b.rs",
+                    ),
+                ],
+            )],
+            &IntentViewRequest::default(),
+        );
+        let planned = vec![
+            planned_for("intent:a", "src/a.rs"),
+            planned_for("intent:b", "src/b.rs"),
+        ];
+        let resolve = |observed: V8ObservedState| {
+            resolve_v8_correspondence_batch(
+                &selected,
+                &planned,
+                &observed,
+                &V8ResolutionOptions::default(),
+                &V8BatchPageRequest {
+                    continuation: None,
+                    limit: 8,
+                },
+            )
+            .unwrap()
+        };
+
+        // Brownfield: the same unaccepted working view reports one realized
+        // target and one absent target under complete observation.
+        let brownfield = resolve(V8ObservedState::complete(vec![observed_element(
+            "observed:a",
+            "src/a.rs",
+            'c',
+        )]));
+        assert_eq!(brownfield.counts.by_finding["matched"], 1);
+        assert_eq!(brownfield.counts.by_finding["absent"], 1);
+        assert!(brownfield.results.iter().all(|result| {
+            result.intent_lifecycle == WorkingIntentLifecycle::Working
+                && result.observation.coverage == elements_schema::ObservationCoverage::Complete
+        }));
+
+        // Greenfield progression: complete empty coverage is an honest
+        // not-yet-realized result, then the same resolver observes progress.
+        let greenfield = |elements| V8ObservedState {
+            elements,
+            coverage: elements_schema::ObservationCoverage::Complete,
+            greenfield: true,
+            ..V8ObservedState::default()
+        };
+        let empty = resolve(greenfield(Vec::new()));
+        assert_eq!(empty.counts.by_finding["notyetrealized"], 2);
+        let partial = resolve(greenfield(vec![observed_element(
+            "observed:a",
+            "src/a.rs",
+            'd',
+        )]));
+        assert_eq!(partial.counts.by_finding["matched"], 1);
+        assert_eq!(partial.counts.by_finding["notyetrealized"], 1);
+        let complete = resolve(greenfield(vec![
+            observed_element("observed:a", "src/a.rs", 'd'),
+            observed_element("observed:b", "src/b.rs", 'e'),
+        ]));
+        assert_eq!(complete.counts.by_finding["matched"], 2);
+        assert!(
+            complete
+                .results
+                .iter()
+                .all(|result| result.intent_lifecycle == WorkingIntentLifecycle::Working)
+        );
+
+        // Incomplete coverage is localized to the claim that needs it: the
+        // exact observed candidate remains useful while the unseen target is
+        // unknown rather than absent.
+        let mut localized =
+            V8ObservedState::complete(vec![observed_element("observed:a", "src/a.rs", 'f')]);
+        localized.coverage = elements_schema::ObservationCoverage::Partial;
+        let localized = resolve(localized);
+        assert_eq!(localized.counts.by_finding["matched"], 1);
+        assert_eq!(localized.counts.by_finding["unknown"], 1);
+
+        // Root construction is derived and deterministic; it does not turn
+        // the working view into accepted authority.
+        let first_structure = selected.containment_structure(&[]);
+        let second_structure = selected.containment_structure(&[]);
+        assert_eq!(first_structure, second_structure);
+        assert_eq!(first_structure.roots.len(), 1);
+        assert_eq!(
+            first_structure.roots[0].origin,
+            elements_schema::RootOrigin::Virtual
         );
     }
 

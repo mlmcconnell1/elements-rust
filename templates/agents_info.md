@@ -115,6 +115,36 @@ Structural reads report content-based freshness without writing. Use
 `.elements/elements.changes.jsonl` from the repository root. Override those
 paths only for deliberate offline evaluation.
 
+### Specification 8 current-view-first workflow
+
+Use the current effective working-intent view for ordinary planning and
+comparison. Acceptance is optional governance and reproducibility; it is not
+required before an agent can inspect, derive, edit, resolve, reconcile, or
+visualize intent.
+
+```bash
+elr intent view --repo .
+elr intent derive --repo . --input working-derivation.json
+elr correspondence resolve-batch --repo . --input working-state.json
+elr reconcile --working-intent --repo . --input working-state.json
+```
+
+Working and proposed lifecycles remain eligible for read-only resolution.
+Complete empty observation coverage reports planned greenfield targets as
+`not_yet_realized`; partial coverage weakens only claims that depend on the
+unseen scope. A missing explicit root produces a reported virtual root for
+read-only hierarchy and containment evaluation.
+
+Reads, derivation previews, scaffold refresh, reconciliation, and explanation
+must not silently create accepted authority or rewrite v6/v7 history. Pin the
+current view explicitly when a reproducible snapshot is needed, and accept
+that exact pin only for an attributable governance decision. The Specification
+7.2 as-built bootstrap workflow remains an optional governed migration path,
+not the price of admission for useful correspondence.
+
+See [`docs/reviews/specification-8-conformance.md`](../docs/reviews/specification-8-conformance.md)
+for the executable scenario and normative-requirement evidence map.
+
 For an Elements-owned architecture mutation, `plan` retains the exact preview
 for digest lookup; `approve` and `apply` then identify it without resubmitting
 the proposal:

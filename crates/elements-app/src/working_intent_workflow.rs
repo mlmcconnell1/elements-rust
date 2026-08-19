@@ -370,7 +370,7 @@ mod tests {
             tombstone: false,
             content: json!({"purpose":"test"}),
             recorded_at: "2026-08-19T00:00:00Z".into(),
-            extensions: Default::default(),
+            extensions: std::collections::BTreeMap::default(),
         }
     }
 

@@ -247,6 +247,10 @@ material remains available here:
   — compatibility-only v5 lifecycle, authoring, and migration history
 - [`docs/architecture/specification-7-planned-correspondence.md`](docs/architecture/specification-7-planned-correspondence.md)
   — Specification 7.2 intent-root invariants, as-built baselines, planned correspondence, and read-only resolution
+- [`docs/architecture/specification-8-working-intent-correspondence.md`](docs/architecture/specification-8-working-intent-correspondence.md)
+  — current-view-first working intent, lifecycle-neutral correspondence, optional pinning/acceptance, and greenfield/brownfield operation
+- [`docs/reviews/specification-8-conformance.md`](docs/reviews/specification-8-conformance.md)
+  — executable Specification 8 scenario and normative-requirement evidence
 - [`docs/architecture/change-ledger.md`](docs/architecture/change-ledger.md) —
   append-only exact Element-change history and provider resolution
 - [`docs/architecture/policy-governed-automation.md`](docs/architecture/policy-governed-automation.md)
