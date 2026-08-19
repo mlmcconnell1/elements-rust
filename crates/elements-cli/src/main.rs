@@ -9665,9 +9665,7 @@ mod tests {
         let mut workspace =
             arch_app::working_intent::WorkingIntentWorkspace::in_memory(root.path(), [element])
                 .unwrap();
-        workspace
-            .replace_all(workspace.elements().to_vec())
-            .unwrap();
+        workspace.replace_all(workspace.elements().clone()).unwrap();
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();

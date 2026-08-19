@@ -123,7 +123,7 @@ required before an agent can inspect, derive, edit, resolve, reconcile, or
 visualize intent.
 
 ```bash
-elr intent view --repo .
+elr intent view --working-intent --repo .
 elr intent derive --repo . --input working-derivation.json
 elr correspondence resolve-batch --repo . --input working-state.json
 elr reconcile --working-intent --repo . --input working-state.json
@@ -141,6 +141,10 @@ current view explicitly when a reproducible snapshot is needed, and accept
 that exact pin only for an attributable governance decision. The Specification
 7.2 as-built bootstrap workflow remains an optional governed migration path,
 not the price of admission for useful correspondence.
+
+The runnable derivation, observation-state, pin, and receipt-bound acceptance
+payloads are maintained in
+[`docs/elements-lifecycle.md`](../docs/elements-lifecycle.md#current-view-first-working-intent).
 
 See [`docs/reviews/specification-8-conformance.md`](../docs/reviews/specification-8-conformance.md)
 for the executable scenario and normative-requirement evidence map.

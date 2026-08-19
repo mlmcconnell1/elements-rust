@@ -41,17 +41,38 @@ is optional pinning and governance, not a bootstrap prerequisite.
 Inspect the view without creating an intent or acceptance record:
 
 ```bash
-elr intent view --repo .
+elr intent view --working-intent --repo .
 ```
 
 To derive editable as-built working intent, first prepare the strict request
 for the selected source scope, then preview it. Add `--save` only when the
 working overlay should be published:
 
+```json
+{
+  "schema_version": "elements.as-built-working-derivation/1.0",
+  "derivation_id": "derivation:current-source",
+  "policy": {
+    "policy_id": "policy:as-built",
+    "policy_version": "policy:as-built:1",
+    "source_scope": {
+      "scope_id": "scope:production",
+      "production_sources": "include",
+      "tests": "exclude",
+      "generated_code": "exclude",
+      "third_party_code": "exclude",
+      "unsupported_languages": "omit"
+    }
+  }
+}
+```
+
+Save that payload as `working-derivation.json`, then run:
+
 ```bash
 elr intent derive --repo . --input working-derivation.json
 elr intent derive --repo . --input working-derivation.json --save
-elr intent view --repo .
+elr intent view --working-intent --repo .
 ```
 
 Resolve or reconcile the selected working view with an explicit observation
@@ -81,8 +102,30 @@ refresh never silently accept intent. If reproducibility is needed, pin the
 current view explicitly; accept that pin only when a governance decision is
 required:
 
+```json
+{
+  "view": {},
+  "provenance": {
+    "actor": "user:example-reviewer",
+    "pinned_at": "2026-08-19T00:00:00Z"
+  }
+}
+```
+
+Save that payload as `pin-current-view.json`. Pinning returns the exact
+`pin_id` and `view_witness`; construct the acceptance request from that receipt
+instead of copying either value by hand:
+
 ```bash
-elr intent pin --repo . --input pin-current-view.json
+elr intent pin --repo . --input pin-current-view.json >pin-receipt.json
+jq '{
+  pin_id,
+  expected_view_witness: .view_witness,
+  profile: "lightweight",
+  actor: "user:example-reviewer",
+  decided_at: "2026-08-19T00:05:00Z",
+  rationale: "reviewed the exact pinned working-intent view"
+}' pin-receipt.json >accept-exact-pin.json
 elr intent accept --repo . --input accept-exact-pin.json
 ```
 

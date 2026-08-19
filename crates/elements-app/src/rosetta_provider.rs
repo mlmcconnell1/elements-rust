@@ -1322,9 +1322,7 @@ mod tests {
         let mut workspace =
             crate::working_intent::WorkingIntentWorkspace::in_memory(root.path(), [element])
                 .unwrap();
-        workspace
-            .replace_all(workspace.elements().to_vec())
-            .unwrap();
+        workspace.replace_all(workspace.elements().clone()).unwrap();
 
         let view_request = provider_request(&serde_json::json!({
             "operation": "architecture.intent.view",

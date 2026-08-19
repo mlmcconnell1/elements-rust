@@ -4054,6 +4054,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn working_intent_session_matches_canonical_view_and_derive_results() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join(".elements")).unwrap();
@@ -4090,9 +4091,7 @@ mod tests {
         let mut workspace =
             elements_app::working_intent::WorkingIntentWorkspace::in_memory(root.path(), [element])
                 .unwrap();
-        workspace
-            .replace_all(workspace.elements().to_vec())
-            .unwrap();
+        workspace.replace_all(workspace.elements().clone()).unwrap();
 
         let derive_value = json!({
             "request": {

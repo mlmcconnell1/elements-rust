@@ -68,8 +68,16 @@ aligned:
 - `operation_registry::tests::primary_capability_document_is_registry_derived_and_bounded`
 - `operation_registry::tests::all_consumer_transports_and_required_operation_classes_are_present`
 - `operation_registry::tests::lifecycle_policy_wire_schema_and_complete_snapshot_are_stable`
-- `working_intent_workflow` response schema constants and transport dispatch
-  tests in `elements-session-server` and `elements-cli`
+- `operation_registry::tests::specification_8_capabilities_match_the_canonical_workflow_contracts`
+- `working_intent_workflow::tests::derive_request_carries_the_write_selector_and_preview_remains_write_free`
+- `main::tests::specification_8_cli_matches_canonical_view_and_derive_results`
+- `tests::working_intent_session_matches_canonical_view_and_derive_results`
+- `rosetta_provider::tests::working_intent_provider_matches_canonical_view_and_derive_results`
+
+These assertions cover the canonical request/response schemas, derive
+preview-versus-save mutability, v8 reconcile service binding, and serialized
+CLI/session/provider parity. The language-neutral session fixture separately
+enumerates all seven Specification 8 routes.
 
 The v6 and v7 compatibility inputs are read as evidence. Resolution, view
 composition, derivation, scaffold refresh, visualization, and explanation do
