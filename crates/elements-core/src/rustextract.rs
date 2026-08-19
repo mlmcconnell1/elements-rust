@@ -86,6 +86,14 @@ impl Extractor for RustExtractor {
         let text = String::from_utf8_lossy(input.content);
         let generated = is_generated(&path, &text);
         let cargo = cargo_context(input.repo_root, input.relative_path);
+        let parsed = syn::parse_file(&text);
+        let is_test = cargo.as_ref().is_some_and(|context| context.test_target)
+            || effective_test_status(
+                input.repo_root,
+                input.relative_path,
+                parsed.as_ref().ok(),
+                input.test_paths,
+            );
         let mut facts = FileFacts {
             path: path.clone(),
             language: "rust".into(),
@@ -98,8 +106,7 @@ impl Extractor for RustExtractor {
             symbols: Vec::new(),
             relations: Vec::new(),
             has_main: false,
-            is_test: cargo.as_ref().is_some_and(|context| context.test_target)
-                || effective_test_status(input.repo_root, input.relative_path, &text),
+            is_test,
             is_generated: generated,
             lines_of_code: line_count(input.content),
             parse_confidence: Confidence::CERTAIN,
@@ -109,7 +116,7 @@ impl Extractor for RustExtractor {
         if package_unresolved {
             facts.parse_confidence = Confidence::new(0.75).expect("constant confidence is valid");
         }
-        match syn::parse_file(&text) {
+        match parsed {
             Ok(file) => extract_items(
                 &file.items,
                 &mut facts,
@@ -442,15 +449,23 @@ fn is_test_path(path: &str) -> bool {
         || path.contains("/fuzz/")
 }
 
-fn effective_test_status(repo_root: &Path, relative_path: &Path, text: &str) -> bool {
+fn effective_test_status(
+    repo_root: &Path,
+    relative_path: &Path,
+    parsed: Option<&syn::File>,
+    known_test_paths: Option<&BTreeSet<PathBuf>>,
+) -> bool {
     let slash = slash_path(relative_path);
     if is_test_path(&slash) {
         return true;
     }
-    if syn::parse_file(text).is_ok_and(|file| has_cfg_test(&file.attrs)) {
+    if parsed.is_some_and(|file| has_cfg_test(&file.attrs)) {
         return true;
     }
-    cfg_test_descendants(repo_root).contains(&relative_path.to_path_buf())
+    known_test_paths.map_or_else(
+        || effective_rust_test_paths(repo_root).contains(relative_path),
+        |paths| paths.contains(relative_path),
+    )
 }
 
 fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
@@ -469,7 +484,10 @@ fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-fn cfg_test_descendants(repo_root: &Path) -> BTreeSet<PathBuf> {
+/// Computes repository-relative Rust files reached from a test target or
+/// `cfg(test)` module exactly once for a repository extraction pass.
+#[must_use]
+pub fn effective_rust_test_paths(repo_root: &Path) -> BTreeSet<PathBuf> {
     let Ok(files) = crate::datasource::Walker::default().walk(repo_root) else {
         return BTreeSet::new();
     };
@@ -665,6 +683,7 @@ mod tests {
                 repo_root: Path::new("/repo"),
                 relative_path: Path::new(path),
                 content: source.as_bytes(),
+                test_paths: None,
             })
             .unwrap()
     }
@@ -717,6 +736,7 @@ mod tests {
                 repo_root: Path::new("/repo"),
                 relative_path: Path::new("src/lib.rs"),
                 content: b"pub struct Model;",
+                test_paths: None,
             })
             .unwrap();
         assert_eq!(result.facts.language, "rust");
@@ -738,6 +758,7 @@ mod tests {
                 repo_root: root.path(),
                 relative_path: Path::new("src/lib.rs"),
                 content: source.as_bytes(),
+                test_paths: None,
             })
             .unwrap();
         for qualified in [
@@ -796,6 +817,7 @@ mod tests {
                 repo_root: root.path(),
                 relative_path: Path::new("crates/core/src/lib.rs"),
                 content: b"pub struct Core;",
+                test_paths: None,
             })
             .unwrap();
         assert_eq!(result.facts.package_name.as_deref(), Some("fixture-core"));
@@ -842,12 +864,14 @@ mod tests {
             std::fs::write(root.path().join(path), "fn entry() {}\n").unwrap();
         }
 
+        let test_paths = effective_rust_test_paths(root.path());
         let check = |path: &str| {
             RustExtractor
                 .extract(ExtractionInput {
                     repo_root: root.path(),
                     relative_path: Path::new(path),
                     content: &std::fs::read(root.path().join(path)).unwrap(),
+                    test_paths: Some(&test_paths),
                 })
                 .unwrap()
                 .facts
@@ -895,6 +919,7 @@ mod tests {
                 repo_root: root.path(),
                 relative_path: Path::new("src/lib.rs"),
                 content: b"#[path = \"platform/unix.rs\"] mod system;",
+                test_paths: None,
             })
             .unwrap();
         assert_eq!(result.facts.imports[0].raw, "system");

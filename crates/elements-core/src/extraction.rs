@@ -1,6 +1,12 @@
 //! In-process contracts and deterministic dispatch for source extractors.
 
-use std::{collections::BTreeMap, error::Error, fmt, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// A finite confidence value in the inclusive range `[0, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -133,6 +139,9 @@ pub struct ExtractionInput<'a> {
     pub repo_root: &'a Path,
     pub relative_path: &'a Path,
     pub content: &'a [u8],
+    /// Repository-relative files reached from an effective test context, when
+    /// the caller has already computed that repository-wide Rust fact.
+    pub test_paths: Option<&'a BTreeSet<PathBuf>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,6 +408,7 @@ mod tests {
             repo_root: Path::new("/repo"),
             relative_path: Path::new("src/main.go"),
             content: b"package main",
+            test_paths: None,
         }
     }
     #[test]

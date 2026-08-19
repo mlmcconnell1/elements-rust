@@ -14,7 +14,7 @@ use elements_schema::{
     PlannedElementResolutionStatus, ProjectId, ProjectMetadata, ProviderOperationAvailability,
     ResolvedChangeApplicability, ResolvedChangeLifecycle, ResolvedElementChange,
     ResolvedPlannedElement, ResolvedPlannedElementRevision, V5_INTENT_SCHEMA_VERSION,
-    V6_CAPABILITIES_SCHEMA_VERSION, V6DecodeError, V6DecodeErrorCode, V6Record, decode_v6_record,
+    V6_CAPABILITIES_SCHEMA_VERSION, V6DecodeError, V6DecodeErrorCode, V6Record, decode_v6_value,
     v6_schema_manifest,
 };
 use serde::Serialize;
@@ -308,7 +308,7 @@ fn read_v6_workflow_records(
             )
         })?;
         if let Some(record) = decode_v6_workflow_architecture_value(
-            &envelope,
+            envelope,
             record_index,
             &format!("{}:{}", records_path.display(), line_index + 1),
         )? {
@@ -363,7 +363,11 @@ pub fn decode_v6_workflow_dataset(
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            decode_v6_workflow_architecture_value(value, index, &format!("v6_records[{index}]"))
+            decode_v6_workflow_architecture_value(
+                value.clone(),
+                index,
+                &format!("v6_records[{index}]"),
+            )
         })
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
@@ -398,7 +402,7 @@ pub fn decode_v6_workflow_dataset(
 }
 
 fn decode_v6_workflow_architecture_value(
-    value: &Value,
+    value: Value,
     index: usize,
     location: &str,
 ) -> Result<Option<V6Record>, MachineError> {
@@ -428,14 +432,7 @@ fn decode_v6_workflow_architecture_value(
         .with_detail("record_index", index.to_string())
         .with_detail("schema_version", schema));
     }
-    let encoded = serde_json::to_string(value).map_err(|error| {
-        MachineError::new(
-            ErrorKind::Internal,
-            format!("{location}: serialize architecture record: {error}"),
-            false,
-        )
-    })?;
-    decode_v6_record(&encoded)
+    decode_v6_value(value)
         .map(Some)
         .map_err(|error| v6_decode_error(error, index, location))
 }

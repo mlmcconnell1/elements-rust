@@ -6,6 +6,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use elements_core::{
@@ -290,30 +291,48 @@ pub fn default_extractors() -> ExtractorRegistry {
 ///
 /// # Errors
 /// Returns an error for repository traversal, extraction, unsupported languages, or identity resolution.
+#[allow(clippy::too_many_lines)] // Profiling keeps the ordered extraction pipeline explicit.
 pub fn generate(
     repo_root: &Path,
     options: &ScaffoldOptions,
     extractors: &ExtractorRegistry,
     identities: &mut Registry,
 ) -> Result<ScaffoldOutput, ScaffoldError> {
+    let profile_started = Instant::now();
+    let profile_enabled = std::env::var_os("ELEMENTS_SCAFFOLD_PROFILE").is_some();
+    let mut stages_us = BTreeMap::new();
     let available: BTreeSet<_> = extractors.names().into_iter().map(str::to_owned).collect();
     let unsupported: Vec<_> = options.languages.difference(&available).cloned().collect();
     if !unsupported.is_empty() {
         return Err(ScaffoldError::UnsupportedLanguages(unsupported));
     }
 
+    let stage_started = Instant::now();
     let files = Walker::default()
         .include_generated(true)
         .walk(repo_root)
         .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
+    stages_us.insert("walk", scaffold_elapsed_us(stage_started));
+    let discovered_files = files.len();
+    let stage_started = Instant::now();
     let rust_enabled = options.languages.is_empty() || options.languages.contains("rust");
     let cargo_layout = cargo_layout(repo_root, &files, rust_enabled)?;
+    stages_us.insert("cargo_layout", scaffold_elapsed_us(stage_started));
     let mut extracted = Vec::new();
     let mut input_witnesses = BTreeMap::new();
     let mut warnings = Vec::new();
+    let stage_started = Instant::now();
     if rust_enabled {
         witness_cargo_manifests(&files, &cargo_layout.manifest_inputs, &mut input_witnesses)?;
     }
+    stages_us.insert("manifest_witnesses", scaffold_elapsed_us(stage_started));
+    let stage_started = Instant::now();
+    let rust_test_paths =
+        rust_enabled.then(|| elements_core::rustextract::effective_rust_test_paths(repo_root));
+    stages_us.insert("rust_test_context", scaffold_elapsed_us(stage_started));
+    let extraction_started = Instant::now();
+    let mut extractor_us = BTreeMap::<String, u64>::new();
+    let mut slowest_files_us = Vec::<(u64, String)>::new();
     for file in files {
         let candidates = extractors.candidates(&file.relative_path);
         if candidates.is_empty() {
@@ -359,10 +378,19 @@ pub fn generate(
             repo_root,
             relative_path: &file.relative_path,
             content: &content,
+            test_paths: rust_test_paths.as_ref(),
         };
+        let stage_started = Instant::now();
         let result = extractors
             .dispatch(input)
             .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
+        if profile_enabled {
+            let file_us = scaffold_elapsed_us(stage_started);
+            *extractor_us
+                .entry(result.facts.language.clone())
+                .or_default() += file_us;
+            slowest_files_us.push((file_us, result.facts.path.clone()));
+        }
         warnings.extend(
             result
                 .warnings
@@ -371,8 +399,13 @@ pub fn generate(
         );
         extracted.push(result);
     }
+    stages_us.insert("extraction", scaffold_elapsed_us(extraction_started));
     extracted.sort_by(|left, right| left.facts.path.cmp(&right.facts.path));
-    records_from_facts(
+    let extracted_files = extracted.len();
+    slowest_files_us.sort_by(|left, right| right.cmp(left));
+    slowest_files_us.truncate(20);
+    let stage_started = Instant::now();
+    let output = records_from_facts(
         repo_root,
         &extracted,
         &input_witnesses,
@@ -381,7 +414,33 @@ pub fn generate(
         identities,
         &cargo_layout.included_packages,
         &cargo_layout.manifest_directories,
-    )
+    )?;
+    stages_us.insert("records_from_facts", scaffold_elapsed_us(stage_started));
+    if profile_enabled {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "schema_version": "elements.scaffold-profile/1.0",
+                "repository": repo_root.display().to_string(),
+                "stages_us": stages_us,
+                "extractor_us": extractor_us,
+                "slowest_files_us": slowest_files_us,
+                "counts": {
+                    "discovered_files": discovered_files,
+                    "extracted_files": extracted_files,
+                    "records": output.records.len(),
+                    "semantic_records": output.semantic_records.len(),
+                    "warnings": output.warnings.len(),
+                },
+                "total_us": scaffold_elapsed_us(profile_started),
+            })
+        );
+    }
+    Ok(output)
+}
+
+fn scaffold_elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Compute the deterministic source-set witness for a repository without extracting a model.

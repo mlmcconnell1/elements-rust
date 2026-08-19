@@ -345,6 +345,7 @@ struct NativeV6AuthorityCache {
 /// own the records needed by assertion list/show response attachment and keep
 /// the stable-id aliases deterministic across requests.
 struct NativeV6DerivedState {
+    build_stages_us: BTreeMap<&'static str, u64>,
     source_content_witness: String,
     intent_set: Value,
     projection_rows: Vec<ArchitectureProjectionRow>,
@@ -361,6 +362,8 @@ type NativeV6QueryState = (
     bool,
     bool,
     usize,
+    u64,
+    u64,
 );
 
 #[derive(serde::Deserialize)]
@@ -2081,9 +2084,17 @@ impl<W: Write, P: Write> Server<W, P> {
         self.require_revision(params.revision)?;
         let parse_validate_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
-        let (dataset, derived, authority_cache_hit, derived_index_cache_hit, derived_index_builds) =
-            self.native_assertion_query_state(params.authority.as_ref())
-                .map_err(machine_io)?;
+        let (
+            dataset,
+            derived,
+            authority_cache_hit,
+            derived_index_cache_hit,
+            derived_index_builds,
+            authority_load_us,
+            derived_index_us,
+        ) = self
+            .native_assertion_query_state(params.authority.as_ref())
+            .map_err(machine_io)?;
         let v6_records = dataset.v6_records.len();
         let change_records = dataset.change_records.len();
         let authority_us = elapsed_us(stage_started);
@@ -2199,6 +2210,20 @@ impl<W: Write, P: Write> Server<W, P> {
             stages_us: BTreeMap::from([
                 ("parse_validate", parse_validate_us),
                 ("authority", authority_us),
+                ("authority_load", authority_load_us),
+                ("derived_index", derived_index_us),
+                (
+                    "derived_evaluator",
+                    derived_index_builds as u64 * derived.build_stages_us["evaluator"],
+                ),
+                (
+                    "derived_projection",
+                    derived_index_builds as u64 * derived.build_stages_us["projection"],
+                ),
+                (
+                    "derived_lookup_indices",
+                    derived_index_builds as u64 * derived.build_stages_us["lookup_indices"],
+                ),
                 ("projection", projection_us),
                 ("paging", paging_us),
                 ("response_write", response_write_us),
@@ -2252,9 +2277,17 @@ impl<W: Write, P: Write> Server<W, P> {
         }
         let parse_validate_us = elapsed_us(stage_started);
         let stage_started = Instant::now();
-        let (dataset, derived, authority_cache_hit, derived_index_cache_hit, derived_index_builds) =
-            self.native_assertion_query_state(params.authority.as_ref())
-                .map_err(machine_io)?;
+        let (
+            dataset,
+            derived,
+            authority_cache_hit,
+            derived_index_cache_hit,
+            derived_index_builds,
+            authority_load_us,
+            derived_index_us,
+        ) = self
+            .native_assertion_query_state(params.authority.as_ref())
+            .map_err(machine_io)?;
         let lookup_candidates = native_show_lookup_candidates(&params.id, &derived);
         if lookup_candidates == 0 {
             return Err(machine_io(
@@ -2375,6 +2408,20 @@ impl<W: Write, P: Write> Server<W, P> {
             stages_us: BTreeMap::from([
                 ("parse_validate", parse_validate_us),
                 ("authority", authority_us),
+                ("authority_load", authority_load_us),
+                ("derived_index", derived_index_us),
+                (
+                    "derived_evaluator",
+                    derived_index_builds as u64 * derived.build_stages_us["evaluator"],
+                ),
+                (
+                    "derived_projection",
+                    derived_index_builds as u64 * derived.build_stages_us["projection"],
+                ),
+                (
+                    "derived_lookup_indices",
+                    derived_index_builds as u64 * derived.build_stages_us["lookup_indices"],
+                ),
                 ("projection", projection_us),
                 ("paging", paging_us),
                 ("response_write", response_write_us),
@@ -2751,14 +2798,20 @@ impl<W: Write, P: Write> Server<W, P> {
         &mut self,
         inline: Option<&ArchitectureAssertionAuthority>,
     ) -> Result<NativeV6QueryState, MachineError> {
+        let stage_started = Instant::now();
         let (dataset, authority_cache_hit) = self.native_assertion_dataset(inline)?;
+        let authority_load_us = elapsed_us(stage_started);
+        let stage_started = Instant::now();
         if inline.is_some() {
+            let derived = Arc::new(build_native_v6_derived_state(&dataset)?);
             return Ok((
                 Arc::clone(&dataset),
-                Arc::new(build_native_v6_derived_state(&dataset)?),
+                derived,
                 false,
                 false,
                 1,
+                authority_load_us,
+                elapsed_us(stage_started),
             ));
         }
 
@@ -2770,11 +2823,27 @@ impl<W: Write, P: Write> Server<W, P> {
             )
         })?;
         if let Some(derived) = cache.derived.as_ref() {
-            return Ok((dataset, Arc::clone(derived), authority_cache_hit, true, 0));
+            return Ok((
+                dataset,
+                Arc::clone(derived),
+                authority_cache_hit,
+                true,
+                0,
+                authority_load_us,
+                elapsed_us(stage_started),
+            ));
         }
         let derived = Arc::new(build_native_v6_derived_state(&dataset)?);
         cache.derived = Some(Arc::clone(&derived));
-        Ok((dataset, derived, authority_cache_hit, false, 1))
+        Ok((
+            dataset,
+            derived,
+            authority_cache_hit,
+            false,
+            1,
+            authority_load_us,
+            elapsed_us(stage_started),
+        ))
     }
 
     fn open(&mut self, message: Message) -> io::Result<()> {
@@ -3076,13 +3145,21 @@ fn append_truncated_section(value: &mut Value, section: &str) {
 fn build_native_v6_derived_state(
     dataset: &elements_app::change_provider::LoadedV6WorkflowDataset,
 ) -> Result<NativeV6DerivedState, MachineError> {
+    let mut build_stages_us = BTreeMap::new();
+    let stage_started = Instant::now();
     let evaluator = V6ArchitectureEvaluator::new(WorkflowDataset {
         v6_records: &dataset.v6_records,
         change_records: &dataset.change_records,
     })?;
+    build_stages_us.insert("evaluator", elapsed_us(stage_started));
+    let stage_started = Instant::now();
     let raw_assertions = native_raw_assertions(&evaluator);
     let raw_observed = native_raw_observed(&dataset.v6_records);
+    build_stages_us.insert("raw_records", elapsed_us(stage_started));
+    let stage_started = Instant::now();
     let projection_rows = native_projection_rows(&evaluator, &[], None);
+    build_stages_us.insert("projection", elapsed_us(stage_started));
+    let stage_started = Instant::now();
     let mut parent_by_assertion_id = BTreeMap::<String, String>::new();
     for row in &projection_rows {
         if let (Some(assertion), Some(parent)) = (row.assertion.as_ref(), row.parent_id.as_ref()) {
@@ -3149,23 +3226,30 @@ fn build_native_v6_derived_state(
             .or_default()
             .push(revision_id.clone());
     }
+    build_stages_us.insert("lookup_indices", elapsed_us(stage_started));
+    let stage_started = Instant::now();
+    let intent_set = native_intent_set(&evaluator)?;
+    build_stages_us.insert("intent_set", elapsed_us(stage_started));
     Ok(NativeV6DerivedState {
+        build_stages_us,
         source_content_witness: evaluator.source_content_witness().to_owned(),
-        intent_set: serde_json::to_value(evaluator.rooted_intent_set_report(None)).map_err(
-            |error| {
-                MachineError::new(
-                    elements_app::ErrorKind::Internal,
-                    format!("serialize rooted intent-set profile: {error}"),
-                    false,
-                )
-            },
-        )?,
+        intent_set,
         projection_rows,
         projection_row_indices_by_focus_id,
         raw_assertions_by_revision_id: raw_assertions,
         assertion_revision_ids_by_id,
         raw_observed_by_revision_id: raw_observed,
         observed_revision_ids_by_id,
+    })
+}
+
+fn native_intent_set(evaluator: &V6ArchitectureEvaluator<'_>) -> Result<Value, MachineError> {
+    serde_json::to_value(evaluator.rooted_intent_set_report(None)).map_err(|error| {
+        MachineError::new(
+            elements_app::ErrorKind::Internal,
+            format!("serialize rooted intent-set profile: {error}"),
+            false,
+        )
     })
 }
 
@@ -5380,6 +5464,9 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn generated_native_assertion_corpus_reports_proportional_query_work() {
         const OBSERVED_COUNT: usize = 6_500;
+        let test_started = Instant::now();
+        let mut stages_us = BTreeMap::new();
+        let stage_started = Instant::now();
         let root = tempfile::tempdir().unwrap();
         let elements = root.path().join(".elements");
         fs::create_dir_all(&elements).unwrap();
@@ -5400,13 +5487,8 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let relationship_template = records
-            .iter()
-            .find_map(|record| match record {
-                elements_schema::V6Record::ObservedRelationship(value) => Some(value.clone()),
-                _ => None,
-            })
-            .unwrap();
+        stages_us.insert("fixture_setup", elapsed_us(stage_started));
+        let stage_started = Instant::now();
         for index in 0..OBSERVED_COUNT {
             let mut observed = observed_template.clone();
             observed.id =
@@ -5420,30 +5502,21 @@ mod tests {
             )
             .unwrap();
             records.push(elements_schema::V6Record::ObservedElement(observed));
-
-            let mut relationship = relationship_template.clone();
-            relationship.id =
-                elements_schema::V6Identity::new(format!("rel:generated-{index}")).unwrap();
-            relationship.revision_id = elements_schema::V6Identity::new(format!(
-                "observed-relationship:generated-{index}:1"
-            ))
-            .unwrap();
-            relationship.content_witness = elements_schema::compute_v6_content_witness(
-                &elements_schema::V6Record::ObservedRelationship(relationship.clone()),
-            )
-            .unwrap();
-            records.push(elements_schema::V6Record::ObservedRelationship(
-                relationship,
-            ));
         }
+        stages_us.insert("corpus_generation", elapsed_us(stage_started));
+        let stage_started = Instant::now();
         let mut authority = records
             .iter()
             .map(|record| serde_json::to_string(record).unwrap())
             .collect::<Vec<_>>()
             .join("\n");
         authority.push('\n');
+        stages_us.insert("corpus_serialization", elapsed_us(stage_started));
+        let authority_bytes = authority.len();
+        let stage_started = Instant::now();
         fs::write(elements.join("elements.v6.jsonl"), authority).unwrap();
         fs::write(elements.join("elements.changes.jsonl"), "").unwrap();
+        stages_us.insert("corpus_write", elapsed_us(stage_started));
 
         let messages = [
             request(
@@ -5468,7 +5541,20 @@ mod tests {
                 json!({"session_id":"session-1","revision":1,"id":"el:generated-6499"}),
             ),
         ];
+        let stage_started = Instant::now();
         let (output, profile) = replies_profiled_in(&messages, root.path().to_path_buf());
+        stages_us.insert("session_requests", elapsed_us(stage_started));
+        eprintln!(
+            "{}",
+            json!({
+                "schema_version": "elements.native-assertion-corpus-profile/1.0",
+                "records": records.len(),
+                "authority_bytes": authority_bytes,
+                "stages_us": stages_us,
+                "session_profile": profile,
+                "total_us": elapsed_us(test_started),
+            })
+        );
         let list = output
             .iter()
             .find(|message| message.id == Some(RequestId::Number(3)))
@@ -5495,6 +5581,7 @@ mod tests {
         );
         assert_eq!(profile.len(), 2);
         assert_eq!(profile[0]["counts"]["derived_index_builds"], 1);
+        assert!(profile[0]["counts"]["raw_observed"].as_u64().unwrap() > OBSERVED_COUNT as u64);
         assert_eq!(profile[1]["counts"]["derived_index_cache_hit"], 1);
         assert_eq!(profile[1]["counts"]["projection_cache_hit"], 1);
         assert!(
@@ -7282,7 +7369,7 @@ mod tests {
             first_pointer
         );
 
-        let (_, first_derived, _, first_index_hit, first_index_builds) =
+        let (_, first_derived, _, first_index_hit, first_index_builds, _, _) =
             server.native_assertion_query_state(None).unwrap();
         assert!(!first_index_hit);
         assert_eq!(first_index_builds, 1);
@@ -7346,13 +7433,13 @@ mod tests {
                 .all(|ids| ids.windows(2).all(|pair| pair[0] < pair[1]))
         );
 
-        let (_, second_derived, _, second_index_hit, second_index_builds) =
+        let (_, second_derived, _, second_index_hit, second_index_builds, _, _) =
             server.native_assertion_query_state(None).unwrap();
         assert!(second_index_hit);
         assert_eq!(second_index_builds, 0);
         assert_eq!(Arc::as_ptr(&first_derived), Arc::as_ptr(&second_derived));
 
-        let (_, inline_derived, _, inline_index_hit, inline_index_builds) = server
+        let (_, inline_derived, _, inline_index_hit, inline_index_builds, _, _) = server
             .native_assertion_query_state(Some(&ArchitectureAssertionAuthority::default()))
             .unwrap();
         assert!(!inline_index_hit);

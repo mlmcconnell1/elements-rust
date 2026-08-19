@@ -38,6 +38,12 @@ profiling boundary and capture path explicit. Profiling currently covers
 - `response_write`: JSON conversion, framing, and pipe write; and
 - `total_us`: the complete measured handler interval.
 
+Native assertion list/show further split `authority` into `authority_load`
+(artifact read and strict decode) and `derived_index` (validated evaluator plus
+cached projection/index construction). First-build records break the latter
+down into `derived_evaluator`, `derived_projection`, and
+`derived_lookup_indices`; cache hits report zero for those build-only stages.
+
 Counts report model nodes/dependencies or v6/change records, matched and
 returned items, paging/truncation, and bounded node relation counts. They do
 not contain source text, assertion prose, paths, or repository contents. A
@@ -79,15 +85,45 @@ release evidence uses their defaults of 5,000 nodes and 200 repeated searches.
 `--no-enforce` records diagnostic measurements without accepting them.
 
 The native assertion query regression test generates a deterministic roughly
-13k-record v6 authority in a temporary directory (about 6.5k observed
-elements plus relationships), then profiles a 128-row list and exact show:
+6.5k-record v6 authority in a temporary directory. It retains the fixture's
+mixed record families and adds 6.5k observed elements, then profiles a 128-row
+list and exact show:
 
 ```bash
 cargo test -p elements-session-server generated_native_assertion_corpus_reports_proportional_query_work -- --nocapture
 ```
 
-It asserts cache/index reuse and candidate-to-wire work counts without any
-wall-clock threshold.
+It asserts cache/index reuse, the full observed-element cardinality, and
+candidate-to-wire work counts without any wall-clock threshold. Repeating an
+identical observed-relationship shape per generated element is intentionally
+avoided because relationships do not add rows to this list/show projection.
+With `--nocapture`, the test also emits one
+`elements.native-assertion-corpus-profile/1.0` JSON record covering fixture
+setup, corpus generation/serialization/write, session requests, authority
+bytes, record count, and the nested request profiles.
+
+## Profile self-host scaffold extraction
+
+The closure-time scaffold corpus can emit a separate opt-in profile:
+
+```bash
+ELEMENTS_SCAFFOLD_PROFILE=1 \
+  cargo test -p elements-app --test scaffold_corpus \
+  selfhost_scaffold_is_structural_loadable_and_robot_consumable -- --nocapture
+```
+
+The `elements.scaffold-profile/1.0` record reports traversal, Cargo layout,
+manifest witnessing, repository-wide Rust test-context analysis, per-language
+extraction, record construction, the 20 slowest extracted files, and bounded
+file/record/warning counts. Unlike session request profiles, this local
+developer diagnostic includes repository-relative paths.
+
+Rust test-context analysis is repository-wide because a source file can inherit
+test status through external modules beneath a `cfg(test)` parent. Scaffold
+generation computes that set once and passes it to every Rust extraction. A
+standalone Rust extractor retains the same conservative fallback. This avoids
+walking and parsing the complete repository once per Rust source file without
+changing which files are classified as tests.
 
 These budgets are deliberately broad release guards, not microbenchmark
 claims:

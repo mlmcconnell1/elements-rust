@@ -2126,6 +2126,20 @@ pub fn decode_v6_record(input: &str) -> Result<V6Record, V6DecodeError> {
         schema_version: None,
         issues: Vec::new(),
     })?;
+    decode_v6_value(value)
+}
+
+/// Strictly decodes and validates one already-parsed v6 JSON value.
+///
+/// This preserves the same discriminator, schema, shape, and invariant checks
+/// as [`decode_v6_record`] while avoiding a serialize-and-parse round trip for
+/// JSONL readers that must inspect the envelope before decoding it.
+///
+/// # Errors
+///
+/// Returns a stable structured error for discriminator, schema, shape, or
+/// invariant failures.
+pub fn decode_v6_value(value: Value) -> Result<V6Record, V6DecodeError> {
     let envelope: RecordEnvelope =
         serde_json::from_value(value.clone()).map_err(|error| V6DecodeError {
             code: V6DecodeErrorCode::MalformedCoreRecord,
@@ -2563,6 +2577,12 @@ mod tests {
             .map(decode_v6_record)
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
+        let decoded_values = encoded
+            .lines()
+            .map(|line| decode_v6_value(serde_json::from_str(line).unwrap()))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(decoded_values, decoded);
         let encoded_again = decoded
             .iter()
             .map(|record| serde_json::to_string(record).unwrap())

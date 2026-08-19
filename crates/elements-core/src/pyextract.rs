@@ -649,6 +649,7 @@ mod tests {
                 repo_root: root,
                 relative_path: Path::new(p),
                 content: s,
+                test_paths: None,
             })
             .unwrap()
     }

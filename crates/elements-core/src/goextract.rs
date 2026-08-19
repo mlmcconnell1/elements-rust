@@ -360,6 +360,7 @@ mod tests {
                 repo_root: root,
                 relative_path: Path::new(path),
                 content: source,
+                test_paths: None,
             })
             .expect("extract Go facts")
     }
