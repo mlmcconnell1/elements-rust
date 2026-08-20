@@ -4298,6 +4298,131 @@ mod tests {
     }
 
     #[test]
+    fn working_intent_session_resolves_against_repository_current_observation() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(
+            root.path().join("src/service.go"),
+            "package service\n\ntype Service struct{}\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = scaffold::generate_with_registry_read_only(
+            root.path(),
+            &ScaffoldOptions::default(),
+            &root.path().join(scaffold::DEFAULT_REGISTRY),
+        )
+        .unwrap();
+        let observed = output
+            .semantic_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value)
+                    if value
+                        .semantic_locator
+                        .as_ref()
+                        .is_some_and(|locator| locator.repo_relative_path == "src/service.go") =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let project_id = observed.applicability.project_id.clone();
+        let locator = observed.semantic_locator.as_ref().unwrap();
+        let scaffold_path = root.path().join(elements_app::DEFAULT_SCAFFOLD);
+        scaffold::write_artifact(&output, &scaffold_path).unwrap();
+        let observations_path = root.path().join(scaffold::DEFAULT_OBSERVATIONS_OUTPUT);
+        scaffold::write_semantic_artifact(&output, &observations_path).unwrap();
+        fs::write(
+            root.path()
+                .join(elements_app::working_intent::DEFAULT_WORKING_INTENT_STORE),
+            format!(
+                "{}\n",
+                json!({
+                    "schema_version": "elements.intent-element/8.0",
+                    "record_type": "intent_element",
+                    "intent_element_id": "intent:repository-current",
+                    "revision_id": "revision:repository-current:1",
+                    "content_witness": format!("sha256:{}", "d".repeat(64)),
+                    "lifecycle": "working",
+                    "kind": observed.element_kind,
+                    "name": observed.name,
+                    "repo_relative_path": locator.repo_relative_path,
+                    "language": locator.language,
+                    "content": {"purpose": "repository-current session contract"},
+                    "recorded_at": "2026-08-20T00:00:00Z"
+                })
+            ),
+        )
+        .unwrap();
+        let observations_before = fs::read(&observations_path).unwrap();
+
+        let replies = replies_in(
+            &[
+                request(
+                    1,
+                    method::INITIALIZE,
+                    json!({
+                        "protocol_name": protocol::PROTOCOL_NAME,
+                        "supported_versions": {
+                            "min": {"major": 1, "minor": 2},
+                            "max": {"major": 1, "minor": 2}
+                        },
+                        "client": {"name": "specification-8-current-observation", "version": "1"},
+                        "capabilities": {}
+                    }),
+                ),
+                request(2, method::OPEN, json!({"input": scaffold_path})),
+                request(
+                    3,
+                    protocol::canonical_method::ARCHITECTURE_INTENT_VIEW,
+                    json!({"session_id": "session-1", "revision": 1, "request": {}}),
+                ),
+                request(
+                    4,
+                    protocol::canonical_method::ARCHITECTURE_CORRESPONDENCE_RESOLVE_BATCH,
+                    json!({
+                        "session_id": "session-1",
+                        "revision": 1,
+                        "request": {
+                            "applicability": {"project_id": project_id},
+                            "observation": {"source": "repository_current"}
+                        }
+                    }),
+                ),
+            ],
+            root.path().to_path_buf(),
+        );
+        let reply = |id| {
+            replies
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap()
+        };
+        assert!(reply(3).error.is_none());
+        assert!(
+            reply(3).result.as_ref().unwrap()["data"]["view"]["elements"]
+                .as_array()
+                .is_some_and(|elements| !elements.is_empty())
+        );
+        assert!(reply(4).error.is_none());
+        assert!(
+            reply(4).result.as_ref().unwrap()["data"]["response"]["counts"]["total"]
+                .as_u64()
+                .is_some_and(|total| total > 0)
+        );
+        assert_eq!(fs::read(&observations_path).unwrap(), observations_before);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn protocol_v12_gates_and_delegates_all_v6_workflows_without_external_writes() {
         let workflow_methods = [

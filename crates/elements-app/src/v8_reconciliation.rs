@@ -30,12 +30,12 @@ use elements_core::{
 use elements_schema::{
     ApplicabilityContext, AssertionEndpoint, AssertionLifecycle, ContentWitness, CoverageState,
     IntentScope, IntentVersionSelection, IntentViewSource, IntentViewSourceKind,
-    MappingCardinality, ObservationCoverage, PlannedArchitectureAssertion, PlannedAssertionTarget,
-    PlannedCorrespondenceLifecycle, PlannedCorrespondenceRevision, SnapshotWitness, V6Identity,
-    V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8_INTENT_VIEW_SCHEMA_VERSION,
-    V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION, V8Cardinality, V8CorrespondenceResult,
-    V8IntentElement, V8MatchExpectation, V8PlannedCorrespondence, V8Selector,
-    WorkingIntentLifecycle,
+    MappingCardinality, ObservationCoverage, ObservedElementRecord, PlannedArchitectureAssertion,
+    PlannedAssertionTarget, PlannedCorrespondenceLifecycle, PlannedCorrespondenceRevision,
+    SnapshotWitness, V6Identity, V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION,
+    V8_INTENT_VIEW_SCHEMA_VERSION, V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION, V8Cardinality,
+    V8CorrespondenceResult, V8IntentElement, V8MatchExpectation, V8PlannedCorrespondence,
+    V8Selector, WorkingIntentLifecycle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -170,6 +170,100 @@ pub struct V8ReconciliationBundle {
 pub struct LegacyV8Inputs {
     pub view: EffectiveIntentView,
     pub planned: Vec<V8PlannedCorrespondence>,
+}
+
+/// Load the repository-owned current observation projection for a read-only
+/// Specification 8 operation.  This function never invokes scaffold or
+/// changes any canonical artifact; the caller receives exactly the persisted
+/// snapshot and its evidence coverage.
+pub fn repository_current_observed_state(
+    repository_root: &Path,
+    applicability: &ApplicabilityContext,
+) -> Result<V8ObservedState, MachineError> {
+    let path = repository_root.join(crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT);
+    let records = crate::change_provider::load_v6_observation_records(&path)?;
+    let mut snapshots = BTreeMap::<String, SnapshotWitness>::new();
+    let mut elements = BTreeMap::<String, ObservedElementRecord>::new();
+    let mut saw_complete = false;
+    let mut saw_partial = false;
+
+    for record in records {
+        match record {
+            V6Record::ObservedElement(value)
+                if value.applicability.project_id == applicability.project_id =>
+            {
+                snapshots.insert(
+                    value.snapshot.snapshot_id.to_string(),
+                    value.snapshot.clone(),
+                );
+                elements.insert(value.id.to_string(), value);
+            }
+            V6Record::ObservationCoverage(value)
+                if value.applicability.project_id == applicability.project_id =>
+            {
+                snapshots.insert(value.snapshot.snapshot_id.to_string(), value.snapshot);
+                match value.state {
+                    CoverageState::Complete => saw_complete = true,
+                    CoverageState::Partial | CoverageState::Indeterminate => saw_partial = true,
+                    CoverageState::NotObserved | CoverageState::NotApplicable => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let snapshot = match snapshots.len() {
+        0 => {
+            return Err(MachineError::new(
+                ErrorKind::NotFound,
+                format!(
+                    "repository-current observation is unavailable for project {}",
+                    applicability.project_id
+                ),
+                true,
+            )
+            .with_detail("path", path.display().to_string()));
+        }
+        1 => snapshots.into_values().next().expect("one snapshot exists"),
+        _ => {
+            return Err(MachineError::new(
+                ErrorKind::Conflict,
+                "repository-current observation contains multiple snapshots",
+                false,
+            )
+            .with_detail("path", path.display().to_string()));
+        }
+    };
+
+    let mut coverage = if saw_partial {
+        ObservationCoverage::Partial
+    } else if saw_complete {
+        ObservationCoverage::Complete
+    } else if elements.is_empty() {
+        ObservationCoverage::Missing
+    } else {
+        ObservationCoverage::Partial
+    };
+    let scaffold = repository_root.join(crate::scaffold::DEFAULT_OUTPUT);
+    if scaffold.is_file()
+        && crate::scaffold::freshness_status(Some(repository_root), &scaffold) == "stale"
+    {
+        coverage = ObservationCoverage::Stale;
+    }
+    let greenfield = coverage == ObservationCoverage::Complete && elements.is_empty();
+    let elements = elements.into_values().collect::<Vec<_>>();
+    Ok(V8ObservedState {
+        elements,
+        coverage,
+        snapshot: Some(snapshot),
+        scope: Some(IntentScope {
+            element_ids: applicability.scope_element_ids.clone(),
+            path_patterns: applicability.scope_path_patterns.clone(),
+            repository: applicability.repository.clone(),
+            project_id: Some(applicability.project_id.clone()),
+        }),
+        greenfield,
+    })
 }
 
 /// Compose current v6 planned-node heads and retained accepted history into a

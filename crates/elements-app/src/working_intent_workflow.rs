@@ -40,15 +40,15 @@ pub const WORKING_INTENT_DERIVE_REQUEST_SCHEMA: &str = "elements.working-intent.
 pub const WORKING_INTENT_DERIVE_RESPONSE_SCHEMA: &str =
     "elements.working-intent.derive.response/1.0";
 pub const WORKING_INTENT_RESOLVE_REQUEST_SCHEMA: &str =
-    "elements.working-intent.resolve.request/1.0";
+    "elements.working-intent.resolve.request/1.1";
 pub const WORKING_INTENT_RESOLVE_RESPONSE_SCHEMA: &str =
     "elements.working-intent.resolve.response/1.0";
 pub const WORKING_INTENT_BATCH_REQUEST_SCHEMA: &str =
-    "elements.working-intent.resolve-batch.request/1.0";
+    "elements.working-intent.resolve-batch.request/1.1";
 pub const WORKING_INTENT_BATCH_RESPONSE_SCHEMA: &str =
     "elements.working-intent.resolve-batch.response/1.0";
 pub const WORKING_INTENT_RECONCILE_REQUEST_SCHEMA: &str =
-    "elements.working-intent.reconcile.request/1.0";
+    "elements.working-intent.reconcile.request/1.1";
 pub const WORKING_INTENT_RECONCILE_RESPONSE_SCHEMA: &str =
     "elements.working-intent.reconcile.response/1.0";
 pub const WORKING_INTENT_PIN_REQUEST_SCHEMA: &str = "elements.working-intent.pin.request/1.0";
@@ -56,6 +56,21 @@ pub const WORKING_INTENT_PIN_RESPONSE_SCHEMA: &str = "elements.working-intent.pi
 pub const WORKING_INTENT_ACCEPT_REQUEST_SCHEMA: &str = "elements.working-intent.accept.request/1.0";
 pub const WORKING_INTENT_ACCEPT_RESPONSE_SCHEMA: &str =
     "elements.working-intent.accept.response/1.0";
+
+/// Selects observation evidence owned by the repository-backed Elements
+/// session.  The selector is deliberately closed: callers cannot smuggle
+/// refresh, authority, or projection choices into a read operation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkingIntentObservationSelector {
+    pub source: WorkingIntentObservationSource,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingIntentObservationSource {
+    RepositoryCurrent,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +103,10 @@ pub struct WorkingIntentDeriveRequest {
 pub struct WorkingIntentResolveRequest {
     pub intent_element_id: V6Identity,
     pub applicability: ApplicabilityContext,
-    pub observed: V8ObservedState,
+    #[serde(default)]
+    pub observed: Option<V8ObservedState>,
+    #[serde(default)]
+    pub observation: Option<WorkingIntentObservationSelector>,
     #[serde(default)]
     pub options: V8ResolutionOptions,
     #[serde(default)]
@@ -99,7 +117,10 @@ pub struct WorkingIntentResolveRequest {
 #[serde(deny_unknown_fields)]
 pub struct WorkingIntentBatchRequest {
     pub applicability: ApplicabilityContext,
-    pub observed: V8ObservedState,
+    #[serde(default)]
+    pub observed: Option<V8ObservedState>,
+    #[serde(default)]
+    pub observation: Option<WorkingIntentObservationSelector>,
     #[serde(default)]
     pub options: V8ResolutionOptions,
     #[serde(default)]
@@ -112,7 +133,10 @@ pub struct WorkingIntentBatchRequest {
 #[serde(deny_unknown_fields)]
 pub struct WorkingIntentReconcileRequest {
     pub applicability: ApplicabilityContext,
-    pub observed: V8ObservedState,
+    #[serde(default)]
+    pub observed: Option<V8ObservedState>,
+    #[serde(default)]
+    pub observation: Option<WorkingIntentObservationSelector>,
     #[serde(default)]
     pub options: V8ResolutionOptions,
     #[serde(default)]
@@ -230,7 +254,13 @@ pub fn resolve(
             false,
         ));
     }
-    let result = resolve_v8_correspondence(&view, &planned, &request.observed, &request.options)
+    let observed = select_observed_state(
+        repository_root,
+        &request.applicability,
+        request.observed.as_ref(),
+        request.observation,
+    )?;
+    let result = resolve_v8_correspondence(&view, &planned, &observed, &request.options)
         .map_err(|error| MachineError::from(elements_core::DomainError::from(error)))?;
     Ok(WorkingIntentResolveResponse {
         schema_version: WORKING_INTENT_RESOLVE_RESPONSE_SCHEMA,
@@ -250,10 +280,16 @@ pub fn resolve_batch(
         &view,
         &request.applicability,
     )?;
+    let observed = select_observed_state(
+        repository_root,
+        &request.applicability,
+        request.observed.as_ref(),
+        request.observation,
+    )?;
     let response = resolve_v8_correspondence_batch(
         &view,
         &planned,
-        &request.observed,
+        &observed,
         &request.options,
         &request.page,
     )?;
@@ -274,10 +310,16 @@ pub fn reconcile(
         &view,
         &request.applicability,
     )?;
+    let observed = select_observed_state(
+        repository_root,
+        &request.applicability,
+        request.observed.as_ref(),
+        request.observation,
+    )?;
     let report = reconcile_v8(
         &view,
         &planned,
-        &request.observed,
+        &observed,
         &request.options,
         &request.page,
         &request.root_bindings,
@@ -287,6 +329,36 @@ pub fn reconcile(
         operation: "reconcile",
         report,
     })
+}
+
+fn select_observed_state(
+    repository_root: &Path,
+    applicability: &ApplicabilityContext,
+    explicit: Option<&V8ObservedState>,
+    selector: Option<WorkingIntentObservationSelector>,
+) -> Result<V8ObservedState, MachineError> {
+    match (explicit, selector) {
+        (Some(_), Some(_)) => Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            "working-intent request must choose either observed or observation, not both",
+            false,
+        )),
+        (Some(observed), None) => Ok(observed.clone()),
+        (
+            None,
+            Some(WorkingIntentObservationSelector {
+                source: WorkingIntentObservationSource::RepositoryCurrent,
+            }),
+        ) => crate::v8_reconciliation::repository_current_observed_state(
+            repository_root,
+            applicability,
+        ),
+        (None, None) => Err(MachineError::new(
+            ErrorKind::InvalidInput,
+            "working-intent request requires observed or observation.source=repository_current",
+            false,
+        )),
+    }
 }
 
 pub fn pin(
@@ -549,7 +621,8 @@ mod tests {
             &WorkingIntentBatchRequest {
                 applicability: serde_json::from_value(json!({"project_id": "project:test"}))
                     .unwrap(),
-                observed,
+                observed: Some(observed),
+                observation: None,
                 options: V8ResolutionOptions::default(),
                 page: V8BatchPageRequest::default(),
                 view: WorkingIntentViewRequest::default(),
@@ -560,6 +633,112 @@ mod tests {
         assert_eq!(response.response.counts.total, 1);
         assert_eq!(response.response.results[0].finding, V8Finding::Matched);
         assert_eq!(fs::read(retained_path).unwrap(), retained_before);
+    }
+
+    #[test]
+    fn resolve_batch_repository_current_selects_persisted_observation_read_only() {
+        let root = tempdir().unwrap();
+        let mut workspace = WorkingIntentWorkspace::in_memory(root.path(), [element()]).unwrap();
+        workspace.replace_all(vec![element()]).unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(
+            root.path().join("src/service.go"),
+            "package service\n\ntype Service struct{}\n",
+        )
+        .unwrap();
+        let mut registry = elements_core::registry::Registry::new();
+        let scaffold = crate::scaffold::generate(
+            root.path(),
+            &crate::scaffold::ScaffoldOptions::default(),
+            &crate::scaffold::default_extractors(),
+            &mut registry,
+        )
+        .unwrap();
+        let elements = root
+            .path()
+            .join(crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT);
+        fs::create_dir_all(elements.parent().unwrap()).unwrap();
+        crate::scaffold::write_artifact(
+            &scaffold,
+            &root.path().join(crate::scaffold::DEFAULT_OUTPUT),
+        )
+        .unwrap();
+        fs::write(&elements, scaffold.to_semantic_jsonl().unwrap()).unwrap();
+        let project_id = scaffold
+            .semantic_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.applicability.project_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let before = fs::read(&elements).unwrap();
+
+        let applicability = ApplicabilityContext {
+            project_id,
+            ..serde_json::from_value(json!({"project_id": "project:test"})).unwrap()
+        };
+        let current_before = crate::v8_reconciliation::repository_current_observed_state(
+            root.path(),
+            &applicability,
+        )
+        .unwrap();
+        assert_eq!(
+            current_before.coverage,
+            elements_schema::ObservationCoverage::Partial
+        );
+        assert!(current_before.snapshot.is_some());
+        fs::write(
+            root.path().join("src/service.go"),
+            "package service\n\ntype Service struct{}\n\n// changed after scaffold\n",
+        )
+        .unwrap();
+        let current = crate::v8_reconciliation::repository_current_observed_state(
+            root.path(),
+            &applicability,
+        )
+        .unwrap();
+        assert_eq!(
+            current.coverage,
+            elements_schema::ObservationCoverage::Stale
+        );
+        let response = resolve_batch(
+            root.path(),
+            &WorkingIntentBatchRequest {
+                applicability,
+                observed: None,
+                observation: Some(WorkingIntentObservationSelector {
+                    source: WorkingIntentObservationSource::RepositoryCurrent,
+                }),
+                options: V8ResolutionOptions::default(),
+                page: V8BatchPageRequest::default(),
+                view: WorkingIntentViewRequest::default(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(response.response.counts.total, 1);
+        assert_eq!(response.response.results[0].finding, V8Finding::Unknown);
+        assert_eq!(fs::read(elements).unwrap(), before);
+    }
+
+    #[test]
+    fn observation_selector_is_closed_and_cannot_be_combined_with_explicit_state() {
+        let selector: WorkingIntentObservationSelector =
+            serde_json::from_value(json!({"source": "repository_current"})).unwrap();
+        assert_eq!(
+            selector,
+            WorkingIntentObservationSelector {
+                source: WorkingIntentObservationSource::RepositoryCurrent,
+            }
+        );
+        assert!(
+            serde_json::from_value::<WorkingIntentObservationSelector>(json!({
+                "source": "repository_current",
+                "refresh": true
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -588,7 +767,8 @@ mod tests {
                 intent_element_id: V6Identity::new("intent:service").unwrap(),
                 applicability: serde_json::from_value(json!({"project_id": "project:test"}))
                     .unwrap(),
-                observed: V8ObservedState::complete(Vec::new()),
+                observed: Some(V8ObservedState::complete(Vec::new())),
+                observation: None,
                 options: V8ResolutionOptions::default(),
                 view: WorkingIntentViewRequest::default(),
             },
