@@ -127,7 +127,7 @@
     "Page": ["revision", "items", "next_page_token?", "truncated"],
     "ResponseError": ["code", "message", "data?"],
     "ErrorData": ["kind", "retryable", "details?"],
-    "OpenParams": ["input", "annotations?"], "OpenResult": ["session_id", "revision"],
+    "OpenParams": ["input", "annotations?"], "OpenResult": ["session_id", "revision", "project_id?"],
     "ViewParams": ["session_id", "revision?", "scope?", "kinds?", "path_prefix?", "language?", "is_test?", "is_generated?", "layer?", "in_cycle?", "package?", "tags?", "page_token?", "page_size?"],
     "HierarchyParams": ["ViewParams", "parent_id?"],
     "PlanHierarchyParams": ["session_id", "revision?", "parent_id?", "lifecycle?", "specificity?", "actionable_only?", "repository?", "branch?", "profile?", "environment?", "page_token?", "page_size?"],

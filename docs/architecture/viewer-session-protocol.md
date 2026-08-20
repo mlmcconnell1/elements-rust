@@ -175,7 +175,7 @@ retryable `stale_state` instead of mixing pages. `bead_refs` are explicitly
 causal change metadata only; they never become architecture evidence or imply
 completion.
 
-After initialization, `session/open` loads an input and returns an opaque session ID and monotonically increasing revision. Read responses include the revision that produced them. Refresh and other mutations publish `session/revision`; `session/invalidated` tells the viewer to discard cached data. A request that requires a current view may carry a revision and receives `revision_conflict` when stale.
+After initialization, `session/open` loads an input and returns an opaque session ID, a monotonically increasing revision, and the optional stable `project_id` read from repository metadata. The server never derives project identity from a path or Git state. Read responses include the revision that produced them. Refresh and other mutations publish `session/revision`; `session/invalidated` tells the viewer to discard cached data. A request that requires a current view may carry a revision and receives `revision_conflict` when stale.
 
 Long lists use `page_size` and an opaque `page_token`, returning `items`, `revision`, and optional `next_page_token`. Tokens are scoped to the request, session, and revision and become invalid after revision changes.
 

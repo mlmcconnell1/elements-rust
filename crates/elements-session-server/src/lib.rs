@@ -12,6 +12,7 @@ use std::{
 use elements_app::{
     DatasetContext, MachineError,
     change_ledger::{self, DEFAULT_CHANGE_LEDGER},
+    change_provider::{self, DEFAULT_PROJECT_METADATA},
     freshness::{FreshnessOptions, assess},
     intent_migration,
     operation_registry::{self, OperationId, Transport},
@@ -2855,6 +2856,15 @@ impl<W: Write, P: Write> Server<W, P> {
             DatasetContext::load(Some(Path::new(&params.input)), &self.working_directory)
         }
         .map_err(machine_io)?;
+        let project_id = context
+            .repository_root
+            .as_ref()
+            .map(|root| root.join(DEFAULT_PROJECT_METADATA))
+            .filter(|path| path.exists())
+            .map(|path| change_provider::load_project_metadata(&path))
+            .transpose()
+            .map_err(machine_io)?
+            .map(|metadata| metadata.project_id().as_str().to_owned());
         self.context = Some(context);
         self.native_v6_cache = None;
         self.conventional_session = conventional;
@@ -2866,6 +2876,7 @@ impl<W: Write, P: Write> Server<W, P> {
             serde_json::to_value(OpenResult {
                 session_id: id.clone(),
                 revision: self.revision,
+                project_id,
             })
             .map_err(io::Error::other)?,
         )?;
@@ -4298,9 +4309,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One session proves metadata identity, current observation, and read-only behavior.
     fn working_intent_session_resolves_against_repository_current_observation() {
         let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".elements")).unwrap();
         fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(
+            root.path().join(DEFAULT_PROJECT_METADATA),
+            r#"{"schema_version":"elements.project/1.0","provider":"elements","project_id":"project:repository-current"}"#,
+        )
+        .unwrap();
         fs::write(
             root.path().join("src/service.go"),
             "package service\n\ntype Service struct{}\n",
@@ -4407,6 +4425,10 @@ mod tests {
                 .find(|message| message.id == Some(RequestId::Number(id)))
                 .unwrap()
         };
+        assert_eq!(
+            reply(2).result.as_ref().unwrap()["project_id"],
+            "project:repository-current"
+        );
         assert!(reply(3).error.is_none());
         assert!(
             reply(3).result.as_ref().unwrap()["data"]["view"]["elements"]

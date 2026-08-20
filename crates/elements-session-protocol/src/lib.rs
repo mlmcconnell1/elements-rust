@@ -650,6 +650,8 @@ pub struct RetainedCheckpointListResult {
 pub struct OpenResult {
     pub session_id: String,
     pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
