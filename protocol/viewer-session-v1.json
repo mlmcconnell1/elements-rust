@@ -42,13 +42,8 @@
     "analysis/hotspots": {"params": "ViewParams", "result": "ViewResult"},
     "analysis/layers": {"params": "ViewParams", "result": "ViewResult"},
     "analysis/impact": {"params": "ImpactQueryParams", "result": "ImpactProjectionResult"},
-    "analysis/reconcile": {"params": "AnalysisParams", "result": "ReconciliationProjectionResult"},
     "analysis/planMigrationAudit": {"params": "PlanMigrationAuditParams", "result": "PlanMigrationAuditResult"},
-    "workflow/proposeArchitecture": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
-    "workflow/reviewArchitectureProposal": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
-    "workflow/reconcile": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "workflow/explainViolation": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
-    "workflow/showLens": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "view/provenance": {"params": "ProvenanceParams", "result": "Page<ViewItem>"},
     "session/refresh": {"params": "RefreshParams", "result": "ViewResult"},
     "$/cancelRequest": {"params": "CancelParams", "notification": true},
@@ -73,8 +68,8 @@
     },
     "v6_workflows": {
       "since_version": {"major": 1, "minor": 2},
-      "methods": ["workflow/proposeArchitecture", "workflow/reviewArchitectureProposal", "workflow/reconcile", "workflow/explainViolation", "workflow/showLens"],
-      "capabilities": ["workflows_v6.propose_architecture", "workflows_v6.review_architecture_proposal", "workflows_v6.reconcile", "workflows_v6.explain_violation", "workflows_v6.show_lens"],
+      "methods": ["workflow/explainViolation"],
+      "capabilities": ["workflows_v6.explain_violation"],
       "when_unavailable": "method_not_found:unsupported_protocol_method"
     },
     "specification_8_working_intent": {
@@ -98,7 +93,7 @@
     "InitializeResult": ["protocol_name", "negotiated_version", "server", "capabilities"],
     "ClientCapabilities": ["progress_events?", "invalidation_events?", "progressive_hierarchy?"],
     "ServerCapabilities": ["cancellation?", "pagination?", "refresh?", "impact?", "freshness?", "reconciliation?", "progressive_hierarchy?", "planned_architecture?", "planned_architecture_v5?", "element_change_history?", "plan_migration_audit?", "native_v6_records?", "relationship_registry_v6?", "observation_coverage_v6?", "correspondence_v6?", "reconciliation_v6?", "migration_v6?", "change_anchors_v3?", "lenses_v6?", "projection_contracts?", "workflows_v6?", "structural_registry_version?", "structural_operations?"],
-    "V6WorkflowCapabilities": ["propose_architecture?", "review_architecture_proposal?", "reconcile?", "explain_violation?", "show_lens?"],
+    "V6WorkflowCapabilities": ["explain_violation?"],
     "StructuralOperationCapability": ["operation_id", "application_service", "input_contract", "output_contract", "mutability", "maximum_items?", "maximum_bytes?", "supports_continuation", "freshness", "evidence", "canonical_transport", "aliases?"],
     "StructuralOperationAlias": ["name", "hidden", "deprecated"],
     "V6WorkflowParams": ["session_id", "revision?", "request", "v6_records?", "change_records?"],
@@ -177,7 +172,6 @@
     "FreshnessReason": ["code", "message", "related_ids?"], "RefreshAction": ["code", "command", "reason"],
     "SearchProjectionResult": ["revision", "data", "next_page_token?", "truncated"], "FiltersProjectionResult": ["revision", "data"],
     "ReconciliationFinding": ["id", "state", "category", "intent_id?", "message", "reason?", "planned_ids?", "observed_ids?", "enforcement?", "evidence"],
-    "ReconciliationProjectionResult": ["revision", "status", "intent_path", "findings", "items", "total_findings", "next_page_token?", "truncated"],
     "ImpactQueryParams": ["session_id", "revision?", "mode?", "base_ref?", "head_ref?", "max_depth?"],
     "ImpactProjectionResult": ["revision", "data"], "RefreshResult": ["revision", "fresh", "freshness", "report"]
   },

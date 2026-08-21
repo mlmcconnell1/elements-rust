@@ -1874,13 +1874,8 @@ mod tests {
             method::LAYERS,
             method::REFRESH,
             method::IMPACT,
-            method::RECONCILE,
             method::PLAN_MIGRATION_AUDIT,
-            method::V6_PROPOSE_ARCHITECTURE,
-            method::V6_REVIEW_ARCHITECTURE_PROPOSAL,
-            method::V6_RECONCILE,
             method::V6_EXPLAIN_VIOLATION,
-            method::V6_SHOW_LENS,
             method::PROVENANCE,
             method::CANCEL,
             method::SHUTDOWN,
@@ -1959,11 +1954,8 @@ mod tests {
             serde_json::json!({"major": 1, "minor": 2})
         );
         assert_eq!(
-            contract["capability_contracts"]["v6_workflows"]["methods"]
-                .as_array()
-                .unwrap()
-                .len(),
-            5
+            contract["capability_contracts"]["v6_workflows"]["methods"],
+            serde_json::json!([method::V6_EXPLAIN_VIOLATION])
         );
     }
 
