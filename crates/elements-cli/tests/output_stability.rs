@@ -127,8 +127,8 @@ fn enrich_is_a_first_class_command_with_complete_help() {
             && line.contains("Author, inspect, and validate semantic annotations")
     }));
     for command in [
-        "assertion",
-        "relationship",
+        "intent",
+        "correspondence",
         "batch-plan",
         "batch-approve",
         "batch-apply",

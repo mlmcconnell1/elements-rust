@@ -854,9 +854,11 @@ enum PrimaryCommand {
     Impact(PrimaryImpactCli),
     /// Evaluate current source through retained identity without writing a scaffold.
     Current(PrimaryCurrentCli),
-    /// List and inspect native architecture assertions.
+    /// List and inspect retained architecture assertions.
+    #[command(hide = true)]
     Assertion(PrimaryAssertionCli),
     /// List native relationship-type definitions.
+    #[command(hide = true)]
     Relationship(PrimaryRelationshipCli),
     /// Discover and author reviewed planned-to-observed correspondence.
     Correspondence(PrimaryCorrespondenceCli),
@@ -875,42 +877,55 @@ enum PrimaryCommand {
     ///
     /// The default authority is canonical retained checkpoint history. --from
     /// selects one isolated ephemeral bundle; authorities are never merged.
+    #[command(hide = true)]
     Explain(PrimaryExplainCli),
     /// Preview a bounded atomic proposed-intent addition.
     ///
     /// Planning is write-free and is not authorization. This workflow has no
     /// Elements approval record; obtain required external authorization before apply.
+    #[command(hide = true)]
     IntentAdditionPlan(PrimaryPlanCli),
     /// Apply one exact atomic proposed-intent addition plan.
     ///
     /// Applies only the exact digest-bound plan. Assertions remain proposed;
     /// lifecycle acceptance is a separate decision.
+    #[command(hide = true)]
     IntentAdditionApply(PrimaryAtomicApplyCli),
     /// Preview a bounded atomic intent withdrawal and correspondence clearing.
     ///
     /// Planning is write-free and is not authorization. This workflow has no
     /// Elements approval record; obtain required external authorization before apply.
+    #[command(hide = true)]
     IntentWithdrawalPlan(PrimaryWithdrawalPlanCli),
     /// Apply one exact atomic intent withdrawal plan.
     ///
     /// Applies only the exact digest-bound plan, including mandatory derived
     /// clearing of selected primary correspondences.
+    #[command(hide = true)]
     IntentWithdrawalApply(PrimaryAtomicApplyCli),
     /// Preview adding a semantic root to a rootless intent set.
+    #[command(hide = true)]
     IntentSetAddRootPlan(PrimaryAtomicApplyCli),
     /// Preview replacing the complete active rooted intent set.
+    #[command(hide = true)]
     IntentSetReplacePlan(PrimaryAtomicApplyCli),
     /// Derive and package a complete as-built baseline for reviewed atomic bootstrap.
+    #[command(hide = true)]
     AsBuiltBootstrapPlan(PrimaryAtomicApplyCli),
     /// Project accepted as-built basis provenance against current observations.
+    #[command(hide = true)]
     AsBuiltProjection(PrimaryReadCli),
     /// Retain an exact intent-set transaction plan for review.
+    #[command(hide = true)]
     IntentSetTransactionPlan(PrimaryAtomicApplyCli),
     /// Record an attributable decision for a retained intent-set transaction.
+    #[command(hide = true)]
     IntentSetTransactionApprove(PrimaryAtomicApplyCli),
     /// Apply an accepted retained intent-set transaction atomically.
+    #[command(hide = true)]
     IntentSetTransactionApply(PrimaryAtomicApplyCli),
     /// Discover retained reconciliation checkpoint history.
+    #[command(hide = true)]
     Checkpoint(PrimaryCheckpointCli),
     /// Extract deterministic architecture facts from a repository.
     Scaffold(ScaffoldCli),
@@ -1191,32 +1206,44 @@ struct PrimaryCorrespondenceCli {
 #[derive(Clone, Debug, Subcommand)]
 enum PrimaryCorrespondenceCommand {
     /// List bounded observed candidates without selecting a counterpart.
+    #[command(hide = true)]
     Candidates(PrimaryCorrespondenceCandidatesCli),
     /// Propose read-only intent placement candidates from current reviewed correspondences.
+    #[command(hide = true)]
     ContainmentPlan(PrimaryContainmentPlanCli),
     /// Build a validated v7 planned-correspondence revision from exact paths and IDs.
+    #[command(hide = true)]
     PlannedTemplate(Box<PrimaryPlannedCorrespondenceTemplateCli>),
     /// Resolve one planned correspondence against current observations without writing.
+    #[command(hide = true)]
     ResolvePlanned(PrimaryCorrespondenceResolvePlannedCli),
     /// Resolve one current or pinned working-intent element without requiring acceptance.
     Resolve(PrimaryWorkingIntentRequestCli),
     /// Resolve the selected working-intent view in a bounded batch.
     ResolveBatch(PrimaryWorkingIntentRequestCli),
     /// Resolve every current retained planned correspondence in one bounded batch.
+    #[command(hide = true)]
     ResolvePlannedBatch(PrimaryCorrespondenceResolvePlannedBatchCli),
     /// Build and optionally retain an exact append plan for a reviewed v7 revision.
+    #[command(hide = true)]
     PlanPlanned(PrimaryPlannedCorrespondencePlanCli),
     /// Record an attributable decision for a retained reviewed v7 revision plan.
+    #[command(hide = true)]
     ApprovePlanned(PrimaryPlannedCorrespondenceApproveCli),
     /// Apply an accepted retained reviewed v7 revision plan.
+    #[command(hide = true)]
     ApplyPlanned(PrimaryPlannedCorrespondenceApplyCli),
     /// Build and optionally retain an exact append plan from a correspondence record.
+    #[command(hide = true)]
     Plan(PrimaryCorrespondencePlanCli),
     /// Build and optionally retain a replacement plan anchored to an existing revision.
+    #[command(hide = true)]
     Supersede(PrimaryCorrespondencePlanCli),
     /// Record an attributable accept, reject, or defer decision for a retained plan.
+    #[command(hide = true)]
     Approve(PrimaryCorrespondenceApproveCli),
     /// Apply an accepted retained plan with exact compare-and-set validation.
+    #[command(hide = true)]
     Apply(PrimaryCorrespondenceApplyCli),
 }
 
@@ -8904,6 +8931,8 @@ pub fn main() -> ExitCode {
 mod tests {
     use std::fs;
 
+    use clap::CommandFactory;
+
     use super::*;
 
     fn change_record(id: &str) -> String {
@@ -10760,7 +10789,7 @@ mod tests {
     }
 
     #[test]
-    fn intent_set_transaction_commands_are_parseable() {
+    fn superseded_intent_routes_remain_explicitly_parseable() {
         for command in [
             "intent-set-add-root-plan",
             "intent-set-replace-plan",
@@ -10775,6 +10804,72 @@ mod tests {
             );
         }
         assert!(PrimaryCli::try_parse_from(["elr", "as-built-projection"]).is_ok());
+    }
+
+    #[test]
+    fn primary_help_hides_superseded_routes_but_keeps_native_v8_entry_points() {
+        let help = PrimaryCli::command().render_help().to_string();
+        let lists_command = |text: &str, command: &str| {
+            text.lines().any(|line| {
+                line.strip_prefix("  ")
+                    .and_then(|line| line.split_whitespace().next())
+                    == Some(command)
+            })
+        };
+        for command in [
+            "assertion",
+            "relationship",
+            "intent-addition-plan",
+            "intent-withdrawal-plan",
+            "intent-set-add-root-plan",
+            "as-built-bootstrap-plan",
+            "as-built-projection",
+            "intent-set-transaction-plan",
+            "checkpoint",
+            "explain",
+        ] {
+            assert!(
+                !lists_command(&help, command),
+                "superseded route leaked into help: {command}"
+            );
+        }
+        for command in ["capabilities", "intent", "correspondence", "reconcile"] {
+            assert!(
+                lists_command(&help, command),
+                "native route missing from help: {command}"
+            );
+        }
+
+        let correspondence_help = PrimaryCli::command()
+            .find_subcommand_mut("correspondence")
+            .expect("correspondence command")
+            .render_help()
+            .to_string();
+        for command in [
+            "candidates",
+            "containment-plan",
+            "planned-template",
+            "resolve-planned",
+            "resolve-planned-batch",
+            "plan-planned",
+            "approve-planned",
+            "apply-planned",
+            "plan",
+            "supersede",
+            "approve",
+            "apply",
+        ] {
+            assert!(
+                !lists_command(&correspondence_help, command),
+                "superseded correspondence route leaked into help: {command}"
+            );
+        }
+        for command in ["resolve", "resolve-batch"] {
+            assert!(
+                lists_command(&correspondence_help, command),
+                "native correspondence route missing from help: {command}"
+            );
+        }
     }
 
     #[test]
@@ -12242,9 +12337,10 @@ mod tests {
             "layers",
             "impact",
             "enrich",
+            "intent",
+            "correspondence",
             "plan",
             "reconcile",
-            "explain",
             "scaffold",
             "approve",
             "apply",
