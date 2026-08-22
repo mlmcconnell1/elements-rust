@@ -331,6 +331,53 @@ pub enum ApplicationService {
     WorkingIntentWorkflow,
 }
 
+/// Whether an operation belongs to the native v8 surface or an explicit
+/// retained-authority compatibility surface.
+#[must_use]
+pub const fn legacy_only_operation(id: OperationId) -> bool {
+    matches!(
+        id,
+        OperationId::ArchitectureAssertionList
+            | OperationId::ArchitectureAssertionShow
+            | OperationId::ArchitectureCorrespondenceApply
+            | OperationId::ArchitectureCorrespondenceApprove
+            | OperationId::ArchitectureCorrespondenceCandidates
+            | OperationId::ArchitectureCorrespondenceList
+            | OperationId::ArchitectureCorrespondencePlan
+            | OperationId::ArchitectureCorrespondenceResolvePlanned
+            | OperationId::ArchitectureCorrespondenceResolvePlannedBatch
+            | OperationId::ArchitectureCorrespondenceSupersede
+            | OperationId::ArchitectureExplain
+            | OperationId::ArchitectureIntentAdditionApply
+            | OperationId::ArchitectureIntentAdditionPlan
+            | OperationId::ArchitectureAsBuiltBootstrapPlan
+            | OperationId::ArchitectureAsBuiltProjection
+            | OperationId::ArchitectureIntentSetAddRootPlan
+            | OperationId::ArchitectureIntentSetReplacePlan
+            | OperationId::ArchitectureIntentSetTransactionApply
+            | OperationId::ArchitectureIntentSetTransactionApprove
+            | OperationId::ArchitectureIntentSetTransactionPlan
+            | OperationId::ArchitectureIntentWithdrawalApply
+            | OperationId::ArchitectureIntentWithdrawalCandidates
+            | OperationId::ArchitectureIntentWithdrawalPlan
+            | OperationId::ArchitectureLensList
+            | OperationId::ArchitectureMutationApply
+            | OperationId::ArchitectureMutationApprove
+            | OperationId::ArchitectureMutationPlan
+            | OperationId::ArchitectureMutationBatchApply
+            | OperationId::ArchitectureMutationBatchApprove
+            | OperationId::ArchitectureMutationBatchPlan
+            | OperationId::ArchitectureObservationCoverageList
+            | OperationId::ArchitecturePlannedCorrespondenceApply
+            | OperationId::ArchitecturePlannedCorrespondenceApprove
+            | OperationId::ArchitecturePlannedCorrespondencePlan
+            | OperationId::ArchitecturePlannedCorrespondenceTemplate
+            | OperationId::ArchitectureReconciliationCheckpointList
+            | OperationId::ArchitectureReconciliationList
+            | OperationId::ArchitectureRelationshipList
+    )
+}
+
 impl ApplicationService {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -578,6 +625,7 @@ pub struct CapabilityDiscoveryBounds {
 pub struct CapabilityDiscoveryOperation {
     pub operation_id: &'static str,
     pub application_service: &'static str,
+    pub legacy_only: bool,
     pub input_schema: &'static str,
     pub output_schema: &'static str,
     pub mutability: MutabilityClass,
@@ -1836,7 +1884,10 @@ pub fn capability_document_for(
         Some(operation_id) => vec![operation(operation_id).ok_or_else(|| {
             format!("unknown canonical operation {operation_id:?}; use elr capabilities")
         })?],
-        None => OPERATIONS.iter().collect::<Vec<_>>(),
+        None => OPERATIONS
+            .iter()
+            .filter(|descriptor| !legacy_only_operation(descriptor.id))
+            .collect::<Vec<_>>(),
     };
     let include_expert_transport = detail == CapabilityDetailMode::Expert;
     let operations = selected_operations
@@ -1844,6 +1895,7 @@ pub fn capability_document_for(
         .map(|descriptor| CapabilityDiscoveryOperation {
             operation_id: descriptor.id.as_str(),
             application_service: descriptor.application_service.as_str(),
+            legacy_only: legacy_only_operation(descriptor.id),
             input_schema: descriptor.input_contract.as_str(),
             output_schema: descriptor.output_contract.as_str(),
             mutability: descriptor.mutability,
@@ -1926,7 +1978,10 @@ pub fn capability_document_for(
         requested_detail: detail,
         supported_detail_modes,
         bounds: CapabilityDiscoveryBounds {
-            maximum_operations: OPERATIONS.len(),
+            maximum_operations: OPERATIONS
+                .iter()
+                .filter(|descriptor| !legacy_only_operation(descriptor.id))
+                .count(),
             maximum_output_bytes: MAX_CAPABILITY_DISCOVERY_BYTES,
         },
         schema_manifests: vec![elements_schema::v8_schema_manifest()],
@@ -2263,6 +2318,12 @@ pub fn capability_document_for(
         lifecycle_policy: elements_core::planned_assertions::assertion_lifecycle_policy_capability(
         ),
     };
+    document.recipes.retain(|recipe| {
+        recipe.steps.iter().all(|step| {
+            operation(step.operation_id)
+                .is_some_and(|descriptor| !legacy_only_operation(descriptor.id))
+        })
+    });
     validate_recipes(&document.recipes)?;
     if let Some(recipe_id) = recipe_id {
         document
@@ -2667,17 +2728,27 @@ mod tests {
             document.schema_manifests[0],
             elements_schema::v8_schema_manifest()
         );
-        assert_eq!(document.operations.len(), operations().len());
+        let active_operations = operations()
+            .iter()
+            .filter(|operation| !legacy_only_operation(operation.id))
+            .collect::<Vec<_>>();
+        assert_eq!(document.operations.len(), active_operations.len());
         assert_eq!(
             document
                 .operations
                 .iter()
                 .map(|operation| operation.operation_id)
                 .collect::<Vec<_>>(),
-            operations()
+            active_operations
                 .iter()
                 .map(|operation| operation.id.as_str())
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            document
+                .operations
+                .iter()
+                .all(|operation| !operation.legacy_only)
         );
         assert!(document.operations.iter().all(|operation| {
             operation.detail_modes
@@ -2805,100 +2876,44 @@ mod tests {
     }
 
     #[test]
-    fn expert_capabilities_expose_the_brownfield_recipe_and_record_contract() {
+    fn expert_capabilities_expose_native_v8_and_explicit_legacy_surfaces() {
         let document = capability_document(CapabilityDetailMode::Expert);
         let wire = serde_json::to_value(&document).unwrap();
-        let correspondence_plan = wire["operations"]
+        let resolve_batch = wire["operations"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|operation| operation["operation_id"] == "architecture.correspondence.plan")
-            .expect("correspondence plan must be discoverable");
-        assert_eq!(
-            correspondence_plan["contract"]["schema_version"],
-            "elements.correspondence/2.0"
-        );
-        assert_eq!(
-            correspondence_plan["contract"]["examples"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3
-        );
-        for operation in [
-            "architecture.correspondence.candidates",
-            "architecture.correspondence.plan",
-            "architecture.correspondence.resolve_planned_batch",
-            "architecture.correspondence.supersede",
-            "architecture.correspondence.approve",
-            "architecture.correspondence.apply",
-        ] {
-            let descriptor = wire["operations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|candidate| candidate["operation_id"] == operation)
-                .expect("correspondence operation must be advertised");
-            assert_eq!(descriptor["routes"][0]["transport"], "direct_cli");
-            assert_eq!(descriptor["routes"][0]["route"], "correspondence");
-        }
-        let recipe = &wire["recipes"][0];
-        assert_eq!(
-            recipe["recipe_id"],
-            "brownfield.intent-correspondence-review"
-        );
-        assert_eq!(recipe["steps"].as_array().unwrap().len(), 7);
+            .find(|operation| {
+                operation["operation_id"] == "architecture.correspondence.resolve_batch"
+            })
+            .expect("native v8 correspondence operation must be discoverable");
+        assert_eq!(resolve_batch["legacy_only"], false);
+        assert_eq!(resolve_batch["routes"][0]["route"], "correspondence");
         assert!(
-            recipe["decision_boundaries"]
+            wire["operations"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|boundary| boundary
-                    == "accepting intent does not implicitly apply correspondence")
+                .all(|operation| operation["legacy_only"] == false)
         );
+        let legacy = capability_document_for(
+            CapabilityDetailMode::Expert,
+            Some("architecture.planned_correspondence.template"),
+            None,
+        )
+        .unwrap();
+        let legacy_wire = serde_json::to_value(legacy).unwrap();
+        assert_eq!(legacy_wire["operations"][0]["legacy_only"], true);
         assert_eq!(
-            wire["recipes"][1]["recipe_id"],
-            "brownfield.correspondence-supersession"
+            legacy_wire["operations"][0]["operation_id"],
+            "architecture.planned_correspondence.template"
+        );
+        assert_eq!(wire["recipes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            wire["recipes"][0]["recipe_id"],
+            "working-intent.live-correspondence"
         );
         assert!(document.encoded_size().unwrap() <= MAX_CAPABILITY_DISCOVERY_BYTES);
-        for operation_id in [
-            "architecture.intent.addition.plan",
-            "architecture.intent.addition.apply",
-            "architecture.intent.withdrawal.plan",
-            "architecture.intent.withdrawal.apply",
-        ] {
-            let operation = wire["operations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|operation| operation["operation_id"] == operation_id)
-                .unwrap();
-            let expected_items = if operation_id.contains("withdrawal") {
-                256
-            } else {
-                crate::atomic_intent_addition::ATOMIC_INTENT_ADDITION_MAX_ITEMS
-            };
-            assert_eq!(operation["bounds"]["maximum_items"], expected_items);
-            assert_eq!(operation["bounds"]["supports_continuation"], false);
-            assert_eq!(
-                operation["contract"]["examples"].as_array().unwrap().len(),
-                1
-            );
-            assert_eq!(
-                operation["contract"]["authorization"]["planning_is_write_free_and_not_authorization"],
-                true
-            );
-        }
-        let recipe_ids = wire["recipes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|recipe| recipe["recipe_id"].as_str().unwrap())
-            .collect::<Vec<_>>();
-        assert!(recipe_ids.contains(&"atomic.proposed-intent-addition"));
-        assert!(recipe_ids.contains(&"atomic.intent-withdrawal"));
-        assert!(recipe_ids.contains(&"atomic.intent-set-transaction-review"));
-        assert!(recipe_ids.contains(&"brownfield.planned-correspondence-batch-check"));
     }
 
     #[test]
@@ -2915,47 +2930,47 @@ mod tests {
 
         let targeted = capability_document_for(
             CapabilityDetailMode::Targeted,
-            Some("architecture.mutation.plan"),
+            Some("architecture.intent.view"),
             None,
         )
         .unwrap();
         assert_eq!(targeted.operations.len(), 1);
         assert_eq!(
             targeted.operations[0].operation_id,
-            "architecture.mutation.plan"
+            "architecture.intent.view"
         );
         assert!(targeted.operations[0].routes.is_empty());
         assert!(targeted.operations[0].compatibility_aliases.is_empty());
         let targeted_wire = serde_json::to_value(&targeted).unwrap();
         assert_eq!(
-            targeted_wire["operations"][0]["contract"]["schema_version"],
-            "elements.architecture.mutation-plan.request/1.0"
+            targeted_wire["operations"][0]["operation_id"],
+            "architecture.intent.view"
         );
 
         let expert = capability_document_for(
             CapabilityDetailMode::Expert,
-            Some("architecture.mutation.plan"),
+            Some("architecture.intent.view"),
             None,
         )
         .unwrap();
         assert!(!expert.operations[0].routes.is_empty());
-        assert!(!expert.operations[0].compatibility_aliases.is_empty());
+        assert!(expert.operations[0].compatibility_aliases.is_empty());
         let expert_wire = serde_json::to_value(&expert).unwrap();
         assert_eq!(
-            expert_wire["operations"][0]["contract"]["schema_version"],
-            "elements.architecture.mutation-plan.request/1.0"
+            expert_wire["operations"][0]["operation_id"],
+            "architecture.intent.view"
         );
 
         let recipe = capability_document_for(
             CapabilityDetailMode::Concise,
             None,
-            Some("atomic.proposed-intent-addition"),
+            Some("working-intent.live-correspondence"),
         )
         .unwrap();
         assert_eq!(recipe.recipes.len(), 1);
         assert_eq!(
             recipe.recipes[0].recipe_id,
-            "atomic.proposed-intent-addition"
+            "working-intent.live-correspondence"
         );
 
         assert!(

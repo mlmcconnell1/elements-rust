@@ -204,10 +204,11 @@ pub fn capabilities() -> Vec<RosettaOperationCapability> {
         .iter()
         .filter_map(|id| operation_registry::operation(id.as_str()))
         .filter(|descriptor| {
-            descriptor
-                .transports
-                .iter()
-                .any(|binding| binding.transport == Transport::Provider)
+            !operation_registry::legacy_only_operation(descriptor.id)
+                && descriptor
+                    .transports
+                    .iter()
+                    .any(|binding| binding.transport == Transport::Provider)
         })
         .map(|descriptor| RosettaOperationCapability {
             operation_id: descriptor.id.as_str(),
@@ -1210,7 +1211,7 @@ mod tests {
             "contract_version": "elements.rosetta-structural-provider/1.0",
             "requested_operations": [
                 "structural.node",
-                "architecture.assertion.list",
+                "architecture.intent.view",
                 "change.inspect"
             ]
         }))

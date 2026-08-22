@@ -153,6 +153,7 @@ fn session_dispatch_method(name: &str) -> &str {
 fn structural_operation_capabilities() -> Vec<StructuralOperationCapability> {
     operation_registry::operations()
         .iter()
+        .filter(|operation| !operation_registry::legacy_only_operation(operation.id))
         .filter_map(|operation| {
             canonical_session_dispatch(operation.id)?;
             let binding = operation
@@ -4635,7 +4636,10 @@ mod tests {
             structural_operations.len(),
             operation_registry::operations()
                 .iter()
-                .filter(|operation| canonical_session_dispatch(operation.id).is_some())
+                .filter(|operation| {
+                    !operation_registry::legacy_only_operation(operation.id)
+                        && canonical_session_dispatch(operation.id).is_some()
+                })
                 .count()
         );
         let node = structural_operations
@@ -4675,13 +4679,6 @@ mod tests {
             "architecture.intent.accept",
             "architecture.correspondence.resolve",
             "architecture.correspondence.resolve_batch",
-            "architecture.intent_set.add_root.plan",
-            "architecture.intent_set.replace.plan",
-            "architecture.as_built.bootstrap.plan",
-            "architecture.as_built.projection",
-            "architecture.intent_set.transaction.plan",
-            "architecture.intent_set.transaction.approve",
-            "architecture.intent_set.transaction.apply",
         ] {
             assert!(structural_operations.iter().any(|operation| {
                 operation["operation_id"] == operation_id

@@ -625,14 +625,13 @@ fn accepted_architecture_decision_refresh_reconciliation_and_storage_audit_are_d
 
 #[test]
 #[allow(clippy::too_many_lines)] // Keep one compatibility fixture across every v6 provider view.
-fn rosetta_compatibility_and_v6_projections_retain_parallel_read_authority() {
+fn rosetta_exposes_native_v8_while_v6_projection_remains_explicit() {
     let (_root, context) = manual_context();
     let fixture = v6_fixture();
     let negotiation = negotiate(&RosettaNegotiationRequest {
         contract_version: ROSETTA_PROVIDER_CONTRACT_VERSION.into(),
         requested_operations: vec![
-            "architecture.assertion.list".into(),
-            "architecture.reconciliation.list".into(),
+            "architecture.intent.view".into(),
             "change.inspect".into(),
             "structural.node".into(),
         ],
@@ -655,41 +654,6 @@ fn rosetta_compatibility_and_v6_projections_retain_parallel_read_authority() {
         change_records: Some(&fixture.change_records),
         retained_checkpoint_source: None,
     };
-    let accepted = provider_request(
-        &json!({
-            "operation": "architecture.assertion.list",
-            "applicability": {
-                "project_id": "project:test",
-                "semantic_plane": "semantic"
-            }
-        }),
-        StructuralDetail::Evidence,
-    );
-    let accepted = rosetta(dataset, &accepted);
-    let assertions = accepted.output.unwrap().result["items"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert!(!assertions.is_empty());
-    assert!(assertions.iter().all(|item| {
-        item["kind"] == "planned_assertion" && item["value"]["lifecycle"] == "accepted"
-    }));
-
-    let reconciliations = rosetta(
-        dataset,
-        &provider_request(
-            &json!({"operation":"architecture.reconciliation.list"}),
-            StructuralDetail::Evidence,
-        ),
-    );
-    assert!(
-        reconciliations.output.unwrap().result["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["kind"] == "reconciliation")
-    );
-
     let changes = rosetta(
         dataset,
         &provider_request(

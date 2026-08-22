@@ -8987,17 +8987,53 @@ mod tests {
             ("architecture.correspondence.approve", "approve"),
             ("architecture.correspondence.apply", "apply"),
         ] {
-            let route = &operations
-                .iter()
-                .find(|operation| operation["operation_id"] == operation_id)
-                .unwrap()["routes"][0];
+            assert!(
+                !operations
+                    .iter()
+                    .any(|operation| operation["operation_id"] == operation_id)
+            );
+            stdout.clear();
+            assert_eq!(
+                run_from(
+                    [
+                        "x",
+                        "capabilities",
+                        "--detail",
+                        "expert",
+                        "--operation",
+                        operation_id,
+                    ],
+                    root.path(),
+                    &mut stdout,
+                    &mut stderr,
+                ),
+                ExitStatus::Success
+            );
+            let selected: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(selected["operations"][0]["legacy_only"], true);
+            let route = &selected["operations"][0]["routes"][0];
             assert_eq!(route["route"], "correspondence");
             assert_eq!(route["selector"], selector);
         }
-        let contract = &operations
-            .iter()
-            .find(|operation| operation["operation_id"] == "architecture.correspondence.plan")
-            .unwrap()["contract"];
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "capabilities",
+                    "--detail",
+                    "expert",
+                    "--operation",
+                    "architecture.correspondence.plan",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let explicit_plan: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let contract = &explicit_plan["operations"][0]["contract"];
         let resolved = contract["examples"]
             .as_array()
             .unwrap()
@@ -9389,7 +9425,12 @@ mod tests {
         let operations = capabilities["operations"].as_array().unwrap();
         assert_eq!(
             operations.len(),
-            arch_app::operation_registry::operations().len()
+            arch_app::operation_registry::operations()
+                .iter()
+                .filter(|operation| {
+                    !arch_app::operation_registry::legacy_only_operation(operation.id)
+                })
+                .count()
         );
         assert!(operations.iter().any(|operation| {
             operation["operation_id"] == "structural.summary"
@@ -9407,14 +9448,21 @@ mod tests {
         let primary_bytes = stdout.clone();
         let mutation_operation = operations
             .iter()
-            .find(|operation| operation["operation_id"] == "architecture.mutation.plan")
+            .find(|operation| operation["operation_id"] == "architecture.intent.view")
             .unwrap();
         assert!(mutation_operation.get("contract").is_none());
 
         stdout.clear();
         assert_eq!(
             run_from(
-                ["x", "capabilities", "--detail", "targeted"],
+                [
+                    "x",
+                    "capabilities",
+                    "--detail",
+                    "targeted",
+                    "--operation",
+                    "architecture.mutation.plan",
+                ],
                 root.path(),
                 &mut stdout,
                 &mut stderr,
@@ -9473,7 +9521,7 @@ mod tests {
                     "x",
                     "capabilities",
                     "--recipe",
-                    "atomic.proposed-intent-addition",
+                    "working-intent.live-correspondence",
                 ],
                 root.path(),
                 &mut stdout,
@@ -9507,7 +9555,14 @@ mod tests {
         stdout.clear();
         assert_eq!(
             run_from(
-                ["x", "capabilities", "--detail", "expert"],
+                [
+                    "x",
+                    "capabilities",
+                    "--detail",
+                    "expert",
+                    "--operation",
+                    "architecture.mutation.plan",
+                ],
                 root.path(),
                 &mut stdout,
                 &mut stderr,
