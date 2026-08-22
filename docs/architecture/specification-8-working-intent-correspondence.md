@@ -4,10 +4,12 @@ Status: proposed normative specification for implementation and application migr
 
 Specification 8.0 supersedes the Specification 7.2 requirements that make
 accepted intent a prerequisite for useful correspondence, reconciliation,
-visualization, or agent guidance. It preserves the separation between intent
-and observed source evidence, preserves immutable accepted history when that
-history is used, and retains read compatibility with Specification 6 and
-Specification 7 records.
+visualization, or agent guidance. It deliberately breaks the pre-release
+active-intent contract: native Version 8 working, imported, pinned, and
+accepted views are the only supported active intent authority. Retained
+Specification 6 and 7 artifacts MAY remain available to explicit legacy
+operations for audit or recovery, but they MUST NOT be read, projected, or
+combined by the Version 8 workflow. No data migration is required.
 
 The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** are
 to be interpreted as normative requirements.
@@ -37,6 +39,11 @@ This specification is intended to support, through the same operational model:
 - imported intent;
 - working changes based on a previously accepted intent version; and
 - repositories that never use acceptance.
+
+Existing Version 6 and Version 7 stores do not participate in this workflow.
+Applications MAY expose separate, explicitly named legacy inspection or
+recovery operations, but a legacy artifact MUST NOT silently change a Version
+8 view, correspondence result, reconciliation report, pin, or acceptance.
 
 ## 2. Governing principles
 
@@ -645,45 +652,37 @@ review profile. This operation is optional for ordinary use.
 
 ## 13. Compatibility and migration
 
-### 13.1 Reading existing records
+### 13.1 Legacy artifacts are outside the active Version 8 authority
 
-Specification 8 implementations MUST continue to read supported Specification
-6 intent and correspondence records and Specification 7.1/7.2 planned
-correspondence and authority records without rewriting their bytes.
+Version 8 operations MUST NOT read Specification 6 planned assertions,
+Specification 7 planned-correspondence revisions, assertion-basis records, or
+legacy acceptance records when selecting an active view or producing
+correspondence and reconciliation results. A repository MAY retain those
+bytes, but their presence, absence, validity, or lifecycle MUST be irrelevant
+to the active Version 8 result.
 
-### 13.2 Treatment of existing proposed records
+Explicit legacy operations MAY decode and report those artifacts for audit or
+recovery. Such operations are not Version 8 views and MUST be named and
+advertised as legacy; they MUST NOT be used as implicit inputs to native
+Version 8 operations.
 
-Existing readable proposed planned assertions MUST become eligible for live
-Version 8 correspondence even when no accepted assertion revision exists.
-Applications MUST remove gates that reject or skip those assertions solely
-because of lifecycle.
+### 13.2 Native derivation replaces as-built bootstrap
 
-### 13.3 Treatment of existing accepted records
+As-built derivation MUST read the current native observation contract and
+produce native Version 8 working elements directly. It MUST preserve source
+snapshot, applicability, policy, and exact observed identities without
+requiring an accepted assertion base, assertion-basis append, or bootstrap
+review transaction.
 
-Existing accepted records are treated as accepted pinned versions. A current
-working overlay MAY replace their content in an effective view without
-altering the retained accepted record.
+### 13.3 Native pins and acceptance are the only durability boundary
 
-### 13.4 Version 7 planned correspondence
+Existing accepted Version 8 pins remain immutable and may be selected
+explicitly. A working overlay MAY replace their content in a new effective
+view without altering the retained pin. `intent pin` and `intent accept` are
+the only Version 8 durability and governance operations; no Version 6 or 7
+record is upgraded implicitly.
 
-A Version 7 planned correspondence that names an exact accepted assertion
-revision retains its pinned semantics. If the pinned revision is unavailable,
-the Version 8 result reports the pinned-version error.
-
-Applications MAY offer an explicit migration or live-view mode that produces a
-Version 8 current-version correspondence. They MUST NOT silently discard the
-Version 7 pin.
-
-### 13.5 As-built bootstrap migration
-
-The Specification 7.2 atomic as-built acceptance workflow remains available as
-an optional governed import path. It is no longer a prerequisite for useful
-brownfield operation.
-
-Applications SHOULD expose its derivation stage independently so generated
-working intent can be inspected, edited, and reconciled without acceptance.
-
-### 13.6 Result migration
+### 13.4 Result migration
 
 Applications SHOULD migrate consumers away from branching solely on the
 Specification 7 states `satisfied`, `missing`, `ambiguous`, and
@@ -783,7 +782,10 @@ Specification 8.0 does not require:
 - exact root authority before all useful comparison;
 - treating planned absence as failure;
 - automatic permission for an agent to modify a matched element; or
-- reinterpretation or rewriting of historical Specification 6 or 7 bytes.
+- reinterpretation or rewriting of historical Specification 6 or 7 bytes;
+- implicit migration of a Version 6 or 7 artifact into Version 8 authority; or
+- compatibility behavior that allows a retained legacy artifact to affect a
+  native Version 8 result.
 
 ## 17. Summary of normative change from Specification 7.2
 
@@ -791,12 +793,16 @@ Specification 7.2 made accepted, rooted intent the center of durable planned
 correspondence. Specification 8.0 makes the current selected intent view the
 center of all operational correspondence.
 
-The resulting rule is:
+The resulting rules are:
 
 > Implementations MUST support correspondence, reconciliation, visualization,
-> and agent guidance over current working intent without requiring any intent
-> element to be accepted. Acceptance MAY pin an exact intent version and add
-> governance or audit guarantees, but MUST NOT be required for ordinary
-> planning or implementation workflows.
+> and agent guidance over current native Version 8 working intent without
+> requiring any intent element to be accepted. Acceptance MAY pin an exact
+> intent version and add governance or audit guarantees, but MUST NOT be
+> required for ordinary planning or implementation workflows.
+
+> Implementations MUST keep retained Version 6 and Version 7 artifacts out of
+> active Version 8 composition. Any legacy inspection or recovery path MUST be
+> explicit and MUST NOT be advertised as a Version 8 authority.
 
 Acceptance remains useful. It is no longer the price of admission.

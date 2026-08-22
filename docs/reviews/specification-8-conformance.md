@@ -56,7 +56,7 @@ result.
 | 11 | `intent_view::tests::missing_root_gets_deterministic_virtual_root` |
 | 12 | `intent_view::tests::multiple_roots_and_disconnected_fragments_remain_evaluable`; `correspondence_v8::tests::ambiguous_root_binding_does_not_weaken_independent_exact_correspondence` |
 | 13 | `as_built_working::tests::derivation_is_deterministic_and_only_explicit_save_writes_working_state`; `working_intent::tests::read_view_does_not_create_store`; `working_intent::tests::working_edits_and_reads_leave_accepted_stores_byte_exact` |
-| 14 | `intent_pinning::tests::pin_reproduces_without_acceptance_and_acceptance_preserves_pin_bytes`; `v8_reconciliation::tests::v6_proposed_and_unpinned_v7_records_are_live_without_mutating_legacy_bytes` (including byte checks for both v6 and v7 inputs) |
+| 14 | `intent_pinning::tests::pin_reproduces_without_acceptance_and_acceptance_preserves_pin_bytes`; `working_intent_workflow::tests::view_reads_working_intent_without_accepted_authority`; `working_intent_workflow::tests::resolve_batch_operation_ignores_retained_unpinned_v7_without_mutating_it` |
 | 15 | `guardrails_v8::tests::working_proposed_and_greenfield_facts_are_not_blocking_inputs`; `correspondence_v8::tests::application_preserves_hard_safety_under_informational_policy` |
 
 ## Capability and output contracts
@@ -79,7 +79,10 @@ preview-versus-save mutability, v8 reconcile service binding, and serialized
 CLI/session/provider parity. The language-neutral session fixture separately
 enumerates all seven Specification 8 routes.
 
-The v6 and v7 compatibility inputs are read as evidence. Resolution, view
-composition, derivation, scaffold refresh, visualization, and explanation do
-not append acceptance records or rewrite their source bytes. Pinning and
-acceptance are explicit operations with separate witnesses.
+Native v8 working, imported, pinned, and accepted sources are the only active
+intent authority. Populated v6 and v7 stores remain available only to explicit
+legacy operations and are excluded from active view composition, resolution,
+reconciliation, derivation, scaffold refresh, visualization, and explanation.
+The negative workflow tests also verify that retained legacy bytes do not
+change the native result. Pinning and acceptance are explicit operations with
+separate witnesses.
