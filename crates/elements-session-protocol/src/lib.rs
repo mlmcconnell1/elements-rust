@@ -212,27 +212,9 @@ pub struct ServerCapabilities {
     pub element_change_history: bool,
     #[serde(default)]
     pub plan_migration_audit: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub native_v6_records: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub relationship_registry_v6: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub observation_coverage_v6: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub correspondence_v6: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub reconciliation_v6: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub migration_v6: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub change_anchors_v3: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub lenses_v6: bool,
     /// Major-versioned payload contracts required by the paired viewer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projection_contracts: Vec<String>,
-    #[serde(default, skip_serializing_if = "V6WorkflowCapabilities::is_empty")]
-    pub workflows_v6: V6WorkflowCapabilities,
     /// Version of the application-owned structural operation registry.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub structural_registry_version: String,
@@ -286,33 +268,6 @@ pub struct StructuralOperationAlias {
     pub name: String,
     pub hidden: bool,
     pub deprecated: bool,
-}
-
-/// Independently discoverable Specification 6 workflow operations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct V6WorkflowCapabilities {
-    #[serde(default)]
-    pub propose_architecture: bool,
-    #[serde(default)]
-    pub review_architecture_proposal: bool,
-    #[serde(default)]
-    pub reconcile: bool,
-    #[serde(default)]
-    pub explain_violation: bool,
-    #[serde(default)]
-    pub show_lens: bool,
-}
-
-impl V6WorkflowCapabilities {
-    fn is_empty(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)] // Serde skip predicates receive a field reference.
-const fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1960,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    fn v12_negotiation_and_v6_capabilities_are_additive_and_independent() {
+    fn v12_negotiation_ignores_retired_v6_capability_fields() {
         assert_eq!(
             negotiate(
                 VersionRange {
@@ -1973,12 +1928,16 @@ mod tests {
         );
         let legacy: ServerCapabilities = serde_json::from_value(serde_json::json!({
             "planned_architecture": true,
-            "planned_architecture_v5": true
+            "planned_architecture_v5": true,
+            "native_v6_records": true,
+            "workflows_v6": {"reconcile": true}
         }))
         .unwrap();
-        assert!(!legacy.native_v6_records);
-        assert!(!legacy.relationship_registry_v6);
-        assert!(!legacy.workflows_v6.reconcile);
+        assert!(legacy.planned_architecture);
+        assert!(legacy.planned_architecture_v5);
+        let current_wire = serde_json::to_value(legacy).unwrap();
+        assert!(current_wire.get("native_v6_records").is_none());
+        assert!(current_wire.get("workflows_v6").is_none());
 
         let params: V6WorkflowParams = serde_json::from_value(serde_json::json!({
             "session_id": "session-1",

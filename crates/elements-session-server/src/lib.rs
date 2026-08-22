@@ -47,8 +47,8 @@ use elements_session_protocol::{
     InitializeResult, Message, NodeParams, OpenParams, OpenResult, PeerInfo, ProgressEvent,
     RefreshCompleteEvent, RequestId, ResponseError, RetainedCheckpointListParams,
     RetainedCheckpointListResult, SearchParams, ServerCapabilities, StructuralOperationAlias,
-    StructuralOperationCapability, V6WorkflowCapabilities, V6WorkflowParams, V6WorkflowResult,
-    Version, VersionRange, ViewParams, canonical_method, error_code, event, method,
+    StructuralOperationCapability, V6WorkflowParams, V6WorkflowResult, Version, VersionRange,
+    ViewParams, canonical_method, error_code, event, method,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -1954,20 +1954,11 @@ impl<W: Write, P: Write> Server<W, P> {
                     planned_architecture_v5: v11,
                     element_change_history: v11,
                     plan_migration_audit: v11,
-                    native_v6_records: false,
-                    relationship_registry_v6: false,
-                    observation_coverage_v6: false,
-                    correspondence_v6: false,
-                    reconciliation_v6: false,
-                    migration_v6: false,
-                    change_anchors_v3: false,
-                    lenses_v6: false,
                     projection_contracts: if v12 {
                         vec!["elements.structural-response/2.0".into()]
                     } else {
                         Vec::new()
                     },
-                    workflows_v6: V6WorkflowCapabilities::default(),
                     structural_registry_version: if v12 {
                         operation_registry::REGISTRY_SCHEMA_VERSION.to_owned()
                     } else {
