@@ -12,14 +12,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
 use elements_schema::{
     ContentWitness, IntentScope, ObservedElementRecord, ObservedRelationshipRecord, ProjectId,
-    SnapshotWitness, V6Identity, V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8IntentElement,
-    V8Selector, WorkingIntentLifecycle, v8_content_witness,
+    SnapshotWitness, V6Identity, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8IntentElement, V8Selector,
+    WorkingIntentLifecycle, v8_content_witness,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,7 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ErrorKind, MachineError,
     as_built_baseline::{AsBuiltDerivationPolicy, MAX_AS_BUILT_BASELINE_ASSERTIONS},
-    change_provider::DEFAULT_V6_OBSERVATIONS,
+    change_provider::{CurrentObservationRecord, DEFAULT_V6_OBSERVATIONS},
     working_intent::WorkingIntentWorkspace,
 };
 
@@ -79,37 +78,22 @@ pub fn plan_as_built_working_intent(
     request: &AsBuiltWorkingDerivationRequest,
 ) -> Result<AsBuiltWorkingDerivationPlan, MachineError> {
     let path = repository_root.join(DEFAULT_V6_OBSERVATIONS);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            return Err(crate::io_machine_error(
-                "read as-built working observations",
-                &path,
-                &error,
-            ));
-        }
+    let records = match crate::change_provider::load_current_observation_records(&path) {
+        Ok(records) => records,
+        Err(error) if error.kind == ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
     };
-    let records = std::str::from_utf8(&bytes)
-        .map_err(|error| invalid(format!("observation artifact is not UTF-8: {error}")))?
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            serde_json::from_str::<V6Record>(line)
-                .map_err(|error| invalid(format!("decode observation: {error}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let observations = records
         .iter()
         .filter_map(|record| match record {
-            V6Record::ObservedElement(value) => Some(value.clone()),
+            CurrentObservationRecord::Element(value) => Some(value.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
     let relationships = records
         .iter()
         .filter_map(|record| match record {
-            V6Record::ObservedRelationship(value) => Some(value.clone()),
+            CurrentObservationRecord::Relationship(value) => Some(value.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -509,7 +493,7 @@ mod tests {
         intent_view::{IntentViewRequest, RootBindingInput},
         resolve_v8_correspondence,
     };
-    use elements_schema::{ObservationCoverage, V8Finding};
+    use elements_schema::{ObservationCoverage, V6Record, V8Finding};
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -751,6 +735,28 @@ mod tests {
         assert_eq!(
             exact_id_result.candidates[0].element_id.as_str(),
             "el:directory-hhplab-j7z92fqbqmck"
+        );
+    }
+
+    #[test]
+    fn native_observation_loader_rejects_retained_architecture_records() {
+        let repository = tempdir().unwrap();
+        let path = repository
+            .path()
+            .join(crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"schema_version":"elements.intent/6.0","record_type":"planned_architecture_assertion"}"#,
+        )
+        .unwrap();
+
+        let error = crate::change_provider::load_current_observation_records(&path).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(
+            error
+                .message
+                .contains("not valid in the current observation role")
         );
     }
 

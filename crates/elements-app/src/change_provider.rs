@@ -9,13 +9,14 @@ use elements_core::{
 use elements_schema::{
     ChangeApplicabilityStatus, ChangeResolutionFreshness, ElementChangeLedgerRecord,
     ElementChangeOutcome, ElementChangeResolutionDocument, ElementId, ElementsCapabilitiesDocument,
-    IntentLifecycle, NonBlankText, PlannedElementApplicability, PlannedElementAvailability,
-    PlannedElementFreshness, PlannedElementRealizationState, PlannedElementResolutionDocument,
-    PlannedElementResolutionStatus, ProjectId, ProjectMetadata, ProviderOperationAvailability,
-    ResolvedChangeApplicability, ResolvedChangeLifecycle, ResolvedElementChange,
-    ResolvedPlannedElement, ResolvedPlannedElementRevision, V5_INTENT_SCHEMA_VERSION,
-    V6_CAPABILITIES_SCHEMA_VERSION, V6DecodeError, V6DecodeErrorCode, V6Record, decode_v6_value,
-    v6_schema_manifest,
+    IntentLifecycle, LensDefinition, NonBlankText, ObservationCoverageRecord,
+    ObservedElementRecord, ObservedRelationshipRecord, PlannedElementApplicability,
+    PlannedElementAvailability, PlannedElementFreshness, PlannedElementRealizationState,
+    PlannedElementResolutionDocument, PlannedElementResolutionStatus, ProjectId, ProjectMetadata,
+    ProviderOperationAvailability, RelationshipTypeDefinition, ResolvedChangeApplicability,
+    ResolvedChangeLifecycle, ResolvedElementChange, ResolvedPlannedElement,
+    ResolvedPlannedElementRevision, V5_INTENT_SCHEMA_VERSION, V6_CAPABILITIES_SCHEMA_VERSION,
+    V6DecodeError, V6DecodeErrorCode, V6Record, decode_v6_value, v6_schema_manifest,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -36,6 +37,118 @@ pub const DEFAULT_PROJECT_METADATA: &str = ".elements/elements.project.json";
 pub const DEFAULT_V6_RECORDS: &str = ".elements/elements.v6.jsonl";
 /// Default canonical regenerable v6 observation projection.
 pub const DEFAULT_V6_OBSERVATIONS: &str = crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT;
+
+/// The native observation role contains only current graph facts. It is
+/// decoded by record type directly so active v8 reads do not depend on the
+/// retained v6 architecture-record envelope.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CurrentObservationRecord {
+    RelationshipType(RelationshipTypeDefinition),
+    LensDefinition(LensDefinition),
+    Element(ObservedElementRecord),
+    Relationship(ObservedRelationshipRecord),
+    Coverage(ObservationCoverageRecord),
+}
+
+/// Load the repository-owned current observation projection for native v8
+/// operations without decoding retained architecture records.
+///
+/// # Errors
+/// Returns a typed error when the artifact is unavailable, not UTF-8, malformed,
+/// or contains a record outside the current observation role.
+pub fn load_current_observation_records(
+    path: &Path,
+) -> Result<Vec<CurrentObservationRecord>, MachineError> {
+    let bytes = fs::read(path).map_err(|error| {
+        MachineError::new(
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ErrorKind::NotFound
+            } else {
+                ErrorKind::Internal
+            },
+            format!("read current observations {}: {error}", path.display()),
+            error.kind() != std::io::ErrorKind::InvalidData,
+        )
+        .with_detail("path", path.display().to_string())
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|error| {
+        MachineError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "current observations {} are not UTF-8: {error}",
+                path.display()
+            ),
+            false,
+        )
+        .with_detail("path", path.display().to_string())
+    })?;
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("//")
+        })
+        .map(|(line_index, line)| {
+            let value = serde_json::from_str::<Value>(line.trim()).map_err(|error| {
+                invalid_current_observation(path, line_index, format!("malformed JSON: {error}"))
+            })?;
+            let record_type = value
+                .get("record_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    invalid_current_observation(path, line_index, "missing record_type")
+                })?;
+            match record_type {
+                "relationship_type_definition" => serde_json::from_value(value)
+                    .map(CurrentObservationRecord::RelationshipType)
+                    .map_err(|error| {
+                        invalid_current_observation(path, line_index, error.to_string())
+                    }),
+                "lens_definition" => serde_json::from_value(value)
+                    .map(CurrentObservationRecord::LensDefinition)
+                    .map_err(|error| {
+                        invalid_current_observation(path, line_index, error.to_string())
+                    }),
+                "observed_element" => serde_json::from_value(value)
+                    .map(CurrentObservationRecord::Element)
+                    .map_err(|error| {
+                        invalid_current_observation(path, line_index, error.to_string())
+                    }),
+                "observed_relationship" => serde_json::from_value(value)
+                    .map(CurrentObservationRecord::Relationship)
+                    .map_err(|error| {
+                        invalid_current_observation(path, line_index, error.to_string())
+                    }),
+                "observation_coverage" => serde_json::from_value(value)
+                    .map(CurrentObservationRecord::Coverage)
+                    .map_err(|error| {
+                        invalid_current_observation(path, line_index, error.to_string())
+                    }),
+                _ => Err(invalid_current_observation(
+                    path,
+                    line_index,
+                    format!(
+                        "record type {record_type:?} is not valid in the current observation role"
+                    ),
+                )),
+            }
+        })
+        .collect()
+}
+
+fn invalid_current_observation(
+    path: &Path,
+    line_index: usize,
+    message: impl Into<String>,
+) -> MachineError {
+    MachineError::new(
+        ErrorKind::InvalidInput,
+        format!("{}:{}: {}", path.display(), line_index + 1, message.into()),
+        false,
+    )
+    .with_detail("path", path.display().to_string())
+    .with_detail("line", (line_index + 1).to_string())
+}
 
 /// Provider version witnessed by capability and resolution clients.
 pub const PROVIDER_VERSION: &str = concat!("elements-rust/", env!("CARGO_PKG_VERSION"));

@@ -181,7 +181,7 @@ pub fn repository_current_observed_state(
     applicability: &ApplicabilityContext,
 ) -> Result<V8ObservedState, MachineError> {
     let path = repository_root.join(crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT);
-    let records = crate::change_provider::load_v6_observation_records(&path)?;
+    let records = crate::change_provider::load_current_observation_records(&path)?;
     let mut snapshots = BTreeMap::<String, SnapshotWitness>::new();
     let mut elements = BTreeMap::<String, ObservedElementRecord>::new();
     let mut saw_complete = false;
@@ -189,7 +189,7 @@ pub fn repository_current_observed_state(
 
     for record in records {
         match record {
-            V6Record::ObservedElement(value)
+            crate::change_provider::CurrentObservationRecord::Element(value)
                 if value.applicability.project_id == applicability.project_id =>
             {
                 snapshots.insert(
@@ -198,7 +198,7 @@ pub fn repository_current_observed_state(
                 );
                 elements.insert(value.id.to_string(), value);
             }
-            V6Record::ObservationCoverage(value)
+            crate::change_provider::CurrentObservationRecord::Coverage(value)
                 if value.applicability.project_id == applicability.project_id =>
             {
                 snapshots.insert(value.snapshot.snapshot_id.to_string(), value.snapshot);
