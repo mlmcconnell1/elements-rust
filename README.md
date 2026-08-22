@@ -1,8 +1,10 @@
 # elements-rust
 
-`elements-rust` is the authoritative engine for reviewed architecture,
-deterministic repository structure, structural drift, reconciliation, and exact
-Element-change provenance.
+`elements-rust` is the authoritative engine for native Specification 8 working
+intent, deterministic repository structure, structural drift, reconciliation,
+and exact Element-change provenance. Native v8 working intent is the active
+intent authority; retained v6/v7 artifacts are explicit compatibility-only
+inputs for audit and recovery.
 
 ## Quickstart
 
@@ -45,8 +47,9 @@ discovered architectural choices require an explicit reviewed Elements
 decision.
 
 Run `elements-rust init --project-id <ID>` once before the first scaffold. It
-atomically creates only the canonical project metadata, empty retained-v6
-architecture stream, and empty Element-change ledger. An exact retry reports
+atomically creates only the canonical project metadata, an empty legacy
+architecture stream for explicit recovery, and the empty Element-change
+ledger. An exact retry reports
 `already_initialized`; partial, different, malformed, symlinked, or
 noncanonical targets are refused without overwrite. Identity is never inferred
 from a path or Git state. Callers that intentionally want a newly minted opaque
@@ -55,7 +58,7 @@ the reported `project_id`.
 
 `elements-rust scaffold --repo .` then refreshes two deterministic views from
 the same extractor run: `.elements/elements.scaffold.jsonl` for CCSM structural
-reads and the canonical typed v6 observation projection
+reads and the native current-observation projection
 `.elements/elements.observations.jsonl`. It also maintains the separate
 persistent identity registry. `scaffold --check` checks both projections. Do
 not hand-edit any of these generated artifacts.
@@ -120,8 +123,34 @@ write their mutation summary to stderr; `upsert --dry-run` emits the prospective
 annotation on stdout. Every accepted switch, value domain, and default is
 documented by the corresponding `elements-rust enrich <COMMAND> --help` page.
 
-`reconcile` likewise discovers the project identity, current structural
-snapshot, retained `.elements/elements.v6.jsonl`, current regenerable
+The retained v6 `reconcile` and `explain` commands remain available for
+explicit compatibility and historical recovery. They discover retained v6
+architecture records and must not be confused with the native v8 workflow
+below. Native v8 correspondence and reconciliation use the current working
+intent view directly and never import retained v6/v7 intent authority.
+
+## Native Specification 8 workflow
+
+Use the native workflow while intent is being authored or regenerated:
+
+```bash
+elements-rust intent derive --input derive.json --repo . --save
+elements-rust intent view --repo .
+elements-rust correspondence resolve-batch --input resolve.json --repo .
+elements-rust reconcile --working-intent --input reconcile.json --repo .
+elements-rust intent pin --input pin.json --repo .
+elements-rust intent accept --input accept.json --repo .
+```
+
+Derivation writes only when `--save` is explicit. View, correspondence, and
+reconciliation are read-only; pinning and acceptance are separate optional
+durability and governance boundaries. A populated `.elements/elements.v6.jsonl`
+or `.elements/elements.planned-correspondence.jsonl` cannot change these native
+v8 results.
+
+For the explicit retained-v6 compatibility workflow, `reconcile` without
+`--working-intent` discovers the project identity, current structural snapshot,
+retained `.elements/elements.v6.jsonl`, current regenerable
 `.elements/elements.observations.jsonl`, and immutable
 `.elements/elements.changes.jsonl`. These roles are composed in memory; observed
 facts are never copied into authored architecture. Bare reconciliation is
@@ -198,10 +227,10 @@ review history. Use `plan --ephemeral` for a write-free preview. The strict
 
 Elements assigns every retained artifact to exactly one authority role:
 
-- **authored/retained architecture** — project identity and native v6
-  architecture records; annotations and authored layer constraints remain
-  exact, separate compatibility inputs until their semantics and provenance
-  have a lossless native representation;
+- **active intent** — native v8 working elements, immutable v8 pins, and
+  optional acceptance records;
+- **legacy architecture** — retained v6/v7 records and planned-correspondence
+  history, readable only through explicit compatibility or recovery operations;
 - **persistent structural identity** — `elements.registry.jsonl`, including
   current locators and rename/move aliases where the kind permits them;
   directory entries deliberately never acquire aliases, and the registry
@@ -246,7 +275,7 @@ material remains available here:
 - [`docs/architecture/planned-intent-workflow.md`](docs/architecture/planned-intent-workflow.md)
   — compatibility-only v5 lifecycle, authoring, and migration history
 - [`docs/architecture/specification-7-planned-correspondence.md`](docs/architecture/specification-7-planned-correspondence.md)
-  — Specification 7.2 intent-root invariants, as-built baselines, planned correspondence, and read-only resolution
+  — retained Specification 7.2 contract for explicit compatibility and recovery
 - [`docs/architecture/specification-8-working-intent-correspondence.md`](docs/architecture/specification-8-working-intent-correspondence.md)
   — current-view-first working intent, lifecycle-neutral correspondence, optional pinning/acceptance, and greenfield/brownfield operation
 - [`docs/reviews/specification-8-conformance.md`](docs/reviews/specification-8-conformance.md)
