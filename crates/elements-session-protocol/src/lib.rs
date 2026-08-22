@@ -1735,11 +1735,11 @@ mod tests {
         let contract: Value =
             serde_json::from_str(include_str!("../../../protocol/viewer-session-v1.json")).unwrap();
         assert_eq!(
-            contract["methods"][canonical_method::ARCHITECTURE_ASSERTION_LIST]["params"],
+            contract["legacy"]["methods"][canonical_method::ARCHITECTURE_ASSERTION_LIST]["params"],
             "ArchitectureAssertionListParams"
         );
         assert_eq!(
-            contract["methods"][canonical_method::ARCHITECTURE_ASSERTION_SHOW]["result"],
+            contract["legacy"]["methods"][canonical_method::ARCHITECTURE_ASSERTION_SHOW]["result"],
             "ArchitectureAssertionQueryResult"
         );
         assert_eq!(
@@ -1792,11 +1792,11 @@ mod tests {
         let contract: Value =
             serde_json::from_str(include_str!("../../../protocol/viewer-session-v1.json")).unwrap();
         assert_eq!(
-            contract["methods"][canonical_method::ARCHITECTURE_RECONCILIATION_LIST]["params"],
+            contract["legacy"]["methods"][canonical_method::ARCHITECTURE_RECONCILIATION_LIST]["params"],
             "ArchitectureReconciliationListParams"
         );
         assert_eq!(
-            contract["methods"][canonical_method::ARCHITECTURE_RECONCILIATION_LIST]["result"],
+            contract["legacy"]["methods"][canonical_method::ARCHITECTURE_RECONCILIATION_LIST]["result"],
             "ArchitectureReconciliationListResult"
         );
     }
@@ -1817,8 +1817,6 @@ mod tests {
             method::OPEN,
             method::HIERARCHY,
             method::NODE,
-            method::PLAN_HIERARCHY,
-            method::PLAN_NODE,
             method::ELEMENT_CHANGE,
             method::GRAPH,
             method::GRAPH_PATH,
@@ -1829,19 +1827,11 @@ mod tests {
             method::LAYERS,
             method::REFRESH,
             method::IMPACT,
-            method::PLAN_MIGRATION_AUDIT,
-            method::V6_EXPLAIN_VIOLATION,
             method::PROVENANCE,
             method::CANCEL,
             method::SHUTDOWN,
             method::EXIT,
-            canonical_method::ARCHITECTURE_ASSERTION_LIST,
-            canonical_method::ARCHITECTURE_ASSERTION_SHOW,
-            canonical_method::ARCHITECTURE_EXPLAIN,
-            canonical_method::ARCHITECTURE_LENS_LIST,
             canonical_method::ARCHITECTURE_RECONCILE,
-            canonical_method::ARCHITECTURE_RECONCILIATION_CHECKPOINT_LIST,
-            canonical_method::ARCHITECTURE_RECONCILIATION_LIST,
             canonical_method::CHANGE_INSPECT,
             canonical_method::STRUCTURAL_CYCLES,
             canonical_method::STRUCTURAL_GRAPH,
@@ -1865,38 +1855,35 @@ mod tests {
         );
         assert_eq!(contract["methods"][method::NODE]["result"], "NodeResult");
         assert_eq!(
-            contract["methods"][method::PLAN_HIERARCHY]["result"],
+            contract["legacy"]["methods"][method::PLAN_HIERARCHY]["result"],
             "Page<PlanHierarchyItem>"
         );
         assert_eq!(
-            contract["methods"][method::PLAN_NODE]["result"],
+            contract["legacy"]["methods"][method::PLAN_NODE]["result"],
             "PlanNodeResult"
         );
         assert_eq!(
-            contract["capability_contracts"]["planned_architecture_v5"]["since_version"],
+            contract["legacy"]["capability_contracts"]["planned_architecture_v5"]["since_version"],
             serde_json::json!({"major": 1, "minor": 1})
         );
         assert_eq!(
-            contract["capability_contracts"]["planned_architecture_v5"]["when_unavailable"],
+            contract["legacy"]["capability_contracts"]["planned_architecture_v5"]["when_unavailable"],
             "legacy_result"
         );
-        for (capability, gated_method) in [
-            ("element_change_history", method::ELEMENT_CHANGE),
-            ("plan_migration_audit", method::PLAN_MIGRATION_AUDIT),
-        ] {
-            assert_eq!(
-                contract["capability_contracts"][capability]["since_version"],
-                serde_json::json!({"major": 1, "minor": 1})
-            );
-            assert_eq!(
-                contract["capability_contracts"][capability]["methods"],
-                serde_json::json!([gated_method])
-            );
-            assert_eq!(
-                contract["capability_contracts"][capability]["when_unavailable"],
-                "method_not_found:unsupported_protocol_method"
-            );
-        }
+        let capability = "element_change_history";
+        let gated_method = method::ELEMENT_CHANGE;
+        assert_eq!(
+            contract["capability_contracts"][capability]["since_version"],
+            serde_json::json!({"major": 1, "minor": 1})
+        );
+        assert_eq!(
+            contract["capability_contracts"][capability]["methods"],
+            serde_json::json!([gated_method])
+        );
+        assert_eq!(
+            contract["capability_contracts"][capability]["when_unavailable"],
+            "method_not_found:unsupported_protocol_method"
+        );
         assert!(
             contract["schemas"]["PlanMappingProjection"]
                 .as_array()
@@ -1905,11 +1892,11 @@ mod tests {
         );
         assert_eq!(contract["methods"][method::GRAPH]["result"], "GraphResult");
         assert_eq!(
-            contract["capability_contracts"]["v6_workflows"]["since_version"],
+            contract["legacy"]["capability_contracts"]["v6_workflows"]["since_version"],
             serde_json::json!({"major": 1, "minor": 2})
         );
         assert_eq!(
-            contract["capability_contracts"]["v6_workflows"]["methods"],
+            contract["legacy"]["capability_contracts"]["v6_workflows"]["methods"],
             serde_json::json!([method::V6_EXPLAIN_VIOLATION])
         );
     }

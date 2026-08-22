@@ -6,19 +6,13 @@
   "methods": {
     "initialize": {"params": "InitializeParams", "result": "InitializeResult"},
     "session/open": {"params": "OpenParams", "result": "OpenResult"},
-    "architecture.assertion.list": {"params": "ArchitectureAssertionListParams", "result": "ArchitectureAssertionQueryResult"},
-    "architecture.assertion.show": {"params": "ArchitectureAssertionShowParams", "result": "ArchitectureAssertionQueryResult"},
-    "architecture.explain": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "architecture.intent.view": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
     "architecture.intent.derive": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
     "architecture.intent.pin": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
     "architecture.intent.accept": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
     "architecture.correspondence.resolve": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
     "architecture.correspondence.resolve_batch": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
-    "architecture.lens.list": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "architecture.reconcile": {"params": "WorkingIntentParams", "result": "WorkingIntentResult"},
-    "architecture.reconciliation.checkpoint.list": {"params": "RetainedCheckpointListParams", "result": "RetainedCheckpointListResult"},
-    "architecture.reconciliation.list": {"params": "ArchitectureReconciliationListParams", "result": "ArchitectureReconciliationListResult"},
     "change.inspect": {"params": "ElementChangeParams", "result": "ElementChangeResult"},
     "structural.cycles": {"params": "ViewParams", "result": "ViewResult"},
     "structural.graph": {"params": "GraphParams", "result": "GraphResult"},
@@ -31,8 +25,6 @@
     "structural.summary": {"params": "HierarchyParams", "result": "Page<HierarchyItem>"},
     "view/hierarchy": {"params": "HierarchyParams", "result": "Page<HierarchyItem>"},
     "view/node": {"params": "NodeParams", "result": "NodeResult"},
-    "view/planHierarchy": {"params": "PlanHierarchyParams", "result": "Page<PlanHierarchyItem>"},
-    "view/planNode": {"params": "PlanNodeParams", "result": "PlanNodeResult"},
     "view/elementChange": {"params": "ElementChangeParams", "result": "ElementChangeResult"},
     "view/graph": {"params": "GraphParams", "result": "GraphResult"},
     "view/graphPath": {"params": "PathParams", "result": "ViewResult"},
@@ -42,34 +34,48 @@
     "analysis/hotspots": {"params": "ViewParams", "result": "ViewResult"},
     "analysis/layers": {"params": "ViewParams", "result": "ViewResult"},
     "analysis/impact": {"params": "ImpactQueryParams", "result": "ImpactProjectionResult"},
-    "analysis/planMigrationAudit": {"params": "PlanMigrationAuditParams", "result": "PlanMigrationAuditResult"},
-    "workflow/explainViolation": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
     "view/provenance": {"params": "ProvenanceParams", "result": "Page<ViewItem>"},
     "session/refresh": {"params": "RefreshParams", "result": "ViewResult"},
     "$/cancelRequest": {"params": "CancelParams", "notification": true},
     "shutdown": {"params": "empty", "result": "empty"},
     "exit": {"params": "empty", "notification": true}
   },
-  "capability_contracts": {
-    "planned_architecture_v5": {
-      "since_version": {"major": 1, "minor": 1},
-      "methods": ["view/planHierarchy", "view/planNode"],
-      "when_unavailable": "legacy_result"
+  "legacy": {
+    "methods": {
+      "architecture.assertion.list": {"params": "ArchitectureAssertionListParams", "result": "ArchitectureAssertionQueryResult"},
+      "architecture.assertion.show": {"params": "ArchitectureAssertionShowParams", "result": "ArchitectureAssertionQueryResult"},
+      "architecture.explain": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
+      "architecture.lens.list": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"},
+      "architecture.reconciliation.checkpoint.list": {"params": "RetainedCheckpointListParams", "result": "RetainedCheckpointListResult"},
+      "architecture.reconciliation.list": {"params": "ArchitectureReconciliationListParams", "result": "ArchitectureReconciliationListResult"},
+      "view/planHierarchy": {"params": "PlanHierarchyParams", "result": "Page<PlanHierarchyItem>"},
+      "view/planNode": {"params": "PlanNodeParams", "result": "PlanNodeResult"},
+      "analysis/planMigrationAudit": {"params": "PlanMigrationAuditParams", "result": "PlanMigrationAuditResult"},
+      "workflow/explainViolation": {"params": "V6WorkflowParams", "result": "V6WorkflowResult"}
     },
+    "capability_contracts": {
+      "planned_architecture_v5": {
+        "since_version": {"major": 1, "minor": 1},
+        "methods": ["view/planHierarchy", "view/planNode"],
+        "when_unavailable": "legacy_result"
+      },
+      "plan_migration_audit": {
+        "since_version": {"major": 1, "minor": 1},
+        "methods": ["analysis/planMigrationAudit"],
+        "when_unavailable": "method_not_found:unsupported_protocol_method"
+      },
+      "v6_workflows": {
+        "since_version": {"major": 1, "minor": 2},
+        "methods": ["workflow/explainViolation"],
+        "capabilities": ["workflows_v6.explain_violation"],
+        "when_unavailable": "method_not_found:unsupported_protocol_method"
+      }
+    }
+  },
+  "capability_contracts": {
     "element_change_history": {
       "since_version": {"major": 1, "minor": 1},
       "methods": ["view/elementChange"],
-      "when_unavailable": "method_not_found:unsupported_protocol_method"
-    },
-    "plan_migration_audit": {
-      "since_version": {"major": 1, "minor": 1},
-      "methods": ["analysis/planMigrationAudit"],
-      "when_unavailable": "method_not_found:unsupported_protocol_method"
-    },
-    "v6_workflows": {
-      "since_version": {"major": 1, "minor": 2},
-      "methods": ["workflow/explainViolation"],
-      "capabilities": ["workflows_v6.explain_violation"],
       "when_unavailable": "method_not_found:unsupported_protocol_method"
     },
     "specification_8_working_intent": {
