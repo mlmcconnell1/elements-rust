@@ -66,21 +66,19 @@ planning/work references, or agent completion claims as realization inputs.
 Legacy `planned_architecture` remains separate and does not gain v5 semantics
 merely because the peer negotiated protocol 1.1.
 
-Protocol 1.2 adds a read-only Specification 6 workflow surface. Each underlying
-record-family capability is advertised independently:
-`native_v6_records`, `relationship_registry_v6`,
-`observation_coverage_v6`, `correspondence_v6`, `reconciliation_v6`,
-`migration_v6`, `change_anchors_v3`, `lenses_v6`, and
-the nested `workflows_v6` capability. That nested capability independently
-names the five retained operations:
+Protocol 1.2 negotiates the registry-derived native operation surface. The
+default handshake advertises the native Specification 8 working-intent,
+correspondence, reconciliation, structural, and change-history operations;
+retired v6 capability fields and the nested `workflows_v6` capability are not
+part of the current `ServerCapabilities` contract.
+
+The former Specification 6 workflow methods remain available only as explicit
+recovery routes for controlled legacy inspection:
 
 | Capability | Method | Request operation |
 |---|---|---|
-| `workflows_v6.propose_architecture` | `workflow/proposeArchitecture` | `propose_architecture` |
-| `workflows_v6.review_architecture_proposal` | `workflow/reviewArchitectureProposal` | `review_architecture_proposal` |
-| `workflows_v6.reconcile` | `workflow/reconcile` | `reconcile` |
-| `workflows_v6.explain_violation` | `workflow/explainViolation` | `explain_violation` |
-| `workflows_v6.show_lens` | `workflow/showLens` | `show_lens` |
+| legacy workflow | `workflow/proposeArchitecture`, `workflow/reviewArchitectureProposal` | explicit v6 review recovery |
+| legacy workflow | `workflow/reconcile`, `workflow/explainViolation`, `workflow/showLens` | explicit v6 projection recovery |
 
 Protocol 1.2 also advertises `structural_registry_version` and a bounded
 `structural_operations` collection. Each entry's `canonical_transport` is an
@@ -88,11 +86,11 @@ executable dotted session route, such as `session:structural.node`; the server
 does not advertise registry entries for which the session adapter has no
 handler. The older slash-delimited spellings remain hidden, deprecated aliases
 while consumers migrate. Structural aliases dispatch to the same handler.
-`view/planHierarchy` and `view/planNode` are the deliberate exception: they
-remain Specification 5 compatibility/history views, while the canonical
-`architecture.assertion.list` and `architecture.assertion.show` routes use only
-the native Specification 6 evaluator. Canonical routes are unavailable when
-the negotiated version is below 1.2.
+The former `view/planHierarchy`, `view/planNode`, assertion-query, lens, and
+retained-reconciliation routes are explicit compatibility/history views. They
+are separated from the native v8 operation list and do not participate in
+working-intent view or reconciliation results. Canonical native routes are
+unavailable when the negotiated version is below 1.2.
 
 The canonical assertion routes resolve `.elements/elements.v6.jsonl` and
 `.elements/elements.changes.jsonl` from the repository authority established by

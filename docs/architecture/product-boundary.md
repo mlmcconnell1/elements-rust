@@ -134,13 +134,13 @@ not retain the current spelling or dispatch path.
 | top-level `scaffold` | generate, `--check` | **retain** as explicit `scaffold`; add conventional discovery and stable freshness output | `.4`, `.6` |
 | top-level `capabilities` | retained v1 and native v6 manifests | **replace** with registry-derived provider negotiation; preserve compatible version responses during cutover | `.3`, `.7` |
 | top-level `change` | `inspect`, `resolve`, `append`, `correct`, `invalidate`, `supersede` | **retain** immutable provenance services; expose reads and canonical mutations through the registry | `.3`, `.7` |
-| top-level `intent` | `validate`, `resolve`, `view`, `import`, `upsert`, `mapping`, `promotion`, `promote`, `migrate-v4`, `migration-check`, `migration-audit-v5`, `migration-v6-audit`, `migration-v6-apply` | **migrate/replace** with v6 planned assertions, one evaluator, and the decision gate; keep exact legacy recovery/audit reads compatibility-only until retirement | `.8`-`.10`, `.12` |
+| top-level `intent` | `view`, `derive`, `pin`, `accept`, `import`, `upsert` | **retain as the native v8 working-intent workflow**; the old planned-assertion, bootstrap, and migration routes remain explicit recovery/audit operations only | `.8`-`.10`, `.12` |
 | top-level `automation` | `capabilities`, `execute` | **retire** generalized governance and agent-execution framing after the local decision gate is verified | `.8`, `.12` |
 | top-level `enrich` | `request`, `pending`, `audit`, `import`, `upsert`, `progress`, `reconciliation`, `freshness` | **retain as a first-class CLI family** while direct annotation evidence remains supported; keep annotations separate from generated structure and planned architecture | `.6`, `.9`, `.10`, `.12` |
 | top-level `merge` | presentation JSONL export | **compatibility-only**; not a primary structural or provider contract | `.12` |
 | top-level `session` | framed viewer server | **replace** its parallel method manifest and dispatch with registry-backed negotiation/handlers; retain the lifecycle transport | `.3`, `.7`, `.12` |
 | robot reads | `help`, `summary`, `node`, `search`, `graph`, `cycles`, `hotspots`, `layers`, `violations`, `topo-sort`, `shortest-path`, `diff`, `progress`, `rollup`, `impact` | **replace** retained structural behavior with primary verbs; callable `--robot-*` parsing is retired, while hidden deprecated registry mappings remain recovery metadata pending demonstrated consumer migration | `.3`-`.6`, `.12` |
-| robot planned reads | `plan`, `plan-node`, `reconcile` | **migrate/replace** with v6 projections from the single evaluator | `.3`, `.4`, `.9` |
+| robot planned reads | `plan`, `plan-node`, `reconcile` | **replace** with native v8 working-intent view, correspondence resolution, and reconciliation | `.3`, `.4`, `.9` |
 | robot workflow | `v6-workflow` and its `orient`, `propose_architecture`, `review_architecture_proposal`, `get_change_contract`, `check_proposed_change`, `reconcile`, `explain_violation`, `show_lens` operations | **replace** structural and architecture-review operations through the registry; retire task-bearing orientation/change-contract and general edit-check semantics | `.3`, `.7`-`.9`, `.12` |
 | robot context | ranked `context <QUERY_OR_ELEMENT>` | **retire** natural-language selection and relevance ranking; exact-anchor graph behavior moves to `graph` | `.4`, `.12` |
 
@@ -153,7 +153,7 @@ Where a family contains different outcomes, the exact leaf classification is:
 | `intent mapping` | **retire** heuristic observed-to-plan suggestion |
 | `intent promotion`, `promote` | **replace** with decision-gate plan/approve/apply |
 | `intent migrate-v4`, `migration-check`, `migration-audit-v5` | **compatibility-only** exact recovery/audit |
-| `intent migration-v6-audit`, `migration-v6-apply` | **migrate** retained v5 records into the canonical v6 role |
+| `intent migration-v6-audit`, `migration-v6-apply` | **compatibility-only** explicit audit/recovery of retained legacy records; never a native v8 authority or migration prerequisite |
 | `enrich request`, `pending`, `progress` | **retain** as direct annotation selection and authoring support |
 | `enrich audit`, `freshness` | **retain** as explicit annotation-coverage and freshness views |
 | `enrich import`, `upsert` | **retain** as validated direct annotation-sidecar mutations |
@@ -166,8 +166,8 @@ Where a family contains different outcomes, the exact leaf classification is:
 | robot `violations` | **replace** with `layers` and v6 `reconcile` result modes |
 | robot `context` | **retire** |
 | robot v6 `orient`, `get_change_contract`, `check_proposed_change` | **retire** task orientation and general edit/execution semantics |
-| robot v6 `propose_architecture`, `review_architecture_proposal` | **replace** with decision-gate operations |
-| robot v6 `reconcile`, `explain_violation`, `show_lens` | **replace** with v6 `reconcile`, `explain`, and structural graph projections |
+| robot v6 `propose_architecture`, `review_architecture_proposal` | **compatibility-only** explicit legacy review routes; native changes use v8 intent and review operations |
+| robot v6 `reconcile`, `explain_violation`, `show_lens` | **compatibility-only** explicit legacy projections; native behavior uses v8 view, correspondence, and reconcile |
 
 The session protocol currently publishes 32 method constants: lifecycle methods (`initialize`,
 `session/open`, `session/refresh`, cancellation, shutdown, and exit), view
