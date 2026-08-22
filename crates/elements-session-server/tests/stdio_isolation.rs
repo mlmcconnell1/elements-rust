@@ -216,13 +216,7 @@ fn lifecycle_and_structural_session_conformance_is_exact_bounded_and_typed() {
         result(1)["negotiated_version"],
         json!({"major": 1, "minor": 2})
     );
-    assert_eq!(
-        result(1)["capabilities"]["workflows_v6"]
-            .as_object()
-            .unwrap()
-            .len(),
-        5
-    );
+    assert!(result(1)["capabilities"].get("workflows_v6").is_none());
     assert!(
         result(1)["capabilities"]["structural_operations"]
             .as_array()

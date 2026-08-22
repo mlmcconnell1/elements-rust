@@ -1954,29 +1954,20 @@ impl<W: Write, P: Write> Server<W, P> {
                     planned_architecture_v5: v11,
                     element_change_history: v11,
                     plan_migration_audit: v11,
-                    native_v6_records: v12,
-                    relationship_registry_v6: v12,
-                    observation_coverage_v6: v12,
-                    correspondence_v6: v12,
-                    reconciliation_v6: v12,
-                    migration_v6: v12,
-                    change_anchors_v3: v12,
-                    lenses_v6: v12,
+                    native_v6_records: false,
+                    relationship_registry_v6: false,
+                    observation_coverage_v6: false,
+                    correspondence_v6: false,
+                    reconciliation_v6: false,
+                    migration_v6: false,
+                    change_anchors_v3: false,
+                    lenses_v6: false,
                     projection_contracts: if v12 {
-                        vec![
-                            "elements.structural-response/2.0".into(),
-                            "elements.workflow/2.0".into(),
-                        ]
+                        vec!["elements.structural-response/2.0".into()]
                     } else {
                         Vec::new()
                     },
-                    workflows_v6: V6WorkflowCapabilities {
-                        propose_architecture: v12,
-                        review_architecture_proposal: v12,
-                        reconcile: v12,
-                        explain_violation: v12,
-                        show_lens: v12,
-                    },
+                    workflows_v6: V6WorkflowCapabilities::default(),
                     structural_registry_version: if v12 {
                         operation_registry::REGISTRY_SCHEMA_VERSION.to_owned()
                     } else {
@@ -4604,7 +4595,7 @@ mod tests {
         );
         assert_eq!(
             initialized["capabilities"]["projection_contracts"],
-            json!(["elements.structural-response/2.0", "elements.workflow/2.0"])
+            json!(["elements.structural-response/2.0"])
         );
         for capability in [
             "native_v6_records",
@@ -4616,15 +4607,12 @@ mod tests {
             "change_anchors_v3",
             "lenses_v6",
         ] {
-            assert_eq!(initialized["capabilities"][capability], true);
+            assert!(
+                initialized["capabilities"].get(capability).is_none(),
+                "legacy capability leaked into the default handshake: {capability}"
+            );
         }
-        assert_eq!(
-            initialized["capabilities"]["workflows_v6"]
-                .as_object()
-                .unwrap()
-                .len(),
-            5
-        );
+        assert!(initialized["capabilities"].get("workflows_v6").is_none());
         assert_eq!(
             initialized["capabilities"]["structural_registry_version"],
             operation_registry::REGISTRY_SCHEMA_VERSION
@@ -4648,6 +4636,16 @@ mod tests {
             .unwrap();
         assert_eq!(node["application_service"], "robot_read");
         assert_eq!(node["canonical_transport"], "session:structural.node");
+        assert!(
+            structural_operations
+                .iter()
+                .any(|operation| { operation["operation_id"] == "architecture.intent.view" })
+        );
+        assert!(
+            !structural_operations
+                .iter()
+                .any(|operation| operation["operation_id"] == "architecture.assertion.list")
+        );
         assert_eq!(
             node["aliases"],
             json!([{"name":"view/node","hidden":true,"deprecated":true}])
