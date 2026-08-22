@@ -1388,7 +1388,7 @@ fn invalid_expected_paths_fail_before_resolution() {
 }
 
 #[test]
-fn working_resolve_batch_cli_uses_retained_unpinned_v7_read_only() {
+fn working_resolve_batch_cli_ignores_retained_unpinned_v7_read_only() {
     let root = tempfile::tempdir().unwrap();
     let elements = root.path().join(".elements");
     fs::create_dir_all(&elements).unwrap();
@@ -1487,6 +1487,6 @@ fn working_resolve_batch_cli_uses_retained_unpinned_v7_read_only() {
     );
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["response"]["counts"]["total"], 1);
-    assert_eq!(response["response"]["results"][0]["finding"], "matched");
+    assert_eq!(response["response"]["results"][0]["finding"], "absent");
     assert_eq!(fs::read(retained_path).unwrap(), retained_before);
 }

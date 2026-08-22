@@ -7,7 +7,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use elements_core::{
     V8ObservedState, V8ResolutionOptions,
@@ -15,8 +15,7 @@ use elements_core::{
     resolve_v8_correspondence,
 };
 use elements_schema::{
-    ApplicabilityContext, IntentScope, IntentVersionSelection, V6Identity, V6Record,
-    V8CorrespondenceResult,
+    ApplicabilityContext, IntentScope, IntentVersionSelection, V6Identity, V8CorrespondenceResult,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +28,7 @@ use crate::{
     },
     v8_reconciliation::{
         V8BatchPageRequest, V8BatchResponse, V8ReconciliationReport,
-        planned_correspondences_for_repository_view, reconcile_v8, resolve_v8_correspondence_batch,
+        planned_correspondences_for_view, reconcile_v8, resolve_v8_correspondence_batch,
     },
     working_intent::{WorkingIntentSnapshot, WorkingIntentWorkspace},
 };
@@ -234,13 +233,9 @@ pub fn resolve(
     request: &WorkingIntentResolveRequest,
 ) -> Result<WorkingIntentResolveResponse, MachineError> {
     let view = select_view(repository_root, &request.view)?;
-    let mut matching = planned_correspondences_for_repository_view(
-        repository_root,
-        &view,
-        &request.applicability,
-    )?
-    .into_iter()
-    .filter(|planned| planned.intent_element_id == request.intent_element_id);
+    let mut matching = planned_correspondences_for_view(&view, &request.applicability)
+        .into_iter()
+        .filter(|planned| planned.intent_element_id == request.intent_element_id);
     let planned = matching
         .next()
         .ok_or_else(|| not_found("intent element", request.intent_element_id.as_str()))?;
@@ -275,11 +270,7 @@ pub fn resolve_batch(
     request: &WorkingIntentBatchRequest,
 ) -> Result<WorkingIntentBatchResponse, MachineError> {
     let view = select_view(repository_root, &request.view)?;
-    let planned = planned_correspondences_for_repository_view(
-        repository_root,
-        &view,
-        &request.applicability,
-    )?;
+    let planned = planned_correspondences_for_view(&view, &request.applicability);
     let observed = select_observed_state(
         repository_root,
         &request.applicability,
@@ -305,11 +296,7 @@ pub fn reconcile(
     request: &WorkingIntentReconcileRequest,
 ) -> Result<WorkingIntentReconcileResponse, MachineError> {
     let view = select_view(repository_root, &request.view)?;
-    let planned = planned_correspondences_for_repository_view(
-        repository_root,
-        &view,
-        &request.applicability,
-    )?;
+    let planned = planned_correspondences_for_view(&view, &request.applicability);
     let observed = select_observed_state(
         repository_root,
         &request.applicability,
@@ -391,10 +378,8 @@ fn select_view(
             "pinned intent views require an explicit pin_id selector",
         ));
     }
-    let records = read_v6_records(repository_root)?;
-    let mut sources = crate::v8_reconciliation::legacy_v6_intent_sources(&records)?;
     let workspace = WorkingIntentWorkspace::load(repository_root)?;
-    sources.push(workspace.source());
+    let sources = vec![workspace.source()];
     compose_intent_view(
         &sources,
         &IntentViewRequest {
@@ -404,35 +389,6 @@ fn select_view(
         },
     )
     .map_err(|error| invalid(format!("compose working intent view: {error}")))
-}
-
-fn read_v6_records(repository_root: &Path) -> Result<Vec<V6Record>, MachineError> {
-    let path = repository_root.join(crate::change_provider::DEFAULT_V6_RECORDS);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(crate::io_machine_error(
-                "read v6 intent records",
-                &path,
-                &error,
-            ));
-        }
-    };
-    std::str::from_utf8(&bytes)
-        .map_err(|error| invalid(format!("v6 intent records are not UTF-8: {error}")))?
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .enumerate()
-        .map(|(line, value)| {
-            serde_json::from_str(value).map_err(|error| {
-                invalid(format!(
-                    "decode v6 intent record line {}: {error}",
-                    line + 1
-                ))
-            })
-        })
-        .collect()
 }
 
 fn not_found(kind: &str, id: &str) -> MachineError {
@@ -452,10 +408,11 @@ mod tests {
     use super::*;
     use elements_schema::{
         ContentWitness, IntentScope, PlannedCorrespondence, PlannedCorrespondenceRevision,
-        V8_INTENT_ELEMENT_SCHEMA_VERSION, V8Finding, V8IntentElement, WorkingIntentLifecycle,
-        compute_planned_correspondence_witness,
+        V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8Finding, V8IntentElement,
+        WorkingIntentLifecycle, compute_planned_correspondence_witness,
     };
     use serde_json::json;
+    use std::fs;
     use tempfile::tempdir;
 
     fn element() -> V8IntentElement {
@@ -540,6 +497,11 @@ mod tests {
         let mut workspace = WorkingIntentWorkspace::in_memory(root.path(), [element()]).unwrap();
         let snapshot = workspace.snapshot();
         workspace.replace_all(vec![element()]).unwrap();
+        fs::write(
+            root.path().join(crate::change_provider::DEFAULT_V6_RECORDS),
+            r#"{"record_type":"planned_architecture_assertion"}"#,
+        )
+        .unwrap();
         let response = view(root.path(), &WorkingIntentViewRequest::default()).unwrap();
         assert_eq!(response.view.elements.len(), 1);
         assert_eq!(
@@ -576,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_batch_operation_uses_retained_unpinned_v7_without_mutating_it() {
+    fn resolve_batch_operation_ignores_retained_unpinned_v7_without_mutating_it() {
         let root = tempdir().unwrap();
         let mut workspace = WorkingIntentWorkspace::in_memory(root.path(), [element()]).unwrap();
         workspace.replace_all(vec![element()]).unwrap();
@@ -631,7 +593,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(response.response.counts.total, 1);
-        assert_eq!(response.response.results[0].finding, V8Finding::Matched);
+        assert_eq!(response.response.results[0].finding, V8Finding::Absent);
         assert_eq!(fs::read(retained_path).unwrap(), retained_before);
     }
 
@@ -742,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_operation_preserves_typed_unavailable_v7_pin_failure() {
+    fn resolve_operation_ignores_unavailable_v7_pin() {
         let root = tempdir().unwrap();
         let mut workspace = WorkingIntentWorkspace::in_memory(root.path(), [element()]).unwrap();
         workspace.replace_all(vec![element()]).unwrap();
@@ -761,7 +723,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = resolve(
+        let response = resolve(
             root.path(),
             &WorkingIntentResolveRequest {
                 intent_element_id: V6Identity::new("intent:service").unwrap(),
@@ -773,9 +735,13 @@ mod tests {
                 view: WorkingIntentViewRequest::default(),
             },
         )
-        .unwrap_err();
+        .unwrap();
 
-        assert_eq!(error.kind, ErrorKind::NotFound);
+        assert_eq!(response.result.finding, V8Finding::Absent);
+        assert_eq!(
+            response.result.intent_version_status,
+            elements_schema::IntentVersionStatus::WorkingUnpinned
+        );
     }
 
     #[test]
