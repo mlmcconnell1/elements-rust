@@ -7540,7 +7540,7 @@ fn write_change_mutation_response(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage canonical planned architecture intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate an intent file or input stream\n  resolve              Resolve one stable planned Element through the read-only provider contract\n  view                 Inspect filtered intent records; add --working-intent for the live v8 view\n  derive               Preview or save Specification 8 working intent from observations\n  pin                  Pin a Specification 8 working-intent view without accepting it\n  accept               Accept one exact Specification 8 intent pin\n  import               Atomically merge an intent batch\n  upsert               Atomically insert or replace one intent record\n  mapping              Suggest a deterministic mapping from an observed element\n  promotion            Generate a read-only proposed-to-accepted review proposal\n  promote              Apply an explicitly approved, digest-bound proposal\n  migrate-v4           Validate and migrate legacy intent with retained recovery bytes\n  migration-check      Verify the deterministic v4 migration and report\n  migration-audit-v5   Classify legacy plans for reviewed Spec 5.0 migration (read-only)\n  migration-v6-audit   Audit exact retained v5 sources against explicit v6 destinations\n  migration-v6-apply   Apply one exact reviewed audit to append-only v6 destinations\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage native Specification 8 working intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate an intent file or input stream\n  view                 Inspect the effective native v8 view; add --working-intent for live intent\n  derive               Preview or save Specification 8 working intent from observations\n  pin                  Pin a Specification 8 working-intent view without accepting it\n  accept               Accept one exact Specification 8 intent pin\n  import               Atomically merge a working-intent batch\n  upsert               Atomically insert or replace one working-intent record\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn run_intent_resolve(
@@ -12366,8 +12366,26 @@ mod tests {
             ExitStatus::Success
         );
         let help = String::from_utf8(stdout).unwrap();
-        for command in ["validate", "view", "import", "upsert", "mapping"] {
+        for command in [
+            "validate", "view", "derive", "pin", "accept", "import", "upsert",
+        ] {
             assert!(help.contains(command), "intent help omitted {command}");
+        }
+        for command in [
+            "resolve",
+            "mapping",
+            "promotion",
+            "promote",
+            "migrate-v4",
+            "migration-check",
+            "migration-audit-v5",
+            "migration-v6-audit",
+            "migration-v6-apply",
+        ] {
+            assert!(
+                !help.contains(command),
+                "legacy intent route leaked into help: {command}"
+            );
         }
         assert!(stderr.is_empty());
     }
