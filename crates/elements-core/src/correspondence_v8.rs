@@ -184,6 +184,9 @@ fn selector_matches(element: &ObservedElementRecord, expectation: &V8MatchExpect
     if !selector.tags.is_empty() {
         return false;
     }
+    if !selector.element_ids.is_empty() && !selector.element_ids.contains(&element.id) {
+        return false;
+    }
     if !selector.element_kinds.is_empty()
         && !selector
             .element_kinds
@@ -699,7 +702,12 @@ pub fn resolve_v8_correspondence(
         observed,
         candidates_truncated,
         planned.match_expectation.repo_relative_path.is_some()
-            && planned.match_expectation.selector.is_none(),
+            && planned.match_expectation.selector.is_none()
+            || planned
+                .match_expectation
+                .selector
+                .as_ref()
+                .is_some_and(|selector| selector.element_ids.len() == 1),
     );
     let mut all_candidates = matching.clone();
     if let Some((transition_finding, transition_confidence, transition_candidates)) =
@@ -973,6 +981,7 @@ mod tests {
         let mut plan = planned(cardinality);
         plan.match_expectation.repo_relative_path = None;
         plan.match_expectation.selector = Some(elements_schema::V8Selector {
+            element_ids: Vec::new(),
             element_kinds: vec![id("file")],
             path_patterns: vec![id("src/**")],
             languages: vec![id("rust")],
@@ -1059,6 +1068,7 @@ mod tests {
                     },
                     V8Finding::Unsupported => {
                         plan.match_expectation.selector = Some(elements_schema::V8Selector {
+                            element_ids: Vec::new(),
                             element_kinds: Vec::new(),
                             path_patterns: Vec::new(),
                             languages: Vec::new(),
@@ -1395,6 +1405,7 @@ mod tests {
         assert_eq!(result.finding, V8Finding::Ambiguous);
         let mut selector_plan = planned(V8Cardinality::Any);
         selector_plan.match_expectation.selector = Some(elements_schema::V8Selector {
+            element_ids: Vec::new(),
             element_kinds: Vec::new(),
             path_patterns: Vec::new(),
             languages: Vec::new(),

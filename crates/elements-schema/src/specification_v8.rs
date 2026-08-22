@@ -113,6 +113,11 @@ pub struct IntentScope {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct V8Selector {
+    /// Exact observed element identities. These are conjunctive with every
+    /// other populated selector dimension and are intentionally distinct from
+    /// the mutable intent element identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub element_ids: Vec<V6Identity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub element_kinds: Vec<V6Identity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -548,6 +553,7 @@ fn check_scope(scope: &IntentScope, report: &mut V8ValidationReport) {
 
 fn check_selector(selector: &V8Selector, field: &'static str, report: &mut V8ValidationReport) {
     let values = [
+        ("element_ids", &selector.element_ids),
         ("element_kinds", &selector.element_kinds),
         ("path_patterns", &selector.path_patterns),
         ("languages", &selector.languages),
@@ -1418,6 +1424,7 @@ mod tests {
                 repo_relative_path: Some(identity("src/service.rs")),
                 language: Some(identity("rust")),
                 selector: Some(V8Selector {
+                    element_ids: Vec::new(),
                     element_kinds: vec![identity("file")],
                     path_patterns: vec![identity("src/**/*.rs")],
                     languages: vec![identity("rust")],

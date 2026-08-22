@@ -420,6 +420,7 @@ fn legacy_v6_element(
         repo_relative_path: None,
         language: None,
         selector: Some(V8Selector {
+            element_ids: Vec::new(),
             element_kinds: vec![element_kind.clone()],
             path_patterns: Vec::new(),
             languages: Vec::new(),
@@ -586,6 +587,7 @@ pub fn legacy_v7_planned_correspondences(
                     ));
                 }
                 Ok(V8Selector {
+                    element_ids: Vec::new(),
                     element_kinds: selection.selector.element_kinds.clone(),
                     path_patterns: selection.selector.path_patterns.clone(),
                     languages: revision

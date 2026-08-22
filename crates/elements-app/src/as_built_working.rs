@@ -268,6 +268,7 @@ pub fn plan_from_observations(
             repo_relative_path: path.clone(),
             language: language.clone(),
             selector: Some(V8Selector {
+                element_ids: vec![observed.id.clone()],
                 element_kinds: vec![observed.element_kind.clone()],
                 path_patterns: path.into_iter().collect(),
                 languages: language.into_iter().collect(),
@@ -506,6 +507,7 @@ mod tests {
     use elements_core::{
         V8ObservedState, V8ResolutionOptions,
         intent_view::{IntentViewRequest, RootBindingInput},
+        resolve_v8_correspondence,
     };
     use elements_schema::{ObservationCoverage, V8Finding};
     use serde_json::json;
@@ -603,6 +605,153 @@ mod tests {
             "recorded_at": "2026-08-18T00:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn persisted_native_as_built_intent_keeps_one_to_one_observed_identity() {
+        let repository = tempdir().unwrap();
+        let observations = vec![
+            observed("el:codebase-root", "codebase", "", 'a'),
+            observed(
+                "el:directory-hhplab-j7z92fqbqmck",
+                "directory",
+                "hhplab",
+                'b',
+            ),
+            observed(
+                "el:directory-hhplab-sources",
+                "directory",
+                "hhplab/sources",
+                'c',
+            ),
+            observed(
+                "el:directory-hhplab-sources-census-acs",
+                "directory",
+                "hhplab/sources/census/acs",
+                'd',
+            ),
+            observed("el:directory-src", "directory", "src", 'e'),
+            observed("el:directory-other", "directory", "other", 'f'),
+        ];
+        let observation_bytes = observations
+            .iter()
+            .map(|element| {
+                serde_json::to_string(&V6Record::ObservedElement(element.clone())).unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::create_dir_all(repository.path().join(".elements")).unwrap();
+        std::fs::write(
+            repository
+                .path()
+                .join(crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT),
+            format!("{observation_bytes}\n"),
+        )
+        .unwrap();
+
+        let request = request();
+        let plan = plan_as_built_working_intent(repository.path(), &request).unwrap();
+        assert_eq!(plan.elements.len(), observations.len());
+        assert!(plan.elements.iter().all(|element| {
+            element
+                .selector
+                .as_ref()
+                .is_some_and(|selector| selector.element_ids.len() == 1)
+        }));
+        assert!(
+            plan.elements
+                .iter()
+                .all(|element| elements_schema::validate_v8_intent_element(element).is_valid())
+        );
+        save_as_built_working_intent(repository.path(), &plan).unwrap();
+
+        let workspace = WorkingIntentWorkspace::load(repository.path()).unwrap();
+        let view = workspace
+            .view(Vec::new(), &IntentViewRequest::default())
+            .unwrap();
+        let applicability = observations[0].applicability.clone();
+        let planned =
+            crate::v8_reconciliation::planned_correspondences_for_view(&view, &applicability);
+        let results = planned
+            .iter()
+            .map(|planned| {
+                resolve_v8_correspondence(
+                    &view,
+                    planned,
+                    &V8ObservedState::complete(observations.clone()),
+                    &V8ResolutionOptions::default(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(results.len(), observations.len());
+        assert!(results.iter().all(|result| {
+            result.finding == V8Finding::Matched
+                && result.candidates.len() == 1
+                && result.observation.candidate_ids.len() == 1
+        }));
+        let mut resolved_ids = results
+            .iter()
+            .map(|result| result.candidates[0].element_id.clone())
+            .collect::<Vec<_>>();
+        resolved_ids.sort();
+        let mut observed_ids = observations
+            .iter()
+            .map(|element| element.id.clone())
+            .collect::<Vec<_>>();
+        observed_ids.sort();
+        assert_eq!(resolved_ids, observed_ids);
+
+        let hhplab = results
+            .iter()
+            .find(|result| {
+                result
+                    .intent_element_id
+                    .as_str()
+                    .ends_with("hhplab-j7z92fqbqmck")
+            })
+            .unwrap();
+        assert_eq!(
+            hhplab.candidates[0].element_id.as_str(),
+            "el:directory-hhplab-j7z92fqbqmck"
+        );
+        let hhplab_planned = planned
+            .iter()
+            .find(|planned| {
+                planned
+                    .intent_element_id
+                    .as_str()
+                    .ends_with("hhplab-j7z92fqbqmck")
+            })
+            .unwrap();
+        assert!(elements_schema::validate_v8_planned_correspondence(hhplab_planned).is_valid());
+        assert_eq!(
+            hhplab_planned
+                .match_expectation
+                .selector
+                .as_ref()
+                .unwrap()
+                .element_ids,
+            vec![V6Identity::new("el:directory-hhplab-j7z92fqbqmck").unwrap()]
+        );
+        let mut exact_id_only = hhplab_planned.clone();
+        exact_id_only.match_expectation.repo_relative_path = None;
+        let selector = exact_id_only.match_expectation.selector.as_mut().unwrap();
+        selector.path_patterns.clear();
+        selector.languages.clear();
+        let exact_id_result = resolve_v8_correspondence(
+            &view,
+            &exact_id_only,
+            &V8ObservedState::complete(observations),
+            &V8ResolutionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(exact_id_result.finding, V8Finding::Matched);
+        assert_eq!(
+            exact_id_result.candidates[0].element_id.as_str(),
+            "el:directory-hhplab-j7z92fqbqmck"
+        );
     }
 
     #[test]
