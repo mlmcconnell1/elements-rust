@@ -9185,7 +9185,7 @@ mod tests {
             addition.proposals[0].revision_id.as_str(),
             "assertion-revision:new:1"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.1");
 
         stdout.clear();
         assert_eq!(

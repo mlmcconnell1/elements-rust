@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "elements-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "elements-core",
  "elements-schema",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "elements-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "clap",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "elements-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "elements-schema",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "elements-schema"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "serde",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "elements-session-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "elements-schema",
  "serde",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "elements-session-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "elements-app",
  "elements-schema",
