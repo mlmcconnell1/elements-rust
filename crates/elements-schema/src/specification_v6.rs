@@ -701,6 +701,22 @@ pub struct ObservedSourceFragment {
     pub input_witness: ContentWitness,
 }
 
+/// Source-population facts recorded by the observation provider for policy
+/// selection. An empty classification denotes ordinary production source.
+#[allow(clippy::struct_excessive_bools)] // Categories are independent and may overlap.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedSourceScope {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated_code: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub third_party_code: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported_language: bool,
+}
+
 /// Observed semantic Element record.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -716,11 +732,20 @@ pub struct ObservedElementRecord {
     pub semantic_locator: Option<SemanticLocator>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_fragments: Vec<ObservedSourceFragment>,
+    #[serde(default, skip_serializing_if = "ObservedSourceScope::is_empty")]
+    pub source_scope: ObservedSourceScope,
     pub content_witness: ContentWitness,
     pub snapshot: SnapshotWitness,
     pub applicability: ApplicabilityContext,
     pub provenance: V6Provenance,
     pub recorded_at: V6Identity,
+}
+
+impl ObservedSourceScope {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        !self.test && !self.generated_code && !self.third_party_code && !self.unsupported_language
+    }
 }
 
 /// Observed typed semantic relationship record.

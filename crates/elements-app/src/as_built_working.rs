@@ -225,6 +225,14 @@ pub fn plan_from_observations(
             json!(request.policy.policy_version),
         );
         extensions.insert(
+            "derivation_policy".into(),
+            serde_json::to_value(&request.policy).expect("policy serializes"),
+        );
+        extensions.insert(
+            "source_scope_classification".into(),
+            serde_json::to_value(&observed.source_scope).expect("source scope serializes"),
+        );
+        extensions.insert(
             "source_snapshot".into(),
             serde_json::to_value(&observed.snapshot).expect("snapshot serializes"),
         );
@@ -316,6 +324,39 @@ fn validate_request(request: &AsBuiltWorkingDerivationRequest) -> Result<(), Mac
         return Err(invalid(
             "as-built working include_element_kinds must be unique",
         ));
+    }
+    for (dimension, treatment, supported) in [
+        (
+            "production_sources",
+            request.policy.source_scope.production_sources.as_str(),
+            &["include", "exclude"][..],
+        ),
+        (
+            "tests",
+            request.policy.source_scope.tests.as_str(),
+            &["include", "exclude"][..],
+        ),
+        (
+            "generated_code",
+            request.policy.source_scope.generated_code.as_str(),
+            &["include", "exclude"][..],
+        ),
+        (
+            "third_party_code",
+            request.policy.source_scope.third_party_code.as_str(),
+            &["include", "exclude"][..],
+        ),
+        (
+            "unsupported_languages",
+            request.policy.source_scope.unsupported_languages.as_str(),
+            &["include", "exclude", "omit"][..],
+        ),
+    ] {
+        if !supported.contains(&treatment) {
+            return Err(invalid(format!(
+                "unsupported as-built working source scope treatment {treatment} for {dimension}"
+            )));
+        }
     }
     for pattern in &request.policy.source_scope.path_patterns {
         glob::Pattern::new(pattern.as_str()).map_err(|error| {
@@ -432,6 +473,23 @@ fn selected(element: &ObservedElementRecord, request: &AsBuiltWorkingDerivationR
     {
         return false;
     }
+    if element.element_kind.as_str() != "codebase" {
+        let scope = &request.policy.source_scope;
+        let classification = &element.source_scope;
+        let production = !classification.test
+            && !classification.generated_code
+            && !classification.third_party_code
+            && !classification.unsupported_language;
+        if (production && scope.production_sources.as_str() == "exclude")
+            || (classification.test && scope.tests.as_str() == "exclude")
+            || (classification.generated_code && scope.generated_code.as_str() == "exclude")
+            || (classification.third_party_code && scope.third_party_code.as_str() == "exclude")
+            || (classification.unsupported_language
+                && matches!(scope.unsupported_languages.as_str(), "exclude" | "omit"))
+        {
+            return false;
+        }
+    }
     if request.policy.source_scope.path_patterns.is_empty() {
         return true;
     }
@@ -493,7 +551,7 @@ mod tests {
         intent_view::{IntentViewRequest, RootBindingInput},
         resolve_v8_correspondence,
     };
-    use elements_schema::{ObservationCoverage, V6Record, V8Finding};
+    use elements_schema::{ObservationCoverage, ObservedSourceScope, V6Record, V8Finding};
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -567,6 +625,17 @@ mod tests {
             "recorded_at": "2026-08-18T00:00:00Z"
         }))
         .unwrap()
+    }
+
+    fn classified_observed(
+        id: &str,
+        path: &str,
+        content_fill: char,
+        source_scope: ObservedSourceScope,
+    ) -> ObservedElementRecord {
+        let mut element = observed(id, "file", path, content_fill);
+        element.source_scope = source_scope;
+        element
     }
 
     fn relationship(
@@ -781,6 +850,146 @@ mod tests {
     }
 
     #[test]
+    fn source_scope_policy_selects_every_advertised_population_and_is_retained() {
+        let repository = tempdir().unwrap();
+        let root = observed("observed:root", "codebase", "", 'a');
+        let production = classified_observed(
+            "observed:production",
+            "src/lib.rs",
+            'c',
+            ObservedSourceScope::default(),
+        );
+        let test = classified_observed(
+            "observed:test",
+            "tests/lib.rs",
+            'd',
+            ObservedSourceScope {
+                test: true,
+                ..ObservedSourceScope::default()
+            },
+        );
+        let generated = classified_observed(
+            "observed:generated",
+            "generated/schema.rs",
+            'e',
+            ObservedSourceScope {
+                generated_code: true,
+                ..ObservedSourceScope::default()
+            },
+        );
+        let third_party = classified_observed(
+            "observed:third-party",
+            "vendor/library.rs",
+            'f',
+            ObservedSourceScope {
+                third_party_code: true,
+                ..ObservedSourceScope::default()
+            },
+        );
+        let unsupported = classified_observed(
+            "observed:unsupported",
+            "src/component.kt",
+            '1',
+            ObservedSourceScope {
+                unsupported_language: true,
+                ..ObservedSourceScope::default()
+            },
+        );
+        let observations = vec![root, production, test, generated, third_party, unsupported];
+
+        let default_plan = plan_from_observations(&observations, &[], &request()).unwrap();
+        assert_eq!(
+            default_plan
+                .elements
+                .iter()
+                .map(|element| element.extensions["source_observed_element_id"]
+                    .as_str()
+                    .unwrap())
+                .collect::<Vec<_>>(),
+            vec!["observed:production", "observed:root"]
+        );
+
+        let mut all_sources = request();
+        all_sources.policy.source_scope.tests = V6Identity::new("include").unwrap();
+        all_sources.policy.source_scope.generated_code = V6Identity::new("include").unwrap();
+        all_sources.policy.source_scope.third_party_code = V6Identity::new("include").unwrap();
+        all_sources.policy.source_scope.unsupported_languages = V6Identity::new("include").unwrap();
+        assert_eq!(
+            plan_from_observations(&observations, &[], &all_sources)
+                .unwrap()
+                .elements
+                .len(),
+            observations.len()
+        );
+
+        all_sources.policy.source_scope.production_sources = V6Identity::new("exclude").unwrap();
+        let non_production = plan_from_observations(&observations, &[], &all_sources).unwrap();
+        assert_eq!(non_production.elements.len(), observations.len() - 1);
+        assert!(non_production.elements.iter().all(|element| {
+            element.extensions["source_observed_element_id"] != json!("observed:production")
+        }));
+
+        save_as_built_working_intent(repository.path(), &default_plan).unwrap();
+        let saved = WorkingIntentWorkspace::load(repository.path())
+            .unwrap()
+            .elements();
+        assert!(saved.iter().all(|element| {
+            element.extensions["derivation_policy"]
+                == serde_json::to_value(&request().policy).unwrap()
+                && element
+                    .extensions
+                    .contains_key("source_scope_classification")
+                && element.extensions.contains_key("source_snapshot")
+        }));
+    }
+
+    #[test]
+    fn documented_default_request_excludes_test_observations_end_to_end() {
+        let repository = tempdir().unwrap();
+        let observations = [
+            observed("observed:root", "codebase", "", 'a'),
+            observed("observed:production", "file", "src/lib.rs", 'c'),
+            classified_observed(
+                "observed:test",
+                "tests/lib.rs",
+                'd',
+                ObservedSourceScope {
+                    test: true,
+                    ..ObservedSourceScope::default()
+                },
+            ),
+        ];
+        let observation_bytes = observations
+            .iter()
+            .map(|element| {
+                serde_json::to_string(&V6Record::ObservedElement(element.clone())).unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::create_dir_all(repository.path().join(".elements")).unwrap();
+        std::fs::write(
+            repository
+                .path()
+                .join(crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT),
+            format!("{observation_bytes}\n"),
+        )
+        .unwrap();
+
+        let plan = plan_as_built_working_intent(repository.path(), &request()).unwrap();
+        assert_eq!(plan.elements.len(), 2);
+        assert_eq!(plan.omissions.len(), 1);
+        assert_eq!(plan.omissions[0].observed_element_id, "observed:test");
+        save_as_built_working_intent(repository.path(), &plan).unwrap();
+        assert_eq!(
+            WorkingIntentWorkspace::load(repository.path())
+                .unwrap()
+                .elements()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn relationship_order_is_canonical_and_scoped_children_keep_selected_ancestry() {
         let root = observed("observed:root", "codebase", "", 'a');
         let directory = observed("observed:directory", "directory", "src", 'd');
@@ -909,6 +1118,18 @@ mod tests {
             error
                 .message
                 .contains("invalid as-built working source scope pattern")
+        );
+    }
+
+    #[test]
+    fn unsupported_scope_treatments_are_rejected() {
+        let mut invalid_request = request();
+        invalid_request.policy.source_scope.tests = V6Identity::new("ignore").unwrap();
+        let error = plan_from_observations(&[observation()], &[], &invalid_request).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("unsupported as-built working source scope treatment ignore for tests")
         );
     }
 

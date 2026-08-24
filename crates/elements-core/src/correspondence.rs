@@ -938,6 +938,7 @@ mod tests {
                 }
             ]))
             .unwrap(),
+            source_scope: elements_schema::ObservedSourceScope::default(),
             content_witness: witness('0'),
             snapshot: snapshot(plane),
             applicability: context(plane, false),

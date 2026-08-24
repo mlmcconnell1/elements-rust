@@ -75,6 +75,11 @@ elr intent derive --repo . --input working-derivation.json --save
 elr intent view --working-intent --repo .
 ```
 
+The source observation records carry explicit production, test, generated,
+third-party, and unsupported-language classification. Derived working records
+retain that classification together with the complete derivation policy and
+source snapshot, so the saved selection remains reproducible and auditable.
+
 Resolve or reconcile the selected working view with an explicit observation
 state. The following complete empty state is a runnable greenfield example;
 replace `elements` with the observed records for a brownfield or partial

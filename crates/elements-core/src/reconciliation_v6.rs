@@ -1592,6 +1592,7 @@ mod tests {
             name: Some(element_id.into()),
             semantic_locator: None,
             source_fragments: Vec::new(),
+            source_scope: elements_schema::ObservedSourceScope::default(),
             content_witness: zero_witness(),
             snapshot: snapshot(),
             applicability: context(),

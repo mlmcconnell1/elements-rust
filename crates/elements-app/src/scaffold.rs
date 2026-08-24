@@ -2253,6 +2253,14 @@ fn semantic_records_from_scaffold(
                 })
                 .into_iter()
                 .collect(),
+            source_scope: elements_schema::ObservedSourceScope {
+                test: element.tags.iter().any(|tag| tag == "test"),
+                generated_code: element.origin == Some(Origin::Generated)
+                    || element.tags.iter().any(|tag| tag == "generated"),
+                third_party_code: element.origin == Some(Origin::External)
+                    || element.tags.iter().any(|tag| tag == "third_party"),
+                unsupported_language: false,
+            },
             content_witness: zero_witness(),
             snapshot: snapshot.clone(),
             applicability: applicability("elements.plane/source"),
@@ -3504,6 +3512,17 @@ mod tests {
             "generated/deep/code_generated.go",
         )
         .unwrap();
+        let generated_observation = first
+            .semantic_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(element) if element.id.as_str() == generated => {
+                    Some(element)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(generated_observation.source_scope.generated_code);
         let codebase = first
             .records
             .iter()

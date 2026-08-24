@@ -935,6 +935,7 @@ mod tests {
                 ..SemanticLocator::default()
             }),
             source_fragments: Vec::new(),
+            source_scope: elements_schema::ObservedSourceScope::default(),
             content_witness: witness('b'),
             snapshot: SnapshotWitness {
                 snapshot_id: id("snapshot:1"),
