@@ -1,6 +1,6 @@
 {
   "protocol_name": "elements-viewer-session",
-  "supported_versions": {"min": {"major": 1, "minor": 0}, "max": {"major": 1, "minor": 2}},
+  "supported_versions": {"min": {"major": 1, "minor": 2}, "max": {"major": 1, "minor": 2}},
   "transport": {"framing": "Content-Length", "encoding": "utf-8", "max_frame_bytes": 16777216},
   "jsonrpc": "2.0",
   "methods": {
