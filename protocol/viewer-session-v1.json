@@ -98,7 +98,7 @@
     "InitializeParams": ["protocol_name", "supported_versions", "client", "capabilities"],
     "InitializeResult": ["protocol_name", "negotiated_version", "server", "capabilities"],
     "ClientCapabilities": ["progress_events?", "invalidation_events?", "progressive_hierarchy?"],
-    "ServerCapabilities": ["cancellation?", "pagination?", "refresh?", "impact?", "freshness?", "reconciliation?", "progressive_hierarchy?", "planned_architecture?", "planned_architecture_v5?", "element_change_history?", "plan_migration_audit?", "native_v6_records?", "relationship_registry_v6?", "observation_coverage_v6?", "correspondence_v6?", "reconciliation_v6?", "migration_v6?", "change_anchors_v3?", "lenses_v6?", "projection_contracts?", "workflows_v6?", "structural_registry_version?", "structural_operations?"],
+    "ServerCapabilities": ["cancellation?", "pagination?", "refresh?", "impact?", "freshness?", "reconciliation?", "progressive_hierarchy?", "element_change_history?", "projection_contracts?", "structural_registry_version?", "structural_operations?"],
     "V6WorkflowCapabilities": ["explain_violation?"],
     "StructuralOperationCapability": ["operation_id", "application_service", "input_contract", "output_contract", "mutability", "maximum_items?", "maximum_bytes?", "supports_continuation", "freshness", "evidence", "canonical_transport", "aliases?"],
     "StructuralOperationAlias": ["name", "hidden", "deprecated"],

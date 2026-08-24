@@ -205,13 +205,7 @@ pub struct ServerCapabilities {
     #[serde(default)]
     pub progressive_hierarchy: bool,
     #[serde(default)]
-    pub planned_architecture: bool,
-    #[serde(default)]
-    pub planned_architecture_v5: bool,
-    #[serde(default)]
     pub element_change_history: bool,
-    #[serde(default)]
-    pub plan_migration_audit: bool,
     /// Major-versioned payload contracts required by the paired viewer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projection_contracts: Vec<String>,
@@ -1636,7 +1630,7 @@ mod tests {
         assert!(legacy_wire.get("structural_registry_version").is_none());
         assert!(legacy_wire.get("structural_operations").is_none());
         assert_eq!(legacy_wire["pagination"], true);
-        assert_eq!(legacy_wire["planned_architecture_v5"], true);
+        assert!(legacy_wire.get("planned_architecture_v5").is_none());
 
         let capability = StructuralOperationCapability {
             operation_id: "structural.node".into(),
@@ -1902,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn v12_negotiation_ignores_retired_v6_capability_fields() {
+    fn v12_negotiation_ignores_every_retired_capability_field() {
         assert_eq!(
             negotiate(
                 VersionRange {
@@ -1916,15 +1910,21 @@ mod tests {
         let legacy: ServerCapabilities = serde_json::from_value(serde_json::json!({
             "planned_architecture": true,
             "planned_architecture_v5": true,
+            "plan_migration_audit": true,
             "native_v6_records": true,
             "workflows_v6": {"reconcile": true}
         }))
         .unwrap();
-        assert!(legacy.planned_architecture);
-        assert!(legacy.planned_architecture_v5);
         let current_wire = serde_json::to_value(legacy).unwrap();
-        assert!(current_wire.get("native_v6_records").is_none());
-        assert!(current_wire.get("workflows_v6").is_none());
+        for retired in [
+            "planned_architecture",
+            "planned_architecture_v5",
+            "plan_migration_audit",
+            "native_v6_records",
+            "workflows_v6",
+        ] {
+            assert!(current_wire.get(retired).is_none(), "serialized {retired}");
+        }
 
         let params: V6WorkflowParams = serde_json::from_value(serde_json::json!({
             "session_id": "session-1",
@@ -2004,9 +2004,19 @@ mod tests {
         let v11: InitializeResult =
             serde_json::from_value(messages[1].result.clone().unwrap()).unwrap();
         assert_eq!(v11.negotiated_version, Version { major: 1, minor: 1 });
-        assert!(v11.capabilities.planned_architecture_v5);
         assert!(v11.capabilities.element_change_history);
-        assert!(v11.capabilities.plan_migration_audit);
+        for retired in [
+            "planned_architecture",
+            "planned_architecture_v5",
+            "plan_migration_audit",
+        ] {
+            assert!(
+                messages[1].result.as_ref().unwrap()["capabilities"]
+                    .get(retired)
+                    .is_none(),
+                "fixture advertised {retired}"
+            );
+        }
         let event: RefreshCompleteEvent =
             serde_json::from_value(messages[3].params.clone().unwrap()).unwrap();
         assert!(event.fresh);
@@ -2042,10 +2052,19 @@ mod tests {
         let legacy: InitializeResult =
             serde_json::from_value(messages[13].result.clone().unwrap()).unwrap();
         assert_eq!(legacy.negotiated_version, Version { major: 1, minor: 0 });
-        assert!(legacy.capabilities.planned_architecture);
-        assert!(!legacy.capabilities.planned_architecture_v5);
         assert!(!legacy.capabilities.element_change_history);
-        assert!(!legacy.capabilities.plan_migration_audit);
+        for retired in [
+            "planned_architecture",
+            "planned_architecture_v5",
+            "plan_migration_audit",
+        ] {
+            assert!(
+                messages[13].result.as_ref().unwrap()["capabilities"]
+                    .get(retired)
+                    .is_none(),
+                "legacy fixture advertised {retired}"
+            );
+        }
         for message in &messages[14..16] {
             let error = message.error.as_ref().unwrap();
             assert_eq!(error.code, error_code::METHOD_NOT_FOUND);
@@ -2138,14 +2157,19 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)] // One typed fixture covers legacy and v5 additive fields.
-    fn planned_architecture_contract_is_additive_and_typed() {
+    #[allow(clippy::too_many_lines)] // One typed fixture covers retained legacy payloads.
+    fn retired_planned_capability_is_tolerated_while_legacy_payloads_remain_typed() {
         let capabilities: ServerCapabilities = serde_json::from_value(serde_json::json!({
             "pagination": true,
             "planned_architecture": true
         }))
         .unwrap();
-        assert!(capabilities.planned_architecture);
+        assert!(
+            serde_json::to_value(&capabilities)
+                .unwrap()
+                .get("planned_architecture")
+                .is_none()
+        );
         assert!(!capabilities.reconciliation);
 
         let params: PlanNodeParams = serde_json::from_value(serde_json::json!({

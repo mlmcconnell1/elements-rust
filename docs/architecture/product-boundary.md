@@ -242,7 +242,7 @@ The baseline also has five explicit v5/v6 overlaps:
 | --- | --- |
 | `elements.intent/3.0` revisions in `elements.intent.jsonl` vs `elements.intent/4.0` assertions in `elements.v6.jsonl` | **migrate** authored semantics to v6 while preserving exact v5 bytes |
 | robot `plan`/`plan-node`/`reconcile` v5 evaluator vs v6 workflow projections | **replace** both presentations with one v6 evaluator |
-| session `planned_architecture_v5`/`analysis/reconcile` vs v6 workflow negotiation | **replace** with one registry-derived v6 capability/evaluator |
+| legacy session planned views and migration audit vs native v8 operation negotiation | **compatibility-only** legacy routes; **retain** native v8 discovery |
 | provider `planned_element.resolve`/`legacy.planned_element.resolve` vs native planned assertion/reconciliation records | **compatibility-only** legacy resolve; **retain** native v6 reads |
 | v5/v6 migration links and exact v2/v3 change anchors | **retain** immutable recovery/provenance until audited retirement |
 

@@ -1950,10 +1950,7 @@ impl<W: Write, P: Write> Server<W, P> {
                     freshness: true,
                     reconciliation: true,
                     progressive_hierarchy: true,
-                    planned_architecture: true,
-                    planned_architecture_v5: v11,
                     element_change_history: v11,
-                    plan_migration_audit: v11,
                     projection_contracts: if v12 {
                         vec!["elements.structural-response/2.0".into()]
                     } else {
@@ -4473,10 +4470,7 @@ mod tests {
                     "freshness": true,
                     "reconciliation": true,
                     "progressive_hierarchy": true,
-                    "planned_architecture": true,
-                    "planned_architecture_v5": minor == 1,
-                    "element_change_history": minor == 1,
-                    "plan_migration_audit": minor == 1
+                    "element_change_history": minor == 1
                 })
             );
             for response in &output[1..] {
@@ -4589,6 +4583,9 @@ mod tests {
             json!(["elements.structural-response/2.0"])
         );
         for capability in [
+            "planned_architecture",
+            "planned_architecture_v5",
+            "plan_migration_audit",
             "native_v6_records",
             "relationship_registry_v6",
             "observation_coverage_v6",
@@ -6874,14 +6871,17 @@ mod tests {
 
         let initialized = reply(1).result.as_ref().unwrap();
         assert_eq!(initialized["negotiated_version"], version_10["max"]);
-        assert_eq!(initialized["capabilities"]["planned_architecture"], true);
         for capability in [
+            "planned_architecture",
             "planned_architecture_v5",
-            "element_change_history",
             "plan_migration_audit",
         ] {
-            assert_eq!(initialized["capabilities"][capability], false);
+            assert!(
+                initialized["capabilities"].get(capability).is_none(),
+                "retired capability advertised at 1.0: {capability}"
+            );
         }
+        assert_eq!(initialized["capabilities"]["element_change_history"], false);
 
         let hierarchy_item = &reply(3).result.as_ref().unwrap()["items"][0];
         assert_eq!(hierarchy_item["id"], "plan:legacy");
@@ -6955,7 +6955,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)] // one framed session proves pagination and plan filtering together
-    fn planned_views_are_revisioned_bounded_and_capability_advertised() {
+    fn planned_views_remain_revisioned_bounded_legacy_recovery_routes() {
         let root = tempfile::tempdir().unwrap();
         let dataset = root.path().join("scaffold.jsonl");
         std::fs::copy(
@@ -7037,18 +7037,16 @@ mod tests {
                 .find(|message| message.id == Some(RequestId::Number(id)))
                 .unwrap()
         };
-        assert_eq!(
-            reply(1).result.as_ref().unwrap()["capabilities"]["planned_architecture"],
-            true
-        );
+        let initialized_capabilities = &reply(1).result.as_ref().unwrap()["capabilities"];
+        assert_eq!(initialized_capabilities["element_change_history"], true);
         for capability in [
+            "planned_architecture",
             "planned_architecture_v5",
-            "element_change_history",
             "plan_migration_audit",
         ] {
-            assert_eq!(
-                reply(1).result.as_ref().unwrap()["capabilities"][capability],
-                true
+            assert!(
+                initialized_capabilities.get(capability).is_none(),
+                "retired capability advertised at 1.1: {capability}"
             );
         }
         let roots = reply(3).result.as_ref().unwrap();
@@ -7164,8 +7162,14 @@ mod tests {
         };
         let initialized = reply(1);
         assert_eq!(initialized["negotiated_version"]["minor"], 1);
-        assert_eq!(initialized["capabilities"]["planned_architecture_v5"], true);
         assert_eq!(initialized["capabilities"]["element_change_history"], true);
+        for capability in [
+            "planned_architecture",
+            "planned_architecture_v5",
+            "plan_migration_audit",
+        ] {
+            assert!(initialized["capabilities"].get(capability).is_none());
+        }
         let node = &reply(3)["data"];
         assert_eq!(node["schema_version"], "elements.intent/3.0");
         assert_eq!(node["id"], "plan:api");
@@ -7325,7 +7329,13 @@ mod tests {
         };
         let initialized = reply(1).result.as_ref().unwrap();
         assert_eq!(initialized["capabilities"]["element_change_history"], true);
-        assert_eq!(initialized["capabilities"]["plan_migration_audit"], true);
+        for capability in [
+            "planned_architecture",
+            "planned_architecture_v5",
+            "plan_migration_audit",
+        ] {
+            assert!(initialized["capabilities"].get(capability).is_none());
+        }
         let change = reply(3).result.as_ref().unwrap();
         assert_eq!(change["data"]["schema_version"], "elements.change/2.0");
         assert_eq!(change["data"]["id"], "change:api");

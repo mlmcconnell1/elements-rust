@@ -28,21 +28,19 @@ negotiate down to 1.0 and continue using the 1.0 methods and legacy planned
 architecture projection. It must not infer any 1.1 behavior from the
 application version or from a method name appearing in the manifest.
 
-Protocol 1.1 adds optional Specification 5.0 projection fields, methods, and
-three independent server capabilities:
+Protocol 1.1 added optional Specification 5.0 projection fields and methods.
+Those methods remain explicit legacy recovery routes, but their retired
+capability flags are no longer advertised by the current server:
 
 | Capability | Contract when advertised | Current server state |
 |---|---|---|
-| `planned_architecture_v5` | `view/planHierarchy` and `view/planNode` expose the current retained `elements.intent/3.0` revision, the singular primary-realization assessment, and the witnessed authoritative inputs used for that assessment. | Advertised after a 1.1 negotiation; false after a 1.0 negotiation. |
+| `planned_architecture_v5` | `view/planHierarchy` and `view/planNode` expose the current retained `elements.intent/3.0` revision, the singular primary-realization assessment, and the witnessed authoritative inputs used for that assessment. | Retired from the active handshake; methods remain callable after a 1.1 negotiation. |
 | `element_change_history` | `view/elementChange` resolves an immutable Element change with exact observed-state and applicable planned-revision and realization-binding anchors. | Advertised after a 1.1 negotiation; false after a 1.0 negotiation. The result includes a SHA-256 witness, causal Bead references, lifecycle state, and the original and effective records. |
-| `plan_migration_audit` | `analysis/planMigrationAudit` classifies legacy plans without writing records or inventing a decomposition. | Advertised after a 1.1 negotiation; false after a 1.0 negotiation. The bounded result retains source identity and migration witnesses across all seven closed dispositions. |
+| `plan_migration_audit` | `analysis/planMigrationAudit` classifies legacy plans without writing records or inventing a decomposition. | Retired from the active handshake; the method remains callable after a 1.1 negotiation. The bounded result retains source identity and migration witnesses across all seven closed dispositions. |
 
-These capabilities are not a bundle. `planned_architecture_v5` does not imply
-immutable change history or migration auditing, and neither of those
-capabilities implies another. A 1.1 client must require the capability for the
-operation it intends to call. Schema entries for optional methods in the
-language-neutral manifest reserve and type the wire surface; they are not an
-availability assertion.
+`element_change_history` remains an active independent capability. Schema
+entries for legacy methods in the language-neutral manifest reserve and type
+the recovery surface; they are not an active availability assertion.
 
 After a 1.0 negotiation, `view/planHierarchy` and `view/planNode` remain
 available but return only their legacy 1.0 fields. They do not expose current
@@ -54,22 +52,23 @@ the method, its required capability and version, and the negotiated version.
 This rejection happens before request parameters or repository state are
 evaluated.
 
-The server may advertise `planned_architecture_v5` only when both plan methods
-resolve a living planned identity to its current retained revision and project
-one singular primary correspondence result. The result distinguishes
+The retained v5 plan methods resolve a living planned identity to its current
+retained revision and project one singular primary correspondence result. The result distinguishes
 `missing`, `realized`, `ambiguous`, and `overlap`; only `realized` carries the
 ordinary primary observed counterpart. Composed plans have no direct primary
 counterpart. The authoritative input projection identifies the exact planned
 revision and binding, scaffold content, legacy applicability context, and
 freshness used by Elements. It never treats Goal assessment, Bead status,
 planning/work references, or agent completion claims as realization inputs.
-Legacy `planned_architecture` remains separate and does not gain v5 semantics
-merely because the peer negotiated protocol 1.1.
+The retired `planned_architecture` and `planned_architecture_v5` flags are
+accepted when decoding older payloads but are never serialized in a current
+initialize response.
 
 Protocol 1.2 negotiates the registry-derived native operation surface. The
 default handshake advertises the native Specification 8 working-intent,
 correspondence, reconciliation, structural, and change-history operations;
-retired v6 capability fields and the nested `workflows_v6` capability are not
+`planned_architecture`, `planned_architecture_v5`, `plan_migration_audit`, the
+retired v6 capability fields, and the nested `workflows_v6` capability are not
 part of the current `ServerCapabilities` contract.
 
 The former Specification 6 workflow methods remain available only as explicit

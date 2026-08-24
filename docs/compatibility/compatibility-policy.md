@@ -97,27 +97,23 @@ The long-lived Rust session protocol uses explicit version negotiation during in
 
 Protocol messages are defined in a language-neutral specification with shared fixtures. Go and Rust bindings must conform to that specification rather than evolving independently.
 
-Protocol 1.1 preserves the complete 1.0 compatibility surface and introduces
-three independently gated Specification 5.0 capabilities:
+Protocol 1.1 preserves the complete 1.0 compatibility surface and introduced
+three independently gated Specification 5.0 operations:
 
-- `planned_architecture_v5` covers the v5 planned projection and may be
-  advertised only when the current retained planned revision, singular
-  planned-to-observed reconciliation result, and its authoritative inputs are
-  available;
+- `planned_architecture_v5` historically covered the v5 planned projection;
 - `element_change_history` covers immutable Element-change resolution with
   exact anchor tuples;
-- `plan_migration_audit` covers read-only legacy-plan classification.
+- `plan_migration_audit` historically covered read-only legacy-plan classification.
 
-No capability in this set implies either of the others. In particular, an
-engine may correctly advertise `planned_architecture_v5` while leaving
-`element_change_history` and `plan_migration_audit` false. A negotiated 1.1
-version without the relevant capability remains unsupported for that optional
-operation, while a peer that negotiates 1.0 continues to use the legacy
-contract.
+`element_change_history` remains an active independent capability. The planned
+projection and migration-audit flags are retired from the active handshake;
+their methods remain explicitly callable as legacy recovery routes when the
+negotiated version permits them.
 
-The current server advertises all three capabilities after negotiating 1.1 and
-advertises each as false after negotiating 1.0. At 1.0, the two planned-view
-methods remain available with only their legacy result fields.
+The current server never serializes `planned_architecture`,
+`planned_architecture_v5`, or `plan_migration_audit`. It tolerates those fields
+when decoding older payloads. At 1.0, the two planned-view methods remain
+available with only their legacy result fields.
 `view/elementChange` and `analysis/planMigrationAudit` return JSON-RPC
 `method_not_found` (`-32601`) with
 `data.kind=unsupported_protocol_method`; structured details identify the
