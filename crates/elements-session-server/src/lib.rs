@@ -2845,6 +2845,17 @@ impl<W: Write, P: Write> Server<W, P> {
             .transpose()
             .map_err(machine_io)?
             .map(|metadata| metadata.project_id().as_str().to_owned());
+        if conventional {
+            let repository_root = context.repository_root.as_ref().ok_or_else(|| {
+                machine_io(MachineError::new(
+                    elements_app::ErrorKind::Internal,
+                    "repository-backed session authority is unavailable",
+                    true,
+                ))
+            })?;
+            elements_app::working_intent::WorkingIntentWorkspace::load(repository_root)
+                .map_err(machine_io)?;
+        }
         self.context = Some(context);
         self.native_v6_cache = None;
         self.conventional_session = conventional;
@@ -4126,6 +4137,247 @@ mod tests {
             data.details.as_ref().unwrap(),
             &serde_json::to_value(&expected.details).unwrap()
         );
+    }
+
+    fn initialize_request(id: i64) -> Message {
+        request(
+            id,
+            method::INITIALIZE,
+            json!({
+                "protocol_name": protocol::PROTOCOL_NAME,
+                "supported_versions": protocol::SUPPORTED_VERSIONS,
+                "client": {"name": "authority-test", "version": "1"},
+                "capabilities": {}
+            }),
+        )
+    }
+
+    fn initialize_git_repository(path: &Path) {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn write_current_scaffold(root: &Path) -> PathBuf {
+        let path = root.join(elements_app::DEFAULT_SCAFFOLD);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "{\"record_type\":\"model\",\"id\":\"model:session\",\"name\":\"session\",\"version\":\"0.1.0\"}\n",
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn repository_open_accepts_current_scaffold_and_working_intent_authority() {
+        let root = tempfile::tempdir().unwrap();
+        initialize_git_repository(root.path());
+        write_current_scaffold(root.path());
+        fs::write(
+            root.path()
+                .join(elements_app::working_intent::DEFAULT_WORKING_INTENT_STORE),
+            "{\"schema_version\":\"elements.intent-element/8.0\",\"record_type\":\"intent_element\",\"intent_element_id\":\"intent:session\",\"revision_id\":\"revision:session:1\",\"lifecycle\":\"working\",\"kind\":\"semantic/service\"}\n",
+        )
+        .unwrap();
+
+        let output = replies_in(
+            &[
+                initialize_request(1),
+                request(2, method::OPEN, json!({"input": ""})),
+            ],
+            root.path().to_path_buf(),
+        );
+        let opened = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(2)))
+            .unwrap();
+        assert!(opened.error.is_none(), "{opened:?}");
+        assert_eq!(opened.result.as_ref().unwrap()["session_id"], "session-1");
+    }
+
+    #[test]
+    fn repository_open_rejects_downrev_and_mixed_scaffold_authority_without_mutation() {
+        let cases = [
+            (
+                "downrev",
+                "{\"schema_version\":\"elements.scaffold/5.0\",\"record_type\":\"model\",\"id\":\"legacy-scaffold\",\"name\":\"legacy scaffold\"}\n",
+                "1",
+            ),
+            (
+                "mixed",
+                concat!(
+                    "{\"record_type\":\"model\",\"id\":\"current\",\"name\":\"current\",\"version\":\"0.1.0\"}\n",
+                    "{\"schema_version\":\"elements.scaffold/5.0\",\"record_type\":\"model\",\"id\":\"legacy-scaffold\",\"name\":\"legacy scaffold\"}\n"
+                ),
+                "2",
+            ),
+        ];
+        for (name, contents, expected_index) in cases {
+            let root = tempfile::tempdir().unwrap();
+            initialize_git_repository(root.path());
+            let scaffold = root.path().join(elements_app::DEFAULT_SCAFFOLD);
+            fs::create_dir_all(scaffold.parent().unwrap()).unwrap();
+            fs::write(&scaffold, contents).unwrap();
+            let before = fs::read(&scaffold).unwrap();
+
+            let output = replies_in(
+                &[
+                    initialize_request(1),
+                    request(2, method::OPEN, json!({"input": ""})),
+                ],
+                root.path().to_path_buf(),
+            );
+            let rejected = output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(2)))
+                .unwrap();
+            let error = rejected.error.as_ref().unwrap_or_else(|| panic!("{name}"));
+            let data = error.data.as_ref().unwrap();
+            assert_eq!(data.kind, "incompatible_authority", "{name}");
+            assert!(!data.retryable, "{name}");
+            let details = data.details.as_ref().unwrap();
+            assert_eq!(details["path"], scaffold.display().to_string(), "{name}");
+            assert_eq!(details["record_index"], expected_index, "{name}");
+            assert_eq!(details["encountered_schema"], "elements.scaffold/5.0");
+            assert_eq!(
+                details["required_contract"],
+                elements_app::SCAFFOLD_AUTHORITY_CONTRACT
+            );
+            assert!(rejected.result.is_none(), "{name}");
+            assert_eq!(fs::read(&scaffold).unwrap(), before, "{name}");
+        }
+    }
+
+    #[test]
+    fn repository_open_rejects_downrev_working_intent_authority_without_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        initialize_git_repository(root.path());
+        write_current_scaffold(root.path());
+        let working_intent = root
+            .path()
+            .join(elements_app::working_intent::DEFAULT_WORKING_INTENT_STORE);
+        fs::write(
+            &working_intent,
+            "{\"schema_version\":\"elements.intent-element/7.0\",\"record_type\":\"intent_element\",\"intent_element_id\":\"intent:legacy\",\"revision_id\":\"revision:legacy:1\",\"lifecycle\":\"working\",\"kind\":\"semantic/service\"}\n",
+        )
+        .unwrap();
+        let before = fs::read(&working_intent).unwrap();
+
+        let output = replies_in(
+            &[
+                initialize_request(1),
+                request(2, method::OPEN, json!({"input": ""})),
+            ],
+            root.path().to_path_buf(),
+        );
+        let rejected = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(2)))
+            .unwrap();
+        let error = rejected.error.as_ref().unwrap();
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data.kind, "incompatible_authority");
+        assert!(!data.retryable);
+        let details = data.details.as_ref().unwrap();
+        assert_eq!(details["path"], working_intent.display().to_string());
+        assert_eq!(details["record_index"], "1");
+        assert_eq!(details["encountered_schema"], "elements.intent-element/7.0");
+        assert_eq!(
+            details["required_contract"],
+            "native Specification 8 working-intent authority"
+        );
+        assert!(rejected.result.is_none());
+        assert_eq!(fs::read(&working_intent).unwrap(), before);
+    }
+
+    #[test]
+    fn explicit_large_dataset_ignores_unrelated_downrev_repository_authority() {
+        let root = tempfile::tempdir().unwrap();
+        initialize_git_repository(root.path());
+        let unrelated = root.path().join(elements_app::DEFAULT_SCAFFOLD);
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        fs::write(
+            unrelated,
+            "{\"schema_version\":\"elements.scaffold/5.0\",\"record_type\":\"model\",\"id\":\"legacy\",\"name\":\"legacy\"}\n",
+        )
+        .unwrap();
+        let explicit_dir = root.path().join("explicit");
+        fs::create_dir_all(&explicit_dir).unwrap();
+        let explicit = explicit_dir.join("dataset.jsonl");
+        fs::write(
+            &explicit,
+            format!(
+                "{{\"record_type\":\"model\",\"id\":\"large\",\"name\":\"large\",\"version\":\"0.1.0\",\"payload\":\"{}\"}}\n",
+                "x".repeat(512 * 1024)
+            ),
+        )
+        .unwrap();
+
+        let output = replies_in(
+            &[
+                initialize_request(1),
+                request(
+                    2,
+                    method::OPEN,
+                    json!({"input": explicit.display().to_string()}),
+                ),
+            ],
+            root.path().to_path_buf(),
+        );
+        let opened = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(2)))
+            .unwrap();
+        assert!(opened.error.is_none(), "{opened:?}");
+        assert_eq!(opened.result.as_ref().unwrap()["session_id"], "session-1");
+    }
+
+    #[test]
+    fn repository_reopen_fails_after_scaffold_is_replaced_with_downrev_authority() {
+        let root = tempfile::tempdir().unwrap();
+        initialize_git_repository(root.path());
+        let scaffold = write_current_scaffold(root.path());
+        let mut output = Vec::new();
+        let mut server = Server::new(&mut output, root.path().to_path_buf());
+        server.handle(initialize_request(1)).unwrap();
+        server
+            .handle(request(2, method::OPEN, json!({"input": ""})))
+            .unwrap();
+        fs::write(
+            &scaffold,
+            "{\"schema_version\":\"elements.scaffold/5.0\",\"record_type\":\"model\",\"id\":\"legacy\",\"name\":\"legacy\"}\n",
+        )
+        .unwrap();
+        server
+            .handle(request(3, method::OPEN, json!({"input": ""})))
+            .unwrap();
+        drop(server);
+
+        let mut reader = BufReader::new(Cursor::new(output));
+        let mut replies = Vec::new();
+        while let Some(message) = read_frame(&mut reader).unwrap() {
+            replies.push(message);
+        }
+        let first = replies
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(2)))
+            .unwrap();
+        assert_eq!(first.result.as_ref().unwrap()["session_id"], "session-1");
+        let second = replies
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap();
+        assert_eq!(
+            second.error.as_ref().unwrap().data.as_ref().unwrap().kind,
+            "incompatible_authority"
+        );
+        assert!(second.result.is_none());
     }
 
     #[test]

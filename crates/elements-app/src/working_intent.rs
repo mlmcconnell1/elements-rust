@@ -17,7 +17,8 @@ use elements_core::intent_view::{
 };
 use elements_schema::{
     IntentViewSource, IntentViewSourceKind, MAX_V8_ELEMENTS, RootOrigin,
-    V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement, validate_v8_intent_element,
+    V8_INTENT_ELEMENT_SCHEMA_VERSION, V8_INTENT_VIEW_SCHEMA_VERSION, V8IntentElement,
+    validate_v8_intent_element,
 };
 use serde::Serialize;
 
@@ -254,11 +255,26 @@ impl WorkingIntentWorkspace {
             }
             Err(error) => return Err(io_error("read working intent", &workspace.path, error)),
         };
+        let mut record_index = 0_usize;
         for (line_number, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
+            record_index += 1;
             validate_encoded_element_size(line.len())?;
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line)
+                && let Some(encountered_schema) = value
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_str)
+                && encountered_schema != V8_INTENT_ELEMENT_SCHEMA_VERSION
+            {
+                return Err(crate::incompatible_authority(
+                    &workspace.path,
+                    record_index,
+                    encountered_schema,
+                    "native Specification 8 working-intent authority",
+                ));
+            }
             let element: V8IntentElement = serde_json::from_slice(line).map_err(|error| {
                 invalid(format!(
                     "{} line {}: {error}",

@@ -1001,7 +1001,9 @@ fn from_machine_error(operation_id: &str, error: &MachineError) -> RosettaProvid
         ErrorKind::NotFound => RosettaProviderState::Missing,
         ErrorKind::Unsupported => RosettaProviderState::Unsupported,
         ErrorKind::StaleState => RosettaProviderState::Stale,
-        ErrorKind::InvalidInput | ErrorKind::Conflict => RosettaProviderState::Incompatible,
+        ErrorKind::InvalidInput | ErrorKind::Conflict | ErrorKind::IncompatibleAuthority => {
+            RosettaProviderState::Incompatible
+        }
         ErrorKind::Internal => RosettaProviderState::Unknown,
     };
     degraded(

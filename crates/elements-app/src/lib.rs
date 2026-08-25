@@ -12,6 +12,7 @@ use elements_core::{
     jsonl, registry::Registry,
 };
 use elements_schema::Annotation;
+use serde_json::Value;
 
 pub mod architecture_changeset;
 pub mod architecture_decision_gate;
@@ -72,6 +73,8 @@ pub mod working_intent;
 pub mod working_intent_workflow;
 
 pub const DEFAULT_SCAFFOLD: &str = ".elements/elements.scaffold.jsonl";
+pub const SCAFFOLD_AUTHORITY_SCHEMA_VERSION: &str = "elements.scaffold/8.0";
+pub const SCAFFOLD_AUTHORITY_CONTRACT: &str = "native Specification 8 scaffold authority";
 
 /// Fully initialized, reusable state for one-shot commands and future sessions.
 #[derive(Debug)]
@@ -181,6 +184,7 @@ impl DatasetContext {
             working_directory,
             &artifact_root,
         )?;
+        validate_scaffold_authority_schema(&dataset_path)?;
         let report = jsonl::read_file(&dataset_path)
             .map_err(|error| io_machine_error("read dataset", &dataset_path, &error))?;
         if !report.diagnostics.is_empty() {
@@ -225,6 +229,60 @@ impl DatasetContext {
             identity_registry,
         })
     }
+}
+
+fn validate_scaffold_authority_schema(path: &Path) -> Result<(), MachineError> {
+    let file =
+        fs::File::open(path).map_err(|error| io_machine_error("read dataset", path, &error))?;
+    let mut record_index = 0_usize;
+    for bytes in BufReader::new(file).split(b'\n') {
+        let bytes = bytes.map_err(|error| io_machine_error("read dataset", path, &error))?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        record_index += 1;
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(encountered_schema) = value.get("schema_version").and_then(Value::as_str) else {
+            continue;
+        };
+        if encountered_schema.starts_with("elements.scaffold/")
+            && encountered_schema != SCAFFOLD_AUTHORITY_SCHEMA_VERSION
+        {
+            return Err(incompatible_authority(
+                path,
+                record_index,
+                encountered_schema,
+                SCAFFOLD_AUTHORITY_CONTRACT,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Construct the stable failure returned when selected repository authority
+/// declares a recognized schema that this provider cannot admit.
+#[must_use]
+pub fn incompatible_authority(
+    path: &Path,
+    record_index: usize,
+    encountered_schema: &str,
+    required_contract: &str,
+) -> MachineError {
+    MachineError::new(
+        ErrorKind::IncompatibleAuthority,
+        format!("unsupported authoritative schema in {}", path.display()),
+        false,
+    )
+    .with_detail("path", path.display().to_string())
+    .with_detail("record_index", record_index.to_string())
+    .with_detail("encountered_schema", encountered_schema)
+    .with_detail("required_contract", required_contract)
 }
 
 fn load_identity_registry(root: &Path) -> Result<Option<Registry>, MachineError> {
@@ -343,6 +401,7 @@ pub enum ErrorKind {
     Conflict,
     StaleState,
     Unsupported,
+    IncompatibleAuthority,
     Internal,
 }
 
@@ -356,6 +415,7 @@ impl ErrorKind {
             Self::Conflict => "conflict",
             Self::StaleState => "stale_state",
             Self::Unsupported => "unsupported",
+            Self::IncompatibleAuthority => "incompatible_authority",
             Self::Internal => "internal",
         }
     }
@@ -369,6 +429,7 @@ impl ErrorKind {
             Self::Conflict => 10_003,
             Self::StaleState => 10_004,
             Self::Unsupported => 10_005,
+            Self::IncompatibleAuthority => 10_006,
             Self::Internal => 10_500,
         }
     }
