@@ -112,7 +112,7 @@ pub struct VersionRange {
 }
 
 pub const SUPPORTED_VERSIONS: VersionRange = VersionRange {
-    min: Version { major: 1, minor: 0 },
+    min: Version { major: 1, minor: 2 },
     max: Version { major: 1, minor: 2 },
 };
 
@@ -1993,10 +1993,7 @@ mod tests {
         assert_eq!(messages.len(), 20);
         let init: InitializeParams =
             serde_json::from_value(messages[0].params.clone().unwrap()).unwrap();
-        assert_eq!(
-            negotiate(init.supported_versions, SUPPORTED_VERSIONS),
-            Some(Version { major: 1, minor: 1 })
-        );
+        assert_eq!(negotiate(init.supported_versions, SUPPORTED_VERSIONS), None);
         assert_eq!(
             messages[2].error.as_ref().unwrap().code,
             error_code::INCOMPATIBLE_PROTOCOL
@@ -2047,7 +2044,7 @@ mod tests {
             serde_json::from_value(messages[12].params.clone().unwrap()).unwrap();
         assert_eq!(
             negotiate(legacy_init.supported_versions, SUPPORTED_VERSIONS),
-            Some(Version { major: 1, minor: 0 })
+            None
         );
         let legacy: InitializeResult =
             serde_json::from_value(messages[13].result.clone().unwrap()).unwrap();

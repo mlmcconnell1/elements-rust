@@ -4679,15 +4679,8 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn protocol_v12_gates_and_delegates_all_v6_workflows_without_external_writes() {
-        let workflow_methods = [
-            method::V6_PROPOSE_ARCHITECTURE,
-            method::V6_REVIEW_ARCHITECTURE_PROPOSAL,
-            method::V6_RECONCILE,
-            method::V6_EXPLAIN_VIOLATION,
-            method::V6_SHOW_LENS,
-        ];
         for minor in [0, 1] {
-            let mut messages = vec![request(
+            let messages = vec![request(
                 1,
                 method::INITIALIZE,
                 json!({
@@ -4700,43 +4693,10 @@ mod tests {
                     "capabilities": {}
                 }),
             )];
-            messages.extend(
-                workflow_methods
-                    .iter()
-                    .zip(2_i64..)
-                    .map(|(method, id)| request(id, method, Value::Null)),
-            );
             let output = replies(&messages);
-            let initialized = output[0].result.as_ref().unwrap();
-            assert_eq!(
-                initialized["negotiated_version"],
-                json!({"major": 1, "minor": minor})
-            );
-            assert_eq!(
-                initialized["capabilities"],
-                json!({
-                    "cancellation": true,
-                    "pagination": true,
-                    "refresh": true,
-                    "impact": true,
-                    "freshness": true,
-                    "reconciliation": true,
-                    "progressive_hierarchy": true,
-                    "element_change_history": minor == 1
-                })
-            );
-            for response in &output[1..] {
-                let error = response.error.as_ref().unwrap();
-                assert_eq!(error.code, error_code::METHOD_NOT_FOUND);
-                assert_eq!(
-                    error.data.as_ref().unwrap().kind,
-                    "unsupported_protocol_method"
-                );
-                assert_eq!(
-                    error.data.as_ref().unwrap().details.as_ref().unwrap()["required_version"],
-                    json!({"major": 1, "minor": 2})
-                );
-            }
+            let error = output[0].error.as_ref().unwrap();
+            assert_eq!(error.code, error_code::INCOMPATIBLE_PROTOCOL);
+            assert_eq!(error.data.as_ref().unwrap().kind, "incompatible_protocol");
         }
 
         let dataset =
@@ -7055,7 +7015,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)] // One legacy session proves every 1.1-gated surface.
-    fn protocol_10_keeps_legacy_plan_views_and_rejects_v11_only_methods() {
+    fn protocol_10_is_rejected_without_opening_legacy_routes() {
         let root = tempfile::tempdir().unwrap();
         let dataset = root.path().join("scaffold.jsonl");
         std::fs::copy(
@@ -7121,88 +7081,18 @@ mod tests {
                 .unwrap()
         };
 
-        let initialized = reply(1).result.as_ref().unwrap();
-        assert_eq!(initialized["negotiated_version"], version_10["max"]);
-        for capability in [
-            "planned_architecture",
-            "planned_architecture_v5",
-            "plan_migration_audit",
-        ] {
-            assert!(
-                initialized["capabilities"].get(capability).is_none(),
-                "retired capability advertised at 1.0: {capability}"
-            );
-        }
-        assert_eq!(initialized["capabilities"]["element_change_history"], false);
-
-        let hierarchy_item = &reply(3).result.as_ref().unwrap()["items"][0];
-        assert_eq!(hierarchy_item["id"], "plan:legacy");
-        for v11_field in [
-            "plan_kind",
-            "current_revision_id",
-            "content_witness",
-            "availability",
-            "applicability_state",
-            "primary_status",
-            "primary_observed_id",
-        ] {
-            assert!(
-                hierarchy_item.get(v11_field).is_none(),
-                "protocol 1.0 hierarchy exposed {v11_field}"
-            );
-        }
-
-        let plan_node = &reply(4).result.as_ref().unwrap()["data"];
-        assert_eq!(plan_node["id"], "plan:legacy");
-        for v11_field in [
-            "plan_kind",
-            "schema_version",
-            "current_revision",
-            "revision_count",
-            "availability",
-            "primary_realization",
-            "authoritative_inputs",
-            "supporting_evidence",
-            "realization_work_refs",
-            "lifecycle_decisions",
-            "supersedes",
-            "superseded_by",
-        ] {
-            assert!(
-                plan_node.get(v11_field).is_none(),
-                "protocol 1.0 plan node exposed {v11_field}"
-            );
-        }
-
-        for (id, capability, method_name) in [
-            (5, "element_change_history", method::ELEMENT_CHANGE),
-            (6, "plan_migration_audit", method::PLAN_MIGRATION_AUDIT),
-        ] {
-            let error = reply(id).error.as_ref().unwrap();
-            assert_eq!(error.code, error_code::METHOD_NOT_FOUND);
-            let data = error.data.as_ref().unwrap();
-            assert_eq!(data.kind, "unsupported_protocol_method");
-            let details = data.details.as_ref().unwrap();
-            assert_eq!(details["method"], method_name);
-            assert_eq!(details["capability"], capability);
-            assert_eq!(details["required_version"], json!({"major": 1, "minor": 1}));
-            assert_eq!(
-                details["negotiated_version"],
-                json!({"major": 1, "minor": 0})
-            );
-        }
-        let canonical_error = reply(7).error.as_ref().unwrap();
-        assert_eq!(canonical_error.code, error_code::METHOD_NOT_FOUND);
+        let rejection = reply(1).error.as_ref().unwrap();
+        assert_eq!(rejection.code, error_code::INCOMPATIBLE_PROTOCOL);
         assert_eq!(
-            canonical_error
-                .data
-                .as_ref()
-                .unwrap()
-                .details
-                .as_ref()
-                .unwrap()["required_version"],
-            json!({"major": 1, "minor": 2})
+            rejection.data.as_ref().unwrap().kind,
+            "incompatible_protocol"
         );
+        for id in 2..=7 {
+            assert_eq!(
+                reply(id).error.as_ref().unwrap().code,
+                error_code::NOT_INITIALIZED
+            );
+        }
     }
 
     #[test]
@@ -7380,8 +7270,8 @@ mod tests {
                 json!({
                     "protocol_name": protocol::PROTOCOL_NAME,
                     "supported_versions": {
-                        "min": {"major": 1, "minor": 1},
-                        "max": {"major": 1, "minor": 1}
+                        "min": {"major": 1, "minor": 2},
+                        "max": {"major": 1, "minor": 2}
                     },
                     "client": {"name":"viewer","version":"1"},
                     "capabilities": {}
@@ -7413,7 +7303,7 @@ mod tests {
                 .unwrap()
         };
         let initialized = reply(1);
-        assert_eq!(initialized["negotiated_version"]["minor"], 1);
+        assert_eq!(initialized["negotiated_version"]["minor"], 2);
         assert_eq!(initialized["capabilities"]["element_change_history"], true);
         for capability in [
             "planned_architecture",

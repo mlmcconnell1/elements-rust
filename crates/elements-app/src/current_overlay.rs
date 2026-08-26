@@ -620,6 +620,8 @@ mod tests {
             semantic_records: vec![],
             lens_definitions: vec![],
             warnings: vec![],
+            source_inputs: vec![],
+            registry: crate::scaffold::RegistryResolutionSummary::default(),
         }
     }
 

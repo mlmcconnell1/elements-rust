@@ -167,8 +167,22 @@ pub fn plan_from_observations(
         .collect::<Vec<_>>();
     omissions.sort_by(|left, right| left.observed_element_id.cmp(&right.observed_element_id));
     if selected_ids.len() > request.max_elements {
-        return Err(invalid("as-built working derivation exceeds max_elements")
-            .with_detail("selected", selected_ids.len().to_string()));
+        return Err(invalid(format!(
+            "as-built working derivation selected {} elements, exceeding requested max_elements {}",
+            selected_ids.len(),
+            request.max_elements
+        ))
+        .with_detail("selected_count", selected_ids.len().to_string())
+        .with_detail("requested_max_elements", request.max_elements.to_string())
+        .with_detail(
+            "default_max_elements",
+            MAX_AS_BUILT_BASELINE_ASSERTIONS.to_string(),
+        )
+        .with_detail(
+            "protocol_max_elements",
+            elements_schema::MAX_V8_ELEMENTS.to_string(),
+        )
+        .with_detail("next_action", "narrow_scope_or_raise_max_elements"));
     }
     let by_id = sorted
         .iter()
@@ -314,9 +328,21 @@ fn validate_request(request: &AsBuiltWorkingDerivationRequest) -> Result<(), Mac
         return Err(invalid("unsupported as-built working derivation schema"));
     }
     if request.max_elements == 0 || request.max_elements > elements_schema::MAX_V8_ELEMENTS {
-        return Err(invalid(
-            "as-built working derivation max_elements is outside bounds",
-        ));
+        return Err(invalid(format!(
+            "as-built working derivation max_elements {} is outside the supported range 1..={}",
+            request.max_elements,
+            elements_schema::MAX_V8_ELEMENTS
+        ))
+        .with_detail("requested_max_elements", request.max_elements.to_string())
+        .with_detail(
+            "default_max_elements",
+            MAX_AS_BUILT_BASELINE_ASSERTIONS.to_string(),
+        )
+        .with_detail(
+            "protocol_max_elements",
+            elements_schema::MAX_V8_ELEMENTS.to_string(),
+        )
+        .with_detail("next_action", "choose_supported_max_elements"));
     }
     let mut kinds = request.include_element_kinds.clone();
     kinds.sort();
@@ -658,6 +684,27 @@ mod tests {
             "recorded_at": "2026-08-18T00:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn requested_element_bounds_report_the_supported_range_and_next_action() {
+        for requested in [0, elements_schema::MAX_V8_ELEMENTS + 1] {
+            let mut request = request();
+            request.max_elements = requested;
+            let error = plan_from_observations(&[], &[], &request).unwrap_err();
+            assert_eq!(
+                error.details.get("requested_max_elements"),
+                Some(&requested.to_string())
+            );
+            assert_eq!(
+                error.details.get("protocol_max_elements"),
+                Some(&elements_schema::MAX_V8_ELEMENTS.to_string())
+            );
+            assert_eq!(
+                error.details.get("next_action").map(String::as_str),
+                Some("choose_supported_max_elements")
+            );
+        }
     }
 
     #[test]

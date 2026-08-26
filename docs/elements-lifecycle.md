@@ -63,7 +63,9 @@ working overlay should be published:
       "third_party_code": "exclude",
       "unsupported_languages": "omit"
     }
-  }
+  },
+  "include_element_kinds": ["directory", "file", "package"],
+  "max_elements": 512
 }
 ```
 
@@ -71,9 +73,17 @@ Save that payload as `working-derivation.json`, then run:
 
 ```bash
 elr intent derive --repo . --input working-derivation.json
+elr intent derive --repo . --input working-derivation.json --detail full --omission-limit 128
 elr intent derive --repo . --input working-derivation.json --save
 elr intent view --working-intent --repo .
 ```
+
+The default derive response is a compact summary with exact source and plan
+witnesses plus selected/omitted counts by kind and reason. `--detail full`
+returns selected records and at most `--omission-limit` individual omissions;
+it never silently truncates the selected prospective intent. Narrow the
+explicit kind/scope policy or raise `max_elements` up to the advertised hard
+protocol ceiling when a repository exceeds the default bound.
 
 The source observation records carry explicit production, test, generated,
 third-party, and unsupported-language classification. Derived working records
@@ -292,7 +302,7 @@ Agents can discover the strict request contract and parser-validated examples
 without reading source or submitting an intentionally invalid request:
 
 ```bash
-elements-rust capabilities                  # recipe-first concise summaries
+elements-rust capabilities --repo .         # recipe-first concise summaries
 elements-rust capabilities --detail targeted --operation architecture.mutation.plan
                                              # one exact contract and bounds
 elements-rust capabilities --detail expert --operation architecture.mutation.plan

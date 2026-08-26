@@ -149,6 +149,20 @@ pub struct ScaffoldOutput {
     /// Discoverable lens definitions used to project `semantic_records`.
     pub lens_definitions: Vec<LensDefinition>,
     pub warnings: Vec<String>,
+    /// Exact repository-relative source paths contributing to the source witness.
+    pub source_inputs: Vec<String>,
+    /// Identity resolution effects observed while generating this output.
+    pub registry: RegistryResolutionSummary,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct RegistryResolutionSummary {
+    pub before_count: usize,
+    pub after_count: usize,
+    pub created_count: usize,
+    pub reused_count: usize,
+    pub changed_count: usize,
+    pub persisted: bool,
 }
 
 /// Versioned source-set witness embedded in the scaffold's existing model record.
@@ -1318,6 +1332,7 @@ fn records_from_facts(
     validate_primary_source_tree(&records, &codebase_id)?;
     records[2..].sort_by_key(record_key);
     let project_id = scaffold_project_id(repo_root, &codebase_id)?;
+    let source_inputs = input_witnesses.keys().cloned().collect();
     let semantic_records = semantic_records_from_scaffold(
         &records,
         extracted,
@@ -1332,6 +1347,8 @@ fn records_from_facts(
         semantic_records,
         lens_definitions: core_lenses(),
         warnings,
+        source_inputs,
+        registry: RegistryResolutionSummary::default(),
     })
 }
 
@@ -3079,8 +3096,43 @@ fn generate_with_registry_mode(
             });
         }
     };
-    let output = generate(repo_root, options, &default_extractors(), &mut identities)?;
-    if persist_registry && (identities.is_dirty() || !registry_path.exists()) {
+    let before = identities
+        .entries()
+        .map(|entry| (entry.id.clone(), entry.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut output = generate(repo_root, options, &default_extractors(), &mut identities)?;
+    let resolved_ids = output
+        .semantic_records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::ObservedElement(element) => Some(element.id.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let created_count = resolved_ids
+        .iter()
+        .filter(|id| !before.contains_key(**id))
+        .count();
+    let changed_count = identities
+        .entries()
+        .filter(|entry| {
+            resolved_ids.contains(entry.id.as_str())
+                && before.get(&entry.id).is_some_and(|prior| prior != *entry)
+        })
+        .count();
+    let registry_needs_write = identities.is_dirty() || !registry_path.exists();
+    output.registry = RegistryResolutionSummary {
+        before_count: before.len(),
+        after_count: identities.len(),
+        created_count,
+        reused_count: resolved_ids
+            .len()
+            .saturating_sub(created_count)
+            .saturating_sub(changed_count),
+        changed_count,
+        persisted: persist_registry && registry_needs_write,
+    };
+    if persist_registry && registry_needs_write {
         if let Some(parent) = registry_path.parent() {
             fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
                 path: parent.to_path_buf(),

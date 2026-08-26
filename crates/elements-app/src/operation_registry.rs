@@ -461,6 +461,16 @@ impl OperationBounds {
         }
     }
 
+    const fn as_built_working_derivation() -> Self {
+        Self {
+            default_items: crate::as_built_baseline::MAX_AS_BUILT_BASELINE_ASSERTIONS,
+            maximum_items: elements_schema::MAX_V8_ELEMENTS,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: false,
+        }
+    }
+
     const fn doctor() -> Self {
         Self {
             default_items: crate::doctor::DEFAULT_MAX_FINDINGS,
@@ -633,6 +643,8 @@ pub struct CapabilityDiscoveryOperation {
     pub freshness: FreshnessPolicy,
     pub evidence: EvidenceCapability,
     pub detail_modes: Vec<CapabilityDetailMode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub projection_modes: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub detectors: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1080,9 +1092,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
         crate::working_intent_workflow::WORKING_INTENT_DERIVE_REQUEST_SCHEMA,
         crate::working_intent_workflow::WORKING_INTENT_DERIVE_RESPONSE_SCHEMA,
         MutabilityClass::GuardedMutation,
-        OperationBounds::bounded_collection(
-            crate::as_built_baseline::MAX_AS_BUILT_BASELINE_ASSERTIONS,
-        ),
+        OperationBounds::as_built_working_derivation(),
         FreshnessPolicy::RequireCurrent,
         EvidenceCapability::Intrinsic,
         &[
@@ -1903,6 +1913,11 @@ pub fn capability_document_for(
             freshness: descriptor.freshness,
             evidence: descriptor.evidence,
             detail_modes: supported_detail_modes.clone(),
+            projection_modes: if descriptor.id == OperationId::ArchitectureIntentDerive {
+                vec!["summary", "full_with_bounded_omissions"]
+            } else {
+                Vec::new()
+            },
             detectors: if descriptor.id == OperationId::ArchitectureDoctor {
                 crate::doctor::DOCTOR_DETECTOR_CODES.to_vec()
             } else {
@@ -2614,13 +2629,27 @@ mod tests {
         assert_eq!(derive.mutability, MutabilityClass::GuardedMutation);
         assert_eq!(derive.freshness, FreshnessPolicy::RequireCurrent);
         assert_eq!(
-            derive.bounds.maximum_items,
+            derive.bounds.default_items,
             crate::as_built_baseline::MAX_AS_BUILT_BASELINE_ASSERTIONS
+        );
+        assert_eq!(
+            derive.bounds.maximum_items,
+            elements_schema::MAX_V8_ELEMENTS
         );
         assert!(!derive.bounds.supports_continuation);
         assert_eq!(
             derive.input_contract.as_str(),
             crate::working_intent_workflow::WORKING_INTENT_DERIVE_REQUEST_SCHEMA
+        );
+        let capabilities = capability_document_for(
+            CapabilityDetailMode::Targeted,
+            Some("architecture.intent.derive"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            capabilities.operations[0].projection_modes,
+            ["summary", "full_with_bounded_omissions"]
         );
 
         let reconcile = operation("architecture.reconcile").unwrap();

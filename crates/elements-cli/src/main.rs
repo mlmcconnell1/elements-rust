@@ -20,7 +20,7 @@ use arch_app::robot_reconcile::IntentEvaluationOptions;
 use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
 use chrono::{SecondsFormat, Utc};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use elements_app as arch_app;
 use elements_schema as arch_schema;
 use elements_session_protocol as arch_protocol;
@@ -945,6 +945,9 @@ enum PrimaryCommand {
 
 #[derive(Clone, Debug, Args)]
 struct PrimaryCapabilitiesCli {
+    /// Repository context. Static registry data remains byte-identical across repositories.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
     /// Progressive detail mode advertised by the bounded discovery response.
     #[arg(long, value_enum, default_value_t)]
     detail: CapabilityDetailCli,
@@ -1275,17 +1278,37 @@ struct PrimaryIntentViewCli {
     stdin: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum PrimaryIntentDeriveDetailCli {
+    #[default]
+    Summary,
+    Full,
+}
+
 #[derive(Clone, Debug, Args)]
+#[command(group(
+    ArgGroup::new("request_source")
+        .required(true)
+        .args(["input", "stdin"])
+))]
 struct PrimaryIntentDeriveCli {
-    #[arg(long, value_name = "PATH", required_unless_present = "stdin")]
+    /// Read one elements.as-built-working-derivation/1.0 request from PATH.
+    #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
     input: Option<PathBuf>,
-    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    /// Read one elements.as-built-working-derivation/1.0 request from standard input.
+    #[arg(long, conflicts_with = "input")]
     stdin: bool,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Publish the derived records into mutable working intent storage.
     #[arg(long)]
     save: bool,
+    /// Response projection. Summary is compact; full includes selected elements.
+    #[arg(long, value_enum, default_value_t)]
+    detail: PrimaryIntentDeriveDetailCli,
+    /// Maximum individual omission rows returned by the full projection.
+    #[arg(long, default_value_t = 128, value_parser = parse_primary_limit)]
+    omission_limit: usize,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1307,6 +1330,12 @@ struct PrimaryWorkingIntentRequestCli {
 }
 
 #[derive(Clone, Debug, Parser)]
+#[command(
+    name = "elr intent derive",
+    bin_name = "elr intent derive",
+    about = "Preview or save working intent derived from current observations",
+    long_about = "Preview or save Specification 8 working intent from current observations.\n\nInput is exactly one JSON request with schema_version elements.as-built-working-derivation/1.0. Preview is read-only; --save publishes the exact derived records into mutable working-intent storage. The default summary projection is compact; use --detail full for selected records and bounded omission details.\n\nMinimal production-scope request:\n  {\"schema_version\":\"elements.as-built-working-derivation/1.0\",\"derivation_id\":\"derivation:current-source\",\"policy\":{\"policy_id\":\"policy:as-built\",\"policy_version\":\"policy:as-built:1\",\"source_scope\":{\"scope_id\":\"scope:production\",\"production_sources\":\"include\",\"tests\":\"exclude\",\"generated_code\":\"exclude\",\"third_party_code\":\"exclude\",\"unsupported_languages\":\"omit\"}},\"include_element_kinds\":[\"directory\",\"file\",\"package\"],\"max_elements\":512}\n\nCapability operation: architecture.intent.derive"
+)]
 struct PrimaryIntentDeriveCompatCli {
     #[command(flatten)]
     options: PrimaryIntentDeriveCli,
@@ -5809,7 +5838,7 @@ fn run_primary_intent(
                     save: options.save,
                 },
             )?;
-            write_primary_json(&response, stdout)
+            write_primary_intent_derive_response(&response, options, stdout)
         }
         PrimaryIntentCommand::Pin(options) => {
             let request: arch_app::working_intent_workflow::WorkingIntentPinRequest =
@@ -5826,6 +5855,84 @@ fn run_primary_intent(
             write_primary_json(&response, stdout)
         }
     }
+}
+
+fn write_primary_intent_derive_response(
+    response: &arch_app::working_intent_workflow::WorkingIntentDeriveResponse,
+    options: &PrimaryIntentDeriveCli,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let mut selected_by_kind = BTreeMap::<String, usize>::new();
+    for element in &response.plan.elements {
+        *selected_by_kind
+            .entry(element.kind.as_str().to_owned())
+            .or_default() += 1;
+    }
+    let mut omitted_by_reason = BTreeMap::<String, usize>::new();
+    for omission in &response.plan.omissions {
+        *omitted_by_reason
+            .entry(omission.reason.to_owned())
+            .or_default() += 1;
+    }
+    let selected_count = response.plan.elements.len();
+    let omitted_count = response.plan.omissions.len();
+    let value = match options.detail {
+        PrimaryIntentDeriveDetailCli::Summary => serde_json::json!({
+            "schema_version": response.schema_version,
+            "operation": response.operation,
+            "projection": {
+                "detail": "summary",
+                "selected_count": selected_count,
+                "selected_by_kind": selected_by_kind,
+                "omitted_count": omitted_count,
+                "omitted_by_reason": omitted_by_reason,
+                "omission_details": {
+                    "returned": 0,
+                    "total": omitted_count,
+                    "truncated": omitted_count > 0,
+                    "next_action": "rerun_with_detail_full"
+                }
+            },
+            "plan": {
+                "schema_version": response.plan.schema_version,
+                "record_type": response.plan.record_type,
+                "derivation_id": &response.plan.derivation_id,
+                "source_snapshot": &response.plan.source_snapshot,
+                "source_content_witness": &response.plan.source_content_witness,
+                "policy": &response.plan.policy,
+                "reproducible": response.plan.reproducible,
+                "plan_digest": &response.plan.plan_digest
+            },
+            "saved": &response.saved
+        }),
+        PrimaryIntentDeriveDetailCli::Full => {
+            let returned = omitted_count.min(options.omission_limit);
+            let mut value = serde_json::to_value(response).map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("serialize intent derivation response: {error}"),
+                    false,
+                )
+            })?;
+            value["plan"]["omissions"] = serde_json::to_value(&response.plan.omissions[..returned])
+                .expect("bounded omissions serialize");
+            value["projection"] = serde_json::json!({
+                "detail": "full",
+                "selected_count": selected_count,
+                "selected_by_kind": selected_by_kind,
+                "omitted_count": omitted_count,
+                "omitted_by_reason": omitted_by_reason,
+                "omission_details": {
+                    "returned": returned,
+                    "total": omitted_count,
+                    "truncated": returned < omitted_count,
+                    "limit": options.omission_limit
+                }
+            });
+            value
+        }
+    };
+    write_primary_json(&value, stdout)
 }
 
 fn run_primary_working_intent_correspondence(
@@ -7303,9 +7410,27 @@ fn run_primary_capabilities(
     cwd: &std::path::Path,
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
+    let root = primary_gate_root(&options.repo, cwd);
+    let root = fs::canonicalize(&root).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::InvalidInput,
+            format!(
+                "resolve capabilities repository {}: {error}",
+                root.display()
+            ),
+            false,
+        )
+        .with_detail("repository", root.display().to_string())
+    })?;
+    if !root.is_dir() {
+        return Err(invalid(&format!(
+            "capabilities repository is not a directory: {}",
+            root.display()
+        )));
+    }
     if let Some(version) = options.contract_version.as_deref() {
-        let metadata = intent_path(&options.project_metadata, cwd);
-        let ledger = intent_path(&options.change_ledger, cwd);
+        let metadata = intent_path(&options.project_metadata, &root);
+        let ledger = intent_path(&options.change_ledger, &root);
         return match version {
             "1.0" => {
                 let response = arch_app::change_provider::capabilities(&metadata, &ledger)?;
@@ -7703,7 +7828,7 @@ fn run_primary_intent_derive_compat(
         stdout,
     ) {
         Ok(()) => ExitStatus::Success,
-        Err(error) => mutation_error(stderr, &error.message),
+        Err(error) => machine_failure(stderr, error),
     }
 }
 
@@ -8694,6 +8819,204 @@ fn generate_scaffold_for_command(
     }
 }
 
+fn artifact_witness(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+#[allow(clippy::too_many_lines)] // Keep one ordered Git porcelain classification boundary.
+fn scaffold_source_state(repo: &Path, source_inputs: &[String]) -> serde_json::Value {
+    let inside = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output();
+    if !inside.is_ok_and(|output| output.status.success()) {
+        return serde_json::json!({
+            "vcs": "none",
+            "reproducible_from_head": null,
+            "action_code": "non_git_working_tree_snapshot"
+        });
+    }
+    let head_exists = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ])
+        .output();
+    let Ok(status) = status else {
+        return serde_json::json!({
+            "vcs": "git",
+            "reproducible_from_head": null,
+            "action_code": "git_status_unavailable"
+        });
+    };
+    if !status.status.success() {
+        return serde_json::json!({
+            "vcs": "git",
+            "reproducible_from_head": null,
+            "action_code": "git_status_unavailable"
+        });
+    }
+    let source_inputs = source_inputs
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let affects_source = |path: &str| {
+        source_inputs.contains(path)
+            || path.strip_suffix('/').is_some_and(|directory| {
+                source_inputs.iter().any(|source| {
+                    source.starts_with(directory)
+                        && source.as_bytes().get(directory.len()) == Some(&b'/')
+                })
+            })
+    };
+    let entries = status
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>();
+    let mut modified = BTreeSet::new();
+    let mut untracked = BTreeSet::new();
+    let mut ignored = BTreeSet::new();
+    let mut index = 0;
+    while index < entries.len() {
+        let entry = entries[index];
+        if entry.len() < 4 {
+            index += 1;
+            continue;
+        }
+        let code = &entry[..2];
+        let path = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+        if affects_source(&path) {
+            match code {
+                b"??" => {
+                    untracked.insert(path);
+                }
+                b"!!" => {
+                    ignored.insert(path);
+                }
+                _ => {
+                    modified.insert(path);
+                }
+            }
+        }
+        if code.iter().any(|value| matches!(value, b'R' | b'C')) {
+            index += 1;
+        }
+        index += 1;
+    }
+    let dirty = !modified.is_empty() || !untracked.is_empty() || !ignored.is_empty();
+    let bounded = |values: &BTreeSet<String>| values.iter().take(128).cloned().collect::<Vec<_>>();
+    serde_json::json!({
+        "vcs": "git",
+        "head_available": head_exists,
+        "reproducible_from_head": head_exists && !dirty,
+        "modified": {"count": modified.len(), "paths": bounded(&modified), "truncated": modified.len() > 128},
+        "untracked": {"count": untracked.len(), "paths": bounded(&untracked), "truncated": untracked.len() > 128},
+        "ignored": {"count": ignored.len(), "paths": bounded(&ignored), "truncated": ignored.len() > 128},
+        "action_code": if dirty {"commit_or_remove_uncommitted_source_inputs"} else if head_exists {"none"} else {"commit_source_inputs"}
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // Receipt binds three exact artifacts and their freshness.
+fn scaffold_receipt(
+    repo: &Path,
+    out: &Path,
+    observations: &Path,
+    registry: &Path,
+    output: &arch_app::scaffold::ScaffoldOutput,
+    mode: &str,
+    scaffold_fresh: bool,
+    observations_fresh: bool,
+) -> Result<serde_json::Value, arch_app::scaffold::ScaffoldError> {
+    let scaffold_bytes = output.to_jsonl()?;
+    let observation_bytes = output.to_semantic_jsonl()?;
+    let observed_elements = output
+        .semantic_records
+        .iter()
+        .filter(|record| matches!(record, arch_schema::V6Record::ObservedElement(_)))
+        .count();
+    let observed_relationships = output
+        .semantic_records
+        .iter()
+        .filter(|record| matches!(record, arch_schema::V6Record::ObservedRelationship(_)))
+        .count();
+    let registry_witness = fs::read(registry)
+        .ok()
+        .map(|bytes| artifact_witness(&bytes));
+    Ok(serde_json::json!({
+        "schema_version": "elements.scaffold-receipt/1.0",
+        "operation": "structural.scaffold.refresh",
+        "mode": mode,
+        "repository": repo.display().to_string(),
+        "source_snapshot": output.source_snapshot,
+        "source_state": scaffold_source_state(repo, &output.source_inputs),
+        "artifacts": {
+            "scaffold": {
+                "path": out.display().to_string(),
+                "status": if scaffold_fresh {"fresh"} else {"stale"},
+                "record_count": output.records.len(),
+                "content_witness": artifact_witness(&scaffold_bytes)
+            },
+            "observations": {
+                "path": observations.display().to_string(),
+                "status": if observations_fresh {"fresh"} else {"stale"},
+                "record_count": output.semantic_records.len(),
+                "element_count": observed_elements,
+                "relationship_count": observed_relationships,
+                "content_witness": artifact_witness(&observation_bytes)
+            },
+            "registry": {
+                "path": registry.display().to_string(),
+                "content_witness": registry_witness,
+                "before_count": output.registry.before_count,
+                "after_count": output.registry.after_count,
+                "created_count": output.registry.created_count,
+                "reused_count": output.registry.reused_count,
+                "changed_count": output.registry.changed_count,
+                "persisted": output.registry.persisted
+            }
+        },
+        "warnings": output.warnings
+    }))
+}
+
+fn scaffold_write_failure(
+    stderr: &mut impl io::Write,
+    operation: &str,
+    path: &Path,
+    error: &arch_app::scaffold::ScaffoldError,
+    partial_write: bool,
+) -> ExitStatus {
+    machine_failure(
+        stderr,
+        MachineError::new(
+            arch_app::ErrorKind::Internal,
+            format!(
+                "scaffold {operation} failed for {}: {error}",
+                path.display()
+            ),
+            true,
+        )
+        .with_detail("operation", operation)
+        .with_detail("path", path.display().to_string())
+        .with_detail("partial_write", partial_write.to_string())
+        .with_detail("next_action", "inspect_artifacts_and_rerun_scaffold"),
+    )
+}
+
+#[allow(clippy::too_many_lines)] // One command keeps generation, check, and write outcomes aligned.
 fn run_scaffold(
     mut arguments: Vec<OsString>,
     working_directory: &std::path::Path,
@@ -8754,28 +9077,42 @@ fn run_scaffold(
         let _ = writeln!(stderr, "elr: {error}");
         return ExitStatus::Failure;
     }
+    let scaffold_fresh = match arch_app::scaffold::is_fresh(&output, &out) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = writeln!(stderr, "elr: {error}");
+            return ExitStatus::Failure;
+        }
+    };
+    let observations_fresh = match arch_app::scaffold::is_observations_fresh(&output, &observations)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = writeln!(stderr, "elr: {error}");
+            return ExitStatus::Failure;
+        }
+    };
     if cli.check {
-        match (
-            arch_app::scaffold::is_fresh(&output, &out),
-            arch_app::scaffold::is_observations_fresh(&output, &observations),
+        match scaffold_receipt(
+            &repo,
+            &out,
+            &observations,
+            &registry,
+            &output,
+            "check",
+            scaffold_fresh,
+            observations_fresh,
         ) {
-            (Ok(true), Ok(true)) => {
-                let _ = writeln!(stdout, "scaffold is fresh");
-                ExitStatus::Success
+            Ok(receipt) => {
+                let _ = serde_json::to_writer(&mut *stdout, &receipt);
+                let _ = writeln!(stdout);
+                if scaffold_fresh && observations_fresh {
+                    ExitStatus::Success
+                } else {
+                    ExitStatus::Failure
+                }
             }
-            (Ok(false), _) => {
-                let _ = writeln!(stderr, "elr: scaffold is stale: {}", out.display());
-                ExitStatus::Failure
-            }
-            (_, Ok(false)) => {
-                let _ = writeln!(
-                    stderr,
-                    "elr: observations are stale: {}",
-                    observations.display()
-                );
-                ExitStatus::Failure
-            }
-            (Err(error), _) | (_, Err(error)) => {
+            Err(error) => {
                 let _ = writeln!(stderr, "elr: {error}");
                 ExitStatus::Failure
             }
@@ -8786,12 +9123,36 @@ fn run_scaffold(
             arch_app::scaffold::write_semantic_artifact(&output, &observations),
         ) {
             (Ok(()), Ok(())) => {
-                let _ = writeln!(stdout, "{}", out.display());
-                ExitStatus::Success
+                match scaffold_receipt(
+                    &repo,
+                    &out,
+                    &observations,
+                    &registry,
+                    &output,
+                    "write",
+                    true,
+                    true,
+                ) {
+                    Ok(receipt) => {
+                        let _ = serde_json::to_writer(&mut *stdout, &receipt);
+                        let _ = writeln!(stdout);
+                        ExitStatus::Success
+                    }
+                    Err(error) => {
+                        let _ = writeln!(stderr, "elr: {error}");
+                        ExitStatus::Failure
+                    }
+                }
             }
-            (Err(error), _) | (_, Err(error)) => {
-                let _ = writeln!(stderr, "elr: {error}");
-                ExitStatus::Failure
+            (Err(error), _) => scaffold_write_failure(
+                stderr,
+                "write_scaffold",
+                &out,
+                &error,
+                output.registry.persisted,
+            ),
+            (Ok(()), Err(error)) => {
+                scaffold_write_failure(stderr, "write_observations", &observations, &error, true)
             }
         }
     }
@@ -9730,6 +10091,54 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_accept_explicit_repository_without_changing_static_registry_data() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut implicit = Vec::new();
+        let mut explicit = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "capabilities"],
+                first.path(),
+                &mut implicit,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "capabilities",
+                    "--repo",
+                    second.path().to_str().unwrap(),
+                ],
+                first.path(),
+                &mut explicit,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert_eq!(implicit, explicit);
+
+        explicit.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "capabilities", "--repo", "missing"],
+                first.path(),
+                &mut explicit,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        let error: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "invalid_input");
+        assert!(explicit.is_empty());
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn specification_8_cli_matches_canonical_view_and_derive_results() {
         let root = tempfile::tempdir().unwrap();
@@ -9858,6 +10267,8 @@ mod tests {
                     ".",
                     "--input",
                     "derive.json",
+                    "--detail",
+                    "full",
                 ],
                 root.path(),
                 &mut stdout,
@@ -9873,10 +10284,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
-            serde_json::to_value(direct_derive).unwrap()
-        );
+        let mut cli_derive = serde_json::from_slice::<serde_json::Value>(&stdout).unwrap();
+        let projection = cli_derive
+            .as_object_mut()
+            .unwrap()
+            .remove("projection")
+            .unwrap();
+        assert_eq!(projection["detail"], "full");
+        assert_eq!(cli_derive, serde_json::to_value(direct_derive).unwrap());
     }
 
     #[test]
@@ -12532,6 +12947,26 @@ mod tests {
             ),
             ExitStatus::Success
         );
+        let write_receipt: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            write_receipt["schema_version"],
+            "elements.scaffold-receipt/1.0"
+        );
+        assert_eq!(write_receipt["mode"], "write");
+        assert!(
+            write_receipt["artifacts"]["scaffold"]["record_count"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            write_receipt["artifacts"]["registry"]["created_count"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(write_receipt["source_state"]["vcs"], "none");
+        assert!(write_receipt["source_state"]["reproducible_from_head"].is_null());
         assert!(
             root.path()
                 .join(".elements/elements.scaffold.jsonl")
@@ -12564,6 +12999,13 @@ mod tests {
             ),
             ExitStatus::Success
         );
+        let check_receipt: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(check_receipt["mode"], "check");
+        assert_eq!(check_receipt["artifacts"]["scaffold"]["status"], "fresh");
+        assert_eq!(
+            check_receipt["artifacts"]["observations"]["status"],
+            "fresh"
+        );
         let registry = root.path().join(".elements/elements.registry.jsonl");
         let registry_before_stale_check = fs::read(&registry).unwrap();
         fs::write(
@@ -12593,7 +13035,13 @@ mod tests {
             registry_before_stale_check,
             "check mode must not retain identities discovered while detecting staleness"
         );
-        assert!(String::from_utf8(stderr).unwrap().contains("stale"));
+        let stale_receipt: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(stale_receipt["artifacts"]["scaffold"]["status"], "stale");
+        assert_eq!(
+            stale_receipt["artifacts"]["observations"]["status"],
+            "stale"
+        );
+        assert!(stderr.is_empty());
         stdout = Vec::new();
         stderr = Vec::new();
         assert_eq!(
@@ -12609,6 +13057,236 @@ mod tests {
             fs::read(&registry).unwrap(),
             registry_before_stale_check,
             "refresh mode must persist the newly discovered identity"
+        );
+    }
+
+    #[test]
+    fn scaffold_receipt_discloses_modified_and_untracked_source_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |arguments: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(root.path())
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                arguments,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "tests@example.invalid"]);
+        git(&["config", "user.name", "Elements Tests"]);
+        fs::write(root.path().join(".gitignore"), ".elements/\nignored.go\n").unwrap();
+        fs::write(root.path().join("go.mod"), "module example.com/state\n").unwrap();
+        fs::write(root.path().join("main.go"), "package state\n").unwrap();
+        git(&["add", ".gitignore", "go.mod", "main.go"]);
+        git(&["commit", "-q", "-m", "fixture"]);
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "init", "--project-id", "project:source-state"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        stdout.clear();
+        assert_eq!(
+            run_from(["x", "scaffold"], root.path(), &mut stdout, &mut stderr,),
+            ExitStatus::Success
+        );
+        let clean: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            clean["source_state"]["reproducible_from_head"], true,
+            "{clean:#}"
+        );
+        assert_eq!(clean["source_state"]["ignored"]["count"], 0, "{clean:#}");
+
+        fs::write(
+            root.path().join("main.go"),
+            "package state\nfunc Changed() {}\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("new.go"), "package state\nfunc New() {}\n").unwrap();
+        fs::write(
+            root.path().join("ignored.go"),
+            "package state\nfunc Ignored() {}\n",
+        )
+        .unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(["x", "scaffold"], root.path(), &mut stdout, &mut stderr,),
+            ExitStatus::Success
+        );
+        let dirty: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(dirty["source_state"]["reproducible_from_head"], false);
+        assert_eq!(dirty["source_state"]["modified"]["count"], 1);
+        assert_eq!(dirty["source_state"]["untracked"]["count"], 1);
+        assert_eq!(dirty["source_state"]["ignored"]["count"], 1);
+        assert_eq!(
+            dirty["source_state"]["action_code"],
+            "commit_or_remove_uncommitted_source_inputs"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One end-to-end test covers the derive CLI contract.
+    fn intent_derive_help_summary_full_and_bound_errors_are_actionable() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("go.mod"), "module example.com/app\n").unwrap();
+        fs::write(
+            root.path().join("main.go"),
+            "package main\nfunc main() {}\nfunc Run() {}\n",
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "derive", "--help"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let help = String::from_utf8(stdout.clone()).unwrap();
+        assert!(help.contains("elements.as-built-working-derivation/1.0"));
+        assert!(help.contains("architecture.intent.derive"));
+        assert!(help.contains("Usage: elr intent derive"));
+        assert!(help.contains("--input <PATH>"));
+        assert!(help.contains("--stdin"));
+        assert!(!help.contains("--input <PATH>  \n"));
+        assert!(PrimaryIntentDeriveCompatCli::try_parse_from(["x"]).is_err());
+        assert!(
+            PrimaryIntentDeriveCompatCli::try_parse_from([
+                "x",
+                "--input",
+                "derive.json",
+                "--stdin"
+            ])
+            .is_err()
+        );
+        assert!(PrimaryIntentDeriveCompatCli::try_parse_from(["x", "--stdin"]).is_ok());
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "init", "--project-id", "project:derive-test"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        stdout.clear();
+        assert_eq!(
+            run_from(["x", "scaffold"], root.path(), &mut stdout, &mut stderr,),
+            ExitStatus::Success
+        );
+        let request = serde_json::json!({
+            "schema_version": "elements.as-built-working-derivation/1.0",
+            "derivation_id": "derivation:test",
+            "policy": {
+                "policy_id": "policy:as-built",
+                "policy_version": "policy:as-built:1",
+                "source_scope": {
+                    "scope_id": "scope:production",
+                    "production_sources": "include",
+                    "tests": "exclude",
+                    "generated_code": "exclude",
+                    "third_party_code": "exclude",
+                    "unsupported_languages": "omit"
+                }
+            },
+            "max_elements": 32
+        });
+        fs::write(
+            root.path().join("derive.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "derive", "--input", "derive.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(summary["projection"]["detail"], "summary");
+        assert!(summary["plan"].get("elements").is_none());
+        assert!(summary["projection"]["selected_count"].as_u64().unwrap() > 1);
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "intent",
+                    "derive",
+                    "--input",
+                    "derive.json",
+                    "--detail",
+                    "full",
+                    "--omission-limit",
+                    "1",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let full: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(full["projection"]["detail"], "full");
+        assert!(full["plan"]["elements"].as_array().is_some());
+
+        let mut bounded = request;
+        bounded["max_elements"] = serde_json::json!(1);
+        fs::write(
+            root.path().join("bounded.json"),
+            serde_json::to_vec(&bounded).unwrap(),
+        )
+        .unwrap();
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            run_from(
+                ["x", "intent", "derive", "--input", "bounded.json"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Failure
+        );
+        let error: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(error["error"]["details"]["requested_max_elements"], "1");
+        assert_eq!(
+            error["error"]["details"]["next_action"],
+            "narrow_scope_or_raise_max_elements"
+        );
+        assert!(
+            error["error"]["details"]["selected_count"]
+                .as_str()
+                .is_some()
+        );
+        assert!(
+            !root
+                .path()
+                .join(".elements/elements.working-intent.jsonl")
+                .exists()
         );
     }
 
