@@ -1340,16 +1340,9 @@ fn hierarchy_roots<'a>(
     }
     ctx.model
         .elements()
+        .filter(|element| element.kind == ElementKind::Codebase)
         .filter(|element| visible_ids.contains(&element.common.id))
-        .filter(|element| {
-            ctx.model
-                .primary_parent(&element.common.id)
-                .and_then(|edge| ctx.model.element(&edge.parent).map(|parent| (parent, edge)))
-                .is_some_and(|(parent, edge)| {
-                    parent.kind == ElementKind::Codebase
-                        && source_hierarchy_child(parent, edge, element)
-                })
-        })
+        .filter(|element| ctx.model.primary_parent(&element.common.id).is_none())
         .collect()
 }
 
@@ -2585,6 +2578,21 @@ mod hierarchy_tests {
         (root, context)
     }
 
+    fn assert_canonical_codebase_root(
+        context: &DatasetContext,
+        filter: &RobotFilter,
+        revision: u64,
+        expected_child: &str,
+    ) {
+        let roots = hierarchy(context, filter, None, revision, None, Some(20)).unwrap();
+        assert_eq!(roots.items.len(), 1);
+        assert_eq!(roots.items[0].id, "repo");
+        assert_eq!(roots.items[0].total_children, 1);
+        let children = hierarchy(context, filter, Some("repo"), revision, None, Some(20)).unwrap();
+        assert_eq!(children.items.len(), 1);
+        assert_eq!(children.items[0].id, expected_child);
+    }
+
     #[test]
     fn directory_hierarchy_uses_primary_source_containment_and_search_parents() {
         let (_root, context) = directory_hierarchy_fixture();
@@ -2594,15 +2602,7 @@ mod hierarchy_tests {
         assert_eq!(overview.packages[0].id, "pkg-app");
         assert_eq!(overview.packages[0].file_count, 2);
         assert_eq!(overview.packages[0].production_files, 2);
-        let roots = hierarchy(&context, &RobotFilter::default(), None, 13, None, Some(20)).unwrap();
-        assert_eq!(
-            roots
-                .items
-                .iter()
-                .map(|item| item.id.as_str())
-                .collect::<Vec<_>>(),
-            ["dir-src"]
-        );
+        assert_canonical_codebase_root(&context, &RobotFilter::default(), 13, "dir-src");
 
         let src = hierarchy(
             &context,
@@ -2814,10 +2814,7 @@ mod hierarchy_tests {
             path_prefix: "src/app/src/lib.rs".into(),
             ..RobotFilter::default()
         };
-        let roots = hierarchy(&context, &filter, None, 21, None, Some(1)).unwrap();
-        assert_eq!(roots.items[0].id, "dir-src");
-        assert!(!roots.truncated);
-        assert_eq!(roots.items[0].total_children, 1);
+        assert_canonical_codebase_root(&context, &filter, 21, "dir-src");
         let app = hierarchy(&context, &filter, Some("dir-app"), 21, None, Some(1)).unwrap();
         assert_eq!(app.items[0].id, "pkg-app");
         let package = hierarchy(&context, &filter, Some("pkg-app"), 21, None, Some(1)).unwrap();
@@ -2873,7 +2870,7 @@ mod hierarchy_tests {
         let first = hierarchy(
             &context,
             &RobotFilter::default(),
-            None,
+            Some("repo"),
             34,
             None,
             Some(usize::MAX),
@@ -2883,12 +2880,12 @@ mod hierarchy_tests {
         assert!(first.truncated);
         assert_eq!(
             first.next_page_token.as_deref(),
-            Some("hierarchy-v2:34:-:200")
+            Some("hierarchy-v2:34:7265706f:200")
         );
         let second = hierarchy(
             &context,
             &RobotFilter::default(),
-            None,
+            Some("repo"),
             34,
             first.next_page_token.as_deref(),
             Some(usize::MAX),
@@ -2899,7 +2896,7 @@ mod hierarchy_tests {
         let retry = hierarchy(
             &context,
             &RobotFilter::default(),
-            None,
+            Some("repo"),
             34,
             first.next_page_token.as_deref(),
             Some(usize::MAX),

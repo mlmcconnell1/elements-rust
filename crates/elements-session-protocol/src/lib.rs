@@ -640,8 +640,10 @@ pub struct ViewParams {
 pub struct HierarchyParams {
     #[serde(flatten)]
     pub view: ViewParams,
-    /// When absent, return hierarchy roots. When present, return only this
-    /// element's direct structural children.
+    /// When absent, return canonical hierarchy roots, which have no primary
+    /// parent. When present, return only this element's direct structural
+    /// children. An empty string is a present, invalid element identity rather
+    /// than an alias for an absent root selector.
     pub parent_id: Option<String>,
 }
 

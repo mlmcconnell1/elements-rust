@@ -177,16 +177,20 @@ After initialization, `session/open` loads an input and returns an opaque sessio
 Long lists use `page_size` and an opaque `page_token`, returning `items`, `revision`, and optional `next_page_token`. Tokens are scoped to the request, session, and revision and become invalid after revision changes.
 
 `view/hierarchy` returns the primary source-containment tree when the dataset
-contains directory Elements. Roots are the directory, package, or file children
-of the codebase; subsequent pages follow primary `physical`, `package`, and
-`file` containment through directory/package transitions. Secondary semantic
+contains directory Elements. The root page contains the codebase Element, whose
+canonical primary parent is absent; subsequent pages follow primary `physical`,
+`package`, and `file` containment through directory/package transitions. A
+missing `parent_id` requests this root page. An empty `parent_id` is not a root
+alias and is rejected as an invalid Element identity. Secondary semantic
 containment, including Rust crate-target and module views, does not create a
 second source-tree parent. Older datasets without directory Elements retain
 their package-root and Rust target/module presentation for compatibility.
 Every row reports `total_children` and `children_truncated`, so clients can
 distinguish leaves from deliberately bounded rows without reconstructing
 containment. Root and child requests use revision-bound opaque pagination, with
-a maximum of 200 rows per page.
+a maximum of 200 rows per page. Across a complete projection, a canonical
+Element ID appears at exactly one tree position: never both on the root page and
+again as a child of its primary parent.
 
 Directory rows are otherwise ordinary typed view nodes: `view/node`,
 `view/search`, and `view/graph` preserve `kind: "directory"`, exact

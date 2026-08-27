@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     fs,
     io::{BufReader, Write},
     path::Path,
@@ -260,6 +261,7 @@ fn directory_scaffold_round_trips_hierarchy_node_search_and_graph() {
     )
     .unwrap();
     fs::create_dir_all(fixture.path().join("org/app/src")).unwrap();
+    fs::create_dir_all(fixture.path().join("docs")).unwrap();
     fs::write(
         fixture.path().join("org/app/Cargo.toml"),
         "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
@@ -270,6 +272,7 @@ fn directory_scaffold_round_trips_hierarchy_node_search_and_graph() {
         "pub fn run() {}\n",
     )
     .unwrap();
+    fs::write(fixture.path().join("docs/helper.go"), "package docs\n").unwrap();
     let elements = fixture.path().join(".elements");
     let output = generate_with_registry(
         fixture.path(),
@@ -298,11 +301,22 @@ fn directory_scaffold_round_trips_hierarchy_node_search_and_graph() {
             })
             .unwrap_or_else(|| panic!("missing {kind:?} at {path}"))
     };
+    let codebase = id(ElementKind::Codebase, "");
+    let docs = id(ElementKind::Directory, "docs");
     let org = id(ElementKind::Directory, "org");
     let app_directory = id(ElementKind::Directory, "org/app");
     let package = id(ElementKind::Package, "org/app");
     let source = id(ElementKind::Directory, "org/app/src");
     let file = id(ElementKind::File, "org/app/src/lib.rs");
+    let codebase_page_token =
+        codebase
+            .as_bytes()
+            .iter()
+            .fold(String::from("hierarchy-v2:1:"), |mut token, byte| {
+                write!(token, "{byte:02x}").unwrap();
+                token
+            })
+            + ":1";
 
     let messages = [
         request(
@@ -317,8 +331,8 @@ fn directory_scaffold_round_trips_hierarchy_node_search_and_graph() {
         ),
         request(
             3,
-            method::HIERARCHY,
-            json!({"session_id":"session-1","revision":1,"page_size":20}),
+            protocol::canonical_method::STRUCTURAL_SUMMARY,
+            json!({"session_id":"session-1","revision":1,"page_size":1}),
         ),
         request(
             4,
@@ -350,7 +364,23 @@ fn directory_scaffold_round_trips_hierarchy_node_search_and_graph() {
             method::GRAPH,
             json!({"session_id":"session-1","revision":1,"root_id":org,"depth":4,"kinds":["directory","package","file"],"page_size":20}),
         ),
-        request(10, method::SHUTDOWN, json!({})),
+        request(
+            10,
+            protocol::canonical_method::STRUCTURAL_SUMMARY,
+            json!({"session_id":"session-1","revision":1,"parent_id":codebase,"page_size":1}),
+        ),
+        request(
+            11,
+            protocol::canonical_method::STRUCTURAL_SUMMARY,
+            json!({
+                "session_id":"session-1",
+                "revision":1,
+                "parent_id":codebase,
+                "page_size":1,
+                "page_token":codebase_page_token
+            }),
+        ),
+        request(12, method::SHUTDOWN, json!({})),
         Message {
             jsonrpc: "2.0".into(),
             id: None,
@@ -371,11 +401,44 @@ fn directory_scaffold_round_trips_hierarchy_node_search_and_graph() {
             .unwrap()
     };
 
-    assert_eq!(result(3)["items"][0]["id"], org);
-    assert_eq!(result(3)["items"][0]["kind"], "directory");
+    assert_eq!(result(3)["items"][0]["id"], codebase);
+    assert_eq!(result(3)["items"][0]["kind"], "codebase");
+    assert_eq!(result(3)["items"][0]["total_children"], 2);
+    assert!(
+        result(3)["items"][0]["children"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(result(3)["truncated"], false);
     assert_eq!(result(4)["items"][0]["id"], app_directory);
     assert_eq!(result(5)["items"][0]["id"], package);
     assert_eq!(result(6)["items"][0]["id"], source);
+    assert_eq!(result(10)["items"][0]["id"], docs);
+    assert_eq!(result(10)["truncated"], true);
+    assert!(result(10)["next_page_token"].is_string());
+    assert_eq!(result(11)["items"][0]["id"], org);
+    assert_eq!(result(11)["truncated"], false);
+    assert!(result(11)["next_page_token"].is_null());
+    let projected_ids = [
+        result(3)["items"][0]["id"].as_str().unwrap(),
+        result(10)["items"][0]["id"].as_str().unwrap(),
+        result(11)["items"][0]["id"].as_str().unwrap(),
+    ];
+    assert_eq!(
+        projected_ids.len(),
+        projected_ids
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    );
+    assert!([10, 11].into_iter().all(|id| {
+        result(id)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["children"].as_array().unwrap().is_empty())
+    }));
     let node = &result(7)["data"];
     assert_eq!(node["kind"], "directory");
     assert_eq!(node["path"], "org/app/src");
