@@ -21,8 +21,9 @@ use std::{
 use elements_core::{
     V8ObservedState, V8ResolutionOptions,
     intent_view::{
-        EffectiveIntentView, IntentViewRequest, IntentViewStructure, RootBindingInput,
-        compose_intent_view,
+        EffectiveIntentView, IntentStructureFinding, IntentStructureFindingKind, IntentViewRequest,
+        IntentViewStructure, RootBindingConfidence, RootBindingEvidence, RootBindingEvidenceSource,
+        RootBindingInput, compose_intent_view,
     },
     planned_assertions::RetainedAssertions,
     resolve_v8_correspondence,
@@ -907,7 +908,15 @@ pub fn reconcile_v8(
     page: &V8BatchPageRequest,
     root_bindings: &RootBindingInput,
 ) -> Result<V8ReconciliationReport, MachineError> {
-    let structure = view.containment_structure_with_bindings(root_bindings);
+    let mut structure = view.containment_structure_with_bindings(root_bindings);
+    reconcile_exact_root_correspondence(
+        view,
+        planned,
+        observed,
+        options,
+        root_bindings,
+        &mut structure,
+    )?;
     let batch = resolve_v8_correspondence_batch(view, planned, observed, options, page)?;
     Ok(V8ReconciliationReport {
         schema_version: V8_INTENT_VIEW_SCHEMA_VERSION.into(),
@@ -915,6 +924,76 @@ pub fn reconcile_v8(
         structure,
         batch,
     })
+}
+
+fn reconcile_exact_root_correspondence(
+    view: &EffectiveIntentView,
+    planned: &[V8PlannedCorrespondence],
+    observed: &V8ObservedState,
+    options: &V8ResolutionOptions,
+    requested_bindings: &RootBindingInput,
+    structure: &mut IntentViewStructure,
+) -> Result<(), MachineError> {
+    if structure.root_binding != RootBindingConfidence::Indeterminate
+        || !requested_bindings.explicit.is_empty()
+        || !requested_bindings.observed_candidates.is_empty()
+    {
+        return Ok(());
+    }
+    let explicit_roots = structure
+        .roots
+        .iter()
+        .filter(|root| root.origin == elements_schema::RootOrigin::Explicit)
+        .filter_map(|root| root.element_id.as_deref())
+        .collect::<Vec<_>>();
+    if let [intent_root_id] = explicit_roots.as_slice()
+        && let Some(correspondence) = planned
+            .iter()
+            .find(|planned| planned.intent_element_id.as_str() == *intent_root_id)
+    {
+        let result = resolve_v8_correspondence(view, correspondence, observed, options)
+            .map_err(|error| MachineError::from(elements_core::DomainError::from(error)))?;
+        if result.finding == elements_schema::V8Finding::Matched
+            && result.confidence == elements_schema::V8Confidence::Exact
+            && !result.candidates_truncated
+            && let [candidate] = result.candidates.as_slice()
+        {
+            structure.root_binding = RootBindingConfidence::Exact;
+            structure.root_bindings.push(RootBindingEvidence {
+                intent_root_id: (*intent_root_id).into(),
+                observed_root_id: candidate.element_id.to_string(),
+                confidence: RootBindingConfidence::Exact,
+                source: RootBindingEvidenceSource::Correspondence,
+            });
+            return Ok(());
+        }
+    }
+    record_indeterminate_root_binding(structure);
+    Ok(())
+}
+
+fn record_indeterminate_root_binding(structure: &mut IntentViewStructure) {
+    structure.total_findings = structure.total_findings.saturating_add(1);
+    if structure.findings.len() >= elements_core::intent_view::MAX_INTENT_STRUCTURE_FINDINGS {
+        structure.findings_truncated = true;
+        return;
+    }
+    let mut element_ids = structure
+        .roots
+        .iter()
+        .map(|root| root.root_id.clone())
+        .collect::<Vec<_>>();
+    element_ids.sort();
+    element_ids.dedup();
+    let element_ids_truncated =
+        element_ids.len() > elements_core::intent_view::MAX_INTENT_STRUCTURE_RELATED_IDS;
+    element_ids.truncate(elements_core::intent_view::MAX_INTENT_STRUCTURE_RELATED_IDS);
+    structure.findings.push(IntentStructureFinding {
+        kind: IntentStructureFindingKind::IndeterminateRootBinding,
+        element_ids,
+        element_ids_truncated,
+        message: "root binding remains indeterminate because no exact single-candidate correspondence or explicit binding was available".into(),
+    });
 }
 
 pub fn build_v8_bundle(
@@ -1374,6 +1453,42 @@ mod tests {
         V8ObservedState::complete(vec![observed_element("observed:a", "src/a.rs", 'b')])
     }
 
+    fn explicit_codebase_view_and_observation() -> (EffectiveIntentView, V8ObservedState) {
+        let mut root = intent(
+            "intent:codebase",
+            "intent-revision:codebase:1",
+            'a',
+            "working",
+            "repository",
+        );
+        root.kind = V6Identity::new("codebase").unwrap();
+        root.repo_relative_path = None;
+        root.language = None;
+        root.explicit_root = true;
+        root.selector = Some(elements_schema::V8Selector {
+            element_ids: vec![V6Identity::new("observed:codebase").unwrap()],
+            element_kinds: vec![V6Identity::new("codebase").unwrap()],
+            path_patterns: Vec::new(),
+            languages: Vec::new(),
+            tags: Vec::new(),
+        });
+        let selected = compose(
+            &[source(
+                "working:codebase",
+                IntentViewSourceKind::Working,
+                1,
+                vec![root],
+            )],
+            &IntentViewRequest::default(),
+        );
+        let mut observed_root = observed_element("observed:codebase", "repository", 'b');
+        observed_root.element_kind = V6Identity::new("codebase").unwrap();
+        observed_root.semantic_locator = None;
+        let mut observed = V8ObservedState::complete(vec![observed_root]);
+        observed.coverage = elements_schema::ObservationCoverage::Partial;
+        (selected, observed)
+    }
+
     fn provenance() -> crate::intent_pinning::IntentPinProvenance {
         crate::intent_pinning::IntentPinProvenance {
             actor: V6Identity::new("actor:test").unwrap(),
@@ -1774,6 +1889,62 @@ mod tests {
         ] {
             assert_eq!(error.unwrap_err().kind, ErrorKind::StaleState);
         }
+    }
+
+    #[test]
+    fn exact_codebase_correspondence_binds_an_explicit_root_without_caller_binding() {
+        let (selected, observed) = explicit_codebase_view_and_observation();
+        let applicability = serde_json::from_value(json!({"project_id": "project:test"})).unwrap();
+        let planned = planned_correspondences_for_view(&selected, &applicability);
+        let report = reconcile_v8(
+            &selected,
+            &planned,
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.batch.counts.by_finding["matched"], 1);
+        assert_eq!(report.structure.root_binding, RootBindingConfidence::Exact);
+        assert_eq!(report.structure.root_bindings.len(), 1);
+        assert_eq!(
+            report.structure.root_bindings[0].source,
+            RootBindingEvidenceSource::Correspondence
+        );
+        assert_eq!(
+            report.structure.root_bindings[0].observed_root_id,
+            "observed:codebase"
+        );
+        assert!(report.structure.findings.is_empty());
+    }
+
+    #[test]
+    fn indeterminate_explicit_root_binding_always_has_a_structural_finding() {
+        let (selected, _) = explicit_codebase_view_and_observation();
+        let applicability = serde_json::from_value(json!({"project_id": "project:test"})).unwrap();
+        let planned = planned_correspondences_for_view(&selected, &applicability);
+        let report = reconcile_v8(
+            &selected,
+            &planned,
+            &V8ObservedState::missing(),
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+            &RootBindingInput::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.structure.root_binding,
+            RootBindingConfidence::Indeterminate
+        );
+        assert!(report.structure.root_bindings.is_empty());
+        assert_eq!(report.structure.total_findings, 1);
+        assert_eq!(
+            report.structure.findings[0].kind,
+            IntentStructureFindingKind::IndeterminateRootBinding
+        );
     }
 
     #[test]

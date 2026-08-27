@@ -249,10 +249,18 @@ containment.
 An explicit, exact binding between an intent root and an observed codebase root
 provides the strongest containment evidence. When such a binding is absent,
 the implementation MAY infer a unique repository-scoped binding for live use.
+During reconciliation, a single exact, non-truncated correspondence between
+the one explicit intent root and one observed codebase root is itself exact
+binding evidence; callers do not need to repeat that proven pair as a separate
+binding input. The result identifies this evidence source as
+`correspondence`.
 
 An inferred binding MUST be identified as inferred. Ambiguous binding MUST be
 reported as ambiguous, but it SHOULD invalidate only results that depend on
-that binding.
+that binding. An indeterminate binding MUST include a typed structural finding
+when no exact correspondence, explicit binding, or unique inference explains
+the root; `indeterminate` with empty bindings and no finding is not a valid
+reconciliation result.
 
 ## 6. Unified greenfield and brownfield operation
 

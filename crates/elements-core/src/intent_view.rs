@@ -105,6 +105,7 @@ pub struct RootBindingInput {
 pub enum RootBindingEvidenceSource {
     Explicit,
     RepositoryInference,
+    Correspondence,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -123,6 +124,7 @@ pub enum IntentStructureFindingKind {
     ContainmentCycle,
     DisconnectedFragment,
     AmbiguousRootBinding,
+    IndeterminateRootBinding,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
