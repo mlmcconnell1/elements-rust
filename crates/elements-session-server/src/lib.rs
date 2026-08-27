@@ -5121,6 +5121,59 @@ mod tests {
     }
 
     #[test]
+    fn canonical_structural_projections_accept_an_exact_codebase_anchor() {
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
+        let messages = [
+            request(
+                1,
+                method::INITIALIZE,
+                json!({
+                    "protocol_name": protocol::PROTOCOL_NAME,
+                    "supported_versions": protocol::SUPPORTED_VERSIONS,
+                    "client": {"name": "viewer", "version": "1"},
+                    "capabilities": {}
+                }),
+            ),
+            request(2, method::OPEN, json!({"input": dataset})),
+            request(
+                3,
+                protocol::canonical_method::STRUCTURAL_NODE,
+                json!({"session_id": "session-1", "revision": 1, "id": "repo"}),
+            ),
+            request(
+                4,
+                protocol::canonical_method::STRUCTURAL_GRAPH,
+                json!({
+                    "session_id": "session-1",
+                    "revision": 1,
+                    "root_id": "repo",
+                    "depth": 1
+                }),
+            ),
+        ];
+
+        let output = replies(&messages);
+        let node = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap();
+        assert!(node.error.is_none());
+        assert_eq!(node.result.as_ref().unwrap()["data"]["id"], "repo");
+
+        let graph = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(4)))
+            .unwrap();
+        assert!(graph.error.is_none());
+        let nodes = graph.result.as_ref().unwrap()["data"]["nodes"]
+            .as_array()
+            .unwrap();
+        assert!(nodes.iter().any(|node| node["id"] == "repo"));
+        assert_eq!(graph.result.as_ref().unwrap()["total_nodes"], 3);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn canonical_structural_current_dispatches_the_read_only_overlay() {
         let root = tempfile::tempdir().unwrap();

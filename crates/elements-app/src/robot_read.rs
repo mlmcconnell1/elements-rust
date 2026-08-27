@@ -1393,7 +1393,7 @@ fn included(ctx: &DatasetContext, e: &Element, f: &RobotFilter) -> bool {
         .into_iter()
         .flatten()
         .collect();
-    included_with_cycles(ctx, e, f, &cycle_ids)
+    matches_filter_with_cycles(ctx, e, f, &cycle_ids)
 }
 
 /// IDs selected by the shared semantic read filter. Graph and orientation
@@ -1412,6 +1412,14 @@ fn included_with_cycles(
     f: &RobotFilter,
     cycle_ids: &BTreeSet<String>,
 ) -> bool {
+    e.kind != ElementKind::Codebase && matches_filter_with_cycles(ctx, e, f, cycle_ids)
+}
+fn matches_filter_with_cycles(
+    ctx: &DatasetContext,
+    e: &Element,
+    f: &RobotFilter,
+    cycle_ids: &BTreeSet<String>,
+) -> bool {
     let k = kind(e.kind);
     (f.kinds.is_empty() || f.kinds.iter().any(|v| v == &k))
         && match f.scope.as_str() {
@@ -1419,7 +1427,6 @@ fn included_with_cycles(
             "tests" => node_is_test_only(ctx, e),
             _ => true,
         }
-        && e.kind != ElementKind::Codebase
         && (f.path_prefix.is_empty() || path(e).starts_with(&f.path_prefix))
         && (f.language.is_empty() || e.language == f.language)
         && f.is_test.is_none_or(|value| is_test(e) == value)
@@ -2159,6 +2166,22 @@ mod hierarchy_tests {
                 .iter()
                 .all(|edge| edge.target_scope == "boundary")
         );
+    }
+
+    #[test]
+    fn exact_codebase_node_is_visible_without_entering_filtered_listings() {
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
+        let context = DatasetContext::load(Some(&dataset), Path::new(env!("CARGO_MANIFEST_DIR")))
+            .expect("minimal fixture");
+        let filter = RobotFilter::default();
+
+        assert!(!filtered_ids(&context, &filter).contains("repo"));
+        let root = node(&context, "repo", &filter).expect("exact codebase anchor");
+        assert_eq!(root.id, "repo");
+        assert_eq!(root.kind, "codebase");
+        assert_eq!(root.total_children, 2);
+        assert_eq!(summary(&context, &filter).total_nodes, 4);
     }
 
     #[test]

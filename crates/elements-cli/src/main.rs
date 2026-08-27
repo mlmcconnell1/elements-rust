@@ -2775,6 +2775,7 @@ fn graph_anchor_filter(
 ) -> Result<GraphFilter, MachineError> {
     let resolved = node(context, query, &RobotFilter::default())?;
     let anchor_id = resolved.id.clone();
+    let preserve_codebase_anchor = resolved.kind == "codebase";
     let mut prioritized = vec![resolved.id];
     prioritized.extend(
         resolved
@@ -2796,6 +2797,12 @@ fn graph_anchor_filter(
     }
     if let Some(allowed) = &base.allowed_ids {
         neighborhood.retain(|id| allowed.contains(id));
+    }
+    // The shared listing filter intentionally omits codebase records. Preserve
+    // the exact anchor after applying it so graph projections stay consistent
+    // with reconciliation and structural.node.
+    if preserve_codebase_anchor {
+        neighborhood.insert(anchor_id.clone());
     }
     Ok(GraphFilter {
         production_only: base.production_only,

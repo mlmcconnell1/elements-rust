@@ -377,11 +377,20 @@ pub fn graph_page(
     page_size: usize,
 ) -> GraphPage {
     let graph = ArchitectureGraph::from_model(model);
-    let filtered = graph
+    let mut filtered = graph
         .nodes()
         .filter(|node| filter.includes(node))
         .map(|node| node.common.id.clone())
         .collect::<BTreeSet<_>>();
+    if let Some(root) = root_id
+        && graph
+            .node(root)
+            .is_some_and(|node| node.kind == ElementKind::Codebase)
+    {
+        // Codebase records remain hidden from ordinary graph listings, but an
+        // exact root returned by reconciliation is a valid structural anchor.
+        filtered.insert(root.to_owned());
+    }
     let allowed = root_id.map_or_else(
         || filtered.clone(),
         |root| {
@@ -888,6 +897,37 @@ mod tests {
         let root_only = graph_page(&m, &filter, Some("a"), 0, 0, 10);
         assert_eq!(root_only.graph.nodes[0].id, "a");
         assert_eq!(root_only.total_nodes, 1);
+    }
+
+    #[test]
+    fn exact_codebase_root_bypasses_ordinary_graph_visibility() {
+        let m = model(&[
+            r#"{"record_type":"element","id":"repo","kind":"codebase","name":"repo"}"#,
+            r#"{"record_type":"element","id":"pkg","kind":"package","name":"pkg"}"#,
+            r#"{"record_type":"containment","id":"repo-pkg","parent":"repo","child":"pkg","is_primary":true}"#,
+        ]);
+        let filter = GraphFilter {
+            kinds: [ElementKind::Package].into(),
+            allowed_ids: Some(BTreeSet::from(["pkg".into()])),
+            ..GraphFilter::default()
+        };
+
+        let listing = graph_page(&m, &filter, None, 1, 0, 20);
+        assert_eq!(listing.graph.nodes[0].id, "pkg");
+        assert!(listing.graph.nodes.iter().all(|node| node.id != "repo"));
+
+        let rooted = graph_page(&m, &filter, Some("repo"), 1, 0, 20);
+        assert_eq!(rooted.total_nodes, 2);
+        assert_eq!(
+            rooted
+                .graph
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            ["pkg", "repo"]
+        );
+        assert_eq!(rooted.graph.containments.len(), 1);
     }
 
     #[test]

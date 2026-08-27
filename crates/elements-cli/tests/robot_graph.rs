@@ -37,6 +37,20 @@ fn canonical_graph_requires_an_exact_anchor_and_uses_the_common_envelope() {
 }
 
 #[test]
+fn canonical_graph_preserves_an_exact_codebase_anchor() {
+    let dataset = fixture();
+    let response = run(&["graph", "repo", "--dataset", dataset.to_str().unwrap()]);
+
+    assert_eq!(response["operation_id"], "structural.graph");
+    assert_eq!(response["result"]["nodes"][0]["id"], "repo");
+    assert_eq!(response["result"]["nodes"][0]["kind"], "codebase");
+    assert_eq!(
+        response["result"]["containments"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
 fn canonical_summary_names_weak_dependency_components() {
     let dataset = fixture();
     let response = run(&["summary", "--dataset", dataset.to_str().unwrap()]);
