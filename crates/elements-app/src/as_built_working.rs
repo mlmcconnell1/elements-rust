@@ -16,9 +16,9 @@ use std::{
 };
 
 use elements_schema::{
-    ContentWitness, IntentScope, ObservedElementRecord, ObservedRelationshipRecord, ProjectId,
-    SnapshotWitness, V6Identity, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8IntentElement, V8Selector,
-    WorkingIntentLifecycle, v8_content_witness,
+    ContentWitness, IntentScope, ObservedElementRecord, ObservedRelationshipRecord,
+    ObservedSourceScope, ProjectId, SnapshotWitness, V6Identity, V8_INTENT_ELEMENT_SCHEMA_VERSION,
+    V8IntentElement, V8Selector, WorkingIntentLifecycle, v8_content_witness,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -144,9 +144,28 @@ pub fn plan_from_observations(
             "as-built working derivation contains duplicate observed relationship identities",
         ));
     }
+    let by_id = sorted
+        .iter()
+        .map(|element| (element.id.clone(), element))
+        .collect::<BTreeMap<_, _>>();
+    let parent_by_child = containment_parents(
+        &by_id,
+        &sorted_relationships,
+        source_snapshot.as_ref(),
+        project_id.as_ref(),
+    )?;
+    let effective_source_scopes = effective_source_scopes(&by_id, &parent_by_child);
     let selected_ids = sorted
         .iter()
-        .filter(|element| selected(element, request))
+        .filter(|element| {
+            selected(
+                element,
+                effective_source_scopes
+                    .get(&element.id)
+                    .expect("every observation has an effective source scope"),
+                request,
+            )
+        })
         .map(|element| element.id.clone())
         .collect::<BTreeSet<_>>();
     let mut omissions = sorted
@@ -184,16 +203,6 @@ pub fn plan_from_observations(
         )
         .with_detail("next_action", "narrow_scope_or_raise_max_elements"));
     }
-    let by_id = sorted
-        .iter()
-        .map(|element| (element.id.clone(), element))
-        .collect::<BTreeMap<_, _>>();
-    let parent_by_child = containment_parents(
-        &by_id,
-        &sorted_relationships,
-        source_snapshot.as_ref(),
-        project_id.as_ref(),
-    )?;
     let reproducible = source_snapshot.is_some()
         && selected_ids.iter().all(|id| {
             by_id.get(id).is_some_and(|element| {
@@ -244,7 +253,12 @@ pub fn plan_from_observations(
         );
         extensions.insert(
             "source_scope_classification".into(),
-            serde_json::to_value(&observed.source_scope).expect("source scope serializes"),
+            source_scope_classification(
+                observed,
+                effective_source_scopes
+                    .get(&observed.id)
+                    .expect("selected observation has an effective source scope"),
+            ),
         );
         extensions.insert(
             "source_snapshot".into(),
@@ -490,7 +504,11 @@ fn selected_parent(
     None
 }
 
-fn selected(element: &ObservedElementRecord, request: &AsBuiltWorkingDerivationRequest) -> bool {
+fn selected(
+    element: &ObservedElementRecord,
+    classification: &ObservedSourceScope,
+    request: &AsBuiltWorkingDerivationRequest,
+) -> bool {
     if !request.include_element_kinds.is_empty()
         && !request
             .include_element_kinds
@@ -501,7 +519,6 @@ fn selected(element: &ObservedElementRecord, request: &AsBuiltWorkingDerivationR
     }
     if element.element_kind.as_str() != "codebase" {
         let scope = &request.policy.source_scope;
-        let classification = &element.source_scope;
         let production = !classification.test
             && !classification.generated_code
             && !classification.third_party_code
@@ -541,6 +558,184 @@ fn selected(element: &ObservedElementRecord, request: &AsBuiltWorkingDerivationR
                     .matches(path)
             })
     }) || element.element_kind.as_str() == "codebase"
+}
+
+fn effective_source_scopes(
+    elements: &BTreeMap<V6Identity, &ObservedElementRecord>,
+    parent_by_child: &BTreeMap<V6Identity, V6Identity>,
+) -> BTreeMap<V6Identity, ObservedSourceScope> {
+    let mut children_by_parent = BTreeMap::<V6Identity, Vec<V6Identity>>::new();
+    for (child, parent) in parent_by_child {
+        children_by_parent
+            .entry(parent.clone())
+            .or_default()
+            .push(child.clone());
+    }
+    for children in children_by_parent.values_mut() {
+        children.sort();
+    }
+    let mut scopes = BTreeMap::new();
+    for id in elements.keys() {
+        classify_observed_scope(
+            id,
+            elements,
+            parent_by_child,
+            &children_by_parent,
+            &mut scopes,
+        );
+    }
+    scopes
+}
+
+fn classify_observed_scope(
+    id: &V6Identity,
+    elements: &BTreeMap<V6Identity, &ObservedElementRecord>,
+    parent_by_child: &BTreeMap<V6Identity, V6Identity>,
+    children_by_parent: &BTreeMap<V6Identity, Vec<V6Identity>>,
+    scopes: &mut BTreeMap<V6Identity, ObservedSourceScope>,
+) -> ObservedSourceScope {
+    if let Some(scope) = scopes.get(id) {
+        return scope.clone();
+    }
+    let element = elements.get(id).expect("scope element exists");
+    let mut scope = direct_observed_scope(element);
+    if scope.is_empty() && element.element_kind.as_str() == "package" {
+        let descendant_files = descendant_file_ids(id, elements, children_by_parent);
+        let descendant_scopes = descendant_files
+            .iter()
+            .map(|file_id| {
+                classify_observed_scope(
+                    file_id,
+                    elements,
+                    parent_by_child,
+                    children_by_parent,
+                    scopes,
+                )
+            })
+            .collect::<Vec<_>>();
+        if !descendant_scopes.is_empty()
+            && descendant_scopes
+                .iter()
+                .all(|descendant| !descendant.is_empty())
+        {
+            for descendant in &descendant_scopes {
+                merge_source_scope(&mut scope, descendant);
+            }
+        }
+    } else if scope.is_empty()
+        && !matches!(element.element_kind.as_str(), "file" | "codebase")
+        && let Some(parent) = parent_by_child.get(id)
+    {
+        scope = classify_observed_scope(
+            parent,
+            elements,
+            parent_by_child,
+            children_by_parent,
+            scopes,
+        );
+    }
+    scopes.insert(id.clone(), scope.clone());
+    scope
+}
+
+fn direct_observed_scope(element: &ObservedElementRecord) -> ObservedSourceScope {
+    let mut scope = element.source_scope.clone();
+    if observed_paths(element).any(path_is_test_fixture) {
+        scope.test = true;
+    }
+    scope
+}
+
+fn observed_paths(element: &ObservedElementRecord) -> impl Iterator<Item = &str> {
+    element
+        .semantic_locator
+        .iter()
+        .flat_map(|locator| {
+            [
+                locator.repo_relative_path.as_str(),
+                locator.package_path.as_str(),
+            ]
+        })
+        .chain(
+            element
+                .source_fragments
+                .iter()
+                .map(|fragment| fragment.repo_relative_path.as_str()),
+        )
+        .filter(|path| !path.is_empty())
+}
+
+fn path_is_test_fixture(path: &str) -> bool {
+    path.split('/').any(|part| part == "testdata")
+}
+
+fn descendant_file_ids(
+    root: &V6Identity,
+    elements: &BTreeMap<V6Identity, &ObservedElementRecord>,
+    children_by_parent: &BTreeMap<V6Identity, Vec<V6Identity>>,
+) -> Vec<V6Identity> {
+    let mut pending = children_by_parent.get(root).cloned().unwrap_or_default();
+    let mut visited = BTreeSet::new();
+    let mut files = Vec::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let element = elements.get(&id).expect("containment child exists");
+        if element.element_kind.as_str() == "file" {
+            files.push(id);
+        } else if let Some(children) = children_by_parent.get(&id) {
+            pending.extend(children.iter().cloned());
+        }
+    }
+    files.sort();
+    files
+}
+
+fn merge_source_scope(target: &mut ObservedSourceScope, source: &ObservedSourceScope) {
+    target.test |= source.test;
+    target.generated_code |= source.generated_code;
+    target.third_party_code |= source.third_party_code;
+    target.unsupported_language |= source.unsupported_language;
+}
+
+fn source_scope_classification(
+    element: &ObservedElementRecord,
+    effective: &ObservedSourceScope,
+) -> serde_json::Value {
+    let populations = [
+        (effective.test, "test"),
+        (effective.generated_code, "generated_code"),
+        (effective.third_party_code, "third_party_code"),
+        (effective.unsupported_language, "unsupported_language"),
+    ]
+    .into_iter()
+    .filter_map(|(present, population)| present.then_some(population))
+    .collect::<Vec<_>>();
+    let populations = if populations.is_empty() {
+        vec!["production"]
+    } else {
+        populations
+    };
+    let reason = if element.element_kind.as_str() == "codebase" {
+        "required_codebase_root"
+    } else if effective == &element.source_scope {
+        if effective.is_empty() {
+            "ordinary_production_source"
+        } else {
+            "observed_source_scope"
+        }
+    } else if observed_paths(element).any(path_is_test_fixture) {
+        "test_fixture_path"
+    } else {
+        "containment_population"
+    };
+    json!({
+        "populations": populations,
+        "reason": reason,
+        "observed": element.source_scope,
+        "effective": effective,
+    })
 }
 
 fn intent_id(element: &ObservedElementRecord) -> V6Identity {
@@ -988,6 +1183,114 @@ mod tests {
                     .contains_key("source_scope_classification")
                 && element.extensions.contains_key("source_snapshot")
         }));
+    }
+
+    #[test]
+    fn production_scope_excludes_testdata_and_packages_with_only_nonproduction_files() {
+        let root = observed("observed:root", "codebase", "", 'a');
+        let src = observed("observed:src", "directory", "src", 'b');
+        let production_package = observed("observed:production-package", "package", "src", 'c');
+        let production_file = observed("observed:production-file", "file", "src/lib.rs", 'd');
+        let fixtures = observed("observed:fixtures", "directory", "testdata/fixtures", 'e');
+        let fixture_package = observed(
+            "observed:fixture-package",
+            "package",
+            "testdata/fixtures/sample",
+            'f',
+        );
+        let fixture_file = observed(
+            "observed:fixture-file",
+            "file",
+            "testdata/fixtures/sample/main.rs",
+            '1',
+        );
+        let release = observed("observed:release", "directory", "release", '2');
+        let generated_package = observed("observed:generated-package", "package", "release", '3');
+        let generated_file = classified_observed(
+            "observed:generated-file",
+            "release/schema.rs",
+            '4',
+            ObservedSourceScope {
+                generated_code: true,
+                ..ObservedSourceScope::default()
+            },
+        );
+        let relationships = vec![
+            relationship("relationship:root-src", &root, &src),
+            relationship("relationship:src-package", &src, &production_package),
+            relationship(
+                "relationship:package-production-file",
+                &production_package,
+                &production_file,
+            ),
+            relationship("relationship:root-fixtures", &root, &fixtures),
+            relationship("relationship:fixtures-package", &fixtures, &fixture_package),
+            relationship(
+                "relationship:package-fixture-file",
+                &fixture_package,
+                &fixture_file,
+            ),
+            relationship("relationship:root-release", &root, &release),
+            relationship("relationship:release-package", &release, &generated_package),
+            relationship(
+                "relationship:package-generated-file",
+                &generated_package,
+                &generated_file,
+            ),
+        ];
+        let observations = vec![
+            root,
+            src,
+            production_package,
+            production_file,
+            fixtures,
+            fixture_package,
+            fixture_file,
+            release,
+            generated_package,
+            generated_file,
+        ];
+
+        let plan = plan_from_observations(&observations, &relationships, &request()).unwrap();
+        let selected = plan
+            .elements
+            .iter()
+            .map(|element| {
+                element.extensions["source_observed_element_id"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected,
+            vec![
+                "observed:production-file",
+                "observed:production-package",
+                "observed:release",
+                "observed:root",
+                "observed:src",
+            ]
+        );
+        assert!(plan.elements.iter().all(|element| {
+            let classification = &element.extensions["source_scope_classification"];
+            classification["populations"]
+                .as_array()
+                .is_some_and(|populations| !populations.is_empty())
+                && classification["reason"].as_str().is_some()
+        }));
+        assert_eq!(
+            plan.omissions
+                .iter()
+                .map(|omission| omission.observed_element_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "observed:fixture-file",
+                "observed:fixture-package",
+                "observed:fixtures",
+                "observed:generated-file",
+                "observed:generated-package",
+            ]
+        );
     }
 
     #[test]

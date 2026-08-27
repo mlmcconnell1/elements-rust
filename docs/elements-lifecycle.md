@@ -86,9 +86,14 @@ explicit kind/scope policy or raise `max_elements` up to the advertised hard
 protocol ceiling when a repository exceeds the default bound.
 
 The source observation records carry explicit production, test, generated,
-third-party, and unsupported-language classification. Derived working records
-retain that classification together with the complete derivation policy and
-source snapshot, so the saved selection remains reproducible and auditable.
+third-party, and unsupported-language classification. Derivation also treats a
+`testdata` path segment as test scope and classifies a package from its complete
+descendant-file population when every such file is nonproduction. The
+production derivation therefore matches the structural production selection,
+with the required codebase root as the one intentional addition. Derived
+working records retain both raw and effective classifications, a non-empty
+selection reason, the complete derivation policy, and the source snapshot, so
+the saved selection remains reproducible and auditable.
 
 Resolve or reconcile the selected working view with an explicit observation
 state. The following complete empty state is a runnable greenfield example;

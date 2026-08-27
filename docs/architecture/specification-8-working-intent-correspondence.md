@@ -623,6 +623,23 @@ Creates or previews working intent from an observed state under a declared
 policy. Its output is immediately eligible for correspondence. Acceptance is
 not part of this operation.
 
+Production selection uses the same effective source-population rules as the
+structural production view. Explicit observation facts classify test,
+generated, third-party, and unsupported-language sources. A `testdata` path
+segment is test scope even when an older observation omitted an explicit test
+flag. A package whose complete descendant-file population is nonproduction
+inherits those classifications; other non-file containers inherit a direct
+canonical parent's classification only when they have no direct
+classification. The codebase remains as the required explicit root. These
+rules make the production derivation set equal to the structural production
+set plus that codebase root, subject only to explicitly requested kind and path
+filters.
+
+Every derived record reports a non-empty `source_scope_classification` with
+effective populations and a stable reason. The classification also retains
+the raw observed facts so inferred fixture-path and containment classifications
+remain distinguishable from provider-recorded facts.
+
 ### 12.3 `correspondence resolve`
 
 Resolves one current or pinned planned correspondence against a selected
