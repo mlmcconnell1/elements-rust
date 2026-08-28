@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::Instant,
@@ -219,10 +219,16 @@ fn missing_v6_workflow_authority(authority: &str) -> MachineError {
 /// # Errors
 /// Returns an I/O or invalid-data error for malformed, truncated, or oversized frames.
 pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
+    const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+
     let mut length = None;
+    let mut header_bytes = 0_usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let mut line = Vec::new();
+        let mut bounded_line = Read::take(&mut *reader, (MAX_HEADER_LINE_BYTES + 1) as u64);
+        let count = bounded_line.read_until(b'\n', &mut line)?;
+        if count == 0 {
             return if length.is_none() {
                 Ok(None)
             } else {
@@ -232,6 +238,21 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
                 ))
             };
         }
+        if line.len() > MAX_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session header line too large",
+            ));
+        }
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session headers too large",
+            ));
+        }
+        let line = std::str::from_utf8(&line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
@@ -6477,6 +6498,22 @@ mod tests {
         let third = read_frame(&mut reader).unwrap().unwrap();
         assert_eq!(third.id, Some(RequestId::Number(2)));
         assert!(read_frame(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn frame_reader_bounds_header_lines_and_aggregate_headers() {
+        let oversized_line = [b"Content-Length: ".as_slice(), &vec![b'1'; 8 * 1024]].concat();
+        let error = read_frame(&mut BufReader::new(Cursor::new(oversized_line)))
+            .expect_err("oversized header line must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "session header line too large");
+
+        let header_line = [b"X: ".to_vec(), vec![b'X'; 8 * 1024 - 4], b"\n".to_vec()].concat();
+        let oversized_headers = header_line.repeat(9);
+        let error = read_frame(&mut BufReader::new(Cursor::new(oversized_headers)))
+            .expect_err("oversized aggregate headers must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "session headers too large");
     }
 
     #[test]

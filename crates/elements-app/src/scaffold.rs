@@ -3304,15 +3304,15 @@ fn atomic_write_streaming(
             path: temporary.clone(),
             source,
         })?;
-    if let Some(permissions) = existing_permissions {
-        if let Err(source) = file.set_permissions(permissions) {
-            drop(file);
-            let _ = fs::remove_file(&temporary);
-            return Err(ScaffoldError::Io {
-                path: temporary.clone(),
-                source,
-            });
-        }
+    if let Some(permissions) = existing_permissions
+        && let Err(source) = file.set_permissions(permissions)
+    {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(ScaffoldError::Io {
+            path: temporary.clone(),
+            source,
+        });
     }
     let result = write_contents(&mut file).and_then(|()| {
         file.sync_all().map_err(|source| ScaffoldError::Io {
@@ -4048,7 +4048,7 @@ mod tests {
     }
 
     fn freshness_cases(bytes: &[u8]) -> Vec<(&'static str, Vec<u8>, bool)> {
-        let record_count = bytes.iter().filter(|byte| **byte == b'\n').count();
+        let record_count = bytes.split(|byte| *byte == b'\n').count() - 1;
         let middle = record_count / 2;
         vec![
             ("equal", bytes.to_vec(), true),
@@ -4160,7 +4160,7 @@ mod tests {
         let error = atomic_write_streaming(&artifact, |_| {
             Err(ScaffoldError::Io {
                 path: PathBuf::from("<injected-write>"),
-                source: io::Error::new(io::ErrorKind::Other, "injected write failure"),
+                source: io::Error::other("injected write failure"),
             })
         })
         .expect_err("injected write must fail");

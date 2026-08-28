@@ -8908,8 +8908,55 @@ fn generate_scaffold_for_command(
     }
 }
 
+#[cfg(test)]
 fn artifact_witness(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+struct ArtifactWitnessWriter(Sha256);
+
+impl ArtifactWitnessWriter {
+    fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    fn finish(self) -> String {
+        format!("sha256:{:x}", self.0.finalize())
+    }
+}
+
+impl io::Write for ArtifactWitnessWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn scaffold_artifact_witness(
+    output: &arch_app::scaffold::ScaffoldOutput,
+) -> Result<String, arch_app::scaffold::ScaffoldError> {
+    let mut writer = ArtifactWitnessWriter::new();
+    output.write_jsonl(&mut writer)?;
+    Ok(writer.finish())
+}
+
+fn semantic_artifact_witness(
+    output: &arch_app::scaffold::ScaffoldOutput,
+) -> Result<String, arch_app::scaffold::ScaffoldError> {
+    let mut writer = ArtifactWitnessWriter::new();
+    output.write_semantic_jsonl(&mut writer)?;
+    Ok(writer.finish())
+}
+
+fn file_artifact_witness(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut writer = ArtifactWitnessWriter::new();
+    io::copy(&mut file, &mut writer).ok()?;
+    Some(writer.finish())
 }
 
 #[allow(clippy::too_many_lines)] // Keep one ordered Git porcelain classification boundary.
@@ -9029,8 +9076,8 @@ fn scaffold_receipt(
     scaffold_fresh: bool,
     observations_fresh: bool,
 ) -> Result<serde_json::Value, arch_app::scaffold::ScaffoldError> {
-    let scaffold_bytes = output.to_jsonl()?;
-    let observation_bytes = output.to_semantic_jsonl()?;
+    let scaffold_witness = scaffold_artifact_witness(output)?;
+    let observation_witness = semantic_artifact_witness(output)?;
     let observed_elements = output
         .semantic_records
         .iter()
@@ -9041,9 +9088,7 @@ fn scaffold_receipt(
         .iter()
         .filter(|record| matches!(record, arch_schema::V6Record::ObservedRelationship(_)))
         .count();
-    let registry_witness = fs::read(registry)
-        .ok()
-        .map(|bytes| artifact_witness(&bytes));
+    let registry_witness = file_artifact_witness(registry);
     Ok(serde_json::json!({
         "schema_version": "elements.scaffold-receipt/1.0",
         "operation": "structural.scaffold.refresh",
@@ -9056,7 +9101,7 @@ fn scaffold_receipt(
                 "path": out.display().to_string(),
                 "status": if scaffold_fresh {"fresh"} else {"stale"},
                 "record_count": output.records.len(),
-                "content_witness": artifact_witness(&scaffold_bytes)
+                "content_witness": scaffold_witness
             },
             "observations": {
                 "path": observations.display().to_string(),
@@ -9064,7 +9109,7 @@ fn scaffold_receipt(
                 "record_count": output.semantic_records.len(),
                 "element_count": observed_elements,
                 "relationship_count": observed_relationships,
-                "content_witness": artifact_witness(&observation_bytes)
+                "content_witness": observation_witness
             },
             "registry": {
                 "path": registry.display().to_string(),
@@ -13090,6 +13135,18 @@ mod tests {
                 .join(".elements/elements.observations.jsonl")
                 .is_file()
         );
+        for (artifact, receipt_key) in [
+            ("elements.scaffold.jsonl", "scaffold"),
+            ("elements.observations.jsonl", "observations"),
+            ("elements.registry.jsonl", "registry"),
+        ] {
+            let bytes = fs::read(root.path().join(".elements").join(artifact)).unwrap();
+            assert_eq!(
+                write_receipt["artifacts"][receipt_key]["content_witness"],
+                artifact_witness(&bytes),
+                "streamed receipt witness must match persisted {artifact} bytes"
+            );
+        }
         stdout.clear();
         stderr.clear();
         assert_eq!(

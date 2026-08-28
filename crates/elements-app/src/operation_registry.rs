@@ -2667,10 +2667,12 @@ mod tests {
             REQUEST_LIMIT_CONTRACT.intent_set_plan_maximum_bytes,
             elements_schema::INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES
         );
-        assert!(
-            REQUEST_LIMIT_CONTRACT.session_frame_maximum_bytes
-                > REQUEST_LIMIT_CONTRACT.intent_set_plan_maximum_bytes
-        );
+        const {
+            assert!(
+                REQUEST_LIMIT_CONTRACT.session_frame_maximum_bytes
+                    > REQUEST_LIMIT_CONTRACT.intent_set_plan_maximum_bytes
+            );
+        }
         assert_eq!(REQUEST_LIMIT_CONTRACT.oversize_error_kind, "invalid_input");
         assert_eq!(
             REQUEST_LIMIT_CONTRACT.oversize_error_code,
