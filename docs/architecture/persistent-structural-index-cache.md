@@ -172,6 +172,15 @@ SELECT element_id FROM locators
  WHERE snapshot_id = ?1 AND locator = ?2 AND locator_kind = ?3;
 ```
 
+The corresponding plan assertions are intentionally shape-based (SQLite may
+vary wording between releases): exact node and locator lookups must report a
+`SEARCH` using their composite primary-key auto-index; hierarchy must report a
+`SEARCH` using `idx_elements_parent_name`; the frontier query must report a
+`SEARCH` using `idx_adjacency_forward`; and no plan may report a full scan of
+the complete `elements` or `relationships` table for these bounded requests.
+The storage tests should run the same statements through `EXPLAIN QUERY PLAN`
+and fail if the named index disappears.
+
 The query layer must page by explicit limits and byte budgets. It must not
 clone a complete `ArchitectureModel` or graph for an indexed request. Global
 counts are allowed to scan indexed rows within a read transaction and must
