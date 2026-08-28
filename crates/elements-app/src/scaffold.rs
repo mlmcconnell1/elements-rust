@@ -3157,7 +3157,7 @@ pub fn write_artifact(output: &ScaffoldOutput, path: &Path) -> Result<(), Scaffo
             source,
         })?;
     }
-    atomic_write(path, &output.to_jsonl()?)
+    atomic_write_streaming(path, |file| output.write_jsonl(file))
 }
 
 /// Persist the typed specification 6 semantic scaffold artifact atomically.
@@ -3171,10 +3171,22 @@ pub fn write_semantic_artifact(output: &ScaffoldOutput, path: &Path) -> Result<(
             source,
         })?;
     }
-    atomic_write(path, &output.to_semantic_jsonl()?)
+    atomic_write_streaming(path, |file| output.write_semantic_jsonl(file))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {
+    atomic_write_streaming(path, |file| {
+        file.write_all(bytes).map_err(|source| ScaffoldError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    })
+}
+
+fn atomic_write_streaming(
+    path: &Path,
+    write_contents: impl FnOnce(&mut fs::File) -> Result<(), ScaffoldError>,
+) -> Result<(), ScaffoldError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
         path: parent.to_path_buf(),
@@ -3182,6 +3194,16 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {
     })?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let existing_permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(ScaffoldError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3190,16 +3212,34 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {
             path: temporary.clone(),
             source,
         })?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|source| ScaffoldError::Io {
+    if let Some(permissions) = existing_permissions {
+        if let Err(source) = file.set_permissions(permissions) {
+            drop(file);
+            let _ = fs::remove_file(&temporary);
+            return Err(ScaffoldError::Io {
+                path: temporary.clone(),
+                source,
+            });
+        }
+    }
+    let result = write_contents(&mut file).and_then(|()| {
+        file.sync_all().map_err(|source| ScaffoldError::Io {
             path: temporary.clone(),
             source,
-        })?;
-    fs::rename(&temporary, path).map_err(|source| ScaffoldError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+        })
+    });
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(source) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(ScaffoldError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
     if let Ok(directory) = fs::File::open(parent) {
         let _ = directory.sync_all();
     }
@@ -3899,6 +3939,116 @@ mod tests {
         assert!(is_fresh(&output, &artifact).expect("freshness"));
         fs::write(&artifact, "stale\n").expect("stale artifact");
         assert!(!is_fresh(&output, &artifact).expect("freshness"));
+    }
+
+    #[test]
+    fn streamed_artifacts_match_canonical_serialization() {
+        let repo = TempDir::new().expect("temp repo");
+        fs::write(repo.path().join("x.go"), "package x\nfunc Value() {}\n").expect("source");
+        let output = generate(
+            repo.path(),
+            &ScaffoldOptions::default(),
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .expect("generate");
+
+        let scaffold = repo.path().join("nested/scaffold.jsonl");
+        write_artifact(&output, &scaffold).expect("write scaffold");
+        assert_eq!(
+            fs::read(&scaffold).expect("read scaffold"),
+            output.to_jsonl().unwrap()
+        );
+
+        let observations = repo.path().join("nested/observations.jsonl");
+        write_semantic_artifact(&output, &observations).expect("write observations");
+        assert_eq!(
+            fs::read(&observations).expect("read observations"),
+            output.to_semantic_jsonl().unwrap()
+        );
+    }
+
+    #[test]
+    fn failed_streaming_write_preserves_previous_artifact_and_cleans_temp() {
+        let root = TempDir::new().expect("temporary root");
+        let artifact = root.path().join("scaffold.jsonl");
+        let previous = b"previous artifact\n";
+        fs::write(&artifact, previous).expect("previous artifact");
+        let temporary = root
+            .path()
+            .join(format!(".scaffold.jsonl.{}.tmp", std::process::id()));
+        let error = atomic_write_streaming(&artifact, |_| {
+            Err(ScaffoldError::Io {
+                path: PathBuf::from("<injected-write>"),
+                source: io::Error::new(io::ErrorKind::Other, "injected write failure"),
+            })
+        })
+        .expect_err("injected write must fail");
+
+        assert!(matches!(error, ScaffoldError::Io { .. }));
+        assert_eq!(
+            fs::read(&artifact).expect("previous artifact remains"),
+            previous
+        );
+        assert!(
+            !temporary.exists(),
+            "failed replacement must remove its temp file"
+        );
+    }
+
+    #[test]
+    fn failed_streaming_serialization_preserves_previous_artifact() {
+        let root = TempDir::new().expect("temporary root");
+        let artifact = root.path().join("observations.jsonl");
+        let previous = b"previous observations\n";
+        fs::write(&artifact, previous).expect("previous artifact");
+        let temporary = root
+            .path()
+            .join(format!(".observations.jsonl.{}.tmp", std::process::id()));
+        let serialization_error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let error =
+            atomic_write_streaming(&artifact, |_| Err(ScaffoldError::Json(serialization_error)))
+                .expect_err("injected serialization must fail");
+
+        assert!(matches!(error, ScaffoldError::Json(_)));
+        assert_eq!(
+            fs::read(&artifact).expect("previous artifact remains"),
+            previous
+        );
+        assert!(
+            !temporary.exists(),
+            "failed replacement must remove its temp file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().expect("temporary root");
+        let artifact = root.path().join("scaffold.jsonl");
+        fs::write(&artifact, b"old\n").expect("previous artifact");
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o640))
+            .expect("set previous permissions");
+
+        let output = generate(
+            root.path(),
+            &ScaffoldOptions::default(),
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .expect("generate");
+        write_artifact(&output, &artifact).expect("replace artifact");
+
+        assert_eq!(
+            fs::metadata(&artifact)
+                .expect("artifact metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
     }
 
     #[test]
