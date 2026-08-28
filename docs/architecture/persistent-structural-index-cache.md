@@ -279,6 +279,39 @@ report cold rebuild, warm open, unchanged refresh, one-file delta, package
 invalidation, corruption recovery, and peak memory without making
 machine-independent timing claims.
 
+### Regression and scale evidence
+
+The deterministic regression corpus lives in
+`crates/elements-app/tests/structural_cache_regression.rs`; it is generated at
+test time and is not committed as a large fixture. The default scale is 2,001
+elements (including one synthetic root), 8,000 relationships, and 2,000
+source-input rows. Run the complete cache matrix with:
+
+```bash
+cargo test -p elements-app --test structural_cache_regression -- --nocapture
+```
+
+The suite verifies cold rebuild of a missing cache, warm reopen, an unchanged
+refresh, a single-file delta, package-wide boundary invalidation, typed
+corruption recovery with quarantine, failed-candidate rollback, bounded page
+conservation, and parity between paged indexed records and the legacy
+`ArchitectureModel` record set. It emits one
+`elements.structural-cache-regression/1.0` JSON diagnostic containing the
+operation timings, cache bytes before and after the delta, query timings, page
+size, and Linux `VmHWM` when available. The byte and memory observations include
+SQLite sidecars where present.
+
+Measurements are reproducible observations, not portable pass/fail timing
+claims. For release evidence, record the host, OS, Rust/SQLite versions,
+corpus sizes, exact command, and emitted JSON. A useful starting guard on the
+recorded four-core Linux development host is 10 seconds for cold rebuild, 10
+seconds for unchanged or delta refresh, 2 seconds for warm open, 2 seconds for
+the bounded search, 256-row maximum pages, and 256 MiB for the complete cache
+file plus `-wal`/`-shm`; adjust only with new host-qualified evidence. Peak RSS
+is reported for the test process when Linux exposes `VmHWM`; the session
+benchmark remains the release guard for sidecar startup and long-lived request
+RSS.
+
 ## Explicit non-goals for this bead
 
 This design does not add a dependency, create the database, change the storage

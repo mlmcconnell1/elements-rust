@@ -8,7 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, fs,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -508,6 +508,18 @@ impl StructuralCache {
             fs::create_dir_all(parent)?;
         }
         let was_existing = path.metadata().is_ok_and(|metadata| metadata.len() > 0);
+        if was_existing {
+            let mut file = fs::File::open(&path)?;
+            let mut header = [0_u8; 16];
+            file.read_exact(&mut header).map_err(|error| {
+                CacheError::Corrupt(format!("read SQLite database header: {error}"))
+            })?;
+            if header != *b"SQLite format 3\0" {
+                return Err(CacheError::Corrupt(
+                    "SQLite database header is invalid".into(),
+                ));
+            }
+        }
         let connection = Connection::open(&path).map_err(|error| {
             if was_existing {
                 CacheError::Corrupt(format!("open SQLite database: {error}"))
@@ -1585,7 +1597,7 @@ impl PreparedSnapshot {
             }
         }
 
-        let source_rows = input
+        let mut source_rows = input
             .source_inputs
             .iter()
             .cloned()
@@ -1606,6 +1618,7 @@ impl PreparedSnapshot {
                 })
             })
             .collect::<Result<Vec<_>, CacheError>>()?;
+        source_rows.sort_by(|left, right| left.input.relative_path.cmp(&right.input.relative_path));
 
         let content_witness =
             content_witness(input, &source_rows, &element_rows, &relationship_rows);
@@ -2540,6 +2553,24 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_write_transaction_rolls_back_and_keeps_previous_selection() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("cache.sqlite3");
+        let mut cache = StructuralCache::open(&path).unwrap();
+        let first = cache.refresh(&input("one")).unwrap().snapshot;
+        {
+            let transaction = cache
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            transaction
+                .execute("DELETE FROM selected_snapshot", [])
+                .unwrap();
+        }
+        assert_eq!(cache.selected_snapshot().unwrap(), Some(first));
+    }
+
+    #[test]
     fn version_mismatch_is_typed_incompatible() {
         let root = tempdir().unwrap();
         let path = root.path().join("cache.sqlite3");
@@ -2582,6 +2613,7 @@ mod tests {
             .pragma_update(None, "user_version", 77_i64)
             .unwrap();
         drop(connection);
+        let incompatible_bytes = fs::read(&path).unwrap();
 
         let rebuilt = StructuralCache::rebuild(&path, &input("one")).unwrap();
         assert_eq!(rebuilt.snapshot, expected);
@@ -2595,8 +2627,9 @@ mod tests {
         let quarantined = fs::read_dir(root.path())
             .unwrap()
             .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().contains("quarantine"));
-        assert!(quarantined);
+            .find(|entry| entry.file_name().to_string_lossy().contains("quarantine"))
+            .expect("incompatible cache must be retained for diagnostics");
+        assert_eq!(fs::read(quarantined.path()).unwrap(), incompatible_bytes);
     }
 
     #[test]
