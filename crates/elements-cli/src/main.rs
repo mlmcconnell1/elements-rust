@@ -3095,48 +3095,16 @@ fn read_primary_workflow_request(
     input: Option<&Path>,
     stdin: bool,
     working_directory: &Path,
+    operation: arch_app::operation_registry::OperationId,
 ) -> Result<arch_app::workflow_v6::WorkflowRequest, MachineError> {
-    let maximum = arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES;
-    let mut bytes = Vec::new();
-    if stdin {
-        io::stdin()
-            .take((maximum + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|error| {
-                MachineError::new(
-                    arch_app::ErrorKind::Internal,
-                    format!("read primary v6 workflow request from stdin: {error}"),
-                    true,
-                )
-            })?;
-    } else {
-        let path =
-            input.ok_or_else(|| invalid("primary v6 workflow requires --input or --stdin"))?;
-        let path = resolve_cli_path(path, working_directory);
-        fs::File::open(&path)
-            .and_then(|file| file.take((maximum + 1) as u64).read_to_end(&mut bytes))
-            .map_err(|error| {
-                MachineError::new(
-                    if error.kind() == io::ErrorKind::NotFound {
-                        arch_app::ErrorKind::NotFound
-                    } else {
-                        arch_app::ErrorKind::Internal
-                    },
-                    format!(
-                        "read primary v6 workflow request {}: {error}",
-                        path.display()
-                    ),
-                    true,
-                )
-                .with_detail("path", path.display().to_string())
-            })?;
-    }
-    if bytes.len() > maximum {
-        return Err(
-            invalid("primary v6 workflow request exceeds the input bound")
-                .with_detail("maximum_bytes", maximum.to_string()),
-        );
-    }
+    let bytes = read_primary_request_bytes(
+        input,
+        stdin,
+        working_directory,
+        operation,
+        "read primary v6 workflow request",
+        "primary v6 workflow requires --input or --stdin",
+    )?;
     serde_json::from_slice(&bytes).map_err(|error| {
         MachineError::new(
             arch_app::ErrorKind::InvalidInput,
@@ -3546,7 +3514,12 @@ fn run_primary_reconcile(
         return run_primary_retain(options, working_directory, stdout);
     }
     let request = if options.input.is_some() || options.stdin {
-        read_primary_workflow_request(options.input.as_deref(), options.stdin, working_directory)?
+        read_primary_workflow_request(
+            options.input.as_deref(),
+            options.stdin,
+            working_directory,
+            arch_app::operation_registry::OperationId::ArchitectureReconcile,
+        )?
     } else {
         default_reconcile_request(&primary_workflow_artifact_root(
             &options.artifacts,
@@ -3619,6 +3592,7 @@ fn run_primary_retain(
                 options.input.as_deref(),
                 options.stdin,
                 working_directory,
+                arch_app::operation_registry::OperationId::ArchitectureReconcile,
             )?
         } else {
             default_reconcile_request(&repository_root)?
@@ -3872,13 +3846,17 @@ fn run_primary_explain(
         );
     }
 
-    let request = if let Some(reconciliation_revision_id) =
-        options.reconciliation_revision_id.clone()
-    {
-        positional_explain_request(reconciliation_revision_id, options)
-    } else {
-        read_primary_workflow_request(options.input.as_deref(), options.stdin, working_directory)?
-    };
+    let request =
+        if let Some(reconciliation_revision_id) = options.reconciliation_revision_id.clone() {
+            positional_explain_request(reconciliation_revision_id, options)
+        } else {
+            read_primary_workflow_request(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+                arch_app::operation_registry::OperationId::ArchitectureExplain,
+            )?
+        };
     validate_primary_workflow_operation(&request, PrimaryWorkflowOperation::ExplainViolation)?;
     if options.artifacts.v6_records.is_some() || options.artifacts.change_ledger.is_some() {
         return Err(invalid(
@@ -3899,38 +3877,56 @@ fn read_primary_gate_request<T: serde::de::DeserializeOwned>(
     stdin: bool,
     working_directory: &Path,
 ) -> Result<T, MachineError> {
-    let mut bytes = Vec::new();
-    if stdin {
-        io::stdin().read_to_end(&mut bytes).map_err(|error| {
-            MachineError::new(
-                arch_app::ErrorKind::Internal,
-                format!("read architecture gate request from stdin: {error}"),
-                true,
-            )
-        })?;
-    } else {
-        let path = input
-            .ok_or_else(|| invalid("architecture gate request requires --input or --stdin"))?;
-        let path = resolve_cli_path(path, working_directory);
-        bytes = fs::read(&path).map_err(|error| {
-            MachineError::new(
-                if error.kind() == io::ErrorKind::NotFound {
-                    arch_app::ErrorKind::NotFound
-                } else {
-                    arch_app::ErrorKind::Internal
-                },
-                format!("read architecture gate request {}: {error}", path.display()),
-                true,
-            )
-            .with_detail("path", path.display().to_string())
-        })?;
-    }
+    read_primary_gate_request_for_operation(
+        input,
+        stdin,
+        working_directory,
+        arch_app::operation_registry::OperationId::ArchitectureMutationPlan,
+    )
+}
+
+fn read_primary_gate_request_for_operation<T: serde::de::DeserializeOwned>(
+    input: Option<&Path>,
+    stdin: bool,
+    working_directory: &Path,
+    operation: arch_app::operation_registry::OperationId,
+) -> Result<T, MachineError> {
+    let bytes = read_primary_request_bytes(
+        input,
+        stdin,
+        working_directory,
+        operation,
+        "read architecture gate request",
+        "architecture gate request requires --input or --stdin",
+    )?;
     serde_json::from_slice(&bytes).map_err(|error| {
         MachineError::new(
             arch_app::ErrorKind::InvalidInput,
             format!("invalid canonical architecture gate request: {error}"),
             false,
         )
+    })
+}
+
+fn read_primary_request_bytes(
+    input: Option<&Path>,
+    stdin: bool,
+    working_directory: &Path,
+    operation: arch_app::operation_registry::OperationId,
+    description: &str,
+    missing_input_message: &str,
+) -> Result<Vec<u8>, MachineError> {
+    let maximum = operation.input_limit_profile().maximum_bytes();
+    let bytes = if stdin {
+        arch_app::bounded_input::read(io::stdin().lock(), maximum)
+    } else {
+        let path = input.ok_or_else(|| invalid(missing_input_message))?;
+        let path = resolve_cli_path(path, working_directory);
+        arch_app::bounded_input::read_file(&path, maximum)
+    };
+    bytes.map_err(|mut error| {
+        error.message = format!("{description}: {}", error.message);
+        error
     })
 }
 
@@ -5235,6 +5231,31 @@ enum PrimaryIntentSetOperation {
     Apply,
 }
 
+impl PrimaryIntentSetOperation {
+    const fn operation_id(self) -> arch_app::operation_registry::OperationId {
+        match self {
+            Self::AddRootPlan => {
+                arch_app::operation_registry::OperationId::ArchitectureIntentSetAddRootPlan
+            }
+            Self::ReplacePlan => {
+                arch_app::operation_registry::OperationId::ArchitectureIntentSetReplacePlan
+            }
+            Self::AsBuiltBootstrapPlan => {
+                arch_app::operation_registry::OperationId::ArchitectureAsBuiltBootstrapPlan
+            }
+            Self::RetainPlan => {
+                arch_app::operation_registry::OperationId::ArchitectureIntentSetTransactionPlan
+            }
+            Self::Approve => {
+                arch_app::operation_registry::OperationId::ArchitectureIntentSetTransactionApprove
+            }
+            Self::Apply => {
+                arch_app::operation_registry::OperationId::ArchitectureIntentSetTransactionApply
+            }
+        }
+    }
+}
+
 fn run_primary_intent_set_command(
     operation: PrimaryIntentSetOperation,
     options: &PrimaryAtomicApplyCli,
@@ -5242,12 +5263,14 @@ fn run_primary_intent_set_command(
     stdout: &mut impl io::Write,
 ) -> Result<(), MachineError> {
     let root = primary_gate_root(&options.repo, working_directory);
+    let operation_id = operation.operation_id();
     match operation {
         PrimaryIntentSetOperation::AddRootPlan => {
-            let request = read_primary_gate_request(
+            let request = read_primary_gate_request_for_operation(
                 options.input.as_deref(),
                 options.stdin,
                 working_directory,
+                operation_id,
             )?;
             write_primary_json(
                 &arch_app::intent_set_add_root::plan_add_root(&root, &request)?,
@@ -5255,10 +5278,11 @@ fn run_primary_intent_set_command(
             )
         }
         PrimaryIntentSetOperation::ReplacePlan => {
-            let request = read_primary_gate_request(
+            let request = read_primary_gate_request_for_operation(
                 options.input.as_deref(),
                 options.stdin,
                 working_directory,
+                operation_id,
             )?;
             write_primary_json(
                 &arch_app::intent_set_replace::plan_replace(&root, &request)?,
@@ -5266,10 +5290,11 @@ fn run_primary_intent_set_command(
             )
         }
         PrimaryIntentSetOperation::AsBuiltBootstrapPlan => {
-            let request = read_primary_gate_request(
+            let request = read_primary_gate_request_for_operation(
                 options.input.as_deref(),
                 options.stdin,
                 working_directory,
+                operation_id,
             )?;
             write_primary_json(
                 &arch_app::as_built_bootstrap::plan_as_built_bootstrap_request(&root, &request)?,
@@ -5277,19 +5302,22 @@ fn run_primary_intent_set_command(
             )
         }
         PrimaryIntentSetOperation::RetainPlan => {
-            let plan: arch_schema::IntentSetTransactionPlan = read_primary_gate_request(
-                options.input.as_deref(),
-                options.stdin,
-                working_directory,
-            )?;
+            let plan: arch_schema::IntentSetTransactionPlan =
+                read_primary_gate_request_for_operation(
+                    options.input.as_deref(),
+                    options.stdin,
+                    working_directory,
+                    operation_id,
+                )?;
             arch_app::intent_set_transaction_gate::retain_plan(&root, &plan)?;
             write_primary_json(&plan, stdout)
         }
         PrimaryIntentSetOperation::Approve => {
-            let request: PrimaryIntentSetDecisionRequest = read_primary_gate_request(
+            let request: PrimaryIntentSetDecisionRequest = read_primary_gate_request_for_operation(
                 options.input.as_deref(),
                 options.stdin,
                 working_directory,
+                operation_id,
             )?;
             let input = arch_app::intent_set_transaction_gate::IntentSetDecisionInput {
                 decision: request.decision,
@@ -5307,10 +5335,11 @@ fn run_primary_intent_set_command(
             )
         }
         PrimaryIntentSetOperation::Apply => {
-            let request: PrimaryIntentSetApplyRequest = read_primary_gate_request(
+            let request: PrimaryIntentSetApplyRequest = read_primary_gate_request_for_operation(
                 options.input.as_deref(),
                 options.stdin,
                 working_directory,
+                operation_id,
             )?;
             let input = arch_app::intent_set_transaction_gate::IntentSetApplyInput {
                 actor: request.actor,
