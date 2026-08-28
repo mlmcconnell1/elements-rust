@@ -7,12 +7,13 @@ use std::{
 };
 
 use elements_core::{ArchitectureGraph, cycles, hotspots_where, reverse_distances};
-use elements_schema::{Element, ElementKind};
+use elements_schema::{Element, ElementKind, Record};
 use serde::Serialize;
 
 use crate::{
     DatasetContext, ErrorKind, MachineError,
     freshness::{StructuralFreshnessCode, StructuralFreshnessState},
+    structural_cache::StructuralCache,
 };
 
 pub const DEFAULT_IMPACT_DEPTH: usize = 3;
@@ -408,17 +409,109 @@ impl<S: ChangeSource> ImpactService<S> {
             .with_detail("artifact_root", context.artifact_root.display().to_string())
         })?;
         let changes = self.source.changes(root, mode)?;
-        let response = analyze(
-            context,
-            range(mode),
-            changes,
-            max_depth.unwrap_or(DEFAULT_IMPACT_DEPTH),
-        );
+        let range = range(mode);
+        let max_depth = max_depth.unwrap_or(DEFAULT_IMPACT_DEPTH);
+        let response = match context.selected_structural_cache().ok().flatten() {
+            Some(cache) => {
+                indexed_analyze(context, &cache, range.clone(), changes.clone(), max_depth)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| analyze(context, range, changes, max_depth))
+            }
+            None => analyze(context, range, changes, max_depth),
+        };
         if require_current && response.changed_code.completeness != ImpactCompleteness::Complete {
             return Err(require_current_error(&response));
         }
         Ok(response)
     }
+}
+
+/// Run impact against the selected cache snapshot when the global portions of
+/// the projection fit the explicit indexed-analysis bound. Impact includes
+/// cycle and hotspot context in addition to reverse reachability, so it is a
+/// global operation; cache pages still avoid reparsing canonical JSONL.
+pub fn indexed_analyze(
+    context: &DatasetContext,
+    cache: &StructuralCache,
+    range: ChangeRange,
+    changes: Vec<ChangedFile>,
+    max_depth: usize,
+) -> Result<Option<ImpactResponse>, MachineError> {
+    let Some(summary) = cache.summary_counts().map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("read indexed impact summary: {error}"),
+            true,
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    const MAX_INDEXED_IMPACT_RECORDS: u64 = 2_000_000;
+    if summary
+        .total_nodes
+        .saturating_add(summary.total_relationships)
+        > MAX_INDEXED_IMPACT_RECORDS
+    {
+        return Ok(None);
+    }
+    let mut records = Vec::with_capacity(
+        usize::try_from(
+            summary
+                .total_nodes
+                .saturating_add(summary.total_relationships),
+        )
+        .unwrap_or(usize::MAX),
+    );
+    append_impact_pages(cache, true, &mut records)?;
+    append_impact_pages(cache, false, &mut records)?;
+    let model = elements_core::ArchitectureModel::from_records(records).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("build indexed impact model: {error}"),
+            false,
+        )
+    })?;
+    let indexed_context = DatasetContext {
+        artifact_root: context.artifact_root.clone(),
+        repository_root: context.repository_root.clone(),
+        dataset_path: context.dataset_path.clone(),
+        annotation_path: context.annotation_path.clone(),
+        structural_freshness: context.structural_freshness.clone(),
+        model,
+        overlay: context.overlay.clone(),
+        identity_registry: None,
+    };
+    Ok(Some(analyze(&indexed_context, range, changes, max_depth)))
+}
+
+fn append_impact_pages(
+    cache: &StructuralCache,
+    elements: bool,
+    records: &mut Vec<Record>,
+) -> Result<(), MachineError> {
+    let mut offset = 0_u64;
+    loop {
+        let page = if elements {
+            cache.elements_page(offset, 256)
+        } else {
+            cache.relationships_page(offset, 256)
+        }
+        .map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("read indexed impact page: {error}"),
+                true,
+            )
+        })?;
+        records.extend(page.items);
+        let Some(next) = page.next_offset else {
+            break;
+        };
+        offset = next;
+    }
+    Ok(())
 }
 
 fn require_current_error(response: &ImpactResponse) -> MachineError {

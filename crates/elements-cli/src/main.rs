@@ -11,9 +11,12 @@ use arch_app::review_packet::{
     ReviewPacketApplyInput, ReviewPacketDecisionInput, ReviewPacketProposal, ReviewPacketSelector,
     ReviewPacketService,
 };
-use arch_app::robot_graph::{GraphFilter, GraphResponse, cycles_response, graph_response};
+use arch_app::robot_graph::{
+    GraphFilter, GraphResponse, cycles_response, graph_response, indexed_cycles_response,
+    indexed_graph_response,
+};
 use arch_app::robot_impact::{ChangeMode, ChangeSource, GitChangeSource, ImpactService};
-use arch_app::robot_layers::{LayersOptions, layers as layers_response};
+use arch_app::robot_layers::{LayersOptions, indexed_layers, layers as layers_response};
 use arch_app::robot_read::{RobotFilter, filtered_ids, indexed_search, node, search, summary};
 use arch_app::robot_reconcile::IntentEvaluationOptions;
 use arch_app::{DatasetContext, ExitStatus, MachineError};
@@ -2665,7 +2668,13 @@ fn execute_structural(
             if invocation.options.kinds.0.is_empty() {
                 anchored_filter.kinds.clear();
             }
-            let mut graph = graph_response(&context.model, &anchored_filter);
+            let mut graph = match context.selected_structural_cache().ok().flatten() {
+                Some(cache) => indexed_graph_response(&cache, &anchored_filter)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| graph_response(&context.model, &anchored_filter)),
+                None => graph_response(&context.model, &anchored_filter),
+            };
             if let Some(limit) = invocation
                 .options
                 .limit
@@ -2676,18 +2685,34 @@ fn execute_structural(
             annotate_graph_abbreviations(context, &mut graph);
             serde_json::to_value(graph)
         }
-        StructuralCommand::Cycles => serde_json::to_value(cycles_response(&context.model, &filter)),
-        StructuralCommand::Layers => serde_json::to_value(layers_response(
-            context,
-            &LayersOptions {
+        StructuralCommand::Cycles => {
+            let cycles = match context.selected_structural_cache().ok().flatten() {
+                Some(cache) => indexed_cycles_response(&cache, &filter)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| cycles_response(&context.model, &filter)),
+                None => cycles_response(&context.model, &filter),
+            };
+            serde_json::to_value(cycles)
+        }
+        StructuralCommand::Layers => {
+            let options = LayersOptions {
                 scope: scope_name(invocation.options.scope).into(),
                 kind_names: invocation.options.kinds.0.clone(),
                 kinds: filter.kinds.clone(),
                 limit: invocation.options.limit,
                 compact: invocation.options.compact,
                 allowed_ids: Some(filtered_ids(context, &read_filter(&invocation.options))),
-            },
-        )),
+            };
+            let layers = match context.selected_structural_cache().ok().flatten() {
+                Some(cache) => indexed_layers(context, &cache, &options)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| layers_response(context, &options)),
+                None => layers_response(context, &options),
+            };
+            serde_json::to_value(layers)
+        }
         StructuralCommand::Impact {
             mode,
             max_depth,

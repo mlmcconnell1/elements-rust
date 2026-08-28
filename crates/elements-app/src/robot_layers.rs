@@ -6,7 +6,10 @@ use elements_core::ArchitectureGraph;
 use elements_schema::{Element, ElementKind};
 use serde::Serialize;
 
-use crate::DatasetContext;
+use crate::{DatasetContext, structural_cache::StructuralCache};
+
+/// Maximum indexed rows materialized for global layer analysis.
+pub const MAX_INDEXED_LAYER_RECORDS: u64 = 2_000_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct LayersOptions {
@@ -290,6 +293,70 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
         truncated_sections,
         truncated,
     }
+}
+
+/// Run layer analysis against the selected indexed snapshot.
+///
+/// Layer assignment and inheritance are global because they depend on the
+/// complete containment tree and the annotation overlay. The cache path
+/// therefore pages the complete bounded structural input, then reuses the
+/// established projection semantics without reparsing the canonical scaffold.
+pub fn indexed_layers(
+    context: &DatasetContext,
+    cache: &StructuralCache,
+    options: &LayersOptions,
+) -> Result<Option<LayersResponse>, String> {
+    let Some(summary) = cache
+        .summary_counts()
+        .map_err(|error| format!("read indexed layer summary: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let total = summary
+        .total_nodes
+        .saturating_add(summary.total_relationships);
+    if total > MAX_INDEXED_LAYER_RECORDS {
+        return Err(format!(
+            "indexed layer analysis requires {total} rows, exceeding {}",
+            MAX_INDEXED_LAYER_RECORDS
+        ));
+    }
+    let mut records = Vec::with_capacity(usize::try_from(total).unwrap_or(usize::MAX));
+    let mut offset = 0_u64;
+    loop {
+        let page = cache
+            .elements_page(offset, 256)
+            .map_err(|error| format!("read indexed layer elements: {error}"))?;
+        records.extend(page.items);
+        let Some(next) = page.next_offset else {
+            break;
+        };
+        offset = next;
+    }
+    offset = 0;
+    loop {
+        let page = cache
+            .relationships_page(offset, 256)
+            .map_err(|error| format!("read indexed layer relationships: {error}"))?;
+        records.extend(page.items);
+        let Some(next) = page.next_offset else {
+            break;
+        };
+        offset = next;
+    }
+    let model = elements_core::ArchitectureModel::from_records(records)
+        .map_err(|error| format!("build indexed layer model: {error}"))?;
+    let indexed_context = DatasetContext {
+        artifact_root: context.artifact_root.clone(),
+        repository_root: context.repository_root.clone(),
+        dataset_path: context.dataset_path.clone(),
+        annotation_path: context.annotation_path.clone(),
+        structural_freshness: context.structural_freshness.clone(),
+        model,
+        overlay: context.overlay.clone(),
+        identity_registry: None,
+    };
+    Ok(Some(layers(&indexed_context, options)))
 }
 
 fn architectural(node: &Element) -> bool {

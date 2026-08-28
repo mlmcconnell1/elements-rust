@@ -6,7 +6,7 @@
 //! not route any production query through the database.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, fs,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
@@ -440,6 +440,36 @@ pub struct IndexPage<T> {
     pub next_offset: Option<u64>,
 }
 
+/// Direction of an indexed relationship frontier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdjacencyDirection {
+    Forward,
+    Reverse,
+}
+
+impl AdjacencyDirection {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Reverse => "reverse",
+        }
+    }
+}
+
+/// One resolved relationship in the persistent adjacency index.
+///
+/// The row contains only endpoint identity and relationship metadata. Callers
+/// can fetch the original typed record separately when presentation requires
+/// confidence, provenance, or extension fields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexedAdjacency {
+    pub source_id: String,
+    pub target_id: String,
+    pub relationship_id: String,
+    pub relationship_type: String,
+    pub ordinal: u64,
+}
+
 /// Counts that can be answered directly from the selected structural snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexSummaryCounts {
@@ -671,6 +701,211 @@ impl StructuralCache {
             )
             .optional()
             .map_err(CacheError::from)
+    }
+
+    /// Read one bounded forward or reverse adjacency frontier.
+    ///
+    /// The query is ordered by the refresh-stable relationship ordinal and
+    /// canonical endpoint/relationship IDs. It never loads unrelated nodes or
+    /// relationships, so callers can perform breadth-first traversal with a
+    /// bounded queue and explicit cancellation checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or indexed page cannot
+    /// be read, or when a stored ordinal is negative.
+    pub fn adjacency_page(
+        &self,
+        node_id: &str,
+        direction: AdjacencyDirection,
+        offset: u64,
+        limit: u64,
+    ) -> Result<IndexPage<IndexedAdjacency>, CacheError> {
+        let limit = limit.min(MAX_QUERY_PAGE_ROWS);
+        let snapshot_id = self.selected_snapshot_id()?.ok_or_else(|| {
+            CacheError::Unavailable("cannot query an unpopulated structural cache".into())
+        })?;
+        let direction = direction.as_str();
+        let total: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM adjacency WHERE snapshot_id = ?1 AND direction = ?2 AND source_id = ?3",
+            params![snapshot_id, direction, node_id],
+            |row| row.get(0),
+        )?;
+        let mut statement = self.connection.prepare(
+            "SELECT a.source_id, a.target_id, a.relationship_id, r.relationship_type, a.ordinal FROM adjacency AS a JOIN relationships AS r ON r.snapshot_id = a.snapshot_id AND r.relationship_id = a.relationship_id WHERE a.snapshot_id = ?1 AND a.direction = ?2 AND a.source_id = ?3 ORDER BY a.ordinal, a.target_id, a.relationship_id LIMIT ?4 OFFSET ?5",
+        )?;
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = statement
+            .query_map(
+                params![snapshot_id, direction, node_id, sql_limit, sql_offset],
+                |row| {
+                    Ok(IndexedAdjacency {
+                        source_id: row.get(0)?,
+                        target_id: row.get(1)?,
+                        relationship_id: row.get(2)?,
+                        relationship_type: row.get(3)?,
+                        ordinal: u64::try_from(row.get::<_, i64>(4)?).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                4,
+                                rusqlite::types::Type::Integer,
+                                Box::new(error),
+                            )
+                        })?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = nonnegative_count(total, 0)?;
+        let next_offset = (offset.saturating_add(rows.len() as u64) < total)
+            .then(|| offset.saturating_add(rows.len() as u64));
+        Ok(IndexPage {
+            items: rows,
+            total_matches: total,
+            next_offset,
+        })
+    }
+
+    /// Traverse a bounded undirected structural neighborhood from one anchor.
+    ///
+    /// Forward and reverse adjacency are both consulted so dependency and
+    /// containment neighborhoods have the same semantics as the graph viewer.
+    /// The queue stores only IDs and depth; full records are fetched later by
+    /// the final projection. A caller-provided callback is checked between
+    /// pages and rows so session cancellation does not leave a long traversal
+    /// running after its request has been withdrawn.
+    pub fn bounded_neighborhood(
+        &self,
+        root_id: &str,
+        depth: usize,
+        max_nodes: u64,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<BTreeSet<String>, CacheError> {
+        if self.element_by_id(root_id)?.is_none() {
+            return Ok(BTreeSet::new());
+        }
+        let mut seen = BTreeSet::from([root_id.to_owned()]);
+        let mut queue = VecDeque::from([(root_id.to_owned(), 0_usize)]);
+        while let Some((current, current_depth)) = queue.pop_front() {
+            if cancelled() {
+                return Err(CacheError::Unavailable(
+                    "indexed neighborhood query cancelled".into(),
+                ));
+            }
+            if current_depth >= depth {
+                continue;
+            }
+            for direction in [AdjacencyDirection::Forward, AdjacencyDirection::Reverse] {
+                let mut offset = 0_u64;
+                loop {
+                    if cancelled() {
+                        return Err(CacheError::Unavailable(
+                            "indexed neighborhood query cancelled".into(),
+                        ));
+                    }
+                    let page = self.adjacency_page(&current, direction, offset, 256)?;
+                    for row in page.items {
+                        if cancelled() {
+                            return Err(CacheError::Unavailable(
+                                "indexed neighborhood query cancelled".into(),
+                            ));
+                        }
+                        if seen.insert(row.target_id.clone()) {
+                            if seen.len() as u64 > max_nodes {
+                                return Err(CacheError::Unavailable(format!(
+                                    "indexed neighborhood exceeds {max_nodes} nodes"
+                                )));
+                            }
+                            queue.push_back((row.target_id, current_depth + 1));
+                        }
+                    }
+                    let Some(next) = page.next_offset else {
+                        break;
+                    };
+                    offset = next;
+                }
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Fetch one original typed relationship record by its exact ID.
+    ///
+    /// This is intentionally separate from [`Self::adjacency_page`], allowing
+    /// a traversal to retain only the endpoint IDs it needs and decode full
+    /// records for the final bounded projection.
+    pub fn relationship_by_id(&self, relationship_id: &str) -> Result<Option<Record>, CacheError> {
+        let Some(snapshot_id) = self.selected_snapshot_id()? else {
+            return Ok(None);
+        };
+        let record = self
+            .connection
+            .query_row(
+                "SELECT record_json FROM relationships WHERE snapshot_id = ?1 AND relationship_id = ?2",
+                params![snapshot_id, relationship_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        record.map_or(Ok(None), |bytes| decode_indexed_record(&bytes).map(Some))
+    }
+
+    /// Read a bounded page of all indexed element records in canonical ID order.
+    pub fn elements_page(&self, offset: u64, limit: u64) -> Result<IndexPage<Record>, CacheError> {
+        self.record_page("elements", "element_id", offset, limit)
+    }
+
+    /// Read a bounded page of all indexed relationship records in refresh order.
+    pub fn relationships_page(
+        &self,
+        offset: u64,
+        limit: u64,
+    ) -> Result<IndexPage<Record>, CacheError> {
+        self.record_page("relationships", "ordinal, relationship_id", offset, limit)
+    }
+
+    fn record_page(
+        &self,
+        table: &str,
+        order_by: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<IndexPage<Record>, CacheError> {
+        let limit = limit.min(MAX_QUERY_PAGE_ROWS);
+        let snapshot_id = self.selected_snapshot_id()?.ok_or_else(|| {
+            CacheError::Unavailable("cannot query an unpopulated structural cache".into())
+        })?;
+        // These identifiers are private, fixed call-site values; they are not
+        // derived from request input.
+        let count_sql = format!("SELECT COUNT(*) FROM {table} WHERE snapshot_id = ?1");
+        let total: i64 = self
+            .connection
+            .query_row(&count_sql, params![snapshot_id], |row| row.get(0))?;
+        let page_sql = format!(
+            "SELECT record_json FROM {table} WHERE snapshot_id = ?1 ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
+        );
+        let mut statement = self.connection.prepare(&page_sql)?;
+        let rows = statement
+            .query_map(
+                params![
+                    snapshot_id,
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    i64::try_from(offset).unwrap_or(i64::MAX)
+                ],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let items = rows
+            .iter()
+            .map(|bytes| decode_indexed_record(bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = nonnegative_count(total, 0)?;
+        let next_offset = (offset.saturating_add(items.len() as u64) < total)
+            .then(|| offset.saturating_add(items.len() as u64));
+        Ok(IndexPage {
+            items,
+            total_matches: total,
+            next_offset,
+        })
     }
 
     /// Search indexed path/name fields in a bounded page.
@@ -2046,7 +2281,7 @@ fn create_schema(connection: &Connection) -> Result<(), CacheError> {
            path TEXT NOT NULL,
            path_kind TEXT NOT NULL,
            element_id TEXT NOT NULL,
-           PRIMARY KEY (snapshot_id, path, path_kind),
+           PRIMARY KEY (snapshot_id, path, path_kind, element_id),
            FOREIGN KEY (snapshot_id, element_id) REFERENCES elements(snapshot_id, element_id) ON DELETE CASCADE
          );
          CREATE INDEX idx_paths_element ON paths(snapshot_id, element_id);

@@ -3,9 +3,24 @@
 use std::collections::BTreeSet;
 
 use elements_core::{ArchitectureGraph, ArchitectureModel, cycles, degree_metrics};
-use elements_schema::{Element, ElementKind, Provenance};
+use elements_schema::{Element, ElementKind, Provenance, Record};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+use crate::structural_cache::{AdjacencyDirection, StructuralCache};
+
+/// Maximum number of indexed frontier rows materialized for one graph query.
+///
+/// A graph neighborhood is allowed to be high fan-out, but it must not turn a
+/// bounded read into an accidental repository-wide allocation. Global graph
+/// analyses use their own explicit policy and do not use this cap.
+pub const MAX_INDEXED_FRONTIER_ENTRIES: u64 = 100_000;
+/// Maximum rows materialized for a global indexed SCC analysis.
+///
+/// SCC discovery is inherently global. Keeping this separate from the
+/// neighborhood bound makes that tradeoff visible and prevents a cycle query
+/// from silently becoming an unbounded read.
+pub const MAX_INDEXED_GLOBAL_RECORDS: u64 = 2_000_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct GraphFilter {
@@ -364,6 +379,164 @@ pub fn graph_response(model: &ArchitectureModel, filter: &GraphFilter) -> GraphR
         });
     }
     response
+}
+
+/// Serve an anchored graph neighborhood from the selected persistent index.
+///
+/// Only the selected node IDs and their resolved forward adjacency are decoded
+/// into a temporary model. The repository-wide model is not reconstructed, and
+/// the frontier is paged directly from SQLite. `None` means the caller did not
+/// provide an exact anchor/selection suitable for this bounded path.
+///
+/// # Errors
+///
+/// Returns an error for malformed indexed records, an inconsistent selected
+/// snapshot, or a frontier that exceeds the explicit resource bound.
+pub fn indexed_graph_response(
+    cache: &StructuralCache,
+    filter: &GraphFilter,
+) -> Result<Option<GraphResponse>, String> {
+    indexed_graph_response_cancellable(cache, filter, || false)
+}
+
+/// Cancellable variant of [`indexed_graph_response`] for long-lived session
+/// workers. Cancellation is checked between indexed rows/pages, never by
+/// interrupting a SQLite statement midway through a read transaction.
+pub fn indexed_graph_response_cancellable(
+    cache: &StructuralCache,
+    filter: &GraphFilter,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Option<GraphResponse>, String> {
+    let Some(allowed) = filter.allowed_ids.as_ref() else {
+        return Ok(None);
+    };
+    if filter.anchor_id.is_none() {
+        return Ok(None);
+    }
+
+    let mut records = Vec::with_capacity(allowed.len());
+    for id in allowed {
+        if cancelled() {
+            return Err("indexed graph query cancelled".into());
+        }
+        let record = cache
+            .element_by_id(id)
+            .map_err(|error| format!("read indexed graph node {id}: {error}"))?
+            .ok_or_else(|| {
+                format!("indexed graph node {id} is missing from the selected snapshot")
+            })?;
+        if !matches!(record, Record::Element(_)) {
+            return Err(format!("indexed graph node {id} is not an element record"));
+        }
+        records.push(record);
+    }
+
+    let mut relationship_ids = BTreeSet::new();
+    let mut frontier_rows = 0_u64;
+    for id in allowed {
+        let mut offset = 0_u64;
+        loop {
+            if cancelled() {
+                return Err("indexed graph query cancelled".into());
+            }
+            let page = cache
+                .adjacency_page(id, AdjacencyDirection::Forward, offset, 256)
+                .map_err(|error| format!("read indexed graph frontier for {id}: {error}"))?;
+            frontier_rows = frontier_rows.saturating_add(page.items.len() as u64);
+            if frontier_rows > MAX_INDEXED_FRONTIER_ENTRIES {
+                return Err(format!(
+                    "indexed graph frontier exceeds {} rows",
+                    MAX_INDEXED_FRONTIER_ENTRIES
+                ));
+            }
+            for row in page.items {
+                if cancelled() {
+                    return Err("indexed graph query cancelled".into());
+                }
+                if !allowed.contains(&row.target_id)
+                    || !relationship_ids.insert(row.relationship_id.clone())
+                {
+                    continue;
+                }
+                let record = cache
+                    .relationship_by_id(&row.relationship_id)
+                    .map_err(|error| {
+                        format!(
+                            "read indexed graph relationship {}: {error}",
+                            row.relationship_id
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        format!(
+                            "indexed graph relationship {} is missing from the selected snapshot",
+                            row.relationship_id
+                        )
+                    })?;
+                records.push(record);
+            }
+            let Some(next) = page.next_offset else {
+                break;
+            };
+            offset = next;
+        }
+    }
+
+    let model = ArchitectureModel::from_records(records)
+        .map_err(|error| format!("build bounded indexed graph model: {error}"))?;
+    Ok(Some(graph_response(&model, filter)))
+}
+
+/// Run the global cycle analysis from indexed records when the snapshot fits
+/// the explicit global-analysis bound. Cycles cannot be answered by a local
+/// frontier alone, so this path pages the selected snapshot and materializes
+/// only the bounded global input required by the SCC algorithm.
+pub fn indexed_cycles_response(
+    cache: &StructuralCache,
+    filter: &GraphFilter,
+) -> Result<Option<CyclesResponse>, String> {
+    let Some(summary) = cache
+        .summary_counts()
+        .map_err(|error| format!("read indexed cycle summary: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let total = summary
+        .total_nodes
+        .saturating_add(summary.total_relationships);
+    if total > MAX_INDEXED_GLOBAL_RECORDS {
+        return Err(format!(
+            "indexed cycle analysis requires {total} rows, exceeding {}",
+            MAX_INDEXED_GLOBAL_RECORDS
+        ));
+    }
+    let mut records = Vec::with_capacity(usize::try_from(total).unwrap_or(usize::MAX));
+    append_indexed_pages(cache, true, &mut records)?;
+    append_indexed_pages(cache, false, &mut records)?;
+    let model = ArchitectureModel::from_records(records)
+        .map_err(|error| format!("build indexed cycle model: {error}"))?;
+    Ok(Some(cycles_response(&model, filter)))
+}
+
+fn append_indexed_pages(
+    cache: &StructuralCache,
+    elements: bool,
+    records: &mut Vec<Record>,
+) -> Result<(), String> {
+    let mut offset = 0_u64;
+    loop {
+        let page = if elements {
+            cache.elements_page(offset, 256)
+        } else {
+            cache.relationships_page(offset, 256)
+        }
+        .map_err(|error| format!("read indexed global analysis page: {error}"))?;
+        records.extend(page.items);
+        let Some(next) = page.next_offset else {
+            break;
+        };
+        offset = next;
+    }
+    Ok(())
 }
 
 /// Return a deterministic bounded graph neighborhood for long-lived viewers.

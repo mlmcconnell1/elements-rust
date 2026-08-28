@@ -1,6 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use elements_app::structural_cache::{SnapshotInput, SourceInput, StructuralCache};
+use elements_app::robot_graph::{
+    GraphFilter, indexed_cycles_response, indexed_graph_response,
+    indexed_graph_response_cancellable,
+};
+use elements_app::structural_cache::{
+    AdjacencyDirection, SnapshotInput, SourceInput, StructuralCache,
+};
 use elements_schema::{Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
 use tempfile::tempdir;
 
@@ -147,4 +153,117 @@ fn indexed_summary_counts_are_grouped_deterministically() {
         ])
     );
     assert_eq!(counts.languages, BTreeMap::from([("rust".into(), 2)]));
+}
+
+#[test]
+fn indexed_adjacency_preserves_parallel_edges_and_reverse_cycles() {
+    let root = tempdir().unwrap();
+    let mut input = input();
+    input.scaffold_records.extend([
+        record(serde_json::json!({
+            "record_type": "dependency",
+            "id": "dependency:package-one-parallel",
+            "source": "element:package",
+            "target": "element:one",
+            "kind": "import"
+        })),
+        record(serde_json::json!({
+            "record_type": "dependency",
+            "id": "dependency:one-package",
+            "source": "element:one",
+            "target": "element:package",
+            "kind": "call"
+        })),
+    ]);
+    let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+    cache.refresh(&input).unwrap();
+
+    let forward = cache
+        .adjacency_page("element:package", AdjacencyDirection::Forward, 0, 256)
+        .unwrap();
+    assert_eq!(forward.total_matches, 3);
+    assert_eq!(
+        forward
+            .items
+            .iter()
+            .map(|row| row.relationship_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "containment:package-one",
+            "dependency:package-one",
+            "dependency:package-one-parallel"
+        ]
+    );
+    let reverse = cache
+        .adjacency_page("element:package", AdjacencyDirection::Reverse, 0, 256)
+        .unwrap();
+    assert_eq!(reverse.total_matches, 1);
+    assert_eq!(reverse.items[0].relationship_id, "dependency:one-package");
+
+    let filter = GraphFilter {
+        kinds: BTreeSet::new(),
+        allowed_ids: Some(BTreeSet::from([
+            "element:one".into(),
+            "element:package".into(),
+        ])),
+        anchor_id: Some("element:package".into()),
+        ..GraphFilter::default()
+    };
+    let cycles = indexed_cycles_response(&cache, &filter).unwrap().unwrap();
+    assert_eq!(cycles.cycle_count, 1);
+    assert_eq!(cycles.cycles[0].len(), 2);
+
+    let graph = indexed_graph_response(&cache, &filter).unwrap().unwrap();
+    assert_eq!(graph.nodes.len(), 2);
+    assert_eq!(graph.edges.len(), 3);
+    assert_eq!(graph.containments.len(), 1);
+    assert_eq!(graph.nodes[0].id, "element:package");
+}
+
+#[test]
+fn indexed_graph_checks_cancellation_before_materializing_a_frontier() {
+    let root = tempdir().unwrap();
+    let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+    cache.refresh(&input()).unwrap();
+    let filter = GraphFilter {
+        allowed_ids: Some(["element:package".into()].into_iter().collect()),
+        anchor_id: Some("element:package".into()),
+        ..GraphFilter::default()
+    };
+    let error = indexed_graph_response_cancellable(&cache, &filter, || true).unwrap_err();
+    assert_eq!(error, "indexed graph query cancelled");
+}
+
+#[test]
+fn indexed_neighborhood_walks_deep_frontiers_with_a_bounded_id_queue() {
+    let root = tempdir().unwrap();
+    let mut input = input();
+    input.scaffold_records.push(record(serde_json::json!({
+        "record_type": "dependency",
+        "id": "dependency:one-two",
+        "source": "element:one",
+        "target": "element:two",
+        "kind": "call"
+    })));
+    let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+    cache.refresh(&input).unwrap();
+
+    let neighborhood = cache
+        .bounded_neighborhood("element:package", 2, 3, || false)
+        .unwrap();
+    assert_eq!(
+        neighborhood,
+        BTreeSet::from([
+            "element:package".into(),
+            "element:one".into(),
+            "element:two".into(),
+        ])
+    );
+    let error = cache
+        .bounded_neighborhood("element:package", 2, 3, || true)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cache unavailable: indexed neighborhood query cancelled"
+    );
 }
