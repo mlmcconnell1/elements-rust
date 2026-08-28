@@ -831,6 +831,9 @@ enum PrimaryCommand {
     /// Safely bootstrap the minimum canonical Elements project storage.
     Init(PrimaryInitCli),
     /// Discover the registry-derived Elements operation and contract surface.
+    ///
+    /// Request bodies use a 4 MiB default, intent-set transaction plans use an
+    /// 8 MiB exception, and the outer viewer-session frame is limited to 16 MiB.
     Capabilities(PrimaryCapabilitiesCli),
     /// Audit canonical Elements authorities without changing repository state.
     Doctor(PrimaryDoctorCli),
@@ -12781,7 +12784,26 @@ mod tests {
         }
         assert!(stderr.is_empty());
 
-        let mut stdout = Vec::new();
+        stdout = Vec::new();
+        assert_eq!(
+            run_from(
+                ["x", "capabilities", "--help"],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let capabilities_help = String::from_utf8(stdout).unwrap();
+        for limit in ["4 MiB", "8 MiB", "16 MiB"] {
+            assert!(
+                capabilities_help.contains(limit),
+                "capabilities help omitted request-limit contract value {limit}"
+            );
+        }
+        assert!(stderr.is_empty());
+
+        stdout = Vec::new();
         assert_eq!(
             run_from(
                 ["x", "intent", "--help"],

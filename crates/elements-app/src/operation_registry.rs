@@ -15,11 +15,72 @@ pub const DEFAULT_PAGE_ITEMS: usize = 32;
 pub const MAX_PAGE_ITEMS: usize = 128;
 /// Transport-neutral request and response ceilings.
 pub const MAX_OPERATION_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// The larger input ceiling reserved for intent-set transaction plans.
+pub const MAX_INTENT_SET_PLAN_INPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_OPERATION_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// The outer Content-Length ceiling for one viewer-session frame.
+pub const MAX_SESSION_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Version of the primary CLI capability-discovery projection.
 pub const CAPABILITY_DISCOVERY_SCHEMA_VERSION: &str = "elements.capabilities/4.0";
 /// Hard encoded response ceiling for registry discovery.
 pub const MAX_CAPABILITY_DISCOVERY_BYTES: usize = 256 * 1024;
+
+/// Version of the operation-aware request-limit contract.
+pub const REQUEST_LIMIT_CONTRACT_SCHEMA_VERSION: &str = "elements.request-limits/1.0";
+
+/// The input ceiling selected by an operation's request contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputLimitProfile {
+    /// The normal bound for one decoded operation request.
+    DefaultOperation,
+    /// The exception for intent-set transaction plan and decision requests.
+    IntentSetPlan,
+}
+
+impl InputLimitProfile {
+    #[must_use]
+    pub const fn maximum_bytes(self) -> usize {
+        match self {
+            Self::DefaultOperation => MAX_OPERATION_INPUT_BYTES,
+            Self::IntentSetPlan => MAX_INTENT_SET_PLAN_INPUT_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn exception(self) -> Option<&'static str> {
+        match self {
+            Self::DefaultOperation => None,
+            Self::IntentSetPlan => Some("intent_set_plan"),
+        }
+    }
+}
+
+/// Shared request-limit policy exposed by capability discovery.
+///
+/// The operation limit applies to the decoded request payload supplied by a
+/// direct CLI file/stdin path or by a session request. The session frame is an
+/// independent outer transport limit and therefore includes JSON-RPC envelope
+/// bytes in addition to the operation payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct RequestLimitContract {
+    pub schema_version: &'static str,
+    pub default_operation_maximum_bytes: usize,
+    pub intent_set_plan_maximum_bytes: usize,
+    pub session_frame_maximum_bytes: usize,
+    pub oversize_error_kind: &'static str,
+    pub oversize_error_code: &'static str,
+}
+
+/// The single request-limit policy used by registry-derived consumers.
+pub const REQUEST_LIMIT_CONTRACT: RequestLimitContract = RequestLimitContract {
+    schema_version: REQUEST_LIMIT_CONTRACT_SCHEMA_VERSION,
+    default_operation_maximum_bytes: MAX_OPERATION_INPUT_BYTES,
+    intent_set_plan_maximum_bytes: MAX_INTENT_SET_PLAN_INPUT_BYTES,
+    session_frame_maximum_bytes: MAX_SESSION_FRAME_BYTES,
+    oversize_error_kind: "invalid_input",
+    oversize_error_code: "input_too_large",
+};
 
 /// A stable application-operation identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -260,6 +321,20 @@ impl OperationId {
             Self::StructuralScaffoldCheck | Self::StructuralScaffoldRefresh => {
                 ApplicationService::Scaffold
             }
+        }
+    }
+
+    /// Return the operation-aware input-limit profile for this operation.
+    #[must_use]
+    pub const fn input_limit_profile(self) -> InputLimitProfile {
+        match self {
+            Self::ArchitectureAsBuiltBootstrapPlan
+            | Self::ArchitectureIntentSetAddRootPlan
+            | Self::ArchitectureIntentSetReplacePlan
+            | Self::ArchitectureIntentSetTransactionApply
+            | Self::ArchitectureIntentSetTransactionApprove
+            | Self::ArchitectureIntentSetTransactionPlan => InputLimitProfile::IntentSetPlan,
+            _ => InputLimitProfile::DefaultOperation,
         }
     }
 }
@@ -505,7 +580,7 @@ impl OperationBounds {
         Self {
             default_items: 1,
             maximum_items: elements_schema::INTENT_SET_TRANSACTION_MAX_AFFECTED_REVISIONS,
-            maximum_input_bytes: elements_schema::INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES,
+            maximum_input_bytes: MAX_INTENT_SET_PLAN_INPUT_BYTES,
             maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
             supports_continuation: false,
         }
@@ -636,6 +711,7 @@ pub struct CapabilityDiscoveryOperation {
     pub operation_id: &'static str,
     pub application_service: &'static str,
     pub legacy_only: bool,
+    pub input_limit_profile: InputLimitProfile,
     pub input_schema: &'static str,
     pub output_schema: &'static str,
     pub mutability: MutabilityClass,
@@ -692,6 +768,7 @@ pub struct CapabilityDiscoveryDocument {
     pub requested_detail: CapabilityDetailMode,
     pub supported_detail_modes: Vec<CapabilityDetailMode>,
     pub bounds: CapabilityDiscoveryBounds,
+    pub request_limits: RequestLimitContract,
     pub schema_manifests: Vec<elements_schema::V8SchemaManifest>,
     pub operations: Vec<CapabilityDiscoveryOperation>,
     pub recipes: Vec<CapabilityRecipe>,
@@ -1906,6 +1983,7 @@ pub fn capability_document_for(
             operation_id: descriptor.id.as_str(),
             application_service: descriptor.application_service.as_str(),
             legacy_only: legacy_only_operation(descriptor.id),
+            input_limit_profile: descriptor.id.input_limit_profile(),
             input_schema: descriptor.input_contract.as_str(),
             output_schema: descriptor.output_contract.as_str(),
             mutability: descriptor.mutability,
@@ -2004,6 +2082,7 @@ pub fn capability_document_for(
                 .count(),
             maximum_output_bytes: MAX_CAPABILITY_DISCOVERY_BYTES,
         },
+        request_limits: REQUEST_LIMIT_CONTRACT,
         schema_manifests: vec![elements_schema::v8_schema_manifest()],
         operations,
         recipes: vec![
@@ -2496,6 +2575,25 @@ mod tests {
         assert_eq!(ids, EXPECTED_IDS);
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
+        let intent_set_profiles = operations()
+            .iter()
+            .filter(|descriptor| {
+                descriptor.id.input_limit_profile() == InputLimitProfile::IntentSetPlan
+            })
+            .map(|descriptor| descriptor.id.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            intent_set_profiles,
+            BTreeSet::from([
+                "architecture.as_built.bootstrap.plan",
+                "architecture.intent_set.add_root.plan",
+                "architecture.intent_set.replace.plan",
+                "architecture.intent_set.transaction.apply",
+                "architecture.intent_set.transaction.approve",
+                "architecture.intent_set.transaction.plan",
+            ])
+        );
+
         for descriptor in operations() {
             assert_eq!(operation(descriptor.id.as_str()), Some(descriptor));
         }
@@ -2554,6 +2652,45 @@ mod tests {
                     "{} repeats binding {:?}",
                     descriptor.id,
                     binding
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn request_limit_contract_matches_every_registered_operation() {
+        assert_eq!(
+            REQUEST_LIMIT_CONTRACT.default_operation_maximum_bytes,
+            MAX_OPERATION_INPUT_BYTES
+        );
+        assert_eq!(
+            REQUEST_LIMIT_CONTRACT.intent_set_plan_maximum_bytes,
+            elements_schema::INTENT_SET_TRANSACTION_MAX_ENCODED_PLAN_BYTES
+        );
+        assert!(
+            REQUEST_LIMIT_CONTRACT.session_frame_maximum_bytes
+                > REQUEST_LIMIT_CONTRACT.intent_set_plan_maximum_bytes
+        );
+        assert_eq!(REQUEST_LIMIT_CONTRACT.oversize_error_kind, "invalid_input");
+        assert_eq!(
+            REQUEST_LIMIT_CONTRACT.oversize_error_code,
+            "input_too_large"
+        );
+
+        for descriptor in operations() {
+            let profile = descriptor.id.input_limit_profile();
+            assert_eq!(
+                descriptor.bounds.maximum_input_bytes,
+                profile.maximum_bytes(),
+                "{} advertises a bound that disagrees with its input profile",
+                descriptor.id
+            );
+            if profile == InputLimitProfile::IntentSetPlan {
+                assert!(
+                    descriptor.id.as_str().contains("intent_set")
+                        || descriptor.id == OperationId::ArchitectureAsBuiltBootstrapPlan,
+                    "{} uses the intent-set exception without being an intent-set operation",
+                    descriptor.id
                 );
             }
         }
@@ -2793,6 +2930,7 @@ mod tests {
                 ]
         }));
         assert!(document.encoded_size().unwrap() <= MAX_CAPABILITY_DISCOVERY_BYTES);
+        assert_eq!(document.request_limits, REQUEST_LIMIT_CONTRACT);
         assert_eq!(document.lifecycle_policy.entries.len(), 48);
         assert_eq!(document.lifecycle_policy.state_count, 6);
         assert_eq!(document.lifecycle_policy.command_count, 8);
@@ -2809,6 +2947,19 @@ mod tests {
                 .unwrap()
                 > 0
         );
+        assert_eq!(
+            wire["request_limits"]["session_frame_maximum_bytes"],
+            MAX_SESSION_FRAME_BYTES
+        );
+        let selected_intent_set = capability_document_for(
+            CapabilityDetailMode::Targeted,
+            Some("architecture.intent_set.transaction.plan"),
+            None,
+        )
+        .unwrap();
+        let intent_set_plan = serde_json::to_value(selected_intent_set).unwrap();
+        let intent_set_plan = &intent_set_plan["operations"][0];
+        assert_eq!(intent_set_plan["input_limit_profile"], "intent_set_plan");
     }
 
     #[test]
