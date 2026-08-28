@@ -66,6 +66,7 @@ pub mod robot_reconcile;
 pub mod rosetta_provider;
 pub mod scaffold;
 pub mod storage_roles;
+pub mod structural_cache;
 pub mod structural_output;
 pub mod v6_migration;
 pub mod v8_reconciliation;
