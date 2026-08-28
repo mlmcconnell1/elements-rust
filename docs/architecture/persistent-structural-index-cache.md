@@ -50,6 +50,19 @@ package/build-boundary witness. The identity registry witness and the exact
 scaffold/observation schema versions are inputs too. A cache hit is therefore
 an exact-key hit, not a heuristic based on mtime or file size.
 
+The implementation's ExtractionKey uses the domain-separated extraction-key digest.
+Its ordered material is
+the project ID, registry-content witness, extractor-registry witness,
+extractor-configuration witness (including source-walk policy), scaffold and
+observation schema versions, normalized repository-relative path, persistent
+identity when present, language, file-content witness, build/test context,
+extractor version, file configuration witness, and package-boundary witness.
+The aggregate source-set witness is intentionally excluded so an unrelated
+file change does not evict this file's result. lookup_extraction accepts only
+an exact key and validates the stored JSON, byte count, and facts witness before
+returning it; malformed or tampered rows are corruption rather than cache
+misses.
+
 The current selection is one row in `selected_snapshot`; all query reads begin
 with that row and carry its `(snapshot_id, content_witness)`. A refresh stages a
 new snapshot under a new ID and changes selection only in the same commit after
@@ -71,6 +84,15 @@ Per-file extraction reuse is conservative:
   snapshot when the package boundary is uncertain).
 * A changed file can invalidate relationships outside that file; final
   relationship resolution is deterministic over the complete staged set.
+
+ExtractionKey::invalidation_against exposes this policy to the incremental
+refresh bead: content, path/identity, language, extractor-version, or
+file-configuration changes are file-scoped; build/test context or package
+boundary changes are package-scoped; project, registry, extractor registry,
+global configuration, source-walk policy, and schema changes are
+snapshot-scoped. When dependency context cannot be localized, callers must
+choose the broader package or snapshot scope rather than reuse a partial
+result.
 
 ## SQLite choice and connection policy
 

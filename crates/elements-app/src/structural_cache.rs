@@ -31,6 +31,8 @@ pub const CACHE_SCHEMA_VERSION: i64 = 1;
 pub const CACHE_APPLICATION_ID: i64 = 0x454C_5253;
 /// Minimum `SQLite` release required by the cache contract.
 pub const MINIMUM_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
+/// Maximum rows returned by one indexed page.
+pub const MAX_QUERY_PAGE_ROWS: u64 = 256;
 const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/1.0";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTION_FACTS_BYTES: usize = 8 * 1024 * 1024;
@@ -113,6 +115,214 @@ pub struct SourceInput {
     pub package_boundary_witness: String,
     /// Canonical JSON facts, retained as opaque typed extraction output.
     pub facts_json: Vec<u8>,
+}
+
+/// The complete identity of one reusable extraction result.
+///
+/// The key deliberately includes both per-file inputs and the global inputs
+/// that can change extractor semantics. The aggregate source witness is not
+/// included: changing a different file must not evict an otherwise reusable
+/// file result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtractionKey {
+    pub project_id: String,
+    pub registry_content_witness: String,
+    pub extractor_registry_witness: String,
+    pub extractor_config_witness: String,
+    pub scaffold_schema_version: String,
+    pub observation_schema_version: String,
+    pub relative_path: String,
+    pub identity_id: Option<String>,
+    pub language: String,
+    pub content_witness: String,
+    /// Build/test and other dependency context used by the extractor.
+    pub context_witness: String,
+    pub extractor_version: String,
+    pub config_witness: String,
+    /// Manifest/package boundary and dependency-localization witness.
+    pub package_boundary_witness: String,
+}
+
+impl ExtractionKey {
+    /// Construct an extraction key from a complete snapshot input.
+    ///
+    /// This validates and normalizes only key material; extraction facts are
+    /// intentionally not required so callers can construct a lookup before
+    /// running an extractor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` when key material is empty, malformed, or uses a
+    /// non-relative path.
+    pub fn from_snapshot_input(
+        input: &SnapshotInput,
+        source: &SourceInput,
+    ) -> Result<Self, CacheError> {
+        let relative_path = normalize_relative_path(&source.relative_path)?;
+        validate_key_witnesses(input, source)?;
+        if input.project_id.trim().is_empty() {
+            return Err(invalid("project_id must not be empty"));
+        }
+        if input.scaffold_schema_version.trim().is_empty()
+            || input.observation_schema_version.trim().is_empty()
+        {
+            return Err(invalid("authority schema versions must not be empty"));
+        }
+        if source.language.trim().is_empty() {
+            return Err(invalid("source language must not be empty"));
+        }
+        if source.extractor_version.trim().is_empty() {
+            return Err(invalid("source extractor_version must not be empty"));
+        }
+        if source.identity_id.as_deref().is_some_and(str::is_empty) {
+            return Err(invalid("source identity_id must not be empty when present"));
+        }
+        Ok(Self {
+            project_id: input.project_id.clone(),
+            registry_content_witness: input.registry_content_witness.clone(),
+            extractor_registry_witness: input.extractor_registry_witness.clone(),
+            extractor_config_witness: input.extractor_config_witness.clone(),
+            scaffold_schema_version: input.scaffold_schema_version.clone(),
+            observation_schema_version: input.observation_schema_version.clone(),
+            relative_path,
+            identity_id: source.identity_id.clone(),
+            language: source.language.clone(),
+            content_witness: source.content_witness.clone(),
+            context_witness: source.context_witness.clone(),
+            extractor_version: source.extractor_version.clone(),
+            config_witness: source.config_witness.clone(),
+            package_boundary_witness: source.package_boundary_witness.clone(),
+        })
+    }
+
+    /// Return the domain-separated stable digest used by `extraction_cache`.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        let identity = self.identity_id.as_deref().unwrap_or("<none>");
+        digest(
+            b"elements.structural-cache/extraction-key/2\0",
+            &[
+                self.project_id.as_bytes(),
+                self.registry_content_witness.as_bytes(),
+                self.extractor_registry_witness.as_bytes(),
+                self.extractor_config_witness.as_bytes(),
+                self.scaffold_schema_version.as_bytes(),
+                self.observation_schema_version.as_bytes(),
+                self.relative_path.as_bytes(),
+                identity.as_bytes(),
+                self.language.as_bytes(),
+                self.content_witness.as_bytes(),
+                self.context_witness.as_bytes(),
+                self.extractor_version.as_bytes(),
+                self.config_witness.as_bytes(),
+                self.package_boundary_witness.as_bytes(),
+            ],
+        )
+    }
+
+    /// Classify a changed key for conservative invalidation planning.
+    #[must_use]
+    pub fn invalidation_against(&self, previous: &Self) -> ExtractionInvalidation {
+        if self.project_id != previous.project_id
+            || self.registry_content_witness != previous.registry_content_witness
+            || self.extractor_registry_witness != previous.extractor_registry_witness
+            || self.extractor_config_witness != previous.extractor_config_witness
+            || self.scaffold_schema_version != previous.scaffold_schema_version
+            || self.observation_schema_version != previous.observation_schema_version
+        {
+            return ExtractionInvalidation {
+                scope: InvalidationScope::Snapshot,
+                reason: InvalidationReason::GlobalInputChanged,
+            };
+        }
+        if self.context_witness != previous.context_witness
+            || self.package_boundary_witness != previous.package_boundary_witness
+        {
+            return ExtractionInvalidation {
+                scope: InvalidationScope::Package,
+                reason: InvalidationReason::DependencyContextChanged,
+            };
+        }
+        if self.relative_path != previous.relative_path {
+            return ExtractionInvalidation {
+                scope: InvalidationScope::File,
+                reason: InvalidationReason::PathChanged,
+            };
+        }
+        if self.identity_id != previous.identity_id {
+            return ExtractionInvalidation {
+                scope: InvalidationScope::File,
+                reason: InvalidationReason::IdentityChanged,
+            };
+        }
+        if self.language != previous.language {
+            return ExtractionInvalidation {
+                scope: InvalidationScope::File,
+                reason: InvalidationReason::LanguageChanged,
+            };
+        }
+        if self.content_witness != previous.content_witness {
+            return ExtractionInvalidation {
+                scope: InvalidationScope::File,
+                reason: InvalidationReason::ContentChanged,
+            };
+        }
+        if self.extractor_version != previous.extractor_version {
+            return ExtractionInvalidation {
+                scope: InvalidationScope::File,
+                reason: InvalidationReason::ExtractorVersionChanged,
+            };
+        }
+        if self.config_witness != previous.config_witness {
+            return ExtractionInvalidation {
+                scope: InvalidationScope::File,
+                reason: InvalidationReason::FileConfigurationChanged,
+            };
+        }
+        ExtractionInvalidation {
+            scope: InvalidationScope::None,
+            reason: InvalidationReason::Unchanged,
+        }
+    }
+}
+
+/// Scope to invalidate when an extraction key changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidationScope {
+    None,
+    File,
+    Package,
+    Snapshot,
+}
+
+/// Stable reason for an extraction invalidation decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidationReason {
+    Unchanged,
+    GlobalInputChanged,
+    DependencyContextChanged,
+    PathChanged,
+    IdentityChanged,
+    LanguageChanged,
+    ContentChanged,
+    ExtractorVersionChanged,
+    FileConfigurationChanged,
+}
+
+/// The result of comparing a candidate extraction key to a prior key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExtractionInvalidation {
+    pub scope: InvalidationScope,
+    pub reason: InvalidationReason,
+}
+
+/// A validated, reusable extraction result returned by the cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedExtraction {
+    pub extraction_key: String,
+    pub key: ExtractionKey,
+    pub facts_json: Vec<u8>,
+    pub facts_content_witness: String,
 }
 
 /// Validated canonical inputs used to build one deterministic snapshot.
@@ -220,6 +430,23 @@ pub struct SnapshotSummary {
 pub struct RefreshResult {
     pub snapshot: SnapshotSummary,
     pub checkpointed: bool,
+}
+
+/// A bounded result page returned by a structural-index query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexPage<T> {
+    pub items: Vec<T>,
+    pub total_matches: u64,
+    pub next_offset: Option<u64>,
+}
+
+/// Counts that can be answered directly from the selected structural snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexSummaryCounts {
+    pub total_nodes: u64,
+    pub total_relationships: u64,
+    pub node_kinds: BTreeMap<String, u64>,
+    pub languages: BTreeMap<String, u64>,
 }
 
 /// An opened, configured cache connection.
@@ -346,6 +573,426 @@ impl StructuralCache {
         })
     }
 
+    /// Return the selected snapshot ID without loading its aggregate manifest.
+    ///
+    /// This small selector is used by paged queries so callers never need to
+    /// materialize a snapshot's records merely to establish its scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `SQLite` error when the selection cannot be read.
+    pub fn selected_snapshot_id(&self) -> Result<Option<String>, CacheError> {
+        self.connection
+            .query_row(
+                "SELECT snapshot_id FROM selected_snapshot WHERE slot = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(CacheError::from)
+    }
+
+    /// Check whether the selected index was built from the current scaffold
+    /// authority. A false result is a cache miss, not an authority error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O or cache error when the selected snapshot or scaffold
+    /// authority cannot be read.
+    pub fn selected_snapshot_matches_scaffold(
+        &self,
+        scaffold_path: impl AsRef<Path>,
+    ) -> Result<bool, CacheError> {
+        let Some(snapshot) = self.selected_snapshot()? else {
+            return Ok(false);
+        };
+        let bytes = fs::read(scaffold_path)?;
+        Ok(snapshot.scaffold_content_witness
+            == digest(b"elements.structural-cache/scaffold/1\0", &[&bytes]))
+    }
+
+    /// Find one element by its exact canonical ID in the selected snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or stored record cannot
+    /// be read or decoded.
+    pub fn element_by_id(&self, element_id: &str) -> Result<Option<Record>, CacheError> {
+        let Some(snapshot_id) = self.selected_snapshot_id()? else {
+            return Ok(None);
+        };
+        let record = self
+            .connection
+            .query_row(
+                "SELECT record_json FROM elements WHERE snapshot_id = ?1 AND element_id = ?2",
+                params![snapshot_id, element_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        record.map_or(Ok(None), |bytes| decode_indexed_record(&bytes).map(Some))
+    }
+
+    /// Find all elements with an exact stored path, retaining ambiguity in
+    /// stable element-ID order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or stored records
+    /// cannot be read or decoded.
+    pub fn elements_by_path(&self, path: &str) -> Result<Vec<Record>, CacheError> {
+        self.exact_element_column("path", path)
+    }
+
+    /// Find all elements with an exact serialized semantic locator, retaining
+    /// ambiguity in stable element-ID order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or stored records
+    /// cannot be read or decoded.
+    pub fn elements_by_locator(&self, locator: &str) -> Result<Vec<Record>, CacheError> {
+        self.exact_element_column("locator", locator)
+    }
+
+    /// Return the primary containment parent stored with an indexed element.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `SQLite` error when the selected element cannot be read.
+    pub fn primary_parent_id(&self, element_id: &str) -> Result<Option<String>, CacheError> {
+        let Some(snapshot_id) = self.selected_snapshot_id()? else {
+            return Ok(None);
+        };
+        self.connection
+            .query_row(
+                "SELECT parent_id FROM elements WHERE snapshot_id = ?1 AND element_id = ?2",
+                params![snapshot_id, element_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(CacheError::from)
+    }
+
+    /// Search indexed path/name fields in a bounded page.
+    ///
+    /// The count and page are separate SQL queries. The page itself is ordered
+    /// identically to the canonical search projection: files first, then path,
+    /// then ID. Canonical summary and scaffold-tag fields are read from the
+    /// stored record JSON; annotation overlays remain caller-owned.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot, page, or stored record
+    /// cannot be read or decoded.
+    pub fn search_elements(
+        &self,
+        query: &str,
+        path_prefix: Option<&str>,
+        kinds: &[String],
+        offset: u64,
+        limit: u64,
+    ) -> Result<IndexPage<Record>, CacheError> {
+        let limit = limit.min(MAX_QUERY_PAGE_ROWS);
+        let snapshot_id = self.selected_snapshot_id()?.ok_or_else(|| {
+            CacheError::Unavailable("cannot query an unpopulated structural cache".into())
+        })?;
+        let (where_sql, values) =
+            indexed_search_predicate(&snapshot_id, query, path_prefix, kinds)?;
+        let count_sql = format!("SELECT COUNT(*) FROM elements WHERE {where_sql}");
+        let total_matches: i64 = self
+            .connection
+            .prepare(&count_sql)?
+            .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))?;
+        let page_sql = format!(
+            "SELECT record_json FROM elements WHERE {where_sql} ORDER BY (kind != 'file'), path, element_id LIMIT ? OFFSET ?"
+        );
+        let mut statement = self.connection.prepare(&page_sql)?;
+        let mut bind_values = values;
+        bind_values.push(limit.min(i64::MAX as u64).to_string());
+        bind_values.push(offset.min(i64::MAX as u64).to_string());
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(bind_values), |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let items = rows
+            .iter()
+            .map(|bytes| decode_indexed_record(bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let total_matches = nonnegative_count(total_matches, 0)?;
+        let next_offset = (offset.saturating_add(items.len() as u64) < total_matches)
+            .then(|| offset.saturating_add(items.len() as u64));
+        Ok(IndexPage {
+            items,
+            total_matches,
+            next_offset,
+        })
+    }
+
+    /// Return a bounded page of containment children for an element.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or page cannot be read.
+    pub fn children(
+        &self,
+        parent_id: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<IndexPage<Record>, CacheError> {
+        self.containment_page("source_id", parent_id, offset, limit)
+    }
+
+    /// Return a bounded page of containment parents for an element.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or page cannot be read.
+    pub fn parents(
+        &self,
+        child_id: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<IndexPage<Record>, CacheError> {
+        self.containment_page("target_id", child_id, offset, limit)
+    }
+
+    /// Return node and relationship counts grouped from the selected snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or grouped counts
+    /// cannot be read.
+    pub fn summary_counts(&self) -> Result<Option<IndexSummaryCounts>, CacheError> {
+        let Some(snapshot_id) = self.selected_snapshot_id()? else {
+            return Ok(None);
+        };
+        let (total_nodes, total_relationships): (i64, i64) = self.connection.query_row(
+            "SELECT element_count, relationship_count FROM snapshots WHERE snapshot_id = ?1",
+            params![snapshot_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut node_kinds = BTreeMap::new();
+        let mut statement = self.connection.prepare(
+            "SELECT kind, COUNT(*) FROM elements WHERE snapshot_id = ?1 GROUP BY kind ORDER BY kind",
+        )?;
+        for row in statement.query_map(params![snapshot_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (kind, count) = row?;
+            node_kinds.insert(kind, nonnegative_count(count, 1)?);
+        }
+        let mut languages = BTreeMap::new();
+        let mut statement = self.connection.prepare(
+            "SELECT json_extract(record_json, '$.language'), COUNT(*) FROM elements WHERE snapshot_id = ?1 AND json_extract(record_json, '$.language') IS NOT NULL AND json_extract(record_json, '$.language') != '' GROUP BY json_extract(record_json, '$.language') ORDER BY json_extract(record_json, '$.language')",
+        )?;
+        for row in statement.query_map(params![snapshot_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (language, count) = row?;
+            languages.insert(language, nonnegative_count(count, 1)?);
+        }
+        Ok(Some(IndexSummaryCounts {
+            total_nodes: nonnegative_count(total_nodes, 0)?,
+            total_relationships: nonnegative_count(total_relationships, 1)?,
+            node_kinds,
+            languages,
+        }))
+    }
+
+    fn exact_element_column(&self, column: &str, value: &str) -> Result<Vec<Record>, CacheError> {
+        let Some(snapshot_id) = self.selected_snapshot_id()? else {
+            return Ok(Vec::new());
+        };
+        // Column names are selected only by these two private call sites.
+        let sql = format!(
+            "SELECT record_json FROM elements WHERE snapshot_id = ?1 AND {column} = ?2 ORDER BY element_id"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement
+            .query_map(params![snapshot_id, value], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.iter()
+            .map(|bytes| decode_indexed_record(bytes))
+            .collect()
+    }
+
+    fn containment_page(
+        &self,
+        column: &str,
+        id: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<IndexPage<Record>, CacheError> {
+        let limit = limit.min(MAX_QUERY_PAGE_ROWS);
+        let snapshot_id = self.selected_snapshot_id()?.ok_or_else(|| {
+            CacheError::Unavailable("cannot query an unpopulated structural cache".into())
+        })?;
+        let sql = format!(
+            "SELECT record_json FROM relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment' ORDER BY ordinal, relationship_id LIMIT ?3 OFFSET ?4"
+        );
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment'"
+        );
+        let total: i64 =
+            self.connection
+                .query_row(&count_sql, params![snapshot_id, id], |row| row.get(0))?;
+        let mut statement = self.connection.prepare(&sql)?;
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = statement
+            .query_map(params![snapshot_id, id, sql_limit, sql_offset], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let items = rows
+            .iter()
+            .map(|bytes| decode_indexed_record(bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = nonnegative_count(total, 0)?;
+        let next_offset = (offset.saturating_add(items.len() as u64) < total)
+            .then(|| offset.saturating_add(items.len() as u64));
+        Ok(IndexPage {
+            items,
+            total_matches: total,
+            next_offset,
+        })
+    }
+
+    /// Build the exact key used to look up one source file's extraction facts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` when snapshot or source key material is malformed.
+    pub fn extraction_key(
+        &self,
+        input: &SnapshotInput,
+        source: &SourceInput,
+    ) -> Result<ExtractionKey, CacheError> {
+        ExtractionKey::from_snapshot_input(input, source)
+    }
+
+    /// Retrieve typed extraction facts for an exact key.
+    ///
+    /// A missing row is a normal cache miss. A row whose stored fields or
+    /// witness disagree with its primary key is corruption, not a miss: the
+    /// caller must re-extract rather than silently consume untrusted facts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Corrupt` when a stored row fails integrity checks, or `Sqlite` for
+    /// an underlying query failure.
+    pub fn lookup_extraction(
+        &self,
+        key: &ExtractionKey,
+    ) -> Result<Option<CachedExtraction>, CacheError> {
+        validate_key(key)?;
+        let extraction_key = key.digest();
+        let row = self
+            .connection
+            .query_row(
+                "SELECT relative_path, identity_id, language, content_witness, context_witness, extractor_version, config_witness, package_boundary_witness, facts_json, facts_content_witness, byte_count FROM extraction_cache WHERE extraction_key = ?1",
+                params![extraction_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Vec<u8>>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, i64>(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            relative_path,
+            identity_id,
+            language,
+            content_witness,
+            extraction_context_witness,
+            extractor_version,
+            config_witness,
+            package_boundary_witness,
+            facts_json,
+            facts_content_witness,
+            byte_count,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        if relative_path != key.relative_path
+            || identity_id != key.identity_id
+            || language != key.language
+            || content_witness != key.content_witness
+            || extraction_context_witness != key.context_witness
+            || extractor_version != key.extractor_version
+            || config_witness != key.config_witness
+            || package_boundary_witness != key.package_boundary_witness
+        {
+            return Err(CacheError::Corrupt(format!(
+                "extraction cache row {extraction_key:?} does not match its key"
+            )));
+        }
+        validate_cached_facts(&facts_json, &facts_content_witness, byte_count)?;
+        Ok(Some(CachedExtraction {
+            extraction_key,
+            key: key.clone(),
+            facts_json,
+            facts_content_witness,
+        }))
+    }
+
+    /// Store one reusable extraction result independently of snapshot publication.
+    ///
+    /// Snapshot refreshes use the same row format. This method exists so an
+    /// incremental extractor can persist a successful file result before the
+    /// later complete snapshot transaction, while canonical JSONL remains
+    /// untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for malformed facts or key material, and a typed
+    /// storage error when the row cannot be committed.
+    pub fn store_extraction(
+        &mut self,
+        key: &ExtractionKey,
+        facts_json: &[u8],
+    ) -> Result<(), CacheError> {
+        validate_key(key)?;
+        let facts_content_witness = validate_facts(facts_json)?;
+        let byte_count =
+            i64::try_from(facts_json.len()).map_err(|_| invalid("facts byte count overflow"))?;
+        let extraction_key = key.digest();
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO extraction_cache (extraction_key, relative_path, identity_id, language, content_witness, context_witness, extractor_version, config_witness, package_boundary_witness, facts_json, facts_content_witness, byte_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(extraction_key) DO UPDATE SET relative_path = excluded.relative_path, identity_id = excluded.identity_id, language = excluded.language, content_witness = excluded.content_witness, context_witness = excluded.context_witness, extractor_version = excluded.extractor_version, config_witness = excluded.config_witness, package_boundary_witness = excluded.package_boundary_witness, facts_json = excluded.facts_json, facts_content_witness = excluded.facts_content_witness, byte_count = excluded.byte_count",
+            params![
+                extraction_key,
+                key.relative_path,
+                key.identity_id,
+                key.language,
+                key.content_witness,
+                key.context_witness,
+                key.extractor_version,
+                key.config_witness,
+                key.package_boundary_witness,
+                facts_json,
+                facts_content_witness,
+                byte_count,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Transactionally stage and publish a complete derived snapshot.
     ///
     /// # Errors
@@ -411,6 +1058,56 @@ impl StructuralCache {
             Err(error) => Err(error),
         }
     }
+}
+
+fn decode_indexed_record(bytes: &[u8]) -> Result<Record, CacheError> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| CacheError::Corrupt(format!("indexed record JSON: {error}")))
+}
+
+fn indexed_search_predicate(
+    snapshot_id: &str,
+    query: &str,
+    path_prefix: Option<&str>,
+    kinds: &[String],
+) -> Result<(String, Vec<String>), CacheError> {
+    if query.trim().is_empty() {
+        return Err(invalid("indexed search query must not be empty"));
+    }
+    let mut predicates = vec!["snapshot_id = ?1".to_owned()];
+    let mut values = vec![snapshot_id.to_owned()];
+    let lower_query = format!("%{}%", escape_like(query.to_lowercase()));
+    predicates.push("(lower(path) LIKE ?2 ESCAPE '\\' OR lower(name) LIKE ?3 ESCAPE '\\' OR lower(COALESCE(json_extract(record_json, '$.summary'), '')) LIKE ?4 ESCAPE '\\' OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(record_json, '$.tags'), '[]')) WHERE lower(value) LIKE ?5 ESCAPE '\\'))".into());
+    values.extend([
+        lower_query.clone(),
+        lower_query.clone(),
+        lower_query.clone(),
+        lower_query,
+    ]);
+    predicates.push("kind != 'codebase'".into());
+    if let Some(path_prefix) = path_prefix.filter(|value| !value.is_empty()) {
+        let placeholder = values.len() + 1;
+        predicates.push(format!("path LIKE ?{placeholder} ESCAPE '\\'"));
+        values.push(format!("{}%", escape_like(path_prefix)));
+    }
+    if !kinds.is_empty() {
+        let placeholders = kinds
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!("?{}", values.len() + index + 1))
+            .collect::<Vec<_>>();
+        predicates.push(format!("kind IN ({})", placeholders.join(", ")));
+        values.extend(kinds.iter().cloned());
+    }
+    Ok((predicates.join(" AND "), values))
+}
+
+fn escape_like(value: impl AsRef<str>) -> String {
+    value
+        .as_ref()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 #[derive(Clone, Debug)]
@@ -657,31 +1354,23 @@ impl PreparedSnapshot {
             .source_inputs
             .iter()
             .cloned()
-            .map(|source| {
+            .map(|source| -> Result<SourceRow, CacheError> {
+                let key = ExtractionKey::from_snapshot_input(input, &source)?;
+                let mut normalized_source = source;
+                normalized_source
+                    .relative_path
+                    .clone_from(&key.relative_path);
                 let facts_witness = digest(
                     b"elements.structural-cache/extraction-facts/1\0",
-                    &[&source.facts_json],
+                    &[&normalized_source.facts_json],
                 );
-                let extraction_key = digest(
-                    b"elements.structural-cache/extraction-key/1\0",
-                    &[
-                        source.relative_path.as_bytes(),
-                        source.identity_id.as_deref().unwrap_or_default().as_bytes(),
-                        source.language.as_bytes(),
-                        source.content_witness.as_bytes(),
-                        source.context_witness.as_bytes(),
-                        source.extractor_version.as_bytes(),
-                        source.config_witness.as_bytes(),
-                        source.package_boundary_witness.as_bytes(),
-                    ],
-                );
-                SourceRow {
-                    input: source,
-                    extraction_key,
+                Ok(SourceRow {
+                    input: normalized_source,
+                    extraction_key: key.digest(),
                     facts_witness,
-                }
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, CacheError>>()?;
 
         let content_witness =
             content_witness(input, &source_rows, &element_rows, &relationship_rows);
@@ -918,24 +1607,13 @@ fn validate_input(input: &SnapshotInput) -> Result<(), CacheError> {
     {
         return Err(invalid("authority schema versions must not be empty"));
     }
+    let mut normalized_paths = BTreeSet::new();
     for source in &input.source_inputs {
-        if source.relative_path.is_empty()
-            || Path::new(&source.relative_path).is_absolute()
-            || Path::new(&source.relative_path)
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return Err(invalid("source relative_path must not be empty"));
-        }
-        for (name, witness) in [
-            ("content_witness", &source.content_witness),
-            ("context_witness", &source.context_witness),
-            ("config_witness", &source.config_witness),
-            ("package_boundary_witness", &source.package_boundary_witness),
-        ] {
-            ContentWitness::new(witness.clone()).map_err(|_| {
-                invalid(format!("source {name} must be a lowercase sha256 witness"))
-            })?;
+        let key = ExtractionKey::from_snapshot_input(input, source)?;
+        if !normalized_paths.insert(key.relative_path) {
+            return Err(invalid(
+                "source relative_path must be unique after normalization",
+            ));
         }
         if source.facts_json.len() > MAX_EXTRACTION_FACTS_BYTES {
             return Err(invalid(format!(
@@ -950,6 +1628,137 @@ fn validate_input(input: &SnapshotInput) -> Result<(), CacheError> {
             ))
         })?;
     }
+    Ok(())
+}
+
+fn validate_key_witnesses(input: &SnapshotInput, source: &SourceInput) -> Result<(), CacheError> {
+    for (name, witness) in [
+        ("registry_content_witness", &input.registry_content_witness),
+        (
+            "extractor_registry_witness",
+            &input.extractor_registry_witness,
+        ),
+        ("extractor_config_witness", &input.extractor_config_witness),
+        ("content_witness", &source.content_witness),
+        ("context_witness", &source.context_witness),
+        ("config_witness", &source.config_witness),
+        ("package_boundary_witness", &source.package_boundary_witness),
+    ] {
+        ContentWitness::new(witness.clone())
+            .map_err(|_| invalid(format!("{name} must be a lowercase sha256 witness")))?;
+    }
+    Ok(())
+}
+
+fn validate_key(key: &ExtractionKey) -> Result<(), CacheError> {
+    if key.project_id.trim().is_empty()
+        || key.scaffold_schema_version.trim().is_empty()
+        || key.observation_schema_version.trim().is_empty()
+        || key.language.trim().is_empty()
+        || key.extractor_version.trim().is_empty()
+    {
+        return Err(invalid("extraction key contains an empty required field"));
+    }
+    if key.identity_id.as_deref().is_some_and(str::is_empty) {
+        return Err(invalid(
+            "extraction key identity_id must not be empty when present",
+        ));
+    }
+    if normalize_relative_path(&key.relative_path)? != key.relative_path {
+        return Err(invalid("extraction key relative_path must be normalized"));
+    }
+    for (name, witness) in [
+        ("registry_content_witness", &key.registry_content_witness),
+        (
+            "extractor_registry_witness",
+            &key.extractor_registry_witness,
+        ),
+        ("extractor_config_witness", &key.extractor_config_witness),
+        ("content_witness", &key.content_witness),
+        ("context_witness", &key.context_witness),
+        ("config_witness", &key.config_witness),
+        ("package_boundary_witness", &key.package_boundary_witness),
+    ] {
+        ContentWitness::new(witness.clone())
+            .map_err(|_| invalid(format!("{name} must be a lowercase sha256 witness")))?;
+    }
+    Ok(())
+}
+
+fn normalize_relative_path(path: &str) -> Result<String, CacheError> {
+    let path = path.replace('\\', "/");
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with("//")
+        || path.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(invalid(
+            "source relative_path must be a normalized relative path",
+        ));
+    }
+    let mut components = Vec::new();
+    for component in Path::new(&path).components() {
+        match component {
+            std::path::Component::Normal(value) => {
+                let value = value
+                    .to_str()
+                    .ok_or_else(|| invalid("source relative_path must be valid UTF-8"))?;
+                if value.contains(':') {
+                    return Err(invalid("source relative_path must not contain a prefix"));
+                }
+                components.push(value);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(invalid(
+                    "source relative_path must not contain parent or root components",
+                ));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(invalid("source relative_path must not be empty"));
+    }
+    Ok(components.join("/"))
+}
+
+fn validate_facts(facts_json: &[u8]) -> Result<String, CacheError> {
+    if facts_json.len() > MAX_EXTRACTION_FACTS_BYTES {
+        return Err(invalid(format!(
+            "extraction facts exceed {MAX_EXTRACTION_FACTS_BYTES} bytes"
+        )));
+    }
+    serde_json::from_slice::<serde_json::Value>(facts_json)
+        .map_err(|error| invalid(format!("extraction facts JSON: {error}")))?;
+    Ok(digest(
+        b"elements.structural-cache/extraction-facts/1\0",
+        &[facts_json],
+    ))
+}
+
+fn validate_cached_facts(
+    facts_json: &[u8],
+    facts_content_witness: &str,
+    byte_count: i64,
+) -> Result<(), CacheError> {
+    let expected_byte_count = i64::try_from(facts_json.len())
+        .map_err(|_| CacheError::Corrupt("cached facts byte count overflow".into()))?;
+    if byte_count < 0 || byte_count != expected_byte_count {
+        return Err(CacheError::Corrupt(
+            "cached facts byte count does not match facts_json".into(),
+        ));
+    }
+    let expected_witness = validate_facts(facts_json)
+        .map_err(|error| CacheError::Corrupt(format!("cached extraction facts: {error}")))?;
+    if facts_content_witness != expected_witness {
+        return Err(CacheError::Corrupt(
+            "cached facts content witness does not match facts_json".into(),
+        ));
+    }
+    ContentWitness::new(facts_content_witness.to_owned())
+        .map_err(|_| CacheError::Corrupt("cached facts content witness is invalid".into()))?;
     Ok(())
 }
 
@@ -1417,6 +2226,14 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    type Mutation = (&'static str, fn(&mut ExtractionKey));
+    type InvalidationCase = (
+        &'static str,
+        fn(&mut ExtractionKey),
+        InvalidationScope,
+        InvalidationReason,
+    );
+
     fn witness(fill: char) -> String {
         format!("sha256:{}", fill.to_string().repeat(64))
     }
@@ -1629,5 +2446,194 @@ mod tests {
         assert!(!exact.contains("SCAN elements"));
         assert!(!hierarchy.contains("SCAN elements"));
         assert!(!frontier.contains("SCAN relationships"));
+    }
+
+    #[test]
+    fn exact_extraction_key_round_trips_typed_facts() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("cache.sqlite3");
+        let input = input("one");
+        let mut cache = StructuralCache::open(&path).unwrap();
+        cache.refresh(&input).unwrap();
+
+        let key = cache
+            .extraction_key(&input, &input.source_inputs[0])
+            .unwrap();
+        let cached = cache.lookup_extraction(&key).unwrap().unwrap();
+        assert_eq!(cached.extraction_key, key.digest());
+        assert_eq!(cached.key, key);
+        assert_eq!(cached.facts_json, br#"{"facts":[]}"#);
+        assert_eq!(
+            cached.facts_content_witness,
+            digest(
+                b"elements.structural-cache/extraction-facts/1\0",
+                &[br#"{"facts":[]}"#]
+            )
+        );
+    }
+
+    #[test]
+    fn unchanged_files_hit_while_file_and_package_changes_miss_only_their_scope() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("cache.sqlite3");
+        let mut input = input("one");
+        let mut second = source("pkg-b/src/two.rs");
+        second.package_boundary_witness = witness('e');
+        input.source_inputs.push(second);
+        let mut cache = StructuralCache::open(&path).unwrap();
+        cache.refresh(&input).unwrap();
+
+        let first_key = cache
+            .extraction_key(&input, &input.source_inputs[0])
+            .unwrap();
+        let second_key = cache
+            .extraction_key(&input, &input.source_inputs[1])
+            .unwrap();
+        assert!(cache.lookup_extraction(&first_key).unwrap().is_some());
+        assert!(cache.lookup_extraction(&second_key).unwrap().is_some());
+
+        let mut changed_file = first_key.clone();
+        changed_file.content_witness = witness('f');
+        assert!(cache.lookup_extraction(&changed_file).unwrap().is_none());
+        assert!(cache.lookup_extraction(&second_key).unwrap().is_some());
+
+        let mut changed_package = first_key.clone();
+        changed_package.package_boundary_witness = witness('b');
+        assert!(cache.lookup_extraction(&changed_package).unwrap().is_none());
+        assert_eq!(
+            changed_package.invalidation_against(&first_key),
+            ExtractionInvalidation {
+                scope: InvalidationScope::Package,
+                reason: InvalidationReason::DependencyContextChanged,
+            }
+        );
+    }
+
+    #[test]
+    fn every_key_input_change_is_an_exact_miss_and_global_changes_are_snapshot_scoped() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("cache.sqlite3");
+        let input = input("one");
+        let mut cache = StructuralCache::open(&path).unwrap();
+        cache.refresh(&input).unwrap();
+        let base = cache
+            .extraction_key(&input, &input.source_inputs[0])
+            .unwrap();
+
+        let mutations: [Mutation; 14] = [
+            ("project", |key| key.project_id.push_str("-new")),
+            ("registry", |key| {
+                key.registry_content_witness = witness('7');
+            }),
+            ("extractor registry", |key| {
+                key.extractor_registry_witness = witness('7');
+            }),
+            ("extractor config", |key| {
+                key.extractor_config_witness = witness('7');
+            }),
+            ("scaffold schema", |key| {
+                key.scaffold_schema_version.push_str("-new");
+            }),
+            ("observation schema", |key| {
+                key.observation_schema_version.push_str("-new");
+            }),
+            ("path", |key| key.relative_path = "src/other.rs".into()),
+            ("identity", |key| {
+                key.identity_id = Some("element:other".into());
+            }),
+            ("language", |key| key.language = "python".into()),
+            ("content", |key| key.content_witness = witness('7')),
+            ("context", |key| key.context_witness = witness('7')),
+            ("extractor version", |key| {
+                key.extractor_version.push_str("-new");
+            }),
+            ("file config", |key| key.config_witness = witness('7')),
+            ("package boundary", |key| {
+                key.package_boundary_witness = witness('7');
+            }),
+        ];
+        for (name, mutate) in mutations {
+            let mut candidate = base.clone();
+            mutate(&mut candidate);
+            assert!(
+                cache.lookup_extraction(&candidate).unwrap().is_none(),
+                "{name} change unexpectedly hit"
+            );
+        }
+    }
+
+    #[test]
+    fn invalidation_classifier_is_table_driven_and_conservative() {
+        let input = input("one");
+        let base = ExtractionKey::from_snapshot_input(&input, &input.source_inputs[0]).unwrap();
+        let cases: [InvalidationCase; 4] = [
+            (
+                "content",
+                |key| key.content_witness = witness('8'),
+                InvalidationScope::File,
+                InvalidationReason::ContentChanged,
+            ),
+            (
+                "extractor",
+                |key| key.extractor_version.push_str("-new"),
+                InvalidationScope::File,
+                InvalidationReason::ExtractorVersionChanged,
+            ),
+            (
+                "package",
+                |key| key.package_boundary_witness = witness('8'),
+                InvalidationScope::Package,
+                InvalidationReason::DependencyContextChanged,
+            ),
+            (
+                "global",
+                |key| key.registry_content_witness = witness('8'),
+                InvalidationScope::Snapshot,
+                InvalidationReason::GlobalInputChanged,
+            ),
+        ];
+        assert_eq!(
+            base.invalidation_against(&base),
+            ExtractionInvalidation {
+                scope: InvalidationScope::None,
+                reason: InvalidationReason::Unchanged,
+            }
+        );
+        for (name, mutate, scope, reason) in cases {
+            let mut candidate = base.clone();
+            mutate(&mut candidate);
+            assert_eq!(
+                candidate.invalidation_against(&base),
+                ExtractionInvalidation { scope, reason },
+                "{name} invalidation classification"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_extraction_rejects_tampered_facts() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("cache.sqlite3");
+        let input = input("one");
+        let mut cache = StructuralCache::open(&path).unwrap();
+        let key = cache
+            .extraction_key(&input, &input.source_inputs[0])
+            .unwrap();
+        cache
+            .store_extraction(&key, br#"{"facts":["cached"]}"#)
+            .unwrap();
+        let facts_witness = digest(
+            b"elements.structural-cache/extraction-facts/1\0",
+            &[br#"{"facts":["cached"]}"#],
+        );
+        cache
+            .connection
+            .execute(
+                "UPDATE extraction_cache SET facts_content_witness = ?1",
+                params![facts_witness.replace('a', "b")],
+            )
+            .unwrap();
+        let error = cache.lookup_extraction(&key).unwrap_err();
+        assert_eq!(error.kind(), CacheErrorKind::Corrupt);
     }
 }

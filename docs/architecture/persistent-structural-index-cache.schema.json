@@ -19,6 +19,23 @@
     "hash": "sha256",
     "source_content_witness_domain": "elements.structural-cache/source/1\\0",
     "snapshot_id_domain": "elements.structural-cache/snapshot/1\\0",
+    "extraction_key_domain": "elements.structural-cache/extraction-key/2\\0",
+    "extraction_key_components": [
+      "project_id",
+      "registry_content_witness",
+      "extractor_registry_witness",
+      "extractor_config_witness",
+      "scaffold_schema_version",
+      "observation_schema_version",
+      "normalized_relative_path",
+      "identity_id",
+      "language",
+      "content_witness",
+      "context_witness",
+      "extractor_version",
+      "config_witness",
+      "package_boundary_witness"
+    ],
     "selected_snapshot_key": ["snapshot_id", "content_witness"],
     "continuation_binding": ["operation_id", "request_digest", "snapshot_id", "content_witness"]
   },
