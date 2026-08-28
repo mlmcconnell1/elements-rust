@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://elements-rust.dev/schema/persistent-structural-cache/1.0",
+  "title": "Elements persistent structural cache contract",
+  "schema_version": "elements.structural_cache/1.0",
+  "artifact": {
+    "relative_path": ".elements/elements.structural.sqlite3",
+    "sidecars": ["-wal", "-shm"],
+    "authority": "derived_disposable",
+    "canonical_interchange": false
+  },
+  "authority_inputs": [
+    ".elements/elements.project.json",
+    ".elements/elements.registry.jsonl",
+    ".elements/elements.scaffold.jsonl",
+    ".elements/elements.observations.jsonl"
+  ],
+  "identity": {
+    "hash": "sha256",
+    "source_content_witness_domain": "elements.structural-cache/source/1\\0",
+    "snapshot_id_domain": "elements.structural-cache/snapshot/1\\0",
+    "selected_snapshot_key": ["snapshot_id", "content_witness"],
+    "continuation_binding": ["operation_id", "request_digest", "snapshot_id", "content_witness"]
+  },
+  "sqlite": {
+    "application_id": "0x454C5253",
+    "user_version": 1,
+    "journal_mode": "WAL",
+    "synchronous": "FULL",
+    "busy_timeout_ms": 5000,
+    "minimum_version": "3.51.3",
+    "recommended_rust_binding": "rusqlite 0.40.x with bundled feature"
+  },
+  "tables": [
+    {
+      "name": "cache_meta",
+      "purpose": "schema, producer, authority witnesses, bounds, and selected snapshot metadata",
+      "primary_key": ["key"],
+      "columns": [
+        ["key", "TEXT", "NOT NULL"],
+        ["value_kind", "TEXT", "NOT NULL"],
+        ["value", "TEXT", "NOT NULL"]
+      ],
+      "required_keys": ["schema_version", "application_id", "producer_version", "sqlite_version", "project_id", "extractor_registry_witness", "selected_snapshot_id"]
+    },
+    {
+      "name": "snapshots",
+      "purpose": "immutable staged and published snapshot witnesses",
+      "primary_key": ["snapshot_id"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL"],
+        ["project_id", "TEXT", "NOT NULL"],
+        ["source_content_witness", "TEXT", "NOT NULL"],
+        ["registry_content_witness", "TEXT", "NOT NULL"],
+        ["scaffold_content_witness", "TEXT", "NOT NULL"],
+        ["observation_content_witness", "TEXT", "NOT NULL"],
+        ["extractor_config_witness", "TEXT", "NOT NULL"],
+        ["content_witness", "TEXT", "NOT NULL"],
+        ["element_count", "INTEGER", "NOT NULL"],
+        ["relationship_count", "INTEGER", "NOT NULL"],
+        ["source_input_count", "INTEGER", "NOT NULL"]
+      ],
+      "checks": ["element_count >= 0", "relationship_count >= 0", "source_input_count >= 0"]
+    },
+    {
+      "name": "selected_snapshot",
+      "purpose": "the single atomically visible snapshot",
+      "primary_key": ["slot"],
+      "columns": [
+        ["slot", "INTEGER", "NOT NULL"],
+        ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
+        ["content_witness", "TEXT", "NOT NULL"]
+      ],
+      "checks": ["slot = 1"]
+    },
+    {
+      "name": "source_inputs",
+      "purpose": "complete source walk and per-file invalidation inputs for one snapshot",
+      "primary_key": ["snapshot_id", "relative_path"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
+        ["relative_path", "TEXT", "NOT NULL"],
+        ["identity_id", "TEXT", "NULL"],
+        ["language", "TEXT", "NOT NULL"],
+        ["content_witness", "TEXT", "NOT NULL"],
+        ["context_witness", "TEXT", "NOT NULL"],
+        ["extractor_version", "TEXT", "NOT NULL"],
+        ["config_witness", "TEXT", "NOT NULL"],
+        ["package_boundary_witness", "TEXT", "NOT NULL"],
+        ["extraction_key", "TEXT", "NOT NULL"],
+        ["byte_count", "INTEGER", "NOT NULL"]
+      ],
+      "checks": ["relative_path <> ''", "byte_count >= 0"]
+    },
+    {
+      "name": "extraction_cache",
+      "purpose": "reusable typed per-file extraction facts",
+      "primary_key": ["extraction_key"],
+      "columns": [
+        ["extraction_key", "TEXT", "NOT NULL"],
+        ["relative_path", "TEXT", "NOT NULL"],
+        ["identity_id", "TEXT", "NULL"],
+        ["language", "TEXT", "NOT NULL"],
+        ["content_witness", "TEXT", "NOT NULL"],
+        ["context_witness", "TEXT", "NOT NULL"],
+        ["extractor_version", "TEXT", "NOT NULL"],
+        ["config_witness", "TEXT", "NOT NULL"],
+        ["package_boundary_witness", "TEXT", "NOT NULL"],
+        ["facts_json", "BLOB", "NOT NULL"],
+        ["facts_content_witness", "TEXT", "NOT NULL"],
+        ["byte_count", "INTEGER", "NOT NULL"]
+      ],
+      "checks": ["byte_count >= 0"]
+    },
+    {
+      "name": "elements",
+      "purpose": "indexed observed element projection and lossless record bytes",
+      "primary_key": ["snapshot_id", "element_id"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
+        ["element_id", "TEXT", "NOT NULL"],
+        ["kind", "TEXT", "NOT NULL"],
+        ["name", "TEXT", "NOT NULL"],
+        ["parent_id", "TEXT", "NULL"],
+        ["locator", "TEXT", "NOT NULL"],
+        ["path", "TEXT", "NULL"],
+        ["source_content_witness", "TEXT", "NOT NULL"],
+        ["record_content_witness", "TEXT", "NOT NULL"],
+        ["record_json", "BLOB", "NOT NULL"]
+      ],
+      "indexes": ["idx_elements_parent_name(snapshot_id, parent_id, name, element_id)", "idx_elements_kind_name(snapshot_id, kind, name)", "idx_elements_path(snapshot_id, path)"]
+    },
+    {
+      "name": "relationships",
+      "purpose": "indexed observed relationship projection and lossless record bytes",
+      "primary_key": ["snapshot_id", "relationship_id"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
+        ["relationship_id", "TEXT", "NOT NULL"],
+        ["relationship_type", "TEXT", "NOT NULL"],
+        ["source_id", "TEXT", "NOT NULL"],
+        ["target_id", "TEXT", "NOT NULL"],
+        ["source_resolved", "INTEGER", "NOT NULL"],
+        ["target_resolved", "INTEGER", "NOT NULL"],
+        ["ordinal", "INTEGER", "NOT NULL"],
+        ["record_content_witness", "TEXT", "NOT NULL"],
+        ["record_json", "BLOB", "NOT NULL"]
+      ],
+      "foreign_keys": [],
+      "checks": ["source_resolved IN (0, 1)", "target_resolved IN (0, 1)"],
+      "indexes": ["idx_relationships_source(snapshot_id, source_id, relationship_type, target_id)", "idx_relationships_target(snapshot_id, target_id, relationship_type, source_id)"]
+    },
+    {
+      "name": "locators",
+      "purpose": "exact locator-to-element lookup",
+      "primary_key": ["snapshot_id", "locator", "locator_kind"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
+        ["locator", "TEXT", "NOT NULL"],
+        ["locator_kind", "TEXT", "NOT NULL"],
+        ["element_id", "TEXT", "NOT NULL"]
+      ],
+      "foreign_keys": ["(snapshot_id, element_id) REFERENCES elements(snapshot_id, element_id)"],
+      "indexes": ["idx_locators_element(snapshot_id, element_id)"]
+    },
+    {
+      "name": "paths",
+      "purpose": "exact normalized path lookup, including aliases where retained",
+      "primary_key": ["snapshot_id", "path", "path_kind"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
+        ["path", "TEXT", "NOT NULL"],
+        ["path_kind", "TEXT", "NOT NULL"],
+        ["element_id", "TEXT", "NOT NULL"]
+      ],
+      "foreign_keys": ["(snapshot_id, element_id) REFERENCES elements(snapshot_id, element_id)"],
+      "indexes": ["idx_paths_element(snapshot_id, element_id)"]
+    },
+    {
+      "name": "adjacency",
+      "purpose": "bounded forward and reverse graph frontier traversal",
+      "primary_key": ["snapshot_id", "direction", "source_id", "ordinal", "relationship_id", "target_id"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
+        ["direction", "TEXT", "NOT NULL"],
+        ["source_id", "TEXT", "NOT NULL"],
+        ["target_id", "TEXT", "NOT NULL"],
+        ["relationship_id", "TEXT", "NOT NULL"],
+        ["ordinal", "INTEGER", "NOT NULL"]
+      ],
+      "foreign_keys": ["(snapshot_id, relationship_id) REFERENCES relationships(snapshot_id, relationship_id)"],
+      "checks": ["direction IN ('forward', 'reverse')", "adjacency contains only relationships with both endpoints resolved"],
+      "indexes": ["idx_adjacency_forward(snapshot_id, direction, source_id, ordinal, target_id)", "idx_adjacency_target(snapshot_id, direction, target_id, ordinal, source_id)"]
+    }
+  ],
+  "limits": {
+    "max_cache_bytes": 4294967296,
+    "max_extraction_facts_bytes": 8388608,
+    "max_elements_per_snapshot": 10000000,
+    "max_relationships_per_snapshot": 20000000,
+    "max_query_page_rows": 256,
+    "max_query_page_bytes": 1048576,
+    "max_graph_frontier": 100000,
+    "sqlite_page_cache_bytes": 67108864
+  },
+  "recovery_states": ["missing_rebuild", "cache_incompatible", "cache_corrupt", "rolled_back_candidate", "cache_unavailable"],
+  "global_invalidators": ["project_identity", "source_walk_policy", "extractor_registry", "extractor_configuration", "package_or_workspace_manifest", "registry_witness", "schema_version"]
+}

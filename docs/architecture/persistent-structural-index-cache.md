@@ -1,0 +1,248 @@
+# Persistent structural index and cache
+
+Status: reviewed design for `elements-rust-persistent-structural-index-cache-oemk.1`.
+The design is additive: it does not change a command, the current JSONL
+formats, or the authority of any existing artifact. The machine-readable table
+and bound inventory is in [`persistent-structural-index-cache.schema.json`](persistent-structural-index-cache.schema.json).
+
+## Boundary and ownership
+
+The database is a disposable, derived read model. It is never an authority and
+must never be used to reconstruct authored intent, identity history, or change
+history without validating the canonical inputs first.
+
+| Concern | Authority/input | Cache treatment |
+| --- | --- | --- |
+| Project identity and authored architecture | `.elements/elements.project.json`, `.elements/elements.v6.jsonl`, native working-intent and planned-correspondence stores | Read and witness; never write |
+| Persistent element identity and rename aliases | `.elements/elements.registry.jsonl` | Read and witness; registry remains canonical |
+| Current observed structure | `.elements/elements.scaffold.jsonl`, `.elements/elements.observations.jsonl` | Parse, index, and re-export deterministically |
+| Append-only provenance and evidence | `.elements/elements.changes.jsonl` and retained checkpoint/history artifacts | Out of scope for the cache |
+| Indexed structural queries | None | Derived rows only |
+
+The cache is `.elements/elements.structural.sqlite3`. SQLite may create
+`elements.structural.sqlite3-wal` and `elements.structural.sqlite3-shm` beside
+it; these files are one cache and must be copied or quarantined together. The
+cache is not a required interchange artifact and should be ignored by a future
+project-level generated-artifact policy. The source walker must continue to
+exclude the `.elements` directory, so the cache cannot become an input to its
+own scaffold.
+
+The implementation in the next beads must add the cache to the storage-role
+manifest as a derived, non-canonical artifact. This design deliberately does
+not alter that manifest or route production queries.
+
+## Identity, selection, and invalidation
+
+There are three distinct witnesses:
+
+* `source_content_witness` is the domain-separated SHA-256 witness over the
+  sorted repository-relative source inputs and their bytes.
+* `snapshot_id` is a stable ID for the complete indexed view. It is derived
+  from the project ID, source witness, registry witness, extractor/config
+  witnesses, and all relevant schema versions; timestamps and absolute paths
+  are excluded.
+* `content_witness` is the canonical witness of the selected snapshot rows and
+  is checked after rebuild/import.
+
+The source snapshot must include the selected relative path, file content
+witness, language, extractor version, extractor/config witness, and applicable
+package/build-boundary witness. The identity registry witness and the exact
+scaffold/observation schema versions are inputs too. A cache hit is therefore
+an exact-key hit, not a heuristic based on mtime or file size.
+
+The current selection is one row in `selected_snapshot`; all query reads begin
+with that row and carry its `(snapshot_id, content_witness)`. A refresh stages a
+new snapshot under a new ID and changes selection only in the same commit after
+all rows and witnesses validate. A continuation token must contain the
+operation ID, normalized request digest, snapshot ID, and content witness;
+tokens from another operation, request, or snapshot are stale-state errors.
+
+Per-file extraction reuse is conservative:
+
+* A content, normalized-path/identity, language, extractor-version,
+  configuration, package/build-boundary, project, or registry-input change is a
+  miss for that file.
+* A deletion removes the file's snapshot mapping and triggers relationship
+  re-resolution. A rename may reuse the registry identity, but it still
+  re-extracts under the new path unless the complete extraction key matches.
+* A workspace/package manifest, source-walk policy, extractor registry, schema,
+  or project identity change is a documented global invalidator. If dependency
+  context cannot be localized, invalidate the affected package (or the whole
+  snapshot when the package boundary is uncertain).
+* A changed file can invalidate relationships outside that file; final
+  relationship resolution is deterministic over the complete staged set.
+
+## SQLite choice and connection policy
+
+Use `rusqlite` with its `bundled` feature in the implementation bead, pinned in
+`Cargo.lock` after checking the workspace MSRV. The current upstream release
+line is `rusqlite` 0.40.x and its bundled feature supplies SQLite 3.53.x. This
+avoids an unreviewed system SQLite version and provides the SQLite API needed
+here without introducing an async runtime, ORM, or a second query model. Do
+not add `sqlx`, Diesel, sled, or a server database for this local derived
+store. The implementation must assert at startup/test time that the bundled
+SQLite is at least 3.51.3, the first release containing the March 2026 WAL
+reset fix.
+
+SQLite's official documentation supports this choice: WAL permits readers and
+the single writer to proceed concurrently, while all connections must be on
+the same host and only one writer exists ([WAL overview](https://www.sqlite.org/wal.html));
+read transactions observe one stable end mark ([WAL concurrency](https://www.sqlite.org/wal.html#concurrency));
+and explicit transaction modes define when a write lock is acquired
+([transactions](https://www.sqlite.org/lang_transaction.html)). The cache is
+therefore local-worktree only, with a bounded busy timeout and one writer
+transaction at a time. The SQLite documentation also records the WAL-reset
+corruption fix in 3.51.3 and later ([WAL-reset bug](https://www.sqlite.org/wal.html#the_wal_reset_bug)).
+
+On open, execute and verify:
+
+```sql
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;
+PRAGMA busy_timeout = 5000;
+PRAGMA application_id = 0x454C5253; -- "ELRS"
+```
+
+If WAL cannot be enabled (for example, a network filesystem), return a typed
+`cache_unavailable` result and use the existing JSONL path; never silently
+serve a partial index. Checkpoint at refresh completion and before a deliberate
+cache copy. Keep `-wal` and `-shm` with the database. A long-lived reader must
+be bounded so it cannot starve checkpoints indefinitely.
+
+## Schema and indexes
+
+The schema version is `elements.structural_cache/1.0`; `PRAGMA user_version`
+and `cache_meta.schema_version` must agree. The complete column/index inventory
+is machine-readable in the companion schema file. The tables have these roles:
+
+* `cache_meta` stores schema/application IDs, producer and SQLite versions,
+  project ID, extractor/config witnesses, canonical input witnesses, bounds,
+  and the selected snapshot ID. Values are typed by `value_kind`; unknown or
+  missing required keys make the cache incompatible.
+* `snapshots` stores one immutable candidate per refresh, including source,
+  registry, scaffold, observation, extractor, and row/content witnesses. A
+  candidate is not visible until selected.
+* `selected_snapshot` contains exactly one row and is the atomic manifest
+  selection. It references `snapshots(snapshot_id)`.
+* `source_inputs` records every walked input and its content/context witnesses,
+  normalized path, language, package boundary, and the reusable extraction key.
+* `extraction_cache` stores typed per-file extraction facts as canonical JSON
+  bytes plus their witness. It is keyed by the complete extraction key and is
+  safe to discard and regenerate.
+* `elements` stores the indexed observed element projection, including the
+  original record bytes, source witness, locator, path, kind, and optional
+  parent identity.
+* `relationships` stores the original relationship record and its endpoints,
+  type, ordinal, resolution flags, and witness. Endpoint IDs intentionally do
+  not have foreign keys: the current model retains dangling relationships for
+  diagnostics even though the graph projection omits them.
+* `locators` and `paths` provide separate exact lookup indexes, allowing a
+  future query to avoid loading element rows that do not match.
+* `adjacency` stores forward and reverse edges with a stable ordinal only for
+  relationships whose two endpoints resolve in the same snapshot. It is
+  deliberately explicit even though it can be derived from relationships so
+  frontier queries do not materialize the complete graph.
+
+Every snapshot-scoped primary key begins with `snapshot_id`. Foreign keys use
+`ON DELETE CASCADE` only inside the disposable cache. Canonical JSON is stored
+for lossless diagnostics/rebuild parity, but indexed columns are the only query
+surface; JSON expressions are not part of the contract.
+
+Representative plans (the implementation must assert the relevant index is
+used with `EXPLAIN QUERY PLAN`):
+
+```sql
+-- exact node: PRIMARY KEY (snapshot_id, element_id)
+SELECT record_json FROM elements
+ WHERE snapshot_id = ?1 AND element_id = ?2;
+
+-- hierarchy page: idx_elements_parent_name covers the bounded order
+SELECT element_id, name, kind FROM elements
+ WHERE snapshot_id = ?1 AND parent_id = ?2
+ ORDER BY name, element_id LIMIT ?3;
+
+-- forward impact frontier: idx_adjacency_forward covers the walk
+SELECT target_id, relationship_id, ordinal FROM adjacency
+ WHERE snapshot_id = ?1 AND direction = 'forward' AND source_id = ?2
+ ORDER BY ordinal, target_id LIMIT ?3;
+
+-- locator lookup: UNIQUE (snapshot_id, locator, locator_kind)
+SELECT element_id FROM locators
+ WHERE snapshot_id = ?1 AND locator = ?2 AND locator_kind = ?3;
+```
+
+The query layer must page by explicit limits and byte budgets. It must not
+clone a complete `ArchitectureModel` or graph for an indexed request. Global
+counts are allowed to scan indexed rows within a read transaction and must
+report truncation when a configured budget is reached.
+
+## Refresh, rebuild, export, and recovery
+
+Canonical artifact writes and cache publication are separate durability
+boundaries. The refresh order is:
+
+1. Read and validate the canonical project, registry, scaffold, and observation
+   JSONL. Invalid canonical input is an error; it never gets replaced by cache
+   content.
+2. Compute all input witnesses and the candidate `snapshot_id`.
+3. Open a write connection and `BEGIN IMMEDIATE`. Stage source inputs,
+   reusable extraction rows, elements, relationships, locators, paths, and
+   adjacency for the candidate ID. Validate endpoint identities, counts,
+   deterministic ordering, endpoint resolution flags, and the candidate
+   content witness. Preserve dangling relationship rows; do not add them to
+   adjacency.
+4. Upsert `cache_meta`, replace the single `selected_snapshot` row, commit, and
+   checkpoint. Until commit, readers continue to see the previous selected
+   snapshot.
+
+The cache never writes the canonical JSONL. Deterministic rebuild reads the
+canonical streams in their documented order, sorts each indexed collection by
+the stable keys in the schema, and emits the same row witnesses every time.
+A diagnostic JSONL export is explicitly non-authoritative and includes the
+selected snapshot witnesses; importing it requires revalidation against the
+canonical input witnesses.
+
+Recovery is typed and lossless with respect to authority:
+
+* Missing cache: create a new database and rebuild.
+* Schema/application/SQLite incompatibility: report `cache_incompatible` and
+  stage a new database; preserve the old file for explicit quarantine/cleanup.
+* `PRAGMA integrity_check` failure, malformed metadata, or witness mismatch:
+  report `cache_corrupt`, retain the bytes for diagnostics, and rebuild from
+  canonical JSONL.
+* Interrupted staging or process crash: SQLite rolls back the uncommitted
+  candidate; select the last complete snapshot after integrity and witness
+  checks. If none remains, rebuild.
+* Disk-full, lock timeout, or checkpoint failure: leave the previous selection
+  untouched, return a typed cache error, and continue to offer the existing
+  JSONL/fallback path.
+
+No recovery path deletes or mutates an authoritative artifact. Cache cleanup is
+an explicit later operation, not an implicit side effect of opening or reading.
+
+## Resource bounds and observability
+
+Initial defaults are intentionally explicit and configurable: 4 GiB maximum
+cache file size, 8 MiB maximum serialized extraction-facts value, 10 million
+elements and 20 million relationships per snapshot, 256 rows and 1 MiB per
+query page, 100,000 frontier entries per graph request, and a 64 MiB SQLite
+page-cache target. A request exceeding a bound returns the existing typed
+limit/truncation shape; it does not allocate an unbounded result. The test
+suite must exercise these limits with synthetic data rather than commit a huge
+fixture.
+
+Record cache hit/miss counts by invalidation reason, rows staged, bytes read,
+refresh duration, selected snapshot witness, WAL/checkpoint outcome, and
+fallback reason. Timings are diagnostics, not identity. Scale evidence must
+report cold rebuild, warm open, unchanged refresh, one-file delta, package
+invalidation, corruption recovery, and peak memory without making
+machine-independent timing claims.
+
+## Explicit non-goals for this bead
+
+This design does not add a dependency, create the database, change the storage
+manifest, route any command, implement incremental extraction, or define new
+wire response fields. Do not route production queries from this bead. Those are
+separate beads and must consume this contract without weakening the authority,
+witness, ordering, or recovery rules above.
