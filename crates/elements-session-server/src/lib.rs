@@ -142,6 +142,13 @@ fn canonical_session_operation(
         .then_some(operation)
 }
 
+fn session_operation(name: &str) -> Option<&'static operation_registry::OperationDescriptor> {
+    canonical_session_operation(name).or_else(|| {
+        operation_registry::compatibility_alias(Transport::Session, name)
+            .map(|(operation, _)| operation)
+    })
+}
+
 fn canonical_session_dispatch_method(name: &str) -> Option<&'static str> {
     canonical_session_operation(name).and_then(|operation| canonical_session_dispatch(operation.id))
 }
@@ -271,6 +278,34 @@ pub fn write_frame<W: Write>(writer: &mut W, message: &Message) -> io::Result<()
     write!(writer, "Content-Length: {}\r\n\r\n", payload.len())?;
     writer.write_all(&payload)?;
     writer.flush()
+}
+
+fn enforce_session_operation_input_bound(message: &Message, method_name: &str) -> io::Result<()> {
+    let Some(operation) = session_operation(method_name) else {
+        return Ok(());
+    };
+    let Some(params) = message.params.as_ref() else {
+        return Ok(());
+    };
+    let observed_bytes = serde_json::to_vec(params).map_err(io::Error::other)?.len();
+    let maximum_bytes = operation.bounds.maximum_input_bytes;
+    if observed_bytes <= maximum_bytes {
+        return Ok(());
+    }
+    Err(machine_io(
+        MachineError::new(
+            elements_app::ErrorKind::InvalidInput,
+            "input exceeds the maximum byte limit",
+            false,
+        )
+        .with_detail(
+            "error_code",
+            operation_registry::REQUEST_LIMIT_CONTRACT.oversize_error_code,
+        )
+        .with_detail("maximum_bytes", maximum_bytes.to_string())
+        .with_detail("observed_bytes", observed_bytes.to_string())
+        .with_detail("operation", operation.id.as_str()),
+    ))
 }
 
 fn storage_role_diagnostics() -> Vec<protocol::Diagnostic> {
@@ -828,6 +863,7 @@ impl<W: Write, P: Write> Server<W, P> {
             )?;
             return Ok(false);
         }
+        enforce_session_operation_input_bound(&message, name)?;
         let request_id = message.id.clone();
         match dispatch_name {
             method::OPEN => self.open(message)?,
@@ -4139,6 +4175,10 @@ mod tests {
         );
     }
 
+    fn oversized_params(maximum_bytes: usize) -> Value {
+        json!({"padding": "x".repeat(maximum_bytes)})
+    }
+
     fn initialize_request(id: i64) -> Message {
         request(
             id,
@@ -6281,6 +6321,127 @@ mod tests {
                 capability.canonical_transport
             );
         }
+    }
+
+    #[test]
+    fn oversized_operation_body_is_framed_and_does_not_poison_the_session() {
+        let params = oversized_params(operation_registry::MAX_OPERATION_INPUT_BYTES);
+        let observed_bytes = serde_json::to_vec(&params).unwrap().len();
+        let output = replies(&[
+            initialize_request(1),
+            request(2, canonical_method::STRUCTURAL_SUMMARY, params),
+            request(3, method::SHUTDOWN, json!({})),
+        ]);
+        let rejected = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(2)))
+            .unwrap();
+        let error = rejected.error.as_ref().unwrap();
+        assert_eq!(error.code, elements_app::ErrorKind::InvalidInput.code());
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data.kind, "invalid_input");
+        assert!(!data.retryable);
+        assert_eq!(
+            data.details.as_ref().unwrap(),
+            &json!({
+                "error_code": operation_registry::REQUEST_LIMIT_CONTRACT.oversize_error_code,
+                "maximum_bytes": operation_registry::MAX_OPERATION_INPUT_BYTES.to_string(),
+                "observed_bytes": observed_bytes.to_string(),
+                "operation": OperationId::StructuralSummary.as_str(),
+            })
+        );
+        let shutdown = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap();
+        assert!(shutdown.error.is_none());
+    }
+
+    #[test]
+    fn operation_specific_exception_and_compatibility_alias_share_registry_bounds() {
+        let default_params = oversized_params(operation_registry::MAX_OPERATION_INPUT_BYTES);
+        let exception_params = default_params.clone();
+        let output = replies(&[
+            initialize_request(1),
+            request(2, canonical_method::STRUCTURAL_SUMMARY, default_params),
+            request(3, method::HIERARCHY, exception_params),
+            request(
+                4,
+                "architecture.intent_set.transaction.plan",
+                oversized_params(operation_registry::MAX_OPERATION_INPUT_BYTES),
+            ),
+            request(5, method::SHUTDOWN, json!({})),
+        ]);
+
+        for id in [2, 3] {
+            let response = output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(id)))
+                .unwrap();
+            let details = response.error.as_ref().unwrap().data.as_ref().unwrap();
+            assert_eq!(details.kind, "invalid_input");
+            assert_eq!(
+                details.details.as_ref().unwrap()["operation"],
+                OperationId::StructuralSummary.as_str()
+            );
+        }
+
+        let intent_set = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(4)))
+            .unwrap();
+        let intent_set_error = intent_set.error.as_ref().unwrap();
+        assert_ne!(
+            intent_set_error.code,
+            elements_app::ErrorKind::InvalidInput.code()
+        );
+        assert_ne!(
+            intent_set_error
+                .data
+                .as_ref()
+                .and_then(|data| data.details.as_ref())
+                .and_then(|details| details.get("error_code"))
+                .and_then(Value::as_str),
+            Some("input_too_large")
+        );
+        assert!(
+            output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(5)))
+                .unwrap()
+                .error
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cancellation_traffic_preempts_an_oversized_operation_request() {
+        let output = replies(&[
+            initialize_request(1),
+            request(2, method::CANCEL, json!({"id": 3})),
+            request(
+                3,
+                canonical_method::STRUCTURAL_SUMMARY,
+                oversized_params(operation_registry::MAX_OPERATION_INPUT_BYTES),
+            ),
+            request(4, method::SHUTDOWN, json!({})),
+        ]);
+        let cancelled = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap();
+        assert_eq!(
+            cancelled.error.as_ref().unwrap().code,
+            error_code::REQUEST_CANCELLED
+        );
+        assert!(
+            output
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(4)))
+                .unwrap()
+                .error
+                .is_none()
+        );
     }
 
     #[test]
