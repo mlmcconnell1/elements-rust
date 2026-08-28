@@ -14,6 +14,7 @@ use crate::{
     ErrorKind, MachineError,
     freshness::StructuralFreshness,
     operation_registry::{self, MAX_OPERATION_OUTPUT_BYTES},
+    session_cache::{self, ContinuationClaim, SnapshotBinding},
 };
 
 pub const STRUCTURAL_RESPONSE_SCHEMA_VERSION: &str = "elements.structural-response/2.0";
@@ -62,7 +63,7 @@ impl StructuralDetail {
 }
 
 /// Paging and disclosure requested by a transport.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuralProjectionRequest {
     #[serde(default)]
@@ -138,6 +139,43 @@ pub fn project_structural_result(
     freshness: &StructuralFreshness,
     request: &StructuralProjectionRequest,
 ) -> Result<StructuralResponseEnvelope, MachineError> {
+    project_structural_result_inner(operation_id, authoritative_result, freshness, request, None)
+}
+
+/// Project a result with a continuation bound to an exact structural snapshot.
+///
+/// The snapshot binding is session-owned and may be a persistent cache
+/// manifest identity or a deterministic fallback identity for an offline
+/// dataset. The result witness is also retained in the claim so a dynamic
+/// overlay cannot silently continue across changed inputs.
+///
+/// # Errors
+///
+/// Returns a typed error for invalid operation names, invalid bounds, malformed
+/// or stale continuation tokens, and output budgets that are too small.
+pub fn project_structural_result_at_snapshot(
+    operation_id: &str,
+    authoritative_result: &Value,
+    freshness: &StructuralFreshness,
+    request: &StructuralProjectionRequest,
+    snapshot: &SnapshotBinding,
+) -> Result<StructuralResponseEnvelope, MachineError> {
+    project_structural_result_inner(
+        operation_id,
+        authoritative_result,
+        freshness,
+        request,
+        Some(snapshot),
+    )
+}
+
+fn project_structural_result_inner(
+    operation_id: &str,
+    authoritative_result: &Value,
+    freshness: &StructuralFreshness,
+    request: &StructuralProjectionRequest,
+    snapshot: Option<&SnapshotBinding>,
+) -> Result<StructuralResponseEnvelope, MachineError> {
     let operation = operation_registry::operation(operation_id).ok_or_else(|| {
         invalid_projection(
             "STRUCTURAL_OPERATION_UNKNOWN",
@@ -164,8 +202,20 @@ pub fn project_structural_result(
     }
 
     let result_witness = result_witness(authoritative_result)?;
+    let request_digest = {
+        let mut normalized = request.clone();
+        normalized.continuation = None;
+        session_cache::request_digest(&normalized)?
+    };
     let offset = request.continuation.as_deref().map_or(Ok(0), |token| {
-        decode_continuation(token, operation_id, request.detail, &result_witness)
+        decode_continuation(
+            token,
+            operation_id,
+            request.detail,
+            &request_digest,
+            &result_witness,
+            snapshot,
+        )
     })?;
     let (projected, omissions) = match request.detail {
         StructuralDetail::Concise => concise_projection(authoritative_result),
@@ -177,17 +227,22 @@ pub fn project_structural_result(
         freshness,
         request,
         &result_witness,
+        &request_digest,
+        snapshot,
         &omissions,
         offset,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bounded_page(
     operation_id: &str,
     projected: &Value,
     freshness: &StructuralFreshness,
     request: &StructuralProjectionRequest,
     result_witness: &str,
+    request_digest: &str,
+    snapshot: Option<&SnapshotBinding>,
     omissions: &[StructuralOmission],
     offset: usize,
 ) -> Result<StructuralResponseEnvelope, MachineError> {
@@ -212,7 +267,14 @@ fn bounded_page(
         let truncated = next_offset < total_items;
         let result = page_result(projected, &collection_keys, &units, offset, returned_items)?;
         let continuation = truncated.then(|| {
-            encode_continuation(operation_id, request.detail, result_witness, next_offset)
+            encode_continuation(
+                operation_id,
+                request.detail,
+                request_digest,
+                result_witness,
+                snapshot,
+                next_offset,
+            )
         });
         let envelope = StructuralResponseEnvelope {
             schema_version: STRUCTURAL_RESPONSE_SCHEMA_VERSION,
@@ -411,9 +473,22 @@ fn result_witness(value: &Value) -> Result<String, MachineError> {
 fn encode_continuation(
     operation_id: &str,
     detail: StructuralDetail,
+    request_digest: &str,
     witness: &str,
+    snapshot: Option<&SnapshotBinding>,
     offset: usize,
 ) -> String {
+    if let Some(snapshot) = snapshot {
+        return session_cache::encode_continuation(&ContinuationClaim {
+            operation_id: operation_id.to_owned(),
+            request_digest: request_digest.to_owned(),
+            snapshot_id: snapshot.snapshot_id.clone(),
+            content_witness: snapshot.content_witness.clone(),
+            result_witness: witness.to_owned(),
+            offset,
+        })
+        .expect("continuation claim serialization is infallible");
+    }
     format!(
         "{CURSOR_PREFIX}|{operation_id}|{}|{witness}|{offset}",
         detail.as_str()
@@ -424,8 +499,27 @@ fn decode_continuation(
     token: &str,
     operation_id: &str,
     detail: StructuralDetail,
+    request_digest: &str,
     witness: &str,
+    snapshot: Option<&SnapshotBinding>,
 ) -> Result<usize, MachineError> {
+    if let Some(snapshot) = snapshot {
+        let claim = session_cache::decode_continuation(token)?;
+        if claim.operation_id != operation_id
+            || claim.request_digest != request_digest
+            || claim.content_witness != snapshot.content_witness
+            || claim.snapshot_id != snapshot.snapshot_id
+            || claim.result_witness != witness
+        {
+            return Err(MachineError::new(
+                ErrorKind::StaleState,
+                "structural continuation does not match the current snapshot or request",
+                true,
+            )
+            .with_detail("code", "STRUCTURAL_CONTINUATION_STALE"));
+        }
+        return Ok(claim.offset);
+    }
     let fields = token.split('|').collect::<Vec<_>>();
     if fields.len() != 5 || fields[0] != CURSOR_PREFIX {
         return Err(invalid_projection(
@@ -713,6 +807,77 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.details["code"], "STRUCTURAL_CONTINUATION_STALE");
+    }
+
+    #[test]
+    fn snapshot_continuations_bind_operation_request_snapshot_and_result() {
+        let source = paginated_fixture();
+        let snapshot = SnapshotBinding {
+            snapshot_id: "snapshot:one".into(),
+            content_witness: "sha256:authority-one".into(),
+        };
+        let request = StructuralProjectionRequest {
+            maximum_items: Some(2),
+            maximum_bytes: 8_000,
+            ..StructuralProjectionRequest::default()
+        };
+        let first = project_structural_result_at_snapshot(
+            "structural.search",
+            &source,
+            &freshness(),
+            &request,
+            &snapshot,
+        )
+        .unwrap();
+        let token = first.continuation.clone().unwrap();
+
+        let mut changed_request = request.clone();
+        changed_request.maximum_items = Some(3);
+        let error = project_structural_result_at_snapshot(
+            "structural.search",
+            &source,
+            &freshness(),
+            &StructuralProjectionRequest {
+                continuation: Some(token.clone()),
+                ..changed_request
+            },
+            &snapshot,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
+        assert_eq!(error.details["code"], "STRUCTURAL_CONTINUATION_STALE");
+
+        let changed_snapshot = SnapshotBinding {
+            snapshot_id: "snapshot:two".into(),
+            content_witness: "sha256:authority-two".into(),
+        };
+        let error = project_structural_result_at_snapshot(
+            "structural.search",
+            &source,
+            &freshness(),
+            &StructuralProjectionRequest {
+                continuation: Some(token),
+                ..request.clone()
+            },
+            &changed_snapshot,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
+
+        let mut changed_result = source;
+        changed_result["items"][0]["path"] = Value::String("src/changed.rs".into());
+        let error = project_structural_result_at_snapshot(
+            "structural.search",
+            &changed_result,
+            &freshness(),
+            &StructuralProjectionRequest {
+                continuation: first.continuation,
+                ..request
+            },
+            &snapshot,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::StaleState);
     }
 
     #[test]

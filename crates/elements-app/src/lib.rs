@@ -65,6 +65,7 @@ pub mod robot_read;
 pub mod robot_reconcile;
 pub mod rosetta_provider;
 pub mod scaffold;
+pub mod session_cache;
 pub mod storage_roles;
 pub mod structural_cache;
 pub mod structural_output;

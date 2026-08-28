@@ -28,7 +28,10 @@ use elements_app::{
     },
     robot_reconcile::{IntentEvaluationOptions, reconciliation},
     scaffold::{self, ScaffoldOptions},
-    structural_output::{StructuralDetail, StructuralProjectionRequest, project_structural_result},
+    session_cache::{BoundedLruCache, SnapshotBinding},
+    structural_output::{
+        StructuralDetail, StructuralProjectionRequest, project_structural_result_at_snapshot,
+    },
     workflow_v6::{
         self, ArchitectureProjectionRow, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem,
         WorkflowRequest,
@@ -56,6 +59,8 @@ use sha2::{Digest, Sha256};
 
 const JSON_RPC: &str = "2.0";
 const REQUEST_QUEUE_CAPACITY: usize = 64;
+const SESSION_READ_CACHE_MAX_ENTRIES: usize = 16;
+const SESSION_READ_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 fn v11_only_method_capability(name: &str) -> Option<&'static str> {
     match name {
@@ -454,6 +459,7 @@ pub struct Server<W, P = io::Sink> {
     revision: u64,
     context: Option<DatasetContext>,
     native_v6_cache: Option<NativeV6AuthorityCache>,
+    structural_read_cache: BoundedLruCache<Value>,
     conventional_session: bool,
     cancelled: Arc<Mutex<BTreeSet<RequestId>>>,
     pending: Arc<Mutex<BTreeSet<RequestId>>>,
@@ -494,6 +500,10 @@ impl<W: Write, P: Write> Server<W, P> {
             revision: 0,
             context: None,
             native_v6_cache: None,
+            structural_read_cache: BoundedLruCache::new(
+                SESSION_READ_CACHE_MAX_ENTRIES,
+                SESSION_READ_CACHE_MAX_BYTES,
+            ),
             conventional_session: false,
             cancelled: Arc::new(Mutex::new(BTreeSet::new())),
             pending: Arc::new(Mutex::new(BTreeSet::new())),
@@ -1723,8 +1733,7 @@ impl<W: Write, P: Write> Server<W, P> {
                 let p: protocol::ViewParams = parse(message.params)?;
                 self.require_session(&p.session_id)?;
                 self.require_revision(p.revision)?;
-                let context = self.context()?;
-                let root = context.repository_root.as_deref().ok_or_else(|| {
+                let root = self.context()?.repository_root.clone().ok_or_else(|| {
                     machine_io(MachineError::new(
                         elements_app::ErrorKind::Unsupported,
                         "current overlay requires an available Git worktree",
@@ -1732,7 +1741,7 @@ impl<W: Write, P: Write> Server<W, P> {
                     ))
                 })?;
                 let changes = GitChangeSource
-                    .changes(root, &ChangeMode::Worktree)
+                    .changes(&root, &ChangeMode::Worktree)
                     .map_err(machine_io)?;
                 let changed_paths = changes
                     .into_iter()
@@ -1745,28 +1754,49 @@ impl<W: Write, P: Write> Server<W, P> {
                 let languages = if p.language.is_empty() {
                     BTreeSet::new()
                 } else {
-                    BTreeSet::from([p.language])
+                    BTreeSet::from([p.language.clone()])
                 };
-                let overlay = elements_app::current_overlay::build_for_context(
-                    context,
-                    &ScaffoldOptions { languages },
+                let cache_key = structural_current_cache_key(
+                    &p,
                     &changed_paths,
-                )
-                .map_err(|error| {
-                    machine_io(MachineError::new(
-                        elements_app::ErrorKind::InvalidInput,
-                        format!("build current overlay: {error}"),
-                        true,
-                    ))
-                })?;
-                let overlay_value = serde_json::to_value(overlay.document()).map_err(|error| {
-                    machine_io(MachineError::new(
-                        elements_app::ErrorKind::Internal,
-                        format!("serialize current overlay: {error}"),
-                        false,
-                    ))
-                })?;
-                let projection = project_structural_result(
+                    self.context()?
+                        .structural_freshness
+                        .current_witness
+                        .as_deref(),
+                );
+                let overlay_value = if let Some(value) = self.structural_read_cache.get(&cache_key)
+                {
+                    value.clone()
+                } else {
+                    let context = self.context()?;
+                    let overlay = elements_app::current_overlay::build_for_context(
+                        context,
+                        &ScaffoldOptions { languages },
+                        &changed_paths,
+                    )
+                    .map_err(|error| {
+                        machine_io(MachineError::new(
+                            elements_app::ErrorKind::InvalidInput,
+                            format!("build current overlay: {error}"),
+                            true,
+                        ))
+                    })?;
+                    let value = serde_json::to_value(overlay.document()).map_err(|error| {
+                        machine_io(MachineError::new(
+                            elements_app::ErrorKind::Internal,
+                            format!("serialize current overlay: {error}"),
+                            false,
+                        ))
+                    })?;
+                    self.cancel_checkpoint(message.id.as_ref())?;
+                    let bytes = serde_json::to_vec(&value).map_err(io::Error::other)?.len();
+                    self.structural_read_cache
+                        .insert(cache_key, value.clone(), bytes);
+                    value
+                };
+                let context = self.context()?;
+                let snapshot = structural_snapshot_binding(context);
+                let projection = project_structural_result_at_snapshot(
                     OperationId::StructuralCurrent.as_str(),
                     &overlay_value,
                     &context.structural_freshness,
@@ -1791,6 +1821,7 @@ impl<W: Write, P: Write> Server<W, P> {
                         .maximum_output_bytes,
                         continuation: p.page.page_token,
                     },
+                    &snapshot,
                 )
                 .map_err(machine_io)?;
                 self.cancel_checkpoint(message.id.as_ref())?;
@@ -2915,6 +2946,7 @@ impl<W: Write, P: Write> Server<W, P> {
         }
         self.context = Some(context);
         self.native_v6_cache = None;
+        self.structural_read_cache.clear();
         self.conventional_session = conventional;
         self.revision += 1;
         let id = format!("session-{}", self.revision);
@@ -3041,6 +3073,7 @@ impl<W: Write, P: Write> Server<W, P> {
         .map_err(machine_io)?;
         self.context = Some(refreshed);
         self.native_v6_cache = None;
+        self.structural_read_cache.clear();
         self.revision += 1;
         let id = self.session_id.clone().unwrap_or_default();
         let report = assess(self.context()?, &FreshnessOptions::default());
@@ -3848,6 +3881,55 @@ fn machine_io(error: MachineError) -> io::Error {
         "machine_error:{}",
         json!({"kind":error.kind.as_str(),"code":error.code,"message":error.message,"retryable":error.recoverable,"details":error.details})
     ))
+}
+
+fn structural_current_cache_key(
+    params: &protocol::ViewParams,
+    changed_paths: &BTreeSet<String>,
+    current_witness: Option<&str>,
+) -> String {
+    serde_json::to_string(&json!({
+        "scope": params.scope,
+        "kinds": params.kinds,
+        "path_prefix": params.path_prefix,
+        "language": params.language,
+        "is_test": params.is_test,
+        "is_generated": params.is_generated,
+        "layer": params.layer,
+        "in_cycle": params.in_cycle,
+        "package": params.package,
+        "tags": params.tags,
+        "page_size": params.page.page_size,
+        "changed_paths": changed_paths,
+        "current_witness": current_witness,
+    }))
+    .expect("structural current cache key is serializable")
+}
+
+fn structural_snapshot_binding(context: &DatasetContext) -> SnapshotBinding {
+    if let Ok(Some(cache)) = context.selected_structural_cache()
+        && let Ok(Some(snapshot)) = cache.selected_snapshot()
+    {
+        return SnapshotBinding {
+            snapshot_id: snapshot.snapshot_id,
+            content_witness: snapshot.content_witness,
+        };
+    }
+
+    let bytes = fs::read(&context.dataset_path).unwrap_or_default();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.session.dataset-snapshot/1\0");
+    digest.update(bytes.len().to_be_bytes());
+    digest.update(bytes);
+    let dataset_witness = format!("sha256:{:x}", digest.finalize());
+    SnapshotBinding {
+        snapshot_id: format!("dataset:{dataset_witness}"),
+        content_witness: context
+            .structural_freshness
+            .recorded_witness
+            .clone()
+            .unwrap_or(dataset_witness),
+    }
 }
 
 fn change_history_content_witness(
@@ -8028,11 +8110,17 @@ mod tests {
             Arc::as_ptr(&first_derived)
         );
 
+        assert!(
+            server
+                .structural_read_cache
+                .insert("before-reopen".into(), Value::Null, 1)
+        );
         server
             .handle(request(3, method::OPEN, json!({"input": dataset})))
             .unwrap();
         assert_eq!(server.revision, 2);
         assert!(server.native_v6_cache.is_none());
+        assert!(server.structural_read_cache.is_empty());
 
         let replacement = Arc::new(elements_app::change_provider::LoadedV6WorkflowDataset {
             v6_records: Vec::new(),
