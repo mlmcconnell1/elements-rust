@@ -9229,6 +9229,44 @@ fn run_scaffold(
     let options = arch_app::scaffold::ScaffoldOptions {
         languages: cli.language.into_iter().collect(),
     };
+    if !cli.check {
+        let cache_path = repo.join(arch_app::structural_cache::DEFAULT_CACHE_PATH);
+        if let Ok(mut cache) = arch_app::structural_cache::StructuralCache::open(&cache_path) {
+            match arch_app::scaffold::refresh_with_registry_and_cache(
+                &repo,
+                &options,
+                &registry,
+                &out,
+                &observations,
+                &mut cache,
+            ) {
+                Ok((output, _, _)) => match scaffold_receipt(
+                    &repo,
+                    &out,
+                    &observations,
+                    &registry,
+                    &output,
+                    "write",
+                    true,
+                    true,
+                ) {
+                    Ok(receipt) => {
+                        let _ = serde_json::to_writer(&mut *stdout, &receipt);
+                        let _ = writeln!(stdout);
+                        return ExitStatus::Success;
+                    }
+                    Err(error) => {
+                        let _ = writeln!(stderr, "elr: {error}");
+                        return ExitStatus::Failure;
+                    }
+                },
+                Err(error) => {
+                    let _ = writeln!(stderr, "elr: {error}");
+                    return ExitStatus::Failure;
+                }
+            }
+        }
+    }
     let output = match generate_scaffold_for_command(&repo, &options, &registry, cli.check) {
         Ok(output) => output,
         Err(error) => {

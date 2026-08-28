@@ -35,6 +35,8 @@ use elements_schema::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::structural_cache::{CanonicalPaths, SnapshotInput, SourceInput, StructuralCache};
+
 #[derive(Debug, Default, Deserialize)]
 struct CargoManifest {
     package: Option<CargoPackage>,
@@ -110,6 +112,7 @@ pub enum ScaffoldError {
     Extraction(String),
     UnsupportedLanguages(Vec<String>),
     Json(serde_json::Error),
+    Cache(String),
 }
 
 impl std::fmt::Display for ScaffoldError {
@@ -122,6 +125,7 @@ impl std::fmt::Display for ScaffoldError {
                 write!(formatter, "unsupported languages: {}", values.join(", "))
             }
             Self::Json(error) => write!(formatter, "encode scaffold: {error}"),
+            Self::Cache(message) => write!(formatter, "structural cache: {message}"),
         }
     }
 }
@@ -163,6 +167,78 @@ pub struct RegistryResolutionSummary {
     pub reused_count: usize,
     pub changed_count: usize,
     pub persisted: bool,
+}
+
+/// Per-file reuse counts from one cache-aware scaffold generation.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CacheRefreshStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub corruptions: usize,
+}
+
+struct GeneratedScaffold {
+    output: ScaffoldOutput,
+    source_inputs: Vec<SourceInput>,
+    registry_update: Option<Vec<u8>>,
+}
+
+struct CacheRefreshContext<'a> {
+    cache: &'a mut StructuralCache,
+    key_input: SnapshotInput,
+    source_inputs: Vec<SourceInput>,
+    stats: CacheRefreshStats,
+}
+
+impl CacheRefreshContext<'_> {
+    fn get_or_extract(
+        &mut self,
+        mut source: SourceInput,
+        extract: impl FnOnce() -> Result<ExtractionResult, ScaffoldError>,
+    ) -> Result<ExtractionResult, ScaffoldError> {
+        let key = self
+            .cache
+            .extraction_key(&self.key_input, &source)
+            .map_err(cache_error)?;
+        let result = match self.cache.lookup_extraction(&key) {
+            Ok(Some(cached)) => {
+                match serde_json::from_slice::<ExtractionResult>(&cached.facts_json) {
+                    Ok(result)
+                        if result.facts.path == source.relative_path
+                            && result.facts.language == source.language =>
+                    {
+                        self.stats.hits += 1;
+                        result
+                    }
+                    Ok(_) | Err(_) => {
+                        self.stats.corruptions += 1;
+                        self.stats.misses += 1;
+                        extract()?
+                    }
+                }
+            }
+            Ok(None) => {
+                self.stats.misses += 1;
+                extract()?
+            }
+            Err(crate::structural_cache::CacheError::Corrupt(_)) => {
+                self.stats.corruptions += 1;
+                self.stats.misses += 1;
+                extract()?
+            }
+            Err(error) => return Err(cache_error(error)),
+        };
+        source.facts_json = serde_json::to_vec(&result).map_err(|error| {
+            ScaffoldError::Cache(format!("serialize extraction facts: {error}"))
+        })?;
+        self.source_inputs.push(source);
+        Ok(result)
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn cache_error(error: crate::structural_cache::CacheError) -> ScaffoldError {
+    ScaffoldError::Cache(error.to_string())
 }
 
 /// Versioned source-set witness embedded in the scaffold's existing model record.
@@ -312,6 +388,17 @@ pub fn generate(
     extractors: &ExtractorRegistry,
     identities: &mut Registry,
 ) -> Result<ScaffoldOutput, ScaffoldError> {
+    Ok(generate_inner(repo_root, options, extractors, identities, None)?.output)
+}
+
+#[allow(clippy::too_many_lines)]
+fn generate_inner(
+    repo_root: &Path,
+    options: &ScaffoldOptions,
+    extractors: &ExtractorRegistry,
+    identities: &mut Registry,
+    mut cache: Option<&mut CacheRefreshContext<'_>>,
+) -> Result<GeneratedScaffold, ScaffoldError> {
     let profile_started = Instant::now();
     let profile_enabled = std::env::var_os("ELEMENTS_SCAFFOLD_PROFILE").is_some();
     let mut stages_us = BTreeMap::new();
@@ -344,6 +431,12 @@ pub fn generate(
     let rust_test_paths =
         rust_enabled.then(|| elements_core::rustextract::effective_rust_test_paths(repo_root));
     stages_us.insert("rust_test_context", scaffold_elapsed_us(stage_started));
+    if let Some(cache) = cache.as_deref_mut() {
+        cache.key_input.extractor_config_witness = extractor_config_witness(options).to_string();
+        cache.key_input.source_content_witness = zero_witness().to_string();
+        cache.key_input.source_inputs.clear();
+        cache.key_input.scaffold_records.clear();
+    }
     let extraction_started = Instant::now();
     let mut extractor_us = BTreeMap::<String, u64>::new();
     let mut slowest_files_us = Vec::<(u64, String)>::new();
@@ -361,7 +454,24 @@ pub fn generate(
                 file.relative_path.to_string_lossy().replace('\\', "/"),
                 witness_bytes(b"elements.source-input/1\0", &content),
             );
-            extracted.push(fixture_artifact_result(&file.relative_path, &content));
+            let source_input = cache_source_input(
+                &file.relative_path,
+                "fixture",
+                &content,
+                &input_witnesses,
+                repo_root,
+                &cargo_layout,
+                &rust_test_paths,
+                options,
+            );
+            let result = if let Some(cache) = cache.as_deref_mut() {
+                cache.get_or_extract(source_input, || {
+                    Ok(fixture_artifact_result(&file.relative_path, &content))
+                })?
+            } else {
+                fixture_artifact_result(&file.relative_path, &content)
+            };
+            extracted.push(result);
             continue;
         }
         if !options.languages.is_empty()
@@ -394,10 +504,34 @@ pub fn generate(
             content: &content,
             test_paths: rust_test_paths.as_ref(),
         };
+        let extractor_name = candidates
+            .iter()
+            .find(|plugin| {
+                options.languages.is_empty() || options.languages.contains(plugin.name())
+            })
+            .map_or("unknown", |plugin| plugin.name());
+        let source_input = cache_source_input(
+            &file.relative_path,
+            extractor_name,
+            &content,
+            &input_witnesses,
+            repo_root,
+            &cargo_layout,
+            &rust_test_paths,
+            options,
+        );
         let stage_started = Instant::now();
-        let result = extractors
-            .dispatch(input)
-            .map_err(|error| ScaffoldError::Extraction(error.to_string()))?;
+        let result = if let Some(cache) = cache.as_deref_mut() {
+            cache.get_or_extract(source_input, || {
+                extractors
+                    .dispatch(input)
+                    .map_err(|error| ScaffoldError::Extraction(error.to_string()))
+            })?
+        } else {
+            extractors
+                .dispatch(input)
+                .map_err(|error| ScaffoldError::Extraction(error.to_string()))?
+        };
         if profile_enabled {
             let file_us = scaffold_elapsed_us(stage_started);
             *extractor_us
@@ -450,11 +584,97 @@ pub fn generate(
             })
         );
     }
-    Ok(output)
+    let mut source_inputs = cache
+        .map(|cache| cache.source_inputs.clone())
+        .unwrap_or_default();
+    source_inputs.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    Ok(GeneratedScaffold {
+        output,
+        source_inputs,
+        registry_update: None,
+    })
 }
 
 fn scaffold_elapsed_us(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[allow(clippy::ref_option, clippy::too_many_arguments)]
+fn cache_source_input(
+    path: &Path,
+    language: &str,
+    content: &[u8],
+    input_witnesses: &BTreeMap<String, ContentWitness>,
+    repo_root: &Path,
+    cargo_layout: &CargoLayout,
+    test_paths: &Option<BTreeSet<PathBuf>>,
+    options: &ScaffoldOptions,
+) -> SourceInput {
+    let relative_path = path.to_string_lossy().replace('\\', "/");
+    let package_boundary = nearest_cargo_boundary(repo_root, path);
+    let package_path = match package_boundary {
+        Some(CargoBoundary::Package(path)) => path,
+        _ => ".".into(),
+    };
+    let manifest_witness = cargo_layout
+        .manifest_inputs
+        .iter()
+        .filter_map(|manifest| input_witnesses.get(manifest))
+        .map(ContentWitness::as_str)
+        .collect::<Vec<_>>();
+    let mut context_parts = manifest_witness
+        .iter()
+        .map(|witness| witness.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    if let Some(paths) = test_paths {
+        context_parts.extend(
+            paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned().into_bytes()),
+        );
+    }
+    context_parts.push(package_path.as_bytes().to_vec());
+    let context_witness = witness_chunks(
+        b"elements.structural-cache/extraction-context/1\0",
+        context_parts.iter().map(Vec::as_slice),
+    );
+    let package_boundary_witness = witness_chunks(
+        b"elements.structural-cache/package-boundary/1\0",
+        [package_path.as_bytes()],
+    );
+    let config_witness = witness_chunks(
+        b"elements.structural-cache/extractor-config/1\0",
+        options
+            .languages
+            .iter()
+            .map(String::as_bytes)
+            .chain(std::iter::once(language.as_bytes())),
+    );
+    SourceInput {
+        relative_path,
+        identity_id: None,
+        language: language.into(),
+        content_witness: witness_bytes(b"elements.source-input/1\0", content).to_string(),
+        context_witness: context_witness.to_string(),
+        extractor_version: format!("{language}@{}", env!("CARGO_PKG_VERSION")),
+        config_witness: config_witness.to_string(),
+        package_boundary_witness: package_boundary_witness.to_string(),
+        facts_json: Vec::new(),
+    }
+}
+
+fn extractor_registry_witness(extractors: &ExtractorRegistry) -> ContentWitness {
+    witness_chunks(
+        b"elements.structural-cache/extractor-registry/1\0",
+        extractors.names().into_iter().map(str::as_bytes),
+    )
+}
+
+fn extractor_config_witness(options: &ScaffoldOptions) -> ContentWitness {
+    witness_chunks(
+        b"elements.structural-cache/extractor-config-global/1\0",
+        options.languages.iter().map(String::as_bytes),
+    )
 }
 
 /// Compute the deterministic source-set witness for a repository without extracting a model.
@@ -3172,6 +3392,226 @@ pub fn generate_with_registry_read_only(
     generate_with_registry_mode(repo_root, options, registry_path, false)
 }
 
+/// Generate a scaffold while reusing exact-key extraction facts from `cache`.
+///
+/// Cache reuse is opportunistic: a missing or corrupt per-file row is treated
+/// as a miss and the file is extracted normally. The returned counts describe
+/// only files selected by this generation.
+///
+/// # Errors
+/// Returns an error when the registry, repository, or cache cannot be read, or
+/// when generation fails.
+pub fn generate_with_registry_cached(
+    repo_root: &Path,
+    options: &ScaffoldOptions,
+    registry_path: &Path,
+    cache: &mut StructuralCache,
+) -> Result<(ScaffoldOutput, CacheRefreshStats), ScaffoldError> {
+    let (generated, stats) =
+        generate_with_registry_generated(repo_root, options, registry_path, false, Some(cache))?;
+    Ok((generated.output, stats))
+}
+
+/// Refresh canonical scaffold artifacts and publish their derived cache view.
+///
+/// The cache publication is intentionally last: a failed canonical artifact
+/// write leaves the prior selected cache snapshot untouched, and a failed
+/// cache transaction never replaces either canonical JSONL artifact.
+///
+/// # Errors
+/// Returns an error when generation, canonical writes, authority validation,
+/// or cache publication fails.
+pub fn refresh_with_registry_and_cache(
+    repo_root: &Path,
+    options: &ScaffoldOptions,
+    registry_path: &Path,
+    scaffold_path: &Path,
+    observations_path: &Path,
+    cache: &mut StructuralCache,
+) -> Result<
+    (
+        ScaffoldOutput,
+        CacheRefreshStats,
+        crate::structural_cache::RefreshResult,
+    ),
+    ScaffoldError,
+> {
+    let (generated, stats) =
+        generate_with_registry_generated(repo_root, options, registry_path, true, Some(cache))?;
+    let metadata_path = repo_root.join(".elements/elements.project.json");
+    let metadata_bytes = fs::read(&metadata_path).map_err(|source| ScaffoldError::Io {
+        path: metadata_path,
+        source,
+    })?;
+    let metadata: ProjectMetadata = serde_json::from_slice(&metadata_bytes)?;
+    generated
+        .output
+        .validate_project_id(metadata.project_id())?;
+    write_artifact(&generated.output, scaffold_path)?;
+    write_semantic_artifact(&generated.output, observations_path)?;
+    if let Some(registry_bytes) = &generated.registry_update {
+        if let Some(parent) = registry_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        atomic_write(registry_path, registry_bytes)?;
+    }
+    let input = SnapshotInput::from_canonical_paths(
+        &CanonicalPaths {
+            project: repo_root.join(".elements/elements.project.json"),
+            registry: registry_path.to_path_buf(),
+            scaffold: scaffold_path.to_path_buf(),
+            observations: observations_path.to_path_buf(),
+        },
+        generated.output.source_snapshot.content_witness.to_string(),
+        generated.source_inputs,
+        extractor_registry_witness(&default_extractors()).to_string(),
+        extractor_config_witness(options).to_string(),
+    )
+    .map_err(cache_error)?;
+    let refresh = cache.refresh(&input).map_err(cache_error)?;
+    Ok((generated.output, stats, refresh))
+}
+
+#[allow(clippy::too_many_lines)]
+fn generate_with_registry_generated(
+    repo_root: &Path,
+    options: &ScaffoldOptions,
+    registry_path: &Path,
+    persist_registry: bool,
+    cache: Option<&mut StructuralCache>,
+) -> Result<(GeneratedScaffold, CacheRefreshStats), ScaffoldError> {
+    let registry_bytes = match fs::read(registry_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(source) => {
+            return Err(ScaffoldError::Io {
+                path: registry_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut identities = if registry_bytes.is_empty() {
+        Registry::new()
+    } else {
+        Registry::load(registry_bytes.as_slice())?
+    };
+    let before = identities
+        .entries()
+        .map(|entry| (entry.id.clone(), entry.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let extractors = default_extractors();
+    let project_id = cache
+        .is_some()
+        .then(|| cache_project_id(repo_root))
+        .transpose()?;
+    let mut cache_context = cache.map(|cache| CacheRefreshContext {
+        cache,
+        key_input: SnapshotInput {
+            project_id: project_id.expect("cache project ID exists when cache is present"),
+            source_content_witness: zero_witness().to_string(),
+            registry_content_witness: witness_bytes(
+                b"elements.structural-cache/registry/1\0",
+                &registry_bytes,
+            )
+            .to_string(),
+            scaffold_content_witness: zero_witness().to_string(),
+            observation_content_witness: zero_witness().to_string(),
+            extractor_registry_witness: extractor_registry_witness(&extractors).to_string(),
+            extractor_config_witness: extractor_config_witness(options).to_string(),
+            scaffold_schema_version: "elements.scaffold/8.0".into(),
+            observation_schema_version: V6_SEMANTIC_GRAPH_SCHEMA_VERSION.into(),
+            source_inputs: Vec::new(),
+            scaffold_records: Vec::new(),
+        },
+        source_inputs: Vec::new(),
+        stats: CacheRefreshStats::default(),
+    });
+    let generated = generate_inner(
+        repo_root,
+        options,
+        &extractors,
+        &mut identities,
+        cache_context.as_mut(),
+    )?;
+    let resolved_ids = generated
+        .output
+        .semantic_records
+        .iter()
+        .filter_map(|record| match record {
+            V6Record::ObservedElement(element) => Some(element.id.to_string()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let created_count = resolved_ids
+        .iter()
+        .filter(|id| !before.contains_key(*id))
+        .count();
+    let changed_count = identities
+        .entries()
+        .filter(|entry| {
+            resolved_ids.contains(entry.id.as_str())
+                && before.get(&entry.id).is_some_and(|prior| prior != *entry)
+        })
+        .count();
+    let registry_needs_write = identities.is_dirty() || !registry_path.exists();
+    let mut output = generated.output;
+    output.registry = RegistryResolutionSummary {
+        before_count: before.len(),
+        after_count: identities.len(),
+        created_count,
+        reused_count: resolved_ids
+            .len()
+            .saturating_sub(created_count)
+            .saturating_sub(changed_count),
+        changed_count,
+        persisted: persist_registry && registry_needs_write,
+    };
+    let registry_update = if registry_needs_write {
+        let mut bytes = Vec::new();
+        identities.save(&mut bytes)?;
+        Some(bytes)
+    } else {
+        None
+    };
+    if persist_registry && let Some(bytes) = &registry_update {
+        if let Some(parent) = registry_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        atomic_write(registry_path, bytes)?;
+    }
+    let stats = cache_context
+        .as_ref()
+        .map(|context| context.stats.clone())
+        .unwrap_or_default();
+    Ok((
+        GeneratedScaffold {
+            output,
+            source_inputs: cache_context
+                .as_ref()
+                .map(|context| context.source_inputs.clone())
+                .unwrap_or(generated.source_inputs),
+            registry_update,
+        },
+        stats,
+    ))
+}
+
+fn cache_project_id(repo_root: &Path) -> Result<String, ScaffoldError> {
+    let metadata_path = repo_root.join(".elements/elements.project.json");
+    let bytes = fs::read(&metadata_path).map_err(|source| ScaffoldError::Io {
+        path: metadata_path,
+        source,
+    })?;
+    let metadata: ProjectMetadata = serde_json::from_slice(&bytes)?;
+    Ok(metadata.project_id().as_str().into())
+}
+
 fn generate_with_registry_mode(
     repo_root: &Path,
     options: &ScaffoldOptions,
@@ -3395,6 +3835,66 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn cached_refresh_reuses_unchanged_extractions() {
+        let root = tempfile::tempdir().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.path().join("src/lib.rs"), "pub fn helper() {}\n").unwrap();
+        let metadata = ProjectMetadata::new(ProjectId::new("project:cached-refresh").unwrap());
+        fs::create_dir_all(&elements).unwrap();
+        fs::write(
+            elements.join("elements.project.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        let registry = elements.join("elements.registry.jsonl");
+        let scaffold = elements.join("elements.scaffold.jsonl");
+        let observations = elements.join("elements.observations.jsonl");
+        let mut cache =
+            StructuralCache::open(elements.join("elements.structural.sqlite3")).unwrap();
+        let first = refresh_with_registry_and_cache(
+            root.path(),
+            &ScaffoldOptions::default(),
+            &registry,
+            &scaffold,
+            &observations,
+            &mut cache,
+        )
+        .unwrap();
+        assert!(first.1.misses > 0);
+        assert_eq!(first.1.hits, 0);
+        let second = refresh_with_registry_and_cache(
+            root.path(),
+            &ScaffoldOptions::default(),
+            &registry,
+            &scaffold,
+            &observations,
+            &mut cache,
+        )
+        .unwrap();
+        assert!(second.1.hits > 0);
+        assert_eq!(second.1.misses, 0);
+
+        fs::write(
+            root.path().join("src/main.rs"),
+            "fn main() { println!(\"changed\"); }\n",
+        )
+        .unwrap();
+        let changed = refresh_with_registry_and_cache(
+            root.path(),
+            &ScaffoldOptions::default(),
+            &registry,
+            &scaffold,
+            &observations,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(changed.1.misses, 1);
+        assert!(changed.1.hits > 0);
     }
 
     #[test]

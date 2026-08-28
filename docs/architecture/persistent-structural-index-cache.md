@@ -234,6 +234,15 @@ A diagnostic JSONL export is explicitly non-authoritative and includes the
 selected snapshot witnesses; importing it requires revalidation against the
 canonical input witnesses.
 
+The scaffold refresh integration follows the same boundary. It computes an
+exact key for each selected source file, reuses only validated extraction facts
+whose path and language still match, and records hit, miss, and corruption
+counts. Canonical scaffold and observation JSONL are written before the cache
+refresh is published; the persistent identity registry is also completed
+before cache publication. A failed cache transaction therefore leaves the
+previous selected snapshot available, while a failed canonical write never
+selects a partial cache snapshot.
+
 Recovery is typed and lossless with respect to authority:
 
 * Missing cache: create a new database and rebuild.

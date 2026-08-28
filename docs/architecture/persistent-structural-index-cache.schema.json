@@ -183,7 +183,7 @@
     {
       "name": "paths",
       "purpose": "exact normalized path lookup, including aliases where retained",
-      "primary_key": ["snapshot_id", "path", "path_kind"],
+      "primary_key": ["snapshot_id", "path", "path_kind", "element_id"],
       "columns": [
         ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
         ["path", "TEXT", "NOT NULL"],

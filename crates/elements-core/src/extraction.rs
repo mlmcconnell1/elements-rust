@@ -8,9 +8,30 @@ use std::{
     sync::Arc,
 };
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// A finite confidence value in the inclusive range `[0, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct Confidence(f64);
+
+impl Serialize for Confidence {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_f64(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Confidence {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = f64::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl Confidence {
     pub const CERTAIN: Self = Self(1.0);
@@ -32,7 +53,7 @@ impl Confidence {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExtractionWarning {
     pub code: String,
     pub message: String,
@@ -40,7 +61,7 @@ pub struct ExtractionWarning {
     pub line: Option<usize>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ImportKind {
     StandardLibrary,
     Internal,
@@ -49,13 +70,13 @@ pub enum ImportKind {
     Unresolved,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ImportScope {
     Module,
     Local,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportFact {
     /// Module named by the import statement. For `from pkg import name`, this
     /// is `pkg`; `raw` remains the backwards-compatible resolution spelling.
@@ -75,7 +96,7 @@ pub struct ImportFact {
     pub confidence: Confidence,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SymbolKind {
     Function,
     Type,
@@ -87,7 +108,7 @@ pub enum SymbolKind {
     Field,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SymbolFact {
     pub name: String,
     pub qualified_name: String,
@@ -99,11 +120,11 @@ pub struct SymbolFact {
     pub is_async: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RelationKind {
     Implements,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RelationFact {
     pub source: String,
     pub target: String,
@@ -112,7 +133,7 @@ pub struct RelationFact {
 
 /// Syntax-derived facts only. CCSM records and architectural interpretations
 /// are created by later application services, not extractors.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileFacts {
     pub path: String,
     pub language: String,
@@ -128,7 +149,7 @@ pub struct FileFacts {
     pub parse_confidence: Confidence,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExtractionResult {
     pub facts: FileFacts,
     pub warnings: Vec<ExtractionWarning>,
