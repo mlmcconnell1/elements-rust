@@ -2043,6 +2043,9 @@ fn short_digest(value: &str) -> String {
 }
 
 fn read_optional(path: &Path, operation: &str) -> Result<Vec<u8>, MachineError> {
+    // Migration destinations are existing authority artifacts rather than
+    // request bodies. Exact prefix and digest checks require their full bytes;
+    // request-source ingestion is bounded before this function is reached.
     match fs::read(path) {
         Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),

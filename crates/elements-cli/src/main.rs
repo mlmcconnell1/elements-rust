@@ -2,8 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fmt::Write as _,
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
 };
@@ -7663,6 +7662,13 @@ fn run_change_mutation(
         Err(error) => return clap_status(&error, stdout, stderr),
     };
     let stdin_path = std::path::Path::new("-");
+    let operation = match command {
+        "append" => arch_app::operation_registry::OperationId::ChangeAppend,
+        "correct" => arch_app::operation_registry::OperationId::ChangeCorrect,
+        "invalidate" => arch_app::operation_registry::OperationId::ChangeInvalidate,
+        "supersede" => arch_app::operation_registry::OperationId::ChangeSupersede,
+        _ => unreachable!("change command was validated by dispatcher"),
+    };
     let bytes = match read_mutation_input(
         if cli.stdin {
             Some(stdin_path)
@@ -7670,6 +7676,8 @@ fn run_change_mutation(
             cli.input.as_deref()
         },
         cwd,
+        operation.input_limit_profile().maximum_bytes(),
+        "read change input",
     ) {
         Ok(bytes) => bytes,
         Err(error) => return mutation_error(stderr, &error),
@@ -7784,7 +7792,13 @@ fn intent_input(
     cwd: &std::path::Path,
 ) -> Result<Vec<arch_schema::IntentRecord>, String> {
     let stdin_path = std::path::Path::new("-");
-    read_mutation_input(if stdin { Some(stdin_path) } else { input }, cwd).and_then(|bytes| {
+    read_mutation_input(
+        if stdin { Some(stdin_path) } else { input },
+        cwd,
+        arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
+        "read intent input",
+    )
+    .and_then(|bytes| {
         arch_app::intent_mutation::parse_intent_input(&bytes).map_err(|error| error.message)
     })
 }
@@ -8133,16 +8147,14 @@ fn run_intent_migration_audit_v5(
     };
     let source = intent_path(&cli.source, cwd);
     let scaffold = intent_path(&cli.scaffold, cwd);
-    let records = match std::fs::read(&source)
-        .map_err(|error| {
-            format!(
-                "read v5 migration audit source {}: {error}",
-                source.display()
-            )
-        })
-        .and_then(|bytes| {
-            arch_app::intent_mutation::parse_intent_input(&bytes).map_err(|error| error.message)
-        }) {
+    let records = match read_bounded_file(
+        &source,
+        arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
+        "read v5 migration audit source",
+    )
+    .and_then(|bytes| {
+        arch_app::intent_mutation::parse_intent_input(&bytes).map_err(|error| error.message)
+    }) {
         Ok(records) => records,
         Err(error) => return mutation_error(stderr, &error),
     };
@@ -8188,8 +8200,11 @@ fn read_migration_sources(
     for (paths, kind) in groups {
         for path in paths {
             let path = resolve_cli_path(path, cwd);
-            let bytes = fs::read(&path)
-                .map_err(|error| format!("read migration source {}: {error}", path.display()))?;
+            let bytes = read_bounded_file(
+                &path,
+                arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
+                "read migration source",
+            )?;
             sources.push(OwnedMigrationSource {
                 name: path.display().to_string(),
                 kind,
@@ -8214,6 +8229,9 @@ fn migration_source_views(
 }
 
 fn read_optional_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    // These are existing migration destinations, not request ingress. Their
+    // complete bytes are required for exact retained-prefix comparisons, so
+    // they are intentionally outside the request body limit contract.
     match fs::read(path) {
         Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -8232,12 +8250,11 @@ fn read_review_decisions(
         return Ok(arch_app::v6_migration::MigrationReviewDecisions::default());
     };
     let path = resolve_cli_path(path, cwd);
-    let bytes = fs::read(&path).map_err(|error| {
-        format!(
-            "read migration review decisions {}: {error}",
-            path.display()
-        )
-    })?;
+    let bytes = read_bounded_file(
+        &path,
+        arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
+        "read migration review decisions",
+    )?;
     serde_json::from_slice(&bytes).map_err(|error| {
         format!(
             "invalid migration review decisions {}: {error}",
@@ -8301,17 +8318,13 @@ fn run_intent_migration_v6_apply(
         Err(error) => return clap_status(&error, stdout, stderr),
     };
     let audit_path = resolve_cli_path(&cli.reviewed_audit, cwd);
-    let audit_bytes = match fs::read(&audit_path) {
+    let audit_bytes = match read_bounded_file(
+        &audit_path,
+        arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
+        "read reviewed migration audit",
+    ) {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return mutation_error(
-                stderr,
-                &format!(
-                    "read reviewed migration audit {}: {error}",
-                    audit_path.display()
-                ),
-            );
-        }
+        Err(error) => return mutation_error(stderr, &error),
     };
     let reviewed: arch_app::v6_migration::MigrationAudit =
         match serde_json::from_slice(&audit_bytes) {
@@ -8589,6 +8602,8 @@ fn mutation_context(
 fn read_mutation_input(
     path: Option<&std::path::Path>,
     cwd: &std::path::Path,
+    maximum_bytes: usize,
+    description: &str,
 ) -> Result<Vec<u8>, String> {
     if let Some(path) = path.filter(|path| *path != std::path::Path::new("-")) {
         let path = if path.is_absolute() {
@@ -8596,15 +8611,38 @@ fn read_mutation_input(
         } else {
             cwd.join(path)
         };
-        std::fs::read(&path)
-            .map_err(|error| format!("read annotation input {}: {error}", path.display()))
+        read_bounded_file(&path, maximum_bytes, description)
     } else {
-        let mut value = Vec::new();
-        io::stdin()
-            .read_to_end(&mut value)
-            .map_err(|error| format!("read annotation stdin: {error}"))?;
-        Ok(value)
+        arch_app::bounded_input::read(io::stdin().lock(), maximum_bytes)
+            .map_err(|error| format_bounded_input_error(description, &error, None))
     }
+}
+
+fn read_bounded_file(
+    path: &Path,
+    maximum_bytes: usize,
+    description: &str,
+) -> Result<Vec<u8>, String> {
+    arch_app::bounded_input::read_file(path, maximum_bytes)
+        .map_err(|error| format_bounded_input_error(description, &error, Some(path)))
+}
+
+fn format_bounded_input_error(
+    description: &str,
+    error: &MachineError,
+    path: Option<&Path>,
+) -> String {
+    let location = path.map_or_else(String::new, |path| format!(" {}", path.display()));
+    let details = if error.details.is_empty() {
+        String::new()
+    } else {
+        let mut details = String::new();
+        for (key, value) in &error.details {
+            let _ = write!(details, " {key}={value}");
+        }
+        details
+    };
+    format!("{description}{location}: {}{details}", error.message)
 }
 
 fn run_enrich_import(
@@ -8612,10 +8650,6 @@ fn run_enrich_import(
     cwd: &std::path::Path,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
-        Ok(value) => value,
-        Err(error) => return mutation_error(stderr, &error.message),
-    };
     let stdin_path = std::path::Path::new("-");
     let records = match read_mutation_input(
         if cli.stdin {
@@ -8624,12 +8658,18 @@ fn run_enrich_import(
             cli.input.as_deref()
         },
         cwd,
+        arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
+        "read annotation input",
     )
     .and_then(|value| {
         arch_app::enrich_mutation::parse_annotation_input(&value).map_err(|error| error.message)
     }) {
         Ok(value) => value,
         Err(error) => return mutation_error(stderr, &error),
+    };
+    let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
+        Ok(value) => value,
+        Err(error) => return mutation_error(stderr, &error.message),
     };
     match arch_app::enrich_mutation::import_annotations(
         &context,
@@ -8654,10 +8694,6 @@ fn run_enrich_upsert(
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> ExitStatus {
-    let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
-        Ok(value) => value,
-        Err(error) => return mutation_error(stderr, &error.message),
-    };
     let options = arch_app::enrich_mutation::MutationOptions {
         strict: cli.strict,
         dry_run: cli.dry_run,
@@ -8669,31 +8705,41 @@ fn run_enrich_upsert(
         cli.input.as_deref()
     };
     let result = if let Some(input) = full_input {
-        read_mutation_input(Some(input), cwd)
-            .and_then(|value| {
-                arch_app::enrich_mutation::parse_annotation_input(&value)
-                    .map_err(|error| error.message)
-            })
-            .and_then(|mut values| {
-                if values.len() == 1 {
-                    Ok(values.remove(0))
-                } else {
-                    Err(format!(
-                        "enrich upsert input expects exactly 1 record, got {}",
-                        values.len()
-                    ))
-                }
-            })
-            .and_then(|annotation| {
-                arch_app::enrich_mutation::import_annotations(
-                    &context,
-                    vec![annotation.clone()],
-                    &options,
-                )
-                .map(|summary| (annotation, summary))
-                .map_err(|error| error.message)
-            })
+        read_mutation_input(
+            Some(input),
+            cwd,
+            arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
+            "read annotation input",
+        )
+        .and_then(|value| {
+            arch_app::enrich_mutation::parse_annotation_input(&value).map_err(|error| error.message)
+        })
+        .and_then(|mut values| {
+            if values.len() == 1 {
+                Ok(values.remove(0))
+            } else {
+                Err(format!(
+                    "enrich upsert input expects exactly 1 record, got {}",
+                    values.len()
+                ))
+            }
+        })
+        .and_then(|annotation| {
+            let context = mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd)
+                .map_err(|error| error.message)?;
+            arch_app::enrich_mutation::import_annotations(
+                &context,
+                vec![annotation.clone()],
+                &options,
+            )
+            .map(|summary| (annotation, summary))
+            .map_err(|error| error.message)
+        })
     } else if let Some(id) = cli.id {
+        let context = match mutation_context(&cli.scaffold, cli.annotations.as_deref(), cwd) {
+            Ok(value) => value,
+            Err(error) => return mutation_error(stderr, &error.message),
+        };
         let patch = arch_app::enrich_mutation::AnnotationPatch {
             id,
             summary: cli.summary,

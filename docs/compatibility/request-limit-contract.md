@@ -119,17 +119,18 @@ evidence that a particular reader enforces it yet.
 
 | Reader | Input paths | Operations/families | Current status |
 |---|---|---|---|
-| `read_primary_workflow_request` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin` | strict `reconcile` and expert `explain` workflow requests | Enforces the 4 MiB default with a maximum-plus-one read; add stable `input_too_large` details in the migration bead |
-| `read_primary_gate_request` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin` | canonical architecture, correspondence, intent, change, review, and intent-set JSON requests | Reads unbounded today; migrate to the profile selected by the operation ID. This is a known unenforced advertisement, not a hidden compatibility promise |
-| `read_mutation_input` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin`/`-` | enrichment import/upsert and compatibility intent import/upsert | Reads unbounded today; assign the appropriate operation contract or bulk-ingestion contract before decoding |
-| `read_migration_sources`, `read_review_decisions`, `read_optional_bytes` | named file paths | v5/v6 migration and audit inputs | Reads unbounded today; migration limits and multi-file quota semantics are separate follow-up work |
-| `read_frame` in `crates/elements-session-server/src/lib.rs` | framed stdin/stdout transport | every session operation | Enforces the 16 MiB outer frame; operation-specific 4/8 MiB payload validation remains follow-up work |
+| `read_primary_workflow_request` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin` | strict `reconcile` and expert `explain` workflow requests | Enforces the 4 MiB default with a maximum-plus-one read and typed oversize details |
+| `read_primary_gate_request` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin` | canonical architecture, correspondence, intent, change, review, and intent-set JSON requests | Enforces the profile selected by the operation ID before decoding |
+| `read_mutation_input` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin`/`-` | enrichment import/upsert, change mutations, and compatibility intent import/upsert | Enforces the operation profile before decoding; these compatibility families use the 4 MiB default |
+| `read_migration_sources`, `read_review_decisions`, and reviewed-audit input | named file paths | v5/v6 migration and audit request inputs | Enforces the 4 MiB default per named input before decoding; aggregate multi-file quota semantics remain a separate concern |
+| `intent_migration::prepare_records` | named legacy source path | v4 migration and migration-check source input | Enforces the 4 MiB default before parsing the legacy stream |
+| `read_optional_bytes` in `crates/elements-cli/src/main.rs` and v6 migration destination reads | named repository artifact paths | existing migration targets and migration-link ledgers | Intentionally unbounded and excluded: these are pre-existing authorities/artifacts whose complete bytes are required for exact prefix/digest comparison, not request ingress |
+| `read_frame` in `crates/elements-session-server/src/lib.rs` | framed stdin/stdout transport | every session operation | Enforces the 16 MiB outer frame and the operation-specific 4/8 MiB payload bound before dispatch |
 
-The next reader bead must preserve not-found/I/O/invalid-input distinctions and
-must add `maximum_bytes` plus `observed_bytes` when the observed size is known.
-The session-dispatch bead must validate the operation profile after frame
-parsing and before operation-specific JSON decoding. Neither change belongs in
-this specification bead.
+All migrated request readers preserve not-found/I/O/invalid-input distinctions
+and include `maximum_bytes` plus `observed_bytes` when the observed size is
+known. Destination-artifact readers remain intentionally outside this request
+contract because their complete bytes are needed for exact recovery checks.
 
 ## Verification
 
@@ -138,5 +139,5 @@ with its `input_limit_profile`, that only the six intent-set/bootstrap plan
 operations use the 8 MiB exception, and that the 16 MiB frame remains an outer
 bound. Capability tests assert that the same contract is present in the wire
 document. These tests catch contradictory registry advertisements; the reader
-status table above records the currently unenforced paths so later migration
-tests can turn each one green without changing the contract.
+status table above records the enforcement boundary and the deliberately
+excluded authority-artifact reads without changing the contract.

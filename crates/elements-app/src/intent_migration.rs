@@ -722,7 +722,17 @@ fn prepare_records(
     source_path: &Path,
     project_id: &ProjectId,
 ) -> Result<PreparedRecords, MachineError> {
-    let source_bytes = fs::read(source_path).map_err(|error| read_error(source_path, &error))?;
+    let source_bytes = crate::bounded_input::read_file(
+        source_path,
+        crate::operation_registry::MAX_OPERATION_INPUT_BYTES,
+    )
+    .map_err(|error| {
+        if error.details.contains_key("path") {
+            error
+        } else {
+            error.with_detail("path", source_path.display().to_string())
+        }
+    })?;
     let source_lines = record_lines(&source_bytes)?;
     let source_records = source_lines
         .iter()

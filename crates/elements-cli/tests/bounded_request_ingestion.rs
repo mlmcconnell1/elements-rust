@@ -62,6 +62,18 @@ fn assert_decoded_at_limit(output: &Output) {
     );
 }
 
+fn assert_legacy_oversized(output: &Output) {
+    assert!(!output.status.success(), "request unexpectedly succeeded");
+    assert!(output.stdout.is_empty(), "failed request wrote stdout");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("input_too_large"), "stderr: {stderr}");
+    assert!(stderr.contains("maximum_bytes=4194304"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("observed_bytes=4194305"),
+        "stderr: {stderr}"
+    );
+}
+
 #[test]
 fn primary_gate_and_workflow_inputs_are_bounded_for_files_and_stdin() {
     let root = tempfile::tempdir().expect("temporary repository");
@@ -97,4 +109,152 @@ fn intent_set_transaction_inputs_use_the_eight_mib_exception() {
         &["intent-set-transaction-plan", "--input", "request.json"],
         &exact_exception,
     ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Keep the file/stdin mutation matrix together.
+fn legacy_mutation_inputs_reject_oversized_files_and_stdin_before_writes() {
+    let root = tempfile::tempdir().expect("temporary repository");
+    fs::create_dir_all(root.path().join(".elements")).expect("create elements directory");
+    let scaffold = root.path().join("scaffold.jsonl");
+    fs::write(
+        &scaffold,
+        b"{\"record_type\":\"element\",\"id\":\"file:tracked\",\"kind\":\"file\",\"semantic_locator\":{\"kind\":\"file\",\"repo_relative_path\":\"tracked.rs\"}}\n",
+    )
+    .expect("write scaffold");
+
+    let oversized = vec![b' '; MAX_OPERATION_INPUT_BYTES + 1];
+    let cases = [
+        (
+            vec![
+                "change",
+                "append",
+                "--file",
+                "change-ledger.jsonl",
+                "--input",
+                "request.json",
+            ],
+            "change-ledger.jsonl",
+        ),
+        (
+            vec![
+                "intent",
+                "import",
+                "--file",
+                "intent.jsonl",
+                "--input",
+                "request.json",
+            ],
+            "intent.jsonl",
+        ),
+        (
+            vec![
+                "enrich",
+                "import",
+                "--scaffold",
+                "scaffold.jsonl",
+                "--file",
+                "annotations.jsonl",
+                "--input",
+                "request.json",
+            ],
+            "annotations.jsonl",
+        ),
+        (
+            vec![
+                "enrich",
+                "upsert",
+                "--scaffold",
+                "scaffold.jsonl",
+                "--file",
+                "annotations-upsert.jsonl",
+                "--input",
+                "request.json",
+            ],
+            "annotations-upsert.jsonl",
+        ),
+        (
+            vec![
+                "intent",
+                "migration-audit-v5",
+                "--source",
+                "request.json",
+                "--scaffold",
+                "scaffold.jsonl",
+            ],
+            "migration-target.json",
+        ),
+        (
+            vec![
+                "intent",
+                "migration-v6-audit",
+                "--intent-source",
+                "request.json",
+                "--target",
+                "migration-v6-target.json",
+                "--migration-ledger",
+                "migration-v6-ledger.jsonl",
+            ],
+            "migration-v6-target.json",
+        ),
+    ];
+
+    for (arguments, authority) in cases {
+        let authority_path = root.path().join(authority);
+        fs::write(&authority_path, b"authority sentinel\n").expect("write authority sentinel");
+        assert_legacy_oversized(&run_file(root.path(), &arguments, &oversized));
+        assert_eq!(fs::read(&authority_path).unwrap(), b"authority sentinel\n");
+    }
+
+    for (arguments, authority) in [
+        (
+            vec![
+                "change",
+                "append",
+                "--file",
+                "change-stdin.jsonl",
+                "--stdin",
+            ],
+            "change-stdin.jsonl",
+        ),
+        (
+            vec![
+                "intent",
+                "import",
+                "--file",
+                "intent-stdin.jsonl",
+                "--stdin",
+            ],
+            "intent-stdin.jsonl",
+        ),
+        (
+            vec![
+                "enrich",
+                "import",
+                "--scaffold",
+                "scaffold.jsonl",
+                "--file",
+                "annotations-stdin.jsonl",
+                "--stdin",
+            ],
+            "annotations-stdin.jsonl",
+        ),
+        (
+            vec![
+                "enrich",
+                "upsert",
+                "--scaffold",
+                "scaffold.jsonl",
+                "--file",
+                "annotations-upsert-stdin.jsonl",
+                "--stdin",
+            ],
+            "annotations-upsert-stdin.jsonl",
+        ),
+    ] {
+        let authority_path = root.path().join(authority);
+        fs::write(&authority_path, b"authority sentinel\n").expect("write authority sentinel");
+        assert_legacy_oversized(&run_stdin(root.path(), &arguments, &oversized));
+        assert_eq!(fs::read(&authority_path).unwrap(), b"authority sentinel\n");
+    }
 }
