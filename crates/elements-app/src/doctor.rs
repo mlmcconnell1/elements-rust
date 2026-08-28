@@ -7,11 +7,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use elements_core::{jsonl, planned_assertions::assertion_lifecycle_policy};
+use elements_core::{
+    intent_view::{IntentStructureFindingKind, RootBindingConfidence},
+    jsonl,
+    planned_assertions::assertion_lifecycle_policy,
+};
 use elements_schema::{
-    AssertionEndpoint, AssertionLifecycle, AssertionLifecycleDecisionKind, PlannedAssertionTarget,
-    PlannedCorrespondenceRevision, V6Record, V6ValidationCode, V8IntentElement,
-    WorkingIntentLifecycle, decode_v6_record, validate_v6_records, validate_v8_intent_element,
+    AssertionEndpoint, AssertionLifecycle, AssertionLifecycleDecisionKind, ElementKind,
+    PlannedAssertionTarget, PlannedCorrespondenceRevision, V6Identity, V6Record, V6ValidationCode,
+    V8IntentElement, WorkingIntentLifecycle, decode_v6_record, validate_v6_records,
+    validate_v8_intent_element,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -68,7 +73,18 @@ pub const DOCTOR_DETECTOR_CODES: &[&str] = &[
     "working_intent.duplicate_identity",
     "working_intent.bound_exceeded",
     "working_intent.schema_error",
+    "consistency.scope.selection_mismatch",
+    "consistency.hierarchy.duplicate_identity",
+    "consistency.hierarchy.primary_parent_mismatch",
+    "consistency.pagination.duplicate_identity",
+    "consistency.pagination.skipped_identity",
+    "consistency.pagination.count_mismatch",
+    "consistency.pagination.continuation_mismatch",
+    "consistency.reconciliation.root_mismatch",
+    "consistency.reconciliation.count_mismatch",
 ];
+
+const CONSISTENCY_EXAMPLE_LIMIT: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +140,8 @@ pub struct DoctorReport {
 pub struct DoctorOptions {
     pub max_findings: usize,
     pub offset: usize,
+    /// Run bounded cross-operation architecture consistency checks.
+    pub deep: bool,
 }
 
 impl Default for DoctorOptions {
@@ -131,6 +149,7 @@ impl Default for DoctorOptions {
         Self {
             max_findings: DEFAULT_MAX_FINDINGS,
             offset: 0,
+            deep: false,
         }
     }
 }
@@ -153,6 +172,48 @@ struct LocatedV7Revision {
 struct FindingDraft {
     finding: DoctorFinding,
     sort_key: String,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct ProgressivePageAudit {
+    input_continuation: Option<String>,
+    ids: Vec<String>,
+    total: usize,
+    returned: usize,
+    truncated: bool,
+    continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConsistencyProblem {
+    code: &'static str,
+    message: &'static str,
+    ids: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct HierarchyAuditRow {
+    id: String,
+    projected_parent: Option<String>,
+    canonical_primary_parent: Option<String>,
+    contextual_alias: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ReconciliationAudit {
+    explicit_roots: usize,
+    root_binding: RootBindingConfidence,
+    binding_count: usize,
+    has_indeterminate_finding: bool,
+    total: usize,
+    returned: usize,
+    detail_count: usize,
+    finding_count: usize,
+    pinned: usize,
+    unpinned: usize,
+    has_more: bool,
+    has_continuation: bool,
 }
 
 /// Audit every configured canonical authority without writing any repository state.
@@ -202,6 +263,9 @@ pub fn audit(
             .join(crate::planned_correspondence_gate::DEFAULT_PLANNED_CORRESPONDENCE_STORE),
     )?;
     audit.cross_validate();
+    if options.deep {
+        audit.cross_operation_validate();
+    }
 
     let mut findings = audit.findings;
     findings.sort_by(|left, right| left.sort_key.cmp(&right.sort_key));
@@ -908,6 +972,328 @@ impl<'a> Audit<'a> {
         }
     }
 
+    /// Cross-check public architectural interpretations after their underlying
+    /// authorities have passed the ordinary record-level scan. The checks are
+    /// deliberately single-pass and reuse one loaded structural model; doctor
+    /// must never recursively invoke paginated CLI operations.
+    fn cross_operation_validate(&mut self) {
+        if self.scaffold_element_ids.is_empty() || self.observed_element_ids.is_empty() {
+            return;
+        }
+        if self.findings.iter().any(|draft| {
+            draft.finding.code.starts_with("scaffold.")
+                || draft.finding.code.starts_with("v6.")
+                || draft.finding.code.starts_with("observed_relationship.")
+        }) {
+            return;
+        }
+        let scaffold_path = self.repository_root.join(crate::DEFAULT_SCAFFOLD);
+        let Ok(context) = crate::DatasetContext::load(Some(&scaffold_path), self.repository_root)
+        else {
+            // The record-level detector already owns malformed or unavailable
+            // authority diagnostics. Avoid emitting a misleading second cause.
+            return;
+        };
+        self.count(
+            "consistency_structural_elements",
+            context.model.elements().count(),
+        );
+        self.scope_parity_validate(&context);
+        self.hierarchy_identity_validate(&context);
+        self.reconciliation_validate();
+    }
+
+    fn scope_parity_validate(&mut self, context: &crate::DatasetContext) {
+        let kinds = ["directory", "file", "package"];
+        let structural = crate::robot_read::filtered_ids(
+            context,
+            &crate::robot_read::RobotFilter {
+                scope: "production".into(),
+                kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+                ..crate::robot_read::RobotFilter::default()
+            },
+        );
+        let observations = self
+            .v6_records
+            .iter()
+            .filter_map(|located| match &located.record {
+                V6Record::ObservedElement(record) => Some(record.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let relationships = self
+            .v6_records
+            .iter()
+            .filter_map(|located| match &located.record {
+                V6Record::ObservedRelationship(record) => Some(record.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let request = crate::as_built_working::AsBuiltWorkingDerivationRequest {
+            schema_version: crate::as_built_working::AS_BUILT_WORKING_DERIVATION_SCHEMA_VERSION
+                .into(),
+            derivation_id: V6Identity::new("derivation:doctor-production-parity")
+                .expect("static doctor derivation identity"),
+            policy: serde_json::from_value(serde_json::json!({
+                "policy_id": "policy:doctor-production-parity",
+                "policy_version": "policy:doctor-production-parity:1",
+                "source_scope": {
+                    "scope_id": "scope:production",
+                    "production_sources": "include",
+                    "tests": "exclude",
+                    "generated_code": "exclude",
+                    "third_party_code": "exclude",
+                    "unsupported_languages": "omit"
+                }
+            }))
+            .expect("static doctor derivation policy"),
+            include_element_kinds: kinds
+                .iter()
+                .map(|kind| V6Identity::new(*kind).expect("static element kind"))
+                .collect(),
+            max_elements: elements_schema::MAX_V8_ELEMENTS,
+        };
+        let Ok(plan) = crate::as_built_working::plan_from_observations(
+            &observations,
+            &relationships,
+            &request,
+        ) else {
+            return;
+        };
+        let derived = plan
+            .elements
+            .iter()
+            .filter_map(|element| {
+                element.extensions["source_observed_element_id"]
+                    .as_str()
+                    .map(ToOwned::to_owned)
+            })
+            .filter(|id| {
+                observations.iter().any(|element| {
+                    element.id.as_str() == id && kinds.contains(&element.element_kind.as_str())
+                })
+            })
+            .collect::<BTreeSet<_>>();
+        self.count("consistency_scope_structural", structural.len());
+        self.count("consistency_scope_working_intent", derived.len());
+        let (missing, extra) = selection_differences(&structural, &derived);
+        if !missing.is_empty() || !extra.is_empty() {
+            self.add(
+                "consistency.scope.selection_mismatch",
+                DoctorSeverity::Error,
+                "production structural selection disagrees with working-intent derivation",
+                None,
+                None,
+                None,
+                consistency_evidence(
+                    "architecture.summary,architecture.intent.derive",
+                    &missing,
+                    &extra,
+                    "refresh the scaffold and observations from one snapshot, then align source-scope classification",
+                ),
+            );
+        }
+    }
+
+    fn hierarchy_identity_validate(&mut self, context: &crate::DatasetContext) {
+        let hierarchy_ids = context
+            .model
+            .elements()
+            .filter(|element| {
+                matches!(
+                    element.kind,
+                    ElementKind::Codebase
+                        | ElementKind::Directory
+                        | ElementKind::Package
+                        | ElementKind::File
+                )
+            })
+            .map(|element| element.common.id.clone())
+            .collect::<Vec<_>>();
+        self.count("consistency_hierarchy_identities", hierarchy_ids.len());
+        let hierarchy_pages = crate::robot_read::hierarchy_audit_pages(
+            context,
+            &crate::robot_read::RobotFilter::default(),
+            1,
+            128,
+        )
+        .unwrap_or_default();
+        for problem in
+            hierarchy_page_problems(&hierarchy_ids.iter().cloned().collect(), &hierarchy_pages)
+        {
+            self.add(
+                problem.code,
+                DoctorSeverity::Error,
+                problem.message,
+                None,
+                None,
+                problem.ids.first().cloned(),
+                consistency_evidence(
+                    "view/hierarchy",
+                    &problem.ids,
+                    &[],
+                    "repair progressive page ordering, accounting, and continuation binding",
+                ),
+            );
+        }
+        let mut hierarchy_rows = Vec::new();
+        let mut parent_mismatches = Vec::new();
+        for id in &hierarchy_ids {
+            let primary = context
+                .model
+                .containments_of_child(id)
+                .into_iter()
+                .filter(|containment| containment.is_primary)
+                .collect::<Vec<_>>();
+            let is_root = context
+                .model
+                .element(id)
+                .is_some_and(|element| element.kind == ElementKind::Codebase);
+            if (is_root && !primary.is_empty()) || (!is_root && primary.len() != 1) {
+                parent_mismatches.push(id.clone());
+            } else {
+                let projected_parent = primary.first().map(|parent| parent.parent.clone());
+                hierarchy_rows.push(HierarchyAuditRow {
+                    id: id.clone(),
+                    projected_parent,
+                    canonical_primary_parent: context
+                        .model
+                        .primary_parent(id)
+                        .map(|parent| parent.parent.clone()),
+                    contextual_alias: false,
+                });
+            }
+        }
+        for problem in hierarchy_projection_problems(&hierarchy_rows) {
+            self.add(
+                problem.code,
+                DoctorSeverity::Error,
+                problem.message,
+                None,
+                None,
+                problem.ids.first().cloned(),
+                consistency_evidence(
+                    "view/hierarchy,architecture.node",
+                    &problem.ids,
+                    &[],
+                    "retain one canonical occurrence with its primary parent and mark contextual aliases explicitly",
+                ),
+            );
+        }
+        if !parent_mismatches.is_empty() {
+            self.add(
+                "consistency.hierarchy.primary_parent_mismatch",
+                DoctorSeverity::Error,
+                "canonical hierarchy identity does not have exactly one consistent primary parent",
+                None,
+                None,
+                parent_mismatches.first().cloned(),
+                consistency_evidence(
+                    "view/hierarchy,architecture.node",
+                    &parent_mismatches,
+                    &[],
+                    "repair primary containment so hierarchy and node projections name the same parent",
+                ),
+            );
+        }
+    }
+
+    fn reconciliation_validate(&mut self) {
+        let working_path = self
+            .repository_root
+            .join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE);
+        if !working_path.is_file()
+            || self
+                .findings
+                .iter()
+                .any(|draft| draft.finding.code.starts_with("working_intent."))
+        {
+            return;
+        }
+        let Some(project_id) = self.project_id.as_deref() else {
+            return;
+        };
+        let Ok(applicability) = serde_json::from_value(serde_json::json!({
+            "project_id": project_id
+        })) else {
+            return;
+        };
+        let request = crate::working_intent_workflow::WorkingIntentReconcileRequest {
+            applicability,
+            observed: None,
+            observation: Some(
+                crate::working_intent_workflow::WorkingIntentObservationSelector {
+                    source: crate::working_intent_workflow::WorkingIntentObservationSource::RepositoryCurrent,
+                },
+            ),
+            options: elements_core::V8ResolutionOptions::default(),
+            page: crate::v8_reconciliation::V8BatchPageRequest {
+                continuation: None,
+                limit: crate::v8_reconciliation::MAX_V8_BATCH_PAGE,
+            },
+            root_bindings: elements_core::intent_view::RootBindingInput::default(),
+            view: crate::working_intent_workflow::WorkingIntentViewRequest::default(),
+        };
+        let Ok(response) =
+            crate::working_intent_workflow::reconcile(self.repository_root, &request)
+        else {
+            return;
+        };
+        self.count(
+            "consistency_reconciliation_elements",
+            response.report.batch.counts.total,
+        );
+        let structure = &response.report.structure;
+        let explicit_roots = structure
+            .roots
+            .iter()
+            .filter(|root| root.origin == elements_schema::RootOrigin::Explicit)
+            .count();
+        let has_indeterminate_finding = structure
+            .findings
+            .iter()
+            .any(|finding| finding.kind == IntentStructureFindingKind::IndeterminateRootBinding);
+        let batch = &response.report.batch;
+        let finding_total = batch.counts.by_finding.values().sum::<usize>();
+        let reconciliation = ReconciliationAudit {
+            explicit_roots,
+            root_binding: structure.root_binding,
+            binding_count: structure.root_bindings.len(),
+            has_indeterminate_finding,
+            total: batch.counts.total,
+            returned: batch.returned,
+            detail_count: batch.results.len(),
+            finding_count: finding_total,
+            pinned: batch.counts.pinned,
+            unpinned: batch.counts.unpinned,
+            has_more: batch.has_more,
+            has_continuation: batch.continuation.is_some(),
+        };
+        for problem in reconciliation_projection_problems(&reconciliation) {
+            self.add(
+                problem.code,
+                DoctorSeverity::Error,
+                problem.message,
+                None,
+                None,
+                structure.roots.first().map(|root| root.root_id.clone()),
+                BTreeMap::from([
+                    ("affected_operations".into(), Value::String("architecture.intent.reconcile".into())),
+                    ("total".into(), batch.counts.total.into()),
+                    ("returned".into(), batch.returned.into()),
+                    ("detail_count".into(), batch.results.len().into()),
+                    ("finding_count".into(), finding_total.into()),
+                    ("explicit_root_count".into(), explicit_roots.into()),
+                    ("binding_count".into(), structure.root_bindings.len().into()),
+                    ("structural_finding_count".into(), structure.total_findings.into()),
+                    ("next_step".into(), Value::String("repair batch accounting and regenerate continuation state from the authoritative result offset".into())),
+                ]),
+            );
+        }
+        // An all-working, unpinned view deliberately produces no doctor
+        // lifecycle finding. Acceptance is governance state, not integrity.
+    }
+
     #[allow(clippy::too_many_lines)] // Pin and history diagnostics retain exact source locations.
     fn planned_correspondence_v7_validate(&mut self) {
         let assertion_by_revision = self
@@ -1606,6 +1992,288 @@ fn json_u64(value: u64) -> Value {
     Value::Number(value.into())
 }
 
+fn consistency_evidence(
+    affected_operations: &str,
+    missing: &[String],
+    extra: &[String],
+    next_step: &str,
+) -> BTreeMap<String, Value> {
+    let bounded = |values: &[String]| {
+        Value::Array(
+            values
+                .iter()
+                .take(CONSISTENCY_EXAMPLE_LIMIT)
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        )
+    };
+    BTreeMap::from([
+        (
+            "affected_operations".into(),
+            Value::String(affected_operations.into()),
+        ),
+        ("missing_examples".into(), bounded(missing)),
+        ("missing_total".into(), missing.len().into()),
+        (
+            "missing_omitted".into(),
+            missing
+                .len()
+                .saturating_sub(CONSISTENCY_EXAMPLE_LIMIT)
+                .into(),
+        ),
+        ("extra_examples".into(), bounded(extra)),
+        ("extra_total".into(), extra.len().into()),
+        (
+            "extra_omitted".into(),
+            extra.len().saturating_sub(CONSISTENCY_EXAMPLE_LIMIT).into(),
+        ),
+        ("next_step".into(), Value::String(next_step.into())),
+    ])
+}
+
+fn selection_differences(
+    structural: &BTreeSet<String>,
+    derived: &BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    (
+        structural.difference(derived).cloned().collect(),
+        derived.difference(structural).cloned().collect(),
+    )
+}
+
+#[cfg(test)]
+fn progressive_pages(ids: &[String], limit: usize) -> Vec<ProgressivePageAudit> {
+    if ids.is_empty() {
+        return vec![ProgressivePageAudit {
+            input_continuation: None,
+            ids: Vec::new(),
+            total: 0,
+            returned: 0,
+            truncated: false,
+            continuation: None,
+        }];
+    }
+    let mut pages = Vec::new();
+    let mut offset = 0;
+    let mut input_continuation = None;
+    while offset < ids.len() {
+        let end = offset.saturating_add(limit).min(ids.len());
+        let continuation = (end < ids.len()).then(|| format!("doctor-page:{end}"));
+        pages.push(ProgressivePageAudit {
+            input_continuation: input_continuation.clone(),
+            ids: ids[offset..end].to_vec(),
+            total: ids.len(),
+            returned: end - offset,
+            truncated: continuation.is_some(),
+            continuation: continuation.clone(),
+        });
+        input_continuation = continuation;
+        offset = end;
+    }
+    pages
+}
+
+fn hierarchy_projection_problems(rows: &[HierarchyAuditRow]) -> Vec<ConsistencyProblem> {
+    let mut canonical_occurrences = BTreeMap::<String, usize>::new();
+    let mut parent_mismatches = BTreeSet::new();
+    for row in rows {
+        if !row.contextual_alias {
+            *canonical_occurrences.entry(row.id.clone()).or_default() += 1;
+            if row.projected_parent != row.canonical_primary_parent {
+                parent_mismatches.insert(row.id.clone());
+            }
+        }
+    }
+    let duplicates = canonical_occurrences
+        .into_iter()
+        .filter_map(|(id, count)| (count > 1).then_some(id))
+        .collect::<Vec<_>>();
+    let mut problems = Vec::new();
+    if !duplicates.is_empty() {
+        problems.push(ConsistencyProblem {
+            code: "consistency.hierarchy.duplicate_identity",
+            message: "canonical hierarchy contains an identity more than once",
+            ids: duplicates,
+        });
+    }
+    if !parent_mismatches.is_empty() {
+        problems.push(ConsistencyProblem {
+            code: "consistency.hierarchy.primary_parent_mismatch",
+            message: "hierarchy projection disagrees with the canonical primary parent",
+            ids: parent_mismatches.into_iter().collect(),
+        });
+    }
+    problems
+}
+
+fn hierarchy_page_problems(
+    expected: &BTreeSet<String>,
+    pages: &[crate::robot_read::ViewerHierarchyAuditPage],
+) -> Vec<ConsistencyProblem> {
+    let mut problems = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    let mut announced_children = BTreeMap::<String, usize>::new();
+    let mut returned_by_parent = BTreeMap::<Option<String>, usize>::new();
+    let mut expected_token_by_parent = BTreeMap::<Option<String>, Option<String>>::new();
+    let mut continuation_mismatch = false;
+    for page in pages {
+        let expected_token = expected_token_by_parent
+            .entry(page.parent_id.clone())
+            .or_default();
+        if &page.input_page_token != expected_token
+            || page.page.truncated != page.page.next_page_token.is_some()
+        {
+            continuation_mismatch = true;
+        }
+        expected_token.clone_from(&page.page.next_page_token);
+        *returned_by_parent
+            .entry(page.parent_id.clone())
+            .or_default() += page.page.items.len();
+        for item in &page.page.items {
+            if !seen.insert(item.id.clone()) {
+                duplicates.insert(item.id.clone());
+            }
+            announced_children.insert(item.id.clone(), item.total_children);
+        }
+    }
+    if expected_token_by_parent.values().any(Option::is_some) {
+        continuation_mismatch = true;
+    }
+    if !duplicates.is_empty() {
+        problems.push(ConsistencyProblem {
+            code: "consistency.pagination.duplicate_identity",
+            message: "progressive hierarchy repeats an identity across continuations",
+            ids: duplicates.into_iter().collect(),
+        });
+    }
+    let skipped = expected.difference(&seen).cloned().collect::<Vec<_>>();
+    if !skipped.is_empty() {
+        problems.push(ConsistencyProblem {
+            code: "consistency.pagination.skipped_identity",
+            message: "progressive hierarchy skips an authoritative identity",
+            ids: skipped,
+        });
+    }
+    let count_mismatches = announced_children
+        .into_iter()
+        .filter_map(|(parent, announced)| {
+            (returned_by_parent
+                .get(&Some(parent.clone()))
+                .copied()
+                .unwrap_or_default()
+                != announced)
+                .then_some(parent)
+        })
+        .collect::<Vec<_>>();
+    if !count_mismatches.is_empty() {
+        problems.push(ConsistencyProblem {
+            code: "consistency.pagination.count_mismatch",
+            message: "progressive hierarchy child counts are not conserved across pages",
+            ids: count_mismatches,
+        });
+    }
+    if continuation_mismatch {
+        problems.push(ConsistencyProblem {
+            code: "consistency.pagination.continuation_mismatch",
+            message: "progressive hierarchy continuation is stale, parent-mismatched, or inconsistent with truncation",
+            ids: Vec::new(),
+        });
+    }
+    problems
+}
+
+fn reconciliation_projection_problems(audit: &ReconciliationAudit) -> Vec<ConsistencyProblem> {
+    let mut problems = Vec::new();
+    let root_mismatch = (audit.explicit_roots > 0
+        && audit.root_binding == RootBindingConfidence::Indeterminate
+        && audit.binding_count == 0
+        && !audit.has_indeterminate_finding)
+        || (audit.root_binding != RootBindingConfidence::Indeterminate && audit.binding_count == 0);
+    if root_mismatch {
+        problems.push(ConsistencyProblem {
+            code: "consistency.reconciliation.root_mismatch",
+            message: "reconciliation root status, bindings, and structural findings disagree",
+            ids: Vec::new(),
+        });
+    }
+    if audit.returned != audit.detail_count
+        || audit.finding_count != audit.total
+        || audit.pinned.saturating_add(audit.unpinned) != audit.total
+        || audit.returned > audit.total
+        || audit.has_more != audit.has_continuation
+    {
+        problems.push(ConsistencyProblem {
+            code: "consistency.reconciliation.count_mismatch",
+            message: "reconciliation totals, returned details, and continuation state are not conserved",
+            ids: Vec::new(),
+        });
+    }
+    problems
+}
+
+#[cfg(test)]
+fn progressive_projection_problems(
+    expected: &BTreeSet<String>,
+    pages: &[ProgressivePageAudit],
+) -> Vec<ConsistencyProblem> {
+    let mut problems = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    let mut expected_input = None;
+    let mut count_mismatch = false;
+    let mut continuation_mismatch = false;
+    for (index, page) in pages.iter().enumerate() {
+        if page.input_continuation != expected_input {
+            continuation_mismatch = true;
+        }
+        if page.total != expected.len() || page.returned != page.ids.len() {
+            count_mismatch = true;
+        }
+        let should_continue = index + 1 < pages.len();
+        if page.truncated != should_continue || page.continuation.is_some() != should_continue {
+            continuation_mismatch = true;
+        }
+        for id in &page.ids {
+            if !seen.insert(id.clone()) {
+                duplicates.insert(id.clone());
+            }
+        }
+        expected_input.clone_from(&page.continuation);
+    }
+    if !duplicates.is_empty() {
+        problems.push(ConsistencyProblem {
+            code: "consistency.pagination.duplicate_identity",
+            message: "progressive projection repeats an identity across continuations",
+            ids: duplicates.into_iter().collect(),
+        });
+    }
+    let skipped = expected.difference(&seen).cloned().collect::<Vec<_>>();
+    if !skipped.is_empty() {
+        problems.push(ConsistencyProblem {
+            code: "consistency.pagination.skipped_identity",
+            message: "progressive projection skips an authoritative identity",
+            ids: skipped,
+        });
+    }
+    if count_mismatch {
+        problems.push(ConsistencyProblem {
+            code: "consistency.pagination.count_mismatch",
+            message: "progressive projection total and returned counts are not conserved",
+            ids: Vec::new(),
+        });
+    }
+    if continuation_mismatch || expected_input.is_some() {
+        problems.push(ConsistencyProblem {
+            code: "consistency.pagination.continuation_mismatch",
+            message: "progressive projection continuation is stale, mismatched, or inconsistent with truncation",
+            ids: Vec::new(),
+        });
+    }
+    problems
+}
+
 fn doctor_finding_id(
     code: &str,
     source_path: Option<&str>,
@@ -2011,6 +2679,178 @@ mod tests {
         assert_eq!(
             finding.record_id.as_deref(),
             Some("correspondence-revision:system:1")
+        );
+    }
+
+    #[test]
+    fn hierarchy_projection_checks_duplicates_parents_and_explicit_aliases() {
+        let healthy = vec![
+            HierarchyAuditRow {
+                id: "root".into(),
+                projected_parent: None,
+                canonical_primary_parent: None,
+                contextual_alias: false,
+            },
+            HierarchyAuditRow {
+                id: "child".into(),
+                projected_parent: Some("root".into()),
+                canonical_primary_parent: Some("root".into()),
+                contextual_alias: false,
+            },
+            HierarchyAuditRow {
+                id: "child".into(),
+                projected_parent: Some("context".into()),
+                canonical_primary_parent: Some("root".into()),
+                contextual_alias: true,
+            },
+        ];
+        assert!(hierarchy_projection_problems(&healthy).is_empty());
+
+        let mut duplicate = healthy.clone();
+        duplicate[2].contextual_alias = false;
+        assert_eq!(
+            hierarchy_projection_problems(&duplicate)
+                .into_iter()
+                .map(|problem| problem.code)
+                .collect::<Vec<_>>(),
+            [
+                "consistency.hierarchy.duplicate_identity",
+                "consistency.hierarchy.primary_parent_mismatch"
+            ]
+        );
+
+        let mut wrong_parent = healthy[..2].to_vec();
+        wrong_parent[1].projected_parent = Some("other".into());
+        assert_eq!(
+            hierarchy_projection_problems(&wrong_parent)[0].code,
+            "consistency.hierarchy.primary_parent_mismatch"
+        );
+    }
+
+    #[test]
+    fn scope_parity_reports_sorted_bounded_missing_and_extra_identities() {
+        let structural = ["a", "b", "c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let derived = ["b", "d"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let (missing, extra) = selection_differences(&structural, &derived);
+        assert_eq!(missing, ["a", "c"]);
+        assert_eq!(extra, ["d"]);
+        let evidence = consistency_evidence("summary,derive", &missing, &extra, "repair");
+        assert_eq!(evidence["missing_total"], 2);
+        assert_eq!(evidence["missing_omitted"], 0);
+        assert_eq!(evidence["extra_total"], 1);
+        assert_eq!(evidence["extra_omitted"], 0);
+
+        let many = (0..CONSISTENCY_EXAMPLE_LIMIT + 3)
+            .map(|index| format!("id:{index:02}"))
+            .collect::<Vec<_>>();
+        let bounded = consistency_evidence("summary,derive", &many, &[], "repair");
+        assert_eq!(
+            bounded["missing_examples"].as_array().unwrap().len(),
+            CONSISTENCY_EXAMPLE_LIMIT
+        );
+        assert_eq!(bounded["missing_omitted"], 3);
+    }
+
+    #[test]
+    fn pagination_checks_duplicates_skips_counts_and_continuation_binding() {
+        let expected = ["a".to_owned(), "b".to_owned()]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert!(
+            progressive_projection_problems(
+                &expected,
+                &progressive_pages(&expected.iter().cloned().collect::<Vec<_>>(), 1)
+            )
+            .is_empty()
+        );
+
+        let duplicate = vec![
+            ProgressivePageAudit {
+                input_continuation: None,
+                ids: vec!["a".into()],
+                total: 2,
+                returned: 1,
+                truncated: true,
+                continuation: Some("next".into()),
+            },
+            ProgressivePageAudit {
+                input_continuation: Some("next".into()),
+                ids: vec!["a".into(), "b".into()],
+                total: 2,
+                returned: 2,
+                truncated: false,
+                continuation: None,
+            },
+        ];
+        assert_eq!(
+            progressive_projection_problems(&expected, &duplicate)[0].code,
+            "consistency.pagination.duplicate_identity"
+        );
+
+        let skipped = vec![ProgressivePageAudit {
+            input_continuation: None,
+            ids: vec!["a".into()],
+            total: 2,
+            returned: 1,
+            truncated: false,
+            continuation: None,
+        }];
+        assert_eq!(
+            progressive_projection_problems(&expected, &skipped)[0].code,
+            "consistency.pagination.skipped_identity"
+        );
+
+        let mut bad_count = progressive_pages(&expected.iter().cloned().collect::<Vec<_>>(), 2);
+        bad_count[0].total = 3;
+        assert_eq!(
+            progressive_projection_problems(&expected, &bad_count)[0].code,
+            "consistency.pagination.count_mismatch"
+        );
+
+        let mut stale = progressive_pages(&expected.iter().cloned().collect::<Vec<_>>(), 1);
+        stale[1].input_continuation = Some("stale".into());
+        assert_eq!(
+            progressive_projection_problems(&expected, &stale)[0].code,
+            "consistency.pagination.continuation_mismatch"
+        );
+    }
+
+    #[test]
+    fn reconciliation_checks_silent_roots_and_conservation_but_not_acceptance() {
+        let healthy_working_unpinned = ReconciliationAudit {
+            explicit_roots: 1,
+            root_binding: RootBindingConfidence::Indeterminate,
+            binding_count: 0,
+            has_indeterminate_finding: true,
+            total: 2,
+            returned: 2,
+            detail_count: 2,
+            finding_count: 2,
+            pinned: 0,
+            unpinned: 2,
+            has_more: false,
+            has_continuation: false,
+        };
+        assert!(reconciliation_projection_problems(&healthy_working_unpinned).is_empty());
+
+        let mut silent_root = healthy_working_unpinned.clone();
+        silent_root.has_indeterminate_finding = false;
+        assert_eq!(
+            reconciliation_projection_problems(&silent_root)[0].code,
+            "consistency.reconciliation.root_mismatch"
+        );
+
+        let mut nonconserving = healthy_working_unpinned;
+        nonconserving.returned = 1;
+        assert_eq!(
+            reconciliation_projection_problems(&nonconserving)[0].code,
+            "consistency.reconciliation.count_mismatch"
         );
     }
 }

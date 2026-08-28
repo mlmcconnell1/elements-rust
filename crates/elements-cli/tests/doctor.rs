@@ -57,6 +57,25 @@ fn assert_repair_capability(capabilities: &serde_json::Value) {
     assert_eq!(fixer["dry_run_default"], true);
 }
 
+fn assert_deep_doctor_is_healthy(root: &std::path::Path) {
+    let before = authority_snapshot(root);
+    let output = run(root, &["doctor", "--deep"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert!(
+        report["scanned_counts"]["consistency_structural_elements"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(authority_snapshot(root), before);
+}
+
 #[test]
 fn doctor_reports_healthy_complete_authority_and_advertises_it() {
     let root = initialized_root();
@@ -85,6 +104,9 @@ fn doctor_reports_healthy_complete_authority_and_advertises_it() {
     assert_eq!(report["ok"], true);
     assert_eq!(report["total_findings"], 0);
     assert!(report["scanned_counts"]["registry"].as_u64().unwrap() > 0);
+    assert!(report["scanned_counts"]["consistency_structural_elements"].is_null());
+
+    assert_deep_doctor_is_healthy(root.path());
 
     let capabilities = run(
         root.path(),
@@ -120,6 +142,13 @@ fn doctor_reports_healthy_complete_authority_and_advertises_it() {
     assert_eq!(
         capabilities["operations"][0]["bounds"]["supports_continuation"],
         true
+    );
+    assert_eq!(
+        capabilities["operations"][0]["projection_modes"],
+        serde_json::json!([
+            "ordinary",
+            "deep_cross_operation_max_4096_elements_8_examples_per_set"
+        ])
     );
     let detectors = capabilities["operations"][0]["detectors"]
         .as_array()

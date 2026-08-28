@@ -820,6 +820,7 @@ fn full_audit(repository_root: &Path) -> Result<doctor::DoctorReport, MachineErr
         &doctor::DoctorOptions {
             max_findings: doctor::MAX_FINDINGS,
             offset: 0,
+            deep: false,
         },
     )?;
     let total = report.total_findings;
@@ -830,6 +831,7 @@ fn full_audit(repository_root: &Path) -> Result<doctor::DoctorReport, MachineErr
             &doctor::DoctorOptions {
                 max_findings: doctor::MAX_FINDINGS,
                 offset,
+                deep: false,
             },
         )?;
         if page.findings.is_empty() {

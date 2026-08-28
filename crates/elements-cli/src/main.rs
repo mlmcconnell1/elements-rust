@@ -988,6 +988,9 @@ struct PrimaryDoctorCli {
     /// Finding offset used to continue a bounded report.
     #[arg(long, default_value_t = 0)]
     offset: usize,
+    /// Run bounded cross-operation architecture consistency checks.
+    #[arg(long)]
+    deep: bool,
     /// Output rendering; JSON is the machine-readable default.
     #[arg(long, value_enum, default_value_t)]
     format: DoctorFormatCli,
@@ -7516,6 +7519,7 @@ fn run_primary_doctor(
         &arch_app::doctor::DoctorOptions {
             max_findings: options.max_findings,
             offset: options.offset,
+            deep: options.deep,
         },
     ) {
         Ok(report) => report,

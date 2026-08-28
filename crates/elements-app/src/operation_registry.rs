@@ -1913,10 +1913,15 @@ pub fn capability_document_for(
             freshness: descriptor.freshness,
             evidence: descriptor.evidence,
             detail_modes: supported_detail_modes.clone(),
-            projection_modes: if descriptor.id == OperationId::ArchitectureIntentDerive {
-                vec!["summary", "full_with_bounded_omissions"]
-            } else {
-                Vec::new()
+            projection_modes: match descriptor.id {
+                OperationId::ArchitectureIntentDerive => {
+                    vec!["summary", "full_with_bounded_omissions"]
+                }
+                OperationId::ArchitectureDoctor => vec![
+                    "ordinary",
+                    "deep_cross_operation_max_4096_elements_8_examples_per_set",
+                ],
+                _ => Vec::new(),
             },
             detectors: if descriptor.id == OperationId::ArchitectureDoctor {
                 crate::doctor::DOCTOR_DETECTOR_CODES.to_vec()

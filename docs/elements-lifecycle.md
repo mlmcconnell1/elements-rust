@@ -843,6 +843,21 @@ their addressed finding codes, write scopes, schemas, and required apply
 options. The first fixer handles a terminal planned assertion that was later
 reopened by an already-applied intent-set transaction:
 
+Cross-operation checks are selected explicitly with `elr doctor --deep`. They
+compare production scope selection, canonical hierarchy identity and primary
+parents, progressive projection conservation, and reconciliation root/count
+accounting. Deep mode remains read-only and deterministic, but it loads both
+the structural model and observation-derived intent projection; its input is
+bounded by the Specification 8 maximum of 4,096 selected intent elements.
+Finding evidence retains at most eight missing and eight extra identity
+examples per set and reports exact total and omitted counts. Ordinary doctor
+does not pay this additional model/projection cost. Both modes use the same
+bounded, offset-continuable finding report:
+
+```bash
+elr doctor --repo . --deep >deep-doctor.json
+```
+
 ```bash
 elr doctor --repo . >doctor.json
 FINDING_ID=$(jq -r '.findings[] |

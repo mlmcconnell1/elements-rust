@@ -181,6 +181,16 @@ pub struct ViewerHierarchyPage {
     pub truncated: bool,
 }
 
+/// One actual progressive hierarchy page retained for cross-operation doctor
+/// conservation checks. This is an in-memory audit projection, not a wire
+/// contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewerHierarchyAuditPage {
+    pub parent_id: Option<String>,
+    pub input_page_token: Option<String>,
+    pub page: ViewerHierarchyPage,
+}
+
 const DEFAULT_HIERARCHY_PAGE_SIZE: usize = 50;
 const MAX_HIERARCHY_PAGE_SIZE: usize = 200;
 const MAX_LEGACY_HIERARCHY_CHILDREN: usize = 50;
@@ -1035,8 +1045,26 @@ pub fn hierarchy(
     page_token: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<ViewerHierarchyPage, MachineError> {
-    let offset = decode_hierarchy_token(page_token, parent_id, revision)?;
     let visible_ids = hierarchy_visible_ids(ctx, f);
+    hierarchy_with_visible_ids(
+        ctx,
+        parent_id,
+        revision,
+        page_token,
+        page_size,
+        &visible_ids,
+    )
+}
+
+fn hierarchy_with_visible_ids(
+    ctx: &DatasetContext,
+    parent_id: Option<&str>,
+    revision: u64,
+    page_token: Option<&str>,
+    page_size: Option<usize>,
+    visible_ids: &BTreeSet<String>,
+) -> Result<ViewerHierarchyPage, MachineError> {
+    let offset = decode_hierarchy_token(page_token, parent_id, revision)?;
     let page_size = page_size
         .unwrap_or(DEFAULT_HIERARCHY_PAGE_SIZE)
         .clamp(1, MAX_HIERARCHY_PAGE_SIZE);
@@ -1054,7 +1082,7 @@ pub fn hierarchy(
             .filter(|child| visible_ids.contains(&child.common.id))
             .collect::<Vec<_>>()
     } else {
-        hierarchy_roots(ctx, &visible_ids)
+        hierarchy_roots(ctx, visible_ids)
     };
     candidates.sort_by(|left, right| {
         path(left)
@@ -1072,7 +1100,7 @@ pub fn hierarchy(
     let end = offset.saturating_add(page_size).min(candidates.len());
     let items = candidates[offset..end]
         .iter()
-        .map(|element| viewer_hierarchy_item(ctx, element, &visible_ids))
+        .map(|element| viewer_hierarchy_item(ctx, element, visible_ids))
         .collect();
     let truncated = end < candidates.len();
     Ok(ViewerHierarchyPage {
@@ -1080,6 +1108,57 @@ pub fn hierarchy(
         next_page_token: truncated.then(|| hierarchy_token(parent_id, revision, end)),
         truncated,
     })
+}
+
+/// Traverse the same progressive hierarchy implementation as session clients
+/// while computing expensive visibility state only once. Doctor uses this to
+/// verify identity and continuation conservation without recursive CLI calls.
+///
+/// # Errors
+/// Returns the same typed hierarchy errors as [`hierarchy`].
+pub fn hierarchy_audit_pages(
+    ctx: &DatasetContext,
+    filter: &RobotFilter,
+    revision: u64,
+    page_size: usize,
+) -> Result<Vec<ViewerHierarchyAuditPage>, MachineError> {
+    let visible_ids = hierarchy_visible_ids(ctx, filter);
+    let page_size = page_size.clamp(1, MAX_HIERARCHY_PAGE_SIZE);
+    let mut pending = vec![None::<String>];
+    let mut expanded = BTreeSet::new();
+    let mut pages = Vec::new();
+    while let Some(parent_id) = pending.pop() {
+        if !expanded.insert(parent_id.clone()) {
+            continue;
+        }
+        let mut input_page_token = None;
+        loop {
+            let page = hierarchy_with_visible_ids(
+                ctx,
+                parent_id.as_deref(),
+                revision,
+                input_page_token.as_deref(),
+                Some(page_size),
+                &visible_ids,
+            )?;
+            for item in page.items.iter().rev() {
+                if item.total_children > 0 {
+                    pending.push(Some(item.id.clone()));
+                }
+            }
+            let next = page.next_page_token.clone();
+            pages.push(ViewerHierarchyAuditPage {
+                parent_id: parent_id.clone(),
+                input_page_token: input_page_token.clone(),
+                page,
+            });
+            let Some(token) = next else {
+                break;
+            };
+            input_page_token = Some(token);
+        }
+    }
+    Ok(pages)
 }
 
 /// Return the bounded nested-root shape used before progressive hierarchy was
