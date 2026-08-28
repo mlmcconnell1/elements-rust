@@ -97,6 +97,32 @@ pub struct DatasetContext {
 }
 
 impl DatasetContext {
+    /// Open the selected derived structural index when it is present and was
+    /// built from the currently loaded scaffold. Read commands use this as an
+    /// opportunistic accelerator and retain the in-memory model fallback for
+    /// missing, stale, or incompatible cache state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error only when the cache exists but cannot be opened or
+    /// validated. Callers serving ordinary reads should treat that as a miss.
+    pub fn selected_structural_cache(
+        &self,
+    ) -> Result<Option<structural_cache::StructuralCache>, structural_cache::CacheError> {
+        let path = self
+            .artifact_root
+            .join(structural_cache::DEFAULT_CACHE_PATH);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let cache = structural_cache::StructuralCache::open(path)?;
+        if cache.selected_snapshot_matches_scaffold(&self.dataset_path)? {
+            Ok(Some(cache))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Resolve and load a dataset once, including its adjacent annotation sidecar.
     ///
     /// # Errors

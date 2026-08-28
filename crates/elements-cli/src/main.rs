@@ -14,7 +14,7 @@ use arch_app::review_packet::{
 use arch_app::robot_graph::{GraphFilter, GraphResponse, cycles_response, graph_response};
 use arch_app::robot_impact::{ChangeMode, ChangeSource, GitChangeSource, ImpactService};
 use arch_app::robot_layers::{LayersOptions, layers as layers_response};
-use arch_app::robot_read::{RobotFilter, filtered_ids, node, search, summary};
+use arch_app::robot_read::{RobotFilter, filtered_ids, indexed_search, node, search, summary};
 use arch_app::robot_reconcile::IntentEvaluationOptions;
 use arch_app::{DatasetContext, ExitStatus, MachineError};
 use arch_schema::ElementKind;
@@ -2654,7 +2654,11 @@ fn execute_structural(
             serde_json::to_value(node(context, query, &read_filter(&invocation.options))?)
         }
         StructuralCommand::Search(query) => {
-            serde_json::to_value(search(context, query, &read_filter(&invocation.options)))
+            let read_filter = read_filter(&invocation.options);
+            match indexed_search(context, query, &read_filter)? {
+                Some(response) => serde_json::to_value(response),
+                None => serde_json::to_value(search(context, query, &read_filter)),
+            }
         }
         StructuralCommand::Graph(query) => {
             let mut anchored_filter = graph_anchor_filter(context, query, &filter)?;

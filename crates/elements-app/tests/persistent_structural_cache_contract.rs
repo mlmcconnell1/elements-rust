@@ -81,13 +81,11 @@ fn cache_contract_schema_is_valid_and_complete() {
     ] {
         assert!(
             limits[key].as_u64().is_some(),
-            "missing numeric limit {}",
-            key
+            "missing numeric limit {key}"
         );
         assert!(
             limits[key].as_u64().unwrap() > 0,
-            "limit {} must be positive",
-            key
+            "limit {key} must be positive"
         );
     }
 }
@@ -97,7 +95,7 @@ fn design_mentions_each_contract_table_and_recovery_boundary() {
     let document: Value = serde_json::from_str(SCHEMA).expect("cache contract must be JSON");
     for table in document["tables"].as_array().unwrap() {
         let name = table["name"].as_str().unwrap();
-        assert!(DESIGN.contains(name), "design omits table {}", name);
+        assert!(DESIGN.contains(name), "design omits table {name}");
     }
     for required_section in [
         "## Boundary and ownership",
@@ -113,8 +111,7 @@ fn design_mentions_each_contract_table_and_recovery_boundary() {
     ] {
         assert!(
             DESIGN.contains(required_section),
-            "design omits {}",
-            required_section
+            "design omits {required_section}"
         );
     }
 }

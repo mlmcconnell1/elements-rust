@@ -909,6 +909,115 @@ pub fn search(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> SearchResponse 
     search_cancellable(ctx, q, f, || false).expect("non-cancelling search cannot be cancelled")
 }
 
+/// Serve a compatible search from the selected persistent index.
+///
+/// `None` means the request needs enrichment-aware model semantics (or the
+/// cache is absent/stale), so the caller should use [`search`]. The persistent
+/// query itself returns only a bounded page from `SQLite` and never constructs an
+/// `ArchitectureModel`.
+///
+/// # Errors
+///
+/// Returns an internal error if an otherwise eligible indexed query contains
+/// malformed cached record data or cannot read its selected page.
+pub fn indexed_search(
+    ctx: &DatasetContext,
+    q: &str,
+    f: &RobotFilter,
+) -> Result<Option<SearchResponse>, MachineError> {
+    if f.scope != "all"
+        || !f.language.is_empty()
+        || f.is_test.is_some()
+        || f.is_generated.is_some()
+        || !f.layer.is_empty()
+        || f.in_cycle.is_some()
+        || !f.package.is_empty()
+        || !f.tags.is_empty()
+        || ctx.annotation_path.is_file()
+    {
+        return Ok(None);
+    }
+    let Some(cache) = ctx.selected_structural_cache().unwrap_or_default() else {
+        return Ok(None);
+    };
+    let limit = f.limit.unwrap_or(256) as u64;
+    let page = cache
+        .search_elements(
+            q,
+            (!f.path_prefix.is_empty()).then_some(f.path_prefix.as_str()),
+            &f.kinds,
+            0,
+            limit,
+        )
+        .map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("query structural index: {error}"),
+                true,
+            )
+        })?;
+    let lower = q.to_lowercase();
+    let mut results = Vec::with_capacity(page.items.len());
+    for record in page.items {
+        let elements_schema::Record::Element(element) = record else {
+            return Err(MachineError::new(
+                ErrorKind::Internal,
+                "structural index element row contained a non-element record",
+                false,
+            ));
+        };
+        let p = path(&element);
+        let n = name(&element);
+        let summary = element.summary.clone();
+        let tags = &element.tags;
+        let match_field = if p.to_lowercase().contains(&lower) {
+            "path"
+        } else if n.to_lowercase().contains(&lower) {
+            "display_name"
+        } else if summary.to_lowercase().contains(&lower) {
+            "summary"
+        } else if tags.iter().any(|tag| tag.to_lowercase().contains(&lower)) {
+            "tags"
+        } else {
+            continue;
+        };
+        let primary_parent_id = cache
+            .primary_parent_id(&element.common.id)
+            .map_err(|error| {
+                MachineError::new(
+                    ErrorKind::Internal,
+                    format!("read indexed parent: {error}"),
+                    true,
+                )
+            })?
+            .unwrap_or_default();
+        results.push(SearchResult {
+            id: element.common.id.clone(),
+            id_abbreviation: ctx
+                .identity_registry
+                .as_ref()
+                .and_then(|registry| registry.abbreviation_for(&element.common.id)),
+            kind: kind(element.kind),
+            path: p,
+            display_name: n,
+            summary,
+            match_field,
+            primary_parent_id,
+        });
+    }
+    Ok(Some(SearchResponse {
+        query: q.into(),
+        results,
+        total_matches: usize::try_from(page.total_matches).map_err(|_| {
+            MachineError::new(
+                ErrorKind::Internal,
+                "indexed search match count exceeds platform limits",
+                false,
+            )
+        })?,
+    }))
+}
+
 /// Search with a cooperative cancellation checkpoint for session transports.
 /// Returns `None` once the callback requests cancellation.
 #[allow(clippy::many_single_char_names)] // Preserve the established search projection names.
