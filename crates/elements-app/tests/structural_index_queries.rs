@@ -136,6 +136,62 @@ fn indexed_queries_preserve_exact_records_and_page_from_storage() {
 }
 
 #[test]
+#[allow(clippy::unicode_not_nfc)] // Kelvin sign proves Unicode folding can match ASCII queries.
+fn indexed_search_preserves_unicode_case_folding_and_case_sensitive_prefixes() {
+    let root = tempdir().unwrap();
+    let mut input = input();
+    input.scaffold_records.push(record(serde_json::json!({
+        "record_type": "element",
+        "id": "element:unicode",
+        "kind": "file",
+        "name": "Éclair",
+        "summary": "Kelvin",
+        "semantic_locator": {
+            "kind": "file",
+            "repo_relative_path": "Src/unicode.rs"
+        }
+    })));
+    let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+    cache.refresh(&input).unwrap();
+
+    assert_eq!(
+        cache
+            .search_elements("éCLAIR", None, &[], 0, 10)
+            .unwrap()
+            .total_matches,
+        1
+    );
+    assert_eq!(
+        cache
+            .search_elements("kelvin", None, &[], 0, 10)
+            .unwrap()
+            .total_matches,
+        1
+    );
+    assert_eq!(
+        cache
+            .search_elements("unicode", Some("src/"), &[], 0, 10)
+            .unwrap()
+            .total_matches,
+        0
+    );
+    assert_eq!(
+        cache
+            .search_elements("unicode", Some("Src/"), &[], 0, 10)
+            .unwrap()
+            .total_matches,
+        1
+    );
+    assert_eq!(
+        cache
+            .search_elements("", None, &[], 0, 10)
+            .unwrap()
+            .total_matches,
+        4
+    );
+}
+
+#[test]
 fn indexed_summary_counts_are_grouped_deterministically() {
     let root = tempdir().unwrap();
     let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();

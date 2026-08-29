@@ -2644,6 +2644,7 @@ fn invalid(message: &str) -> MachineError {
     MachineError::new(arch_app::ErrorKind::InvalidInput, message, true)
 }
 
+#[allow(clippy::too_many_lines)] // One exhaustive dispatch keeps structural fallback behavior visible.
 fn execute_structural(
     invocation: &StructuralInvocation,
 ) -> Result<serde_json::Value, MachineError> {

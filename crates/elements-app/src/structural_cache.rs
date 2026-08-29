@@ -19,7 +19,10 @@ use elements_schema::{
     ContentWitness, ProjectMetadata, Record, RecordType, V6_SEMANTIC_GRAPH_SCHEMA_VERSION,
     V6Record, decode_v6_record, validate_v6_records,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, functions::FunctionFlags,
+    params,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -527,6 +530,12 @@ impl StructuralCache {
                 CacheError::Sqlite(error)
             }
         })?;
+        connection.create_scalar_function(
+            "unicode_lower",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |context| Ok(context.get::<String>(0)?.to_lowercase()),
+        )?;
         connection.pragma_update(None, "foreign_keys", true)?;
         let foreign_keys: i64 =
             connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
@@ -648,9 +657,11 @@ impl StructuralCache {
         let Some(snapshot) = self.selected_snapshot()? else {
             return Ok(false);
         };
-        let bytes = fs::read(scaffold_path)?;
         Ok(snapshot.scaffold_content_witness
-            == digest(b"elements.structural-cache/scaffold/1\0", &[&bytes]))
+            == digest_file(
+                b"elements.structural-cache/scaffold/1\0",
+                scaffold_path.as_ref(),
+            )?)
     }
 
     /// Find one element by its exact canonical ID in the selected snapshot.
@@ -963,8 +974,7 @@ impl StructuralCache {
         let snapshot_id = self.selected_snapshot_id()?.ok_or_else(|| {
             CacheError::Unavailable("cannot query an unpopulated structural cache".into())
         })?;
-        let (where_sql, values) =
-            indexed_search_predicate(&snapshot_id, query, path_prefix, kinds)?;
+        let (where_sql, values) = indexed_search_predicate(&snapshot_id, query, path_prefix, kinds);
         let count_sql = format!("SELECT COUNT(*) FROM elements WHERE {where_sql}");
         let total_matches: i64 = self
             .connection
@@ -1337,14 +1347,11 @@ fn indexed_search_predicate(
     query: &str,
     path_prefix: Option<&str>,
     kinds: &[String],
-) -> Result<(String, Vec<String>), CacheError> {
-    if query.trim().is_empty() {
-        return Err(invalid("indexed search query must not be empty"));
-    }
+) -> (String, Vec<String>) {
     let mut predicates = vec!["snapshot_id = ?1".to_owned()];
     let mut values = vec![snapshot_id.to_owned()];
     let lower_query = format!("%{}%", escape_like(query.to_lowercase()));
-    predicates.push("(lower(path) LIKE ?2 ESCAPE '\\' OR lower(name) LIKE ?3 ESCAPE '\\' OR lower(COALESCE(json_extract(record_json, '$.summary'), '')) LIKE ?4 ESCAPE '\\' OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(record_json, '$.tags'), '[]')) WHERE lower(value) LIKE ?5 ESCAPE '\\'))".into());
+    predicates.push("(unicode_lower(COALESCE(path, '')) LIKE ?2 ESCAPE '\\' OR unicode_lower(name) LIKE ?3 ESCAPE '\\' OR unicode_lower(COALESCE(json_extract(record_json, '$.summary'), '')) LIKE ?4 ESCAPE '\\' OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(record_json, '$.tags'), '[]')) WHERE unicode_lower(value) LIKE ?5 ESCAPE '\\'))".into());
     values.extend([
         lower_query.clone(),
         lower_query.clone(),
@@ -1354,8 +1361,10 @@ fn indexed_search_predicate(
     predicates.push("kind != 'codebase'".into());
     if let Some(path_prefix) = path_prefix.filter(|value| !value.is_empty()) {
         let placeholder = values.len() + 1;
-        predicates.push(format!("path LIKE ?{placeholder} ESCAPE '\\'"));
-        values.push(format!("{}%", escape_like(path_prefix)));
+        predicates.push(format!(
+            "substr(path, 1, length(?{placeholder})) = ?{placeholder}"
+        ));
+        values.push(path_prefix.to_owned());
     }
     if !kinds.is_empty() {
         let placeholders = kinds
@@ -1366,7 +1375,7 @@ fn indexed_search_predicate(
         predicates.push(format!("kind IN ({})", placeholders.join(", ")));
         values.extend(kinds.iter().cloned());
     }
-    Ok((predicates.join(" AND "), values))
+    (predicates.join(" AND "), values)
 }
 
 fn escape_like(value: impl AsRef<str>) -> String {
@@ -2443,6 +2452,23 @@ fn digest(domain: &[u8], parts: &[&[u8]]) -> String {
         hasher.update(part);
     }
     format!("sha256:{:x}", hasher.finalize())
+}
+
+fn digest_file(domain: &[u8], path: &Path) -> Result<String, CacheError> {
+    let mut file = fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(length.to_be_bytes());
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 fn version_at_least(value: &str, minimum: (u32, u32, u32)) -> bool {
