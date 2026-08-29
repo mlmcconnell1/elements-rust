@@ -786,6 +786,11 @@ impl StructuralCache {
     /// the final projection. A caller-provided callback is checked between
     /// pages and rows so session cancellation does not leave a long traversal
     /// running after its request has been withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when indexed adjacency cannot be read or the
+    /// traversal is cancelled or exceeds `max_nodes`.
     pub fn bounded_neighborhood(
         &self,
         root_id: &str,
@@ -846,6 +851,11 @@ impl StructuralCache {
     /// This is intentionally separate from [`Self::adjacency_page`], allowing
     /// a traversal to retain only the endpoint IDs it needs and decode full
     /// records for the final bounded projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or indexed record
+    /// cannot be read or decoded.
     pub fn relationship_by_id(&self, relationship_id: &str) -> Result<Option<Record>, CacheError> {
         let Some(snapshot_id) = self.selected_snapshot_id()? else {
             return Ok(None);
@@ -862,11 +872,21 @@ impl StructuralCache {
     }
 
     /// Read a bounded page of all indexed element records in canonical ID order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or indexed records
+    /// cannot be read or decoded.
     pub fn elements_page(&self, offset: u64, limit: u64) -> Result<IndexPage<Record>, CacheError> {
         self.record_page("elements", "element_id", offset, limit)
     }
 
     /// Read a bounded page of all indexed relationship records in refresh order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the selected snapshot or indexed records
+    /// cannot be read or decoded.
     pub fn relationships_page(
         &self,
         offset: u64,

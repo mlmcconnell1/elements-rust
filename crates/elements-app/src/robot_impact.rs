@@ -17,6 +17,7 @@ use crate::{
 };
 
 pub const DEFAULT_IMPACT_DEPTH: usize = 3;
+const MAX_INDEXED_IMPACT_RECORDS: u64 = 2_000_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ChangeMode {
@@ -431,6 +432,12 @@ impl<S: ChangeSource> ImpactService<S> {
 /// the projection fit the explicit indexed-analysis bound. Impact includes
 /// cycle and hotspot context in addition to reverse reachability, so it is a
 /// global operation; cache pages still avoid reparsing canonical JSONL.
+///
+/// # Errors
+///
+/// Returns an error when the indexed summary, pages, or bounded model cannot
+/// be read or constructed. Returns `None` when no selected snapshot exists or
+/// the indexed snapshot exceeds the global analysis bound.
 pub fn indexed_analyze(
     context: &DatasetContext,
     cache: &StructuralCache,
@@ -448,7 +455,6 @@ pub fn indexed_analyze(
     else {
         return Ok(None);
     };
-    const MAX_INDEXED_IMPACT_RECORDS: u64 = 2_000_000;
     if summary
         .total_nodes
         .saturating_add(summary.total_relationships)

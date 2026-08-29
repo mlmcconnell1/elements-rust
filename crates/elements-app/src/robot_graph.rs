@@ -385,7 +385,7 @@ pub fn graph_response(model: &ArchitectureModel, filter: &GraphFilter) -> GraphR
 ///
 /// Only the selected node IDs and their resolved forward adjacency are decoded
 /// into a temporary model. The repository-wide model is not reconstructed, and
-/// the frontier is paged directly from SQLite. `None` means the caller did not
+/// the frontier is paged directly from `SQLite`. `None` means the caller did not
 /// provide an exact anchor/selection suitable for this bounded path.
 ///
 /// # Errors
@@ -401,7 +401,13 @@ pub fn indexed_graph_response(
 
 /// Cancellable variant of [`indexed_graph_response`] for long-lived session
 /// workers. Cancellation is checked between indexed rows/pages, never by
-/// interrupting a SQLite statement midway through a read transaction.
+/// interrupting a `SQLite` statement midway through a read transaction.
+///
+/// # Errors
+///
+/// Returns an error when cancellation is requested, indexed records are
+/// malformed or missing, the frontier exceeds its bound, or the bounded graph
+/// model cannot be constructed.
 pub fn indexed_graph_response_cancellable(
     cache: &StructuralCache,
     filter: &GraphFilter,
@@ -445,8 +451,7 @@ pub fn indexed_graph_response_cancellable(
             frontier_rows = frontier_rows.saturating_add(page.items.len() as u64);
             if frontier_rows > MAX_INDEXED_FRONTIER_ENTRIES {
                 return Err(format!(
-                    "indexed graph frontier exceeds {} rows",
-                    MAX_INDEXED_FRONTIER_ENTRIES
+                    "indexed graph frontier exceeds {MAX_INDEXED_FRONTIER_ENTRIES} rows"
                 ));
             }
             for row in page.items {
@@ -490,6 +495,11 @@ pub fn indexed_graph_response_cancellable(
 /// the explicit global-analysis bound. Cycles cannot be answered by a local
 /// frontier alone, so this path pages the selected snapshot and materializes
 /// only the bounded global input required by the SCC algorithm.
+///
+/// # Errors
+///
+/// Returns an error when indexed records cannot be read, the global bound is
+/// exceeded, or the bounded graph model cannot be constructed.
 pub fn indexed_cycles_response(
     cache: &StructuralCache,
     filter: &GraphFilter,
@@ -505,8 +515,7 @@ pub fn indexed_cycles_response(
         .saturating_add(summary.total_relationships);
     if total > MAX_INDEXED_GLOBAL_RECORDS {
         return Err(format!(
-            "indexed cycle analysis requires {total} rows, exceeding {}",
-            MAX_INDEXED_GLOBAL_RECORDS
+            "indexed cycle analysis requires {total} rows, exceeding {MAX_INDEXED_GLOBAL_RECORDS}"
         ));
     }
     let mut records = Vec::with_capacity(usize::try_from(total).unwrap_or(usize::MAX));

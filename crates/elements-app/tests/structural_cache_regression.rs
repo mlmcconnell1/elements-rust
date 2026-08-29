@@ -16,6 +16,7 @@ use tempfile::tempdir;
 const LARGE_NODE_COUNT: usize = 2_000;
 const LARGE_EDGE_COUNT: usize = 6_000;
 const PAGE_SIZE: u64 = 256;
+const PAGE_SIZE_USIZE: usize = 256;
 
 fn witness(seed: usize) -> String {
     format!("sha256:{seed:064x}")
@@ -121,7 +122,7 @@ fn collect_elements(cache: &StructuralCache) -> Vec<Record> {
         let page = cache
             .elements_page(offset, PAGE_SIZE)
             .expect("indexed element page");
-        assert!(page.items.len() <= PAGE_SIZE as usize);
+        assert!(page.items.len() <= PAGE_SIZE_USIZE);
         all.extend(page.items);
         let Some(next) = page.next_offset else {
             assert_eq!(all.len() as u64, page.total_matches);
@@ -140,7 +141,7 @@ fn collect_relationships(cache: &StructuralCache) -> Vec<Record> {
         let page = cache
             .relationships_page(offset, PAGE_SIZE)
             .expect("indexed relationship page");
-        assert!(page.items.len() <= PAGE_SIZE as usize);
+        assert!(page.items.len() <= PAGE_SIZE_USIZE);
         all.extend(page.items);
         let Some(next) = page.next_offset else {
             assert_eq!(all.len() as u64, page.total_matches);
@@ -189,6 +190,7 @@ fn source_key_set(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One matrix keeps all cold/warm/delta evidence together.
 fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
     let root = tempdir().unwrap();
     let path = root.path().join(".elements/elements.structural.sqlite3");
@@ -240,7 +242,7 @@ fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
         .expect("bounded indexed search");
     let search_query = started.elapsed();
     assert_eq!(search.total_matches, LARGE_NODE_COUNT as u64);
-    assert_eq!(search.items.len(), PAGE_SIZE as usize);
+    assert_eq!(search.items.len(), PAGE_SIZE_USIZE);
     assert_eq!(search.next_offset, Some(PAGE_SIZE));
 
     let started = Instant::now();

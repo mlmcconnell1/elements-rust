@@ -301,6 +301,11 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
 /// complete containment tree and the annotation overlay. The cache path
 /// therefore pages the complete bounded structural input, then reuses the
 /// established projection semantics without reparsing the canonical scaffold.
+///
+/// # Errors
+///
+/// Returns an error when indexed summaries or pages cannot be read, the global
+/// bound is exceeded, or the indexed model cannot be constructed.
 pub fn indexed_layers(
     context: &DatasetContext,
     cache: &StructuralCache,
@@ -317,8 +322,7 @@ pub fn indexed_layers(
         .saturating_add(summary.total_relationships);
     if total > MAX_INDEXED_LAYER_RECORDS {
         return Err(format!(
-            "indexed layer analysis requires {total} rows, exceeding {}",
-            MAX_INDEXED_LAYER_RECORDS
+            "indexed layer analysis requires {total} rows, exceeding {MAX_INDEXED_LAYER_RECORDS}"
         ));
     }
     let mut records = Vec::with_capacity(usize::try_from(total).unwrap_or(usize::MAX));
