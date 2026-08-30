@@ -84,12 +84,42 @@
           "items": {"$ref": "#/$defs/chunk_item"}
         }
       }
+    },
+    "snapshot_retention_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "claims", "retain_unclaimed_manifests"],
+      "properties": {
+        "schema_version": {"const": "elements.snapshot-retention/1.0"},
+        "claims": {"type": "array", "items": {"$ref": "#/$defs/retention_claim"}},
+        "retain_unclaimed_manifests": {"type": "boolean"}
+      }
     }
   },
   "$defs": {
     "content_witness": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "retention_state": {
+      "enum": [
+        "selected", "retained_history", "pinned", "decision_evidence",
+        "migration_evidence", "active_reader", "incomplete_upload", "recovery_window"
+      ]
+    },
+    "retention_claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["claim_id", "state", "dataset"],
+      "properties": {
+        "claim_id": {"type": "string", "minLength": 1},
+        "state": {"$ref": "#/$defs/retention_state"},
+        "dataset": {"enum": ["intent", "structure"]},
+        "manifest_id": {"type": "string", "minLength": 1},
+        "root_witness": {"$ref": "#/$defs/content_witness"},
+        "chunk_witnesses": {"type": "array", "items": {"$ref": "#/$defs/content_witness"}},
+        "expires_at": {"type": "string", "minLength": 1}
+      }
     },
     "chunk_item": {
       "type": "object",

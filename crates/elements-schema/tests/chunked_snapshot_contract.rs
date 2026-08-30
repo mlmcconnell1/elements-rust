@@ -16,6 +16,17 @@ fn language_neutral_contract_publishes_both_versioned_schemas_and_rules() {
         "content_chunk"
     );
     assert_eq!(document["canonical_encoding"]["name"], "json-array-utf8/1");
+    assert_eq!(
+        document["schemas"]["snapshot_retention_policy"]["properties"]["schema_version"]["const"],
+        "elements.snapshot-retention/1.0"
+    );
+    assert_eq!(
+        document["$defs"]["retention_state"]["enum"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
     assert!(
         document["invariants"]
             .as_array()

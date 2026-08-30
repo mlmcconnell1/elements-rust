@@ -28,6 +28,7 @@ pub mod attribution;
 pub mod bounded_input;
 pub mod change_ledger;
 pub mod change_provider;
+pub mod chunked_snapshot_retention;
 pub mod chunked_snapshot_store;
 pub mod compatibility_projection;
 pub mod correspondence_request;
