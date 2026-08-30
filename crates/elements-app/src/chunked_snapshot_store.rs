@@ -81,6 +81,13 @@ impl ChunkedSnapshotStore {
         &self.root
     }
 
+    /// Opens the request-artifact store under this same authorized root. Bulk
+    /// uploads are kept outside the selected snapshot datasets and are never
+    /// selected implicitly.
+    pub fn bulk_artifacts(&self) -> Result<crate::bulk_artifact::BulkArtifactStore, MachineError> {
+        crate::bulk_artifact::BulkArtifactStore::open(self.root.join("bulk-artifacts"))
+    }
+
     /// Installs one validated immutable chunk, deduplicating an existing
     /// identical content witness.
     pub fn put_chunk(&self, chunk: &ContentChunk) -> Result<(), MachineError> {

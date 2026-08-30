@@ -42,3 +42,37 @@ fn design_and_schema_state_authority_quota_and_non_goals() {
         );
     }
 }
+
+#[test]
+fn bulk_artifact_contract_is_versioned_and_content_addressed() {
+    use elements_schema::{
+        BulkArtifactChunkReference, BulkArtifactLimits, BulkArtifactManifest, V6Identity,
+        compute_bulk_artifact_chunk_witness, compute_bulk_artifact_witness,
+    };
+
+    let bytes = br#"{"id":"one"}
+"#;
+    let chunk = BulkArtifactChunkReference {
+        ordinal: 0,
+        content_witness: compute_bulk_artifact_chunk_witness(bytes),
+        byte_count: bytes.len() as u64,
+        line_count: 1,
+    };
+    let manifest = BulkArtifactManifest {
+        schema_version: elements_schema::BULK_ARTIFACT_MANIFEST_SCHEMA_VERSION.into(),
+        record_type: elements_schema::BULK_ARTIFACT_MANIFEST_RECORD_TYPE.into(),
+        manifest_id: V6Identity::new("manifest:bulk").unwrap(),
+        artifact_id: V6Identity::new("artifact:bulk").unwrap(),
+        scope_id: V6Identity::new("scope:request").unwrap(),
+        encoding: elements_schema::BULK_ARTIFACT_NDJSON_ENCODING.into(),
+        content_witness: compute_bulk_artifact_witness(bytes),
+        byte_count: bytes.len() as u64,
+        line_count: 1,
+        chunks: vec![chunk],
+        limits: BulkArtifactLimits::default(),
+    };
+    assert!(manifest.validate().is_valid());
+    let handle = manifest.handle();
+    assert_eq!(handle.content_witness, manifest.content_witness);
+    assert!(serde_json::to_value(&handle).unwrap().get("path").is_none());
+}

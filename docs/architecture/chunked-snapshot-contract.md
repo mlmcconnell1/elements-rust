@@ -119,3 +119,31 @@ The schema-layer tests cover:
 These tests validate pure values and bytes only. Persistence, atomic manifest
 selection, chunk reclamation, migration, import/export, and request streaming
 belong to later beads.
+
+## Bulk request artifacts
+
+Large mutation or import inputs use the `elements.bulk-artifact-manifest/1.0`
+contract rather than being embedded in one JSON request or session frame. The
+wire encoding is `ndjson-utf8/1`: each chunk is a bounded sequence of
+newline-terminated JSON values, with a bounded line size. Chunk bytes are
+validated as they arrive and are addressed by
+`sha256(elements.bulk-artifact/chunk/1\0 || chunk_bytes)`. The final artifact
+witness is `sha256(elements.bulk-artifact/content/1\0 || concatenated_chunk_bytes)`.
+
+An upload is bound to an opaque upload ID, artifact ID, and authorization scope
+at creation. It is staged below an unselected `uploads/` directory, and each
+validated chunk is installed immutably before upload state advances. Replaying
+the same ordinal and bytes succeeds; a different replay or a gap is rejected.
+Finalization requires an exact manifest whose chunk references, counts, limits,
+scope, and witness match the staged upload. Only then is the immutable artifact
+and manifest installed and a path-free `elements.bulk-artifact-handle/1.0`
+returned.
+
+The handle contains no filesystem reference. Readers receive an authorized
+store instance from the repository/session owner and can open only the object
+addressed by the handle after revalidating its manifest and digest. Incomplete
+uploads are never selected and are not deleted automatically. The store only
+reports age-qualified cleanup candidates for a separately explicit policy.
+Existing inline request paths retain their operation-specific bounded-input
+and session-frame limits; an artifact handle is the opt-in escape hatch for
+bulk records, not a way to bypass those envelope limits.

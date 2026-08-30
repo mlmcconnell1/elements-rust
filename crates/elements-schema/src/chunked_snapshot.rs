@@ -22,6 +22,13 @@ pub const CONTENT_CHUNK_RECORD_TYPE: &str = "content_chunk";
 pub const CANONICAL_CHUNK_ENCODING: &str = "json-array-utf8/1";
 pub const SNAPSHOT_MANIFEST_ROOT_DOMAIN: &[u8] = b"elements.snapshot-manifest/root/1\0";
 pub const CONTENT_CHUNK_WITNESS_DOMAIN: &[u8] = b"elements.content-chunk/content/1\0";
+pub const BULK_ARTIFACT_MANIFEST_SCHEMA_VERSION: &str = "elements.bulk-artifact-manifest/1.0";
+pub const BULK_ARTIFACT_MANIFEST_RECORD_TYPE: &str = "bulk_artifact_manifest";
+pub const BULK_ARTIFACT_HANDLE_SCHEMA_VERSION: &str = "elements.bulk-artifact-handle/1.0";
+pub const BULK_ARTIFACT_HANDLE_RECORD_TYPE: &str = "bulk_artifact_handle";
+pub const BULK_ARTIFACT_NDJSON_ENCODING: &str = "ndjson-utf8/1";
+pub const BULK_ARTIFACT_CHUNK_WITNESS_DOMAIN: &[u8] = b"elements.bulk-artifact/chunk/1\0";
+pub const BULK_ARTIFACT_WITNESS_DOMAIN: &[u8] = b"elements.bulk-artifact/content/1\0";
 
 /// The logical authority represented by a manifest and its chunks.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -187,6 +194,252 @@ pub struct ContentChunk {
     pub last_order_key: String,
     pub content_witness: ContentWitness,
     pub items: Vec<ChunkItem>,
+}
+
+/// Explicit resource limits for one bulk artifact upload. These limits apply
+/// to the upload protocol and never to the logical snapshot totals.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkArtifactLimits {
+    pub max_artifact_bytes: u64,
+    pub max_chunk_bytes: u64,
+    pub max_line_bytes: u64,
+    pub max_chunks: u64,
+}
+
+impl Default for BulkArtifactLimits {
+    fn default() -> Self {
+        Self {
+            max_artifact_bytes: 256 * 1024 * 1024,
+            max_chunk_bytes: 8 * 1024 * 1024,
+            max_line_bytes: 1024 * 1024,
+            max_chunks: 4096,
+        }
+    }
+}
+
+/// A digest and accounting record for one complete NDJSON upload chunk.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkArtifactChunkReference {
+    pub ordinal: u64,
+    pub content_witness: ContentWitness,
+    pub byte_count: u64,
+    pub line_count: u64,
+}
+
+/// The exact, immutable description used to finalize a bulk artifact.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkArtifactManifest {
+    pub schema_version: String,
+    pub record_type: String,
+    pub manifest_id: V6Identity,
+    pub artifact_id: V6Identity,
+    /// Opaque authorization scope supplied by the owning request/session.
+    pub scope_id: V6Identity,
+    pub encoding: String,
+    pub content_witness: ContentWitness,
+    pub byte_count: u64,
+    pub line_count: u64,
+    pub chunks: Vec<BulkArtifactChunkReference>,
+    pub limits: BulkArtifactLimits,
+}
+
+/// A bounded, path-free locator for a finalized artifact.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkArtifactHandle {
+    pub schema_version: String,
+    pub record_type: String,
+    pub manifest_id: V6Identity,
+    pub artifact_id: V6Identity,
+    pub scope_id: V6Identity,
+    pub content_witness: ContentWitness,
+    pub byte_count: u64,
+    pub line_count: u64,
+}
+
+impl BulkArtifactManifest {
+    #[must_use]
+    pub fn handle(&self) -> BulkArtifactHandle {
+        BulkArtifactHandle {
+            schema_version: BULK_ARTIFACT_HANDLE_SCHEMA_VERSION.into(),
+            record_type: BULK_ARTIFACT_HANDLE_RECORD_TYPE.into(),
+            manifest_id: self.manifest_id.clone(),
+            artifact_id: self.artifact_id.clone(),
+            scope_id: self.scope_id.clone(),
+            content_witness: self.content_witness.clone(),
+            byte_count: self.byte_count,
+            line_count: self.line_count,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkArtifactValidationCode {
+    UnsupportedSchemaVersion,
+    InvalidRecordType,
+    InvalidEncoding,
+    InvalidQuota,
+    EmptyChunk,
+    InvalidOrdering,
+    DuplicateChunk,
+    CountMismatch,
+    QuotaExceeded,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkArtifactValidationIssue {
+    pub code: BulkArtifactValidationCode,
+    pub field: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkArtifactValidationResult {
+    pub issues: Vec<BulkArtifactValidationIssue>,
+}
+
+impl BulkArtifactValidationResult {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    fn error(
+        &mut self,
+        code: BulkArtifactValidationCode,
+        field: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.issues.push(BulkArtifactValidationIssue {
+            code,
+            field: field.into(),
+            message: message.into(),
+        });
+    }
+}
+
+impl BulkArtifactManifest {
+    #[must_use]
+    pub fn validate(&self) -> BulkArtifactValidationResult {
+        validate_bulk_artifact_manifest(self)
+    }
+}
+
+#[must_use]
+pub fn compute_bulk_artifact_chunk_witness(bytes: &[u8]) -> ContentWitness {
+    witness(BULK_ARTIFACT_CHUNK_WITNESS_DOMAIN, bytes)
+}
+
+#[must_use]
+pub fn compute_bulk_artifact_witness(bytes: &[u8]) -> ContentWitness {
+    witness(BULK_ARTIFACT_WITNESS_DOMAIN, bytes)
+}
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn validate_bulk_artifact_manifest(
+    manifest: &BulkArtifactManifest,
+) -> BulkArtifactValidationResult {
+    let mut result = BulkArtifactValidationResult::default();
+    if manifest.schema_version != BULK_ARTIFACT_MANIFEST_SCHEMA_VERSION {
+        result.error(
+            BulkArtifactValidationCode::UnsupportedSchemaVersion,
+            "schema_version",
+            format!("must be {BULK_ARTIFACT_MANIFEST_SCHEMA_VERSION}"),
+        );
+    }
+    if manifest.record_type != BULK_ARTIFACT_MANIFEST_RECORD_TYPE {
+        result.error(
+            BulkArtifactValidationCode::InvalidRecordType,
+            "record_type",
+            format!("must be {BULK_ARTIFACT_MANIFEST_RECORD_TYPE}"),
+        );
+    }
+    if manifest.encoding != BULK_ARTIFACT_NDJSON_ENCODING {
+        result.error(
+            BulkArtifactValidationCode::InvalidEncoding,
+            "encoding",
+            format!("must be {BULK_ARTIFACT_NDJSON_ENCODING}"),
+        );
+    }
+    let limits = manifest.limits;
+    if limits.max_artifact_bytes == 0
+        || limits.max_chunk_bytes == 0
+        || limits.max_line_bytes == 0
+        || limits.max_chunks == 0
+        || limits.max_chunk_bytes > limits.max_artifact_bytes
+    {
+        result.error(
+            BulkArtifactValidationCode::InvalidQuota,
+            "limits",
+            "limits must be positive and chunk bytes cannot exceed artifact bytes",
+        );
+    }
+    if manifest.chunks.is_empty() {
+        result.error(
+            BulkArtifactValidationCode::EmptyChunk,
+            "chunks",
+            "a bulk artifact must contain at least one chunk",
+        );
+    }
+    if manifest.chunks.len() as u64 > limits.max_chunks {
+        result.error(
+            BulkArtifactValidationCode::QuotaExceeded,
+            "chunks",
+            "chunk count exceeds the upload quota",
+        );
+    }
+    let mut byte_count = 0_u64;
+    let mut line_count = 0_u64;
+    for (index, chunk) in manifest.chunks.iter().enumerate() {
+        if chunk.ordinal != index as u64 {
+            result.error(
+                BulkArtifactValidationCode::InvalidOrdering,
+                format!("chunks[{index}].ordinal"),
+                "chunk ordinals must be consecutive starting at zero",
+            );
+        }
+        if chunk.byte_count == 0 || chunk.line_count == 0 {
+            result.error(
+                BulkArtifactValidationCode::EmptyChunk,
+                format!("chunks[{index}]"),
+                "chunks must contain at least one NDJSON line",
+            );
+        }
+        if chunk.byte_count > limits.max_chunk_bytes {
+            result.error(
+                BulkArtifactValidationCode::QuotaExceeded,
+                format!("chunks[{index}].byte_count"),
+                "chunk exceeds max_chunk_bytes",
+            );
+        }
+        byte_count = byte_count.saturating_add(chunk.byte_count);
+        line_count = line_count.saturating_add(chunk.line_count);
+    }
+    if byte_count != manifest.byte_count || line_count != manifest.line_count {
+        result.error(
+            BulkArtifactValidationCode::CountMismatch,
+            "counts",
+            "manifest counts must equal the selected chunk totals",
+        );
+    }
+    if manifest.byte_count > limits.max_artifact_bytes {
+        result.error(
+            BulkArtifactValidationCode::QuotaExceeded,
+            "byte_count",
+            "artifact exceeds max_artifact_bytes",
+        );
+    }
+    result.issues.sort_by(|left, right| {
+        (&left.field, left.code, &left.message).cmp(&(&right.field, right.code, &right.message))
+    });
+    result
 }
 
 /// The explicit key keeps ordering language-neutral while leaving record

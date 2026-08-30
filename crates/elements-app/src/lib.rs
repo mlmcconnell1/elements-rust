@@ -26,6 +26,7 @@ pub mod atomic_intent_addition;
 pub mod atomic_intent_withdrawal;
 pub mod attribution;
 pub mod bounded_input;
+pub mod bulk_artifact;
 pub mod change_ledger;
 pub mod change_provider;
 pub mod chunked_snapshot_store;
