@@ -565,10 +565,11 @@ fn validate_ndjson_chunk(
     }
     let mut line_count = 0_u64;
     for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        if !line.ends_with(b"\n") || line.len() as u64 > limits.max_line_bytes {
-            return Err(invalid(
-                "bulk NDJSON chunk contains an incomplete or oversized line",
-            ));
+        if !line.ends_with(b"\n") {
+            return Err(invalid("bulk NDJSON chunk contains an incomplete line"));
+        }
+        if line.len() as u64 > limits.max_line_bytes {
+            return Err(quota("bulk NDJSON line quota exceeded"));
         }
         let record = line.strip_suffix(b"\n").unwrap_or(line);
         let record = record.strip_suffix(b"\r").unwrap_or(record);
