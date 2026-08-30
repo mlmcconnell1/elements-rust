@@ -16,8 +16,12 @@ use std::{
 
 use elements_core::{ArchitectureModel, jsonl, registry::Registry};
 use elements_schema::{
-    ContentWitness, ProjectMetadata, Record, RecordType, V6_SEMANTIC_GRAPH_SCHEMA_VERSION,
-    V6Record, decode_v6_record, validate_v6_records,
+    ChunkItem, ChunkReference, ContentChunk, ContentWitness, ProjectId, ProjectMetadata, Record,
+    RecordType, SnapshotAuthority, SnapshotCompatibility, SnapshotCounts, SnapshotDatasetKind,
+    SnapshotManifest, SnapshotParent, SnapshotProvenance, SnapshotQuotas,
+    V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity, V6Record, canonical_chunk_bytes,
+    compute_content_chunk_witness, compute_snapshot_root_witness, decode_v6_record,
+    validate_v6_records,
 };
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, functions::FunctionFlags,
@@ -25,6 +29,11 @@ use rusqlite::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+use crate::{
+    ErrorKind, MachineError,
+    chunked_snapshot_store::{ChunkedSnapshotStore, PublishedSnapshot},
+};
 
 /// The cache artifact location relative to a project root.
 pub const DEFAULT_CACHE_PATH: &str = ".elements/elements.structural.sqlite3";
@@ -445,6 +454,319 @@ pub struct RefreshWork {
     pub staged_element_rows: u64,
     pub staged_relationship_rows: u64,
     pub deleted_snapshot_rows: u64,
+}
+
+/// Publish the canonical scaffold and semantic observations as one selected
+/// structural snapshot.
+///
+/// The `SQLite` cache and chunk store intentionally have separate storage
+/// roles. `SQLite` serves indexed queries, while this publication retains the
+/// exact two canonical streams in immutable, content-addressed chunks. The
+/// stream marker and export ordinal make it possible for a later exporter to
+/// reconstruct either JSONL stream without conflating the authorities.
+///
+/// # Errors
+/// Returns a machine error when records cannot be serialized or the chunk
+/// store rejects the candidate or its compare-and-swap predecessor.
+///
+/// # Panics
+/// Panics only if a built-in producer identity or package version is invalid;
+/// both are compile-time-controlled values.
+pub fn publish_structural_snapshot(
+    store: &ChunkedSnapshotStore,
+    snapshot: &SnapshotSummary,
+    scaffold_records: &[Record],
+    semantic_records: &[V6Record],
+) -> Result<PublishedSnapshot, MachineError> {
+    let entries = structural_chunk_entries(scaffold_records, semantic_records)?;
+    let chunks = structural_chunks(entries)?;
+    let current = store.selected_manifest(SnapshotDatasetKind::Structure)?;
+    let expected_root = current.as_ref().map(|manifest| &manifest.root_witness);
+    if let Some(current) = current.as_ref()
+        && current.snapshot_id.as_str() == snapshot.snapshot_id
+    {
+        let complete = current
+            .chunks
+            .iter()
+            .all(|reference| store.read_snapshot_chunk(current, reference).is_ok());
+        if complete {
+            return Ok(PublishedSnapshot {
+                dataset: SnapshotDatasetKind::Structure,
+                manifest_id: current.manifest_id.clone(),
+                root_witness: current.root_witness.clone(),
+            });
+        }
+        return store.publish_snapshot_with_chunks(current, &chunks, expected_root);
+    }
+    let snapshot_id = V6Identity::new(snapshot.snapshot_id.clone())
+        .map_err(|error| snapshot_invalid(format!("snapshot identity: {error}")))?;
+    let project_id = ProjectId::new(snapshot.project_id.clone())
+        .map_err(|error| snapshot_invalid(format!("project identity: {error}")))?;
+    let parent_snapshot = current.as_ref().map(|manifest| SnapshotParent {
+        snapshot_id: manifest.snapshot_id.clone(),
+        root_witness: manifest.root_witness.clone(),
+    });
+    let mut manifest = SnapshotManifest {
+        schema_version: elements_schema::SNAPSHOT_MANIFEST_SCHEMA_VERSION.into(),
+        record_type: elements_schema::SNAPSHOT_MANIFEST_RECORD_TYPE.into(),
+        manifest_id: V6Identity::new(format!("manifest:structure:{}", snapshot.snapshot_id))
+            .map_err(|error| snapshot_invalid(format!("manifest identity: {error}")))?,
+        snapshot_id,
+        project_id,
+        dataset: SnapshotDatasetKind::Structure,
+        authority: SnapshotAuthority::ObservedStructure,
+        parent_snapshot,
+        root_witness: snapshot_witness('0'),
+        counts: structural_counts(&chunks),
+        chunks: chunks
+            .iter()
+            .enumerate()
+            .map(|(ordinal, chunk)| chunk_reference(ordinal as u64, chunk))
+            .collect(),
+        provenance: SnapshotProvenance {
+            producer_id: V6Identity::new("elements.structural-index")
+                .expect("built-in producer identity is valid"),
+            producer_version: V6Identity::new(format!(
+                "elements-app/{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .expect("package version is a valid identity"),
+            created_at: V6Identity::new("content-addressed")
+                .expect("built-in timestamp identity is valid"),
+            input_witnesses: [
+                ("observation", snapshot.observation_content_witness.clone()),
+                ("registry", snapshot.registry_content_witness.clone()),
+                ("scaffold", snapshot.scaffold_content_witness.clone()),
+                ("source", snapshot.source_content_witness.clone()),
+            ]
+            .into_iter()
+            .map(|(name, value)| {
+                ContentWitness::new(value)
+                    .map(|witness| (name.to_owned(), witness))
+                    .map_err(|error| snapshot_invalid(format!("{name} witness: {error}")))
+            })
+            .collect::<Result<_, _>>()?,
+        },
+        compatibility: SnapshotCompatibility {
+            reader_schema_version: elements_schema::SNAPSHOT_MANIFEST_SCHEMA_VERSION.into(),
+            export_formats: vec![
+                "elements.graph-jsonl/2".into(),
+                "elements.scaffold-jsonl/1".into(),
+            ],
+            features: vec![
+                "cross-chunk-relationships".into(),
+                "structural-index".into(),
+            ],
+        },
+        quotas: SnapshotQuotas::default(),
+        extensions: BTreeMap::new(),
+    };
+    manifest.root_witness = compute_snapshot_root_witness(&manifest)
+        .map_err(|error| snapshot_internal(format!("compute structural snapshot root: {error}")))?;
+    store.publish_snapshot_with_chunks(&manifest, &chunks, expected_root)
+}
+
+#[derive(Clone, Debug)]
+struct StructuralChunkEntry {
+    item: ChunkItem,
+    relationship_count: u64,
+    root_count: u64,
+    revision_count: u64,
+}
+
+fn structural_chunk_entries(
+    scaffold_records: &[Record],
+    semantic_records: &[V6Record],
+) -> Result<Vec<StructuralChunkEntry>, MachineError> {
+    let primary_children = scaffold_records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Containment(value) if value.is_primary => Some(value.child.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut entries = Vec::with_capacity(scaffold_records.len() + semantic_records.len());
+    let mut keys = BTreeSet::new();
+    for (ordinal, record) in scaffold_records.iter().enumerate() {
+        let value = serde_json::to_value(record)
+            .map_err(|error| snapshot_internal(format!("serialize scaffold record: {error}")))?;
+        let record_id = value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let order_key = format!("scaffold:{record_id}");
+        if !keys.insert(order_key.clone()) {
+            return Err(snapshot_invalid(format!(
+                "duplicate scaffold order key {order_key:?}"
+            )));
+        }
+        let is_root = matches!(record, Record::Element(value) if !primary_children.contains(&value.common.id));
+        entries.push(StructuralChunkEntry {
+            item: ChunkItem {
+                order_key,
+                value: serde_json::json!({
+                    "export_ordinal": ordinal,
+                    "record": value,
+                    "stream": "scaffold"
+                }),
+            },
+            relationship_count: u64::from(matches!(
+                record,
+                Record::Containment(_) | Record::Dependency(_)
+            )),
+            root_count: u64::from(is_root),
+            revision_count: 0,
+        });
+    }
+    for (ordinal, record) in semantic_records.iter().enumerate() {
+        let revision = record.revision_id().unwrap_or("");
+        let order_key = format!("semantic:{}:{revision}", record.record_id());
+        if !keys.insert(order_key.clone()) {
+            return Err(snapshot_invalid(format!(
+                "duplicate semantic order key {order_key:?}"
+            )));
+        }
+        let value = serde_json::to_value(record)
+            .map_err(|error| snapshot_internal(format!("serialize semantic record: {error}")))?;
+        entries.push(StructuralChunkEntry {
+            item: ChunkItem {
+                order_key,
+                value: serde_json::json!({
+                    "export_ordinal": ordinal,
+                    "record": value,
+                    "stream": "semantic"
+                }),
+            },
+            relationship_count: u64::from(matches!(record, V6Record::ObservedRelationship(_))),
+            root_count: 0,
+            revision_count: 1,
+        });
+    }
+    entries.sort_by(|left, right| left.item.order_key.cmp(&right.item.order_key));
+    Ok(entries)
+}
+
+fn structural_chunks(
+    entries: Vec<StructuralChunkEntry>,
+) -> Result<Vec<ContentChunk>, MachineError> {
+    let quotas = SnapshotQuotas::default();
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    for entry in entries {
+        let mut candidate = current
+            .iter()
+            .map(|entry: &StructuralChunkEntry| entry.item.clone())
+            .collect::<Vec<_>>();
+        candidate.push(entry.item.clone());
+        let bytes = canonical_chunk_bytes(&candidate)
+            .map_err(|error| snapshot_internal(format!("encode structural chunk: {error}")))?;
+        let exceeds = candidate.len() as u64 > quotas.max_chunk_items
+            || bytes.len() as u64 > quotas.max_chunk_bytes;
+        if exceeds && !current.is_empty() {
+            chunks.push(structural_chunk(&current)?);
+            current.clear();
+            candidate = vec![entry.item.clone()];
+            let bytes = canonical_chunk_bytes(&candidate)
+                .map_err(|error| snapshot_internal(format!("encode structural chunk: {error}")))?;
+            if bytes.len() as u64 > quotas.max_chunk_bytes {
+                return Err(snapshot_invalid(
+                    "one structural record exceeds the chunk byte quota",
+                ));
+            }
+        } else if exceeds {
+            return Err(snapshot_invalid(
+                "one structural record exceeds the chunk quota",
+            ));
+        }
+        current.push(entry);
+    }
+    if !current.is_empty() {
+        chunks.push(structural_chunk(&current)?);
+    }
+    Ok(chunks)
+}
+
+fn structural_chunk(entries: &[StructuralChunkEntry]) -> Result<ContentChunk, MachineError> {
+    let items = entries
+        .iter()
+        .map(|entry| entry.item.clone())
+        .collect::<Vec<_>>();
+    let bytes = canonical_chunk_bytes(&items)
+        .map_err(|error| snapshot_internal(format!("encode structural chunk: {error}")))?;
+    let content_witness = compute_content_chunk_witness(&items)
+        .map_err(|error| snapshot_internal(format!("compute structural chunk witness: {error}")))?;
+    let chunk_id = V6Identity::new(format!(
+        "chunk:structure:{}",
+        content_witness.as_str().trim_start_matches("sha256:")
+    ))
+    .map_err(|error| snapshot_internal(format!("chunk identity: {error}")))?;
+    Ok(ContentChunk {
+        schema_version: elements_schema::CONTENT_CHUNK_SCHEMA_VERSION.into(),
+        record_type: elements_schema::CONTENT_CHUNK_RECORD_TYPE.into(),
+        chunk_id,
+        dataset: SnapshotDatasetKind::Structure,
+        encoding: elements_schema::CANONICAL_CHUNK_ENCODING.into(),
+        item_count: items.len() as u64,
+        relationship_count: entries.iter().map(|entry| entry.relationship_count).sum(),
+        root_count: entries.iter().map(|entry| entry.root_count).sum(),
+        revision_count: entries.iter().map(|entry| entry.revision_count).sum(),
+        byte_count: bytes.len() as u64,
+        first_order_key: items
+            .first()
+            .expect("structural chunks are non-empty")
+            .order_key
+            .clone(),
+        last_order_key: items
+            .last()
+            .expect("structural chunks are non-empty")
+            .order_key
+            .clone(),
+        content_witness,
+        items,
+    })
+}
+
+fn chunk_reference(ordinal: u64, chunk: &ContentChunk) -> ChunkReference {
+    ChunkReference {
+        ordinal,
+        chunk_id: chunk.chunk_id.clone(),
+        content_witness: chunk.content_witness.clone(),
+        first_order_key: chunk.first_order_key.clone(),
+        last_order_key: chunk.last_order_key.clone(),
+        item_count: chunk.item_count,
+        relationship_count: chunk.relationship_count,
+        root_count: chunk.root_count,
+        revision_count: chunk.revision_count,
+        byte_count: chunk.byte_count,
+    }
+}
+
+fn structural_counts(chunks: &[ContentChunk]) -> SnapshotCounts {
+    let mut counts = SnapshotCounts {
+        chunk_count: chunks.len() as u64,
+        ..SnapshotCounts::default()
+    };
+    for chunk in chunks {
+        counts.item_count += chunk.item_count;
+        counts.relationship_count += chunk.relationship_count;
+        counts.root_count += chunk.root_count;
+        counts.revision_count += chunk.revision_count;
+        counts.byte_count += chunk.byte_count;
+    }
+    counts
+}
+
+fn snapshot_witness(fill: char) -> ContentWitness {
+    ContentWitness::new(format!("sha256:{}", fill.to_string().repeat(64)))
+        .expect("placeholder witness is valid")
+}
+
+fn snapshot_invalid(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::InvalidInput, message, false)
+}
+
+fn snapshot_internal(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::Internal, message, true)
 }
 
 /// A bounded result page returned by a structural-index query.
@@ -3333,5 +3655,53 @@ mod tests {
             .unwrap();
         let error = cache.lookup_extraction(&key).unwrap_err();
         assert_eq!(error.kind(), CacheErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn structural_publication_retains_both_authority_streams_and_is_idempotent() {
+        let root = tempdir().unwrap();
+        let cache_path = root.path().join("cache.sqlite3");
+        let store = ChunkedSnapshotStore::open(root.path().join("snapshots")).unwrap();
+        let input = input("one");
+        let mut cache = StructuralCache::open(cache_path).unwrap();
+        let snapshot = cache.refresh(&input).unwrap().snapshot;
+
+        let first =
+            publish_structural_snapshot(&store, &snapshot, &input.scaffold_records, &[]).unwrap();
+        let selected = store
+            .selected_manifest(SnapshotDatasetKind::Structure)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.root_witness, selected.root_witness);
+        assert_eq!(selected.dataset, SnapshotDatasetKind::Structure);
+        assert_eq!(selected.authority, SnapshotAuthority::ObservedStructure);
+        assert_eq!(
+            selected.counts.item_count,
+            input.scaffold_records.len() as u64
+        );
+        assert_eq!(selected.counts.root_count, 1);
+        assert_eq!(selected.counts.relationship_count, 0);
+        assert_eq!(selected.provenance.input_witnesses.len(), 4);
+
+        let item = store
+            .selected_chunk(SnapshotDatasetKind::Structure, 0)
+            .unwrap();
+        assert_eq!(item.items.len(), 1);
+        assert_eq!(item.items[0].value["stream"], "scaffold");
+        assert_eq!(
+            item.items[0].value["record"],
+            serde_json::to_value(&input.scaffold_records[0]).unwrap()
+        );
+
+        let second =
+            publish_structural_snapshot(&store, &snapshot, &input.scaffold_records, &[]).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            store
+                .selected_manifest(SnapshotDatasetKind::Structure)
+                .unwrap()
+                .unwrap(),
+            selected
+        );
     }
 }
