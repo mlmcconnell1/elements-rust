@@ -3472,6 +3472,17 @@ pub fn refresh_with_registry_and_cache(
     )
     .map_err(cache_error)?;
     let refresh = cache.refresh(&input).map_err(cache_error)?;
+    let snapshot_store = crate::chunked_snapshot_store::ChunkedSnapshotStore::open(
+        repo_root.join(crate::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE),
+    )
+    .map_err(|error| ScaffoldError::Cache(error.message))?;
+    crate::structural_cache::publish_structural_snapshot(
+        &snapshot_store,
+        &refresh.snapshot,
+        &generated.output.records,
+        &generated.output.semantic_records,
+    )
+    .map_err(|error| ScaffoldError::Cache(error.message))?;
     Ok((generated.output, stats, refresh))
 }
 
@@ -3838,6 +3849,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cached_refresh_reuses_unchanged_extractions() {
         let root = tempfile::tempdir().unwrap();
         let elements = root.path().join(".elements");
@@ -3867,6 +3879,32 @@ mod tests {
         .unwrap();
         assert!(first.1.misses > 0);
         assert_eq!(first.1.hits, 0);
+        let snapshot_store =
+            crate::chunked_snapshot_store::ChunkedSnapshotStore::open(elements.join("snapshots"))
+                .unwrap();
+        let first_structural_manifest = snapshot_store
+            .selected_manifest(elements_schema::SnapshotDatasetKind::Structure)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first_structural_manifest.counts.item_count,
+            (first.0.records.len() + first.0.semantic_records.len()) as u64
+        );
+        let streams = first_structural_manifest
+            .chunks
+            .iter()
+            .flat_map(|reference| {
+                snapshot_store
+                    .read_snapshot_chunk(&first_structural_manifest, reference)
+                    .unwrap()
+                    .items
+            })
+            .filter_map(|item| item.value["stream"].as_str().map(str::to_owned))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            streams,
+            BTreeSet::from(["scaffold".into(), "semantic".into()])
+        );
         let second = refresh_with_registry_and_cache(
             root.path(),
             &ScaffoldOptions::default(),
@@ -3878,6 +3916,13 @@ mod tests {
         .unwrap();
         assert!(second.1.hits > 0);
         assert_eq!(second.1.misses, 0);
+        assert_eq!(
+            snapshot_store
+                .selected_manifest(elements_schema::SnapshotDatasetKind::Structure)
+                .unwrap()
+                .unwrap(),
+            first_structural_manifest
+        );
 
         fs::write(
             root.path().join("src/main.rs"),
@@ -3895,6 +3940,30 @@ mod tests {
         .unwrap();
         assert_eq!(changed.1.misses, 1);
         assert!(changed.1.hits > 0);
+        let changed_structural_manifest = snapshot_store
+            .selected_manifest(elements_schema::SnapshotDatasetKind::Structure)
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            changed_structural_manifest.snapshot_id,
+            first_structural_manifest.snapshot_id
+        );
+        assert_eq!(
+            changed_structural_manifest
+                .parent_snapshot
+                .as_ref()
+                .map(|parent| &parent.root_witness),
+            Some(&first_structural_manifest.root_witness)
+        );
+        assert_eq!(
+            snapshot_store
+                .read_manifest(
+                    elements_schema::SnapshotDatasetKind::Structure,
+                    &first_structural_manifest.manifest_id
+                )
+                .unwrap(),
+            first_structural_manifest
+        );
     }
 
     #[test]

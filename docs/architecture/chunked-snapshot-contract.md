@@ -1,8 +1,9 @@
 # Chunked snapshot manifest and content contracts
 
 Status: reviewed schema specification for the chunked intent and observed
-structure work. This document defines wire contracts only. It does not add a
-store, select a manifest, migrate JSONL, or change an existing command.
+structure work. The schema defines wire contracts; the application implements
+repository-local immutable chunk storage and manifest selection separately.
+Migration and intent mutation remain outside this contract.
 
 ## Authority boundary
 
@@ -47,6 +48,16 @@ root field itself. This makes the root a witness of logical content selection,
 not of operational annotations. `ChunkReference` repeats the chunk witness,
 range, counts, and byte count so a reader can validate a manifest before
 opening payloads.
+
+Structural publications use one `structure` manifest for both canonical
+streams. Each `ChunkItem.value` is an envelope with `stream` (`scaffold` or
+`semantic`), `export_ordinal`, and the original `record`. The envelope keeps
+the two observation projections distinguishable while allowing them to share
+chunk boundaries. `export_ordinal` is local to its stream and lets an exporter
+reconstruct the existing deterministic JSONL byte order; `order_key` is the
+stable index order used for chunk ranges. Structural publication records the
+source, registry, scaffold, and semantic-observation witnesses in manifest
+provenance and uses the preceding selected structural root as its CAS parent.
 
 ## Ordering and counts
 
@@ -116,6 +127,8 @@ The schema-layer tests cover:
 * a logical count larger than 4096 remaining representable while one chunk is
   still bounded.
 
-These tests validate pure values and bytes only. Persistence, atomic manifest
-selection, chunk reclamation, migration, import/export, and request streaming
-belong to later beads.
+These tests validate pure values and bytes only. The application-level store
+tests cover durable publication, atomic manifest selection, retry, and
+interruption behavior. Persistence, atomic manifest selection, chunk
+reclamation, migration, import/export commands, and request streaming belong
+to the appropriate implementation beads.
