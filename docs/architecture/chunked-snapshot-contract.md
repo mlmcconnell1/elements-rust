@@ -3,7 +3,9 @@
 Status: reviewed schema specification for the chunked intent and observed
 structure work. The schema defines wire contracts; the application implements
 repository-local immutable chunk storage and manifest selection separately.
-Migration and intent mutation remain outside this contract.
+The manifest and chunk contracts are complemented by a read-only retention
+inspection contract; inspection does not select, delete, or migrate an
+authority. Migration and intent mutation remain outside this contract.
 
 ## Authority boundary
 
@@ -77,6 +79,32 @@ It is a compare-and-set anchor for later mutation work; it does not imply that
 the predecessor remains retained or that a reader should follow a mutable
 pointer.
 
+## Retention and reclamation safety
+
+Retention inspection uses `elements.snapshot-retention/1.0`. Its explicit
+states are `selected`, `retained_history`, `pinned`, `decision_evidence`,
+`migration_evidence`, `active_reader`, `incomplete_upload`, and
+`recovery_window`. A claim names either an exact manifest/root pair or exact
+chunk witnesses. Claims for decisions, migration evidence, active readers,
+and recovery windows are therefore not inferred from filenames, timestamps,
+or Git state. Expiry markers are informational; the caller supplies whether a
+window is still active so the report remains deterministic.
+
+The inspector always protects selected manifests and follows their exact
+parent snapshot/root chain. By default, every other immutable manifest is
+also retained history. An operator may explicitly opt out of that safety
+default to inspect unselected-manifest chunks as candidates. Shared chunks
+remain protected when any selected, retained, pinned, evidenced, or actively
+read manifest references them. Orphaned chunks are reported only with their
+exact content witness; staged files from interrupted writes are reported as
+incomplete uploads and are never treated as authoritative chunks.
+
+The output is a deterministic inspect/dry-run report containing candidate and
+protected chunk witnesses, byte counts, exact manifest/root/claim witnesses,
+and reasons. There is intentionally no destructive apply operation in this
+contract. Any future deletion must be a separately named command with an
+independent confirmation and recovery safeguards.
+
 ## Quotas and the v8 transition
 
 The default operational quotas are explicit in the manifest:
@@ -129,6 +157,8 @@ The schema-layer tests cover:
 
 These tests validate pure values and bytes only. The application-level store
 tests cover durable publication, atomic manifest selection, retry, and
-interruption behavior. Persistence, atomic manifest selection, chunk
-reclamation, migration, import/export commands, and request streaming belong
-to the appropriate implementation beads.
+interruption behavior. The application-layer retention tests additionally
+cover shared chunks, selected snapshots, explicit reader/pin/recovery claims,
+interrupted staging, and false-positive resistance. Reclamation remains
+inspect-only; persistence, migration, import/export commands, and request
+streaming belong to the appropriate implementation beads.
