@@ -29,14 +29,14 @@ use sha2::{Digest, Sha256};
 /// The cache artifact location relative to a project root.
 pub const DEFAULT_CACHE_PATH: &str = ".elements/elements.structural.sqlite3";
 /// Version of the disposable `SQLite` schema.
-pub const CACHE_SCHEMA_VERSION: i64 = 1;
+pub const CACHE_SCHEMA_VERSION: i64 = 2;
 /// Application ID written into every cache database (`ELRS`).
 pub const CACHE_APPLICATION_ID: i64 = 0x454C_5253;
 /// Minimum `SQLite` release required by the cache contract.
 pub const MINIMUM_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
 /// Maximum rows returned by one indexed page.
 pub const MAX_QUERY_PAGE_ROWS: u64 = 256;
-const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/1.0";
+const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/2.0";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTION_FACTS_BYTES: usize = 8 * 1024 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -433,6 +433,18 @@ pub struct SnapshotSummary {
 pub struct RefreshResult {
     pub snapshot: SnapshotSummary,
     pub checkpointed: bool,
+    /// Deterministic work accounting for refresh scalability assertions.
+    pub work: RefreshWork,
+}
+
+/// Rows and source files materially processed by one refresh.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RefreshWork {
+    pub extracted_files: u64,
+    pub staged_source_rows: u64,
+    pub staged_element_rows: u64,
+    pub staged_relationship_rows: u64,
+    pub deleted_snapshot_rows: u64,
 }
 
 /// A bounded result page returned by a structural-index query.
@@ -588,7 +600,6 @@ impl StructuralCache {
 
         if was_existing {
             check_schema_objects(&connection)?;
-            integrity_check(&connection)?;
             validate_metadata(&connection)?;
         } else {
             create_schema(&connection)?;
@@ -674,15 +685,26 @@ impl StructuralCache {
         let Some(snapshot_id) = self.selected_snapshot_id()? else {
             return Ok(None);
         };
-        let record = self
+        let row = self
             .connection
             .query_row(
-                "SELECT record_json FROM elements WHERE snapshot_id = ?1 AND element_id = ?2",
+                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM elements WHERE snapshot_id = ?1 AND element_id = ?2",
                 params![snapshot_id, element_id],
-                |row| row.get::<_, Vec<u8>>(0),
+                |row| {
+                    Ok((
+                        row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
+                        row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?,
+                    ))
+                },
             )
             .optional()?;
-        record.map_or(Ok(None), |bytes| decode_indexed_record(&bytes).map(Some))
+        row.map_or(
+            Ok(None),
+            |(id, kind, name, parent, locator, path, witness, bytes)| {
+                validate_element_row(id, kind, name, parent, locator, path, witness, bytes)
+                    .map(Some)
+            },
+        )
     }
 
     /// Find all elements with an exact stored path, retaining ambiguity in
@@ -716,14 +738,29 @@ impl StructuralCache {
         let Some(snapshot_id) = self.selected_snapshot_id()? else {
             return Ok(None);
         };
-        self.connection
+        let row = self.connection
             .query_row(
-                "SELECT parent_id FROM elements WHERE snapshot_id = ?1 AND element_id = ?2",
+                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM elements WHERE snapshot_id = ?1 AND element_id = ?2",
                 params![snapshot_id, element_id],
-                |row| row.get(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, String>(6)?, row.get::<_, Vec<u8>>(7)?)),
             )
-            .optional()
-            .map_err(CacheError::from)
+            .optional()?;
+        row.map_or(
+            Ok(None),
+            |(id, kind, name, parent, locator, path, witness, bytes)| {
+                validate_element_row(
+                    id,
+                    kind,
+                    name,
+                    parent.clone(),
+                    locator,
+                    path,
+                    witness,
+                    bytes,
+                )?;
+                Ok(parent)
+            },
+        )
     }
 
     /// Read one bounded forward or reverse adjacency frontier.
@@ -755,7 +792,7 @@ impl StructuralCache {
             |row| row.get(0),
         )?;
         let mut statement = self.connection.prepare(
-            "SELECT a.source_id, a.target_id, a.relationship_id, r.relationship_type, a.ordinal FROM adjacency AS a JOIN relationships AS r ON r.snapshot_id = a.snapshot_id AND r.relationship_id = a.relationship_id WHERE a.snapshot_id = ?1 AND a.direction = ?2 AND a.source_id = ?3 ORDER BY a.ordinal, a.target_id, a.relationship_id LIMIT ?4 OFFSET ?5",
+            "SELECT a.source_id, a.target_id, a.relationship_id, a.ordinal, r.relationship_type, r.source_id, r.target_id, r.source_resolved, r.target_resolved, r.ordinal, r.record_content_witness, r.record_json FROM adjacency AS a JOIN relationships AS r ON r.snapshot_id = a.snapshot_id AND r.relationship_id = a.relationship_id WHERE a.snapshot_id = ?1 AND a.direction = ?2 AND a.source_id = ?3 ORDER BY a.ordinal, a.target_id, a.relationship_id LIMIT ?4 OFFSET ?5",
         )?;
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
@@ -763,22 +800,39 @@ impl StructuralCache {
             .query_map(
                 params![snapshot_id, direction, node_id, sql_limit, sql_offset],
                 |row| {
-                    Ok(IndexedAdjacency {
-                        source_id: row.get(0)?,
-                        target_id: row.get(1)?,
-                        relationship_id: row.get(2)?,
-                        relationship_type: row.get(3)?,
-                        ordinal: u64::try_from(row.get::<_, i64>(4)?).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                4,
-                                rusqlite::types::Type::Integer,
-                                Box::new(error),
-                            )
-                        })?,
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)? != 0,
+                        row.get::<_, i64>(8)? != 0,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, Vec<u8>>(11)?,
+                    ))
                 },
             )?
             .collect::<Result<Vec<_>, _>>()?;
+        let rows = rows
+            .into_iter()
+            .map(|(adj_source, adj_target, id, adj_ordinal, kind, rel_source, rel_target, source_ok, target_ok, rel_ordinal, witness, bytes)| {
+                validate_relationship_row(id.clone(), kind.clone(), rel_source.clone(), rel_target.clone(), source_ok, target_ok, rel_ordinal, witness, bytes)?;
+                let (expected_source, expected_target) = if direction == "forward" {
+                    (rel_source, rel_target)
+                } else {
+                    (rel_target, rel_source)
+                };
+                if adj_source != expected_source || adj_target != expected_target || adj_ordinal != rel_ordinal {
+                    return Err(CacheError::Corrupt(format!("adjacency row for {id:?} disagrees with canonical relationship projection")));
+                }
+                let ordinal = u64::try_from(adj_ordinal).map_err(|_| CacheError::Corrupt(format!("adjacency row for {id:?} has negative ordinal")))?;
+                Ok(IndexedAdjacency { source_id: adj_source, target_id: adj_target, relationship_id: id, relationship_type: kind, ordinal })
+            })
+            .collect::<Result<Vec<_>, CacheError>>()?;
         let total = nonnegative_count(total, 0)?;
         let next_offset = (offset.saturating_add(rows.len() as u64) < total)
             .then(|| offset.saturating_add(rows.len() as u64));
@@ -871,15 +925,23 @@ impl StructuralCache {
         let Some(snapshot_id) = self.selected_snapshot_id()? else {
             return Ok(None);
         };
-        let record = self
+        let row = self
             .connection
             .query_row(
-                "SELECT record_json FROM relationships WHERE snapshot_id = ?1 AND relationship_id = ?2",
+                "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM relationships WHERE snapshot_id = ?1 AND relationship_id = ?2",
                 params![snapshot_id, relationship_id],
-                |row| row.get::<_, Vec<u8>>(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get::<_, i64>(4)? != 0, row.get::<_, i64>(5)? != 0, row.get(6)?, row.get(7)?, row.get(8)?)),
             )
             .optional()?;
-        record.map_or(Ok(None), |bytes| decode_indexed_record(&bytes).map(Some))
+        row.map_or(
+            Ok(None),
+            |(id, kind, source, target, source_ok, target_ok, ordinal, witness, bytes)| {
+                validate_relationship_row(
+                    id, kind, source, target, source_ok, target_ok, ordinal, witness, bytes,
+                )
+                .map(Some)
+            },
+        )
     }
 
     /// Read a bounded page of all indexed element records in canonical ID order.
@@ -923,24 +985,62 @@ impl StructuralCache {
         let total: i64 = self
             .connection
             .query_row(&count_sql, params![snapshot_id], |row| row.get(0))?;
-        let page_sql = format!(
-            "SELECT record_json FROM {table} WHERE snapshot_id = ?1 ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
-        );
-        let mut statement = self.connection.prepare(&page_sql)?;
-        let rows = statement
-            .query_map(
-                params![
-                    snapshot_id,
-                    i64::try_from(limit).unwrap_or(i64::MAX),
-                    i64::try_from(offset).unwrap_or(i64::MAX)
-                ],
-                |row| row.get::<_, Vec<u8>>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        let items = rows
-            .iter()
-            .map(|bytes| decode_indexed_record(bytes))
-            .collect::<Result<Vec<_>, _>>()?;
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let items = if table == "elements" {
+            let page_sql = format!(
+                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM elements WHERE snapshot_id = ?1 ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
+            );
+            let mut statement = self.connection.prepare(&page_sql)?;
+            let rows = statement
+                .query_map(params![snapshot_id, sql_limit, sql_offset], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(|(id, kind, name, parent, locator, path, witness, bytes)| {
+                    validate_element_row(id, kind, name, parent, locator, path, witness, bytes)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let page_sql = format!(
+                "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM relationships WHERE snapshot_id = ?1 ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
+            );
+            let mut statement = self.connection.prepare(&page_sql)?;
+            let rows = statement
+                .query_map(params![snapshot_id, sql_limit, sql_offset], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get::<_, i64>(4)? != 0,
+                        row.get::<_, i64>(5)? != 0,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(
+                    |(id, kind, source, target, source_ok, target_ok, ordinal, witness, bytes)| {
+                        validate_relationship_row(
+                            id, kind, source, target, source_ok, target_ok, ordinal, witness, bytes,
+                        )
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let total = nonnegative_count(total, 0)?;
         let next_offset = (offset.saturating_add(items.len() as u64) < total)
             .then(|| offset.saturating_add(items.len() as u64));
@@ -981,7 +1081,7 @@ impl StructuralCache {
             .prepare(&count_sql)?
             .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))?;
         let page_sql = format!(
-            "SELECT record_json FROM elements WHERE {where_sql} ORDER BY (kind != 'file'), path, element_id LIMIT ? OFFSET ?"
+            "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM elements WHERE {where_sql} ORDER BY (kind != 'file'), path, element_id LIMIT ? OFFSET ?"
         );
         let mut statement = self.connection.prepare(&page_sql)?;
         let mut bind_values = values;
@@ -989,12 +1089,23 @@ impl StructuralCache {
         bind_values.push(offset.min(i64::MAX as u64).to_string());
         let rows = statement
             .query_map(rusqlite::params_from_iter(bind_values), |row| {
-                row.get::<_, Vec<u8>>(0)
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let items = rows
-            .iter()
-            .map(|bytes| decode_indexed_record(bytes))
+            .into_iter()
+            .map(|(id, kind, name, parent, locator, path, witness, bytes)| {
+                validate_element_row(id, kind, name, parent, locator, path, witness, bytes)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let total_matches = nonnegative_count(total_matches, 0)?;
         let next_offset = (offset.saturating_add(items.len() as u64) < total_matches)
@@ -1049,6 +1160,16 @@ impl StructuralCache {
             params![snapshot_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let (actual_nodes, actual_relationships): (i64, i64) = self.connection.query_row(
+            "SELECT (SELECT COUNT(*) FROM elements WHERE snapshot_id = ?1), (SELECT COUNT(*) FROM relationships WHERE snapshot_id = ?1)",
+            params![snapshot_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if (total_nodes, total_relationships) != (actual_nodes, actual_relationships) {
+            return Err(CacheError::Corrupt(
+                "selected snapshot counts disagree with indexed rows".into(),
+            ));
+        }
         let mut node_kinds = BTreeMap::new();
         let mut statement = self.connection.prepare(
             "SELECT kind, COUNT(*) FROM elements WHERE snapshot_id = ?1 GROUP BY kind ORDER BY kind",
@@ -1082,15 +1203,58 @@ impl StructuralCache {
             return Ok(Vec::new());
         };
         // Column names are selected only by these two private call sites.
+        let lookup_table = if column == "path" {
+            "paths"
+        } else {
+            "locators"
+        };
         let sql = format!(
-            "SELECT record_json FROM elements WHERE snapshot_id = ?1 AND {column} = ?2 ORDER BY element_id"
+            "SELECT e.element_id, e.kind, e.name, e.parent_id, e.locator, e.path, e.record_content_witness, e.record_json FROM {lookup_table} AS lookup JOIN elements AS e ON e.snapshot_id = lookup.snapshot_id AND e.element_id = lookup.element_id WHERE lookup.snapshot_id = ?1 AND lookup.{column} = ?2 ORDER BY e.element_id"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement
-            .query_map(params![snapshot_id, value], |row| row.get::<_, Vec<u8>>(0))?
+            .query_map(params![snapshot_id, value], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        rows.iter()
-            .map(|bytes| decode_indexed_record(bytes))
+        rows.into_iter()
+            .map(|(id, kind, name, parent, locator, path, witness, bytes)| {
+                let record =
+                    validate_element_row(id, kind, name, parent, locator, path, witness, bytes)?;
+                let projection_matches = match (&record, column) {
+                    (Record::Element(element), "path") => {
+                        element.semantic_locator.as_ref().is_some_and(|locator| {
+                            locator.repo_relative_path == value
+                                || (locator.repo_relative_path.is_empty()
+                                    && locator.package_path == value)
+                        })
+                    }
+                    (Record::Element(element), "locator") => {
+                        element
+                            .semantic_locator
+                            .as_ref()
+                            .and_then(|locator| serde_json::to_string(locator).ok())
+                            .as_deref()
+                            == Some(value)
+                    }
+                    _ => false,
+                };
+                if !projection_matches {
+                    return Err(CacheError::Corrupt(format!(
+                        "{lookup_table} projection disagrees with canonical element record"
+                    )));
+                }
+                Ok(record)
+            })
             .collect()
     }
 
@@ -1106,7 +1270,7 @@ impl StructuralCache {
             CacheError::Unavailable("cannot query an unpopulated structural cache".into())
         })?;
         let sql = format!(
-            "SELECT record_json FROM relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment' ORDER BY ordinal, relationship_id LIMIT ?3 OFFSET ?4"
+            "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment' ORDER BY ordinal, relationship_id LIMIT ?3 OFFSET ?4"
         );
         let count_sql = format!(
             "SELECT COUNT(*) FROM relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment'"
@@ -1119,12 +1283,28 @@ impl StructuralCache {
         let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let rows = statement
             .query_map(params![snapshot_id, id, sql_limit, sql_offset], |row| {
-                row.get::<_, Vec<u8>>(0)
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                    row.get::<_, i64>(5)? != 0,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let items = rows
-            .iter()
-            .map(|bytes| decode_indexed_record(bytes))
+            .into_iter()
+            .map(
+                |(row_id, kind, source, target, source_ok, target_ok, ordinal, witness, bytes)| {
+                    validate_relationship_row(
+                        row_id, kind, source, target, source_ok, target_ok, ordinal, witness, bytes,
+                    )
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?;
         let total = nonnegative_count(total, 0)?;
         let next_offset = (offset.saturating_add(items.len() as u64) < total)
@@ -1278,7 +1458,22 @@ impl StructuralCache {
     /// typed storage error when staging or publication fails. Failed
     /// transactions leave the previous selection unchanged.
     pub fn refresh(&mut self, input: &SnapshotInput) -> Result<RefreshResult, CacheError> {
+        validate_input_header(input)?;
+        if let Some(snapshot) = self.unchanged_snapshot(input)? {
+            return Ok(RefreshResult {
+                snapshot,
+                checkpointed: true,
+                work: RefreshWork::default(),
+            });
+        }
         let prepared = PreparedSnapshot::prepare(input)?;
+        let work = RefreshWork {
+            extracted_files: self.extraction_miss_count(input)?,
+            staged_source_rows: prepared.source_rows.len() as u64,
+            staged_element_rows: prepared.element_rows.len() as u64,
+            staged_relationship_rows: prepared.relationship_rows.len() as u64,
+            deleted_snapshot_rows: self.snapshot_row_count(&prepared.summary.snapshot_id)?,
+        };
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1300,7 +1495,53 @@ impl StructuralCache {
         Ok(RefreshResult {
             snapshot: prepared.summary,
             checkpointed,
+            work,
         })
+    }
+
+    fn unchanged_snapshot(
+        &self,
+        input: &SnapshotInput,
+    ) -> Result<Option<SnapshotSummary>, CacheError> {
+        let Some(snapshot) = self.selected_snapshot()? else {
+            return Ok(None);
+        };
+        let extractor_registry: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'extractor_registry_witness' AND value_kind = 'witness'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok((snapshot.project_id == input.project_id
+            && snapshot.source_content_witness == input.source_content_witness
+            && snapshot.registry_content_witness == input.registry_content_witness
+            && snapshot.scaffold_content_witness == input.scaffold_content_witness
+            && snapshot.observation_content_witness == input.observation_content_witness
+            && snapshot.extractor_config_witness == input.extractor_config_witness
+            && extractor_registry.as_deref() == Some(input.extractor_registry_witness.as_str()))
+        .then_some(snapshot))
+    }
+
+    fn extraction_miss_count(&self, input: &SnapshotInput) -> Result<u64, CacheError> {
+        let mut misses = 0_u64;
+        for source in &input.source_inputs {
+            let key = ExtractionKey::from_snapshot_input(input, source)?;
+            if self.lookup_extraction(&key)?.is_none() {
+                misses += 1;
+            }
+        }
+        Ok(misses)
+    }
+
+    fn snapshot_row_count(&self, snapshot_id: &str) -> Result<u64, CacheError> {
+        let count: i64 = self.connection.query_row(
+            "SELECT (SELECT COUNT(*) FROM source_inputs WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM elements WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM relationships WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM locators WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM paths WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM adjacency WHERE snapshot_id = ?1)",
+            params![snapshot_id],
+            |row| row.get(0),
+        )?;
+        nonnegative_count(count, 0).map_err(CacheError::from)
     }
 
     /// Rebuild a missing, incompatible, or corrupt cache without changing authority inputs.
@@ -1340,6 +1581,138 @@ impl StructuralCache {
 fn decode_indexed_record(bytes: &[u8]) -> Result<Record, CacheError> {
     serde_json::from_slice(bytes)
         .map_err(|error| CacheError::Corrupt(format!("indexed record JSON: {error}")))
+}
+
+fn optional_witness_part(value: Option<&str>) -> &[u8] {
+    value.unwrap_or_default().as_bytes()
+}
+
+fn element_row_witness(
+    id: &str,
+    kind: &str,
+    name: &str,
+    parent_id: Option<&str>,
+    locator: &str,
+    path: Option<&str>,
+    record_json: &[u8],
+) -> String {
+    digest(
+        b"elements.structural-cache/element-row/2\0",
+        &[
+            id.as_bytes(),
+            kind.as_bytes(),
+            name.as_bytes(),
+            optional_witness_part(parent_id),
+            locator.as_bytes(),
+            optional_witness_part(path),
+            record_json,
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relationship_row_witness(
+    id: &str,
+    relationship_type: &str,
+    source_id: &str,
+    target_id: &str,
+    source_resolved: bool,
+    target_resolved: bool,
+    ordinal: i64,
+    record_json: &[u8],
+) -> String {
+    digest(
+        b"elements.structural-cache/relationship-row/2\0",
+        &[
+            id.as_bytes(),
+            relationship_type.as_bytes(),
+            source_id.as_bytes(),
+            target_id.as_bytes(),
+            &[u8::from(source_resolved)],
+            &[u8::from(target_resolved)],
+            &ordinal.to_be_bytes(),
+            record_json,
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+fn validate_element_row(
+    id: String,
+    kind: String,
+    name: String,
+    parent_id: Option<String>,
+    locator: String,
+    path: Option<String>,
+    stored_witness: String,
+    record_json: Vec<u8>,
+) -> Result<Record, CacheError> {
+    let expected = element_row_witness(
+        &id,
+        &kind,
+        &name,
+        parent_id.as_deref(),
+        &locator,
+        path.as_deref(),
+        &record_json,
+    );
+    if expected != stored_witness {
+        return Err(CacheError::Corrupt(format!(
+            "element row {id:?} logical witness mismatch"
+        )));
+    }
+    let record = decode_indexed_record(&record_json)?;
+    if !matches!(&record, Record::Element(element) if element.common.id == id) {
+        return Err(CacheError::Corrupt(format!(
+            "element row {id:?} does not contain its canonical element record"
+        )));
+    }
+    Ok(record)
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+fn validate_relationship_row(
+    id: String,
+    relationship_type: String,
+    source_id: String,
+    target_id: String,
+    source_resolved: bool,
+    target_resolved: bool,
+    ordinal: i64,
+    stored_witness: String,
+    record_json: Vec<u8>,
+) -> Result<Record, CacheError> {
+    let expected = relationship_row_witness(
+        &id,
+        &relationship_type,
+        &source_id,
+        &target_id,
+        source_resolved,
+        target_resolved,
+        ordinal,
+        &record_json,
+    );
+    if expected != stored_witness {
+        return Err(CacheError::Corrupt(format!(
+            "relationship row {id:?} logical witness mismatch"
+        )));
+    }
+    let record = decode_indexed_record(&record_json)?;
+    let canonical_id = match &record {
+        Record::Containment(value) => &value.common.id,
+        Record::Dependency(value) => &value.common.id,
+        _ => {
+            return Err(CacheError::Corrupt(format!(
+                "relationship row {id:?} contains a non-relationship record"
+            )));
+        }
+    };
+    if canonical_id != &id {
+        return Err(CacheError::Corrupt(format!(
+            "relationship row {id:?} does not contain its canonical relationship record"
+        )));
+    }
+    Ok(record)
 }
 
 fn indexed_search_predicate(
@@ -1505,7 +1878,15 @@ impl PreparedSnapshot {
                 parent_id: parent_ids.get(&element.common.id).cloned(),
                 locator: locator.clone(),
                 path: path.clone(),
-                record_witness: digest(b"elements.structural-cache/element/1\0", &[&record_json]),
+                record_witness: element_row_witness(
+                    &element.common.id,
+                    &kind,
+                    &element.name,
+                    parent_ids.get(&element.common.id).map(String::as_str),
+                    &locator,
+                    path.as_deref(),
+                    &record_json,
+                ),
                 record_json,
             });
             if !locator.is_empty() {
@@ -1594,6 +1975,16 @@ impl PreparedSnapshot {
             let target_resolved = element_ids.contains(&target_id);
             let ordinal =
                 i64::try_from(ordinal).map_err(|_| invalid("relationship ordinal overflow"))?;
+            let record_witness = relationship_row_witness(
+                &id,
+                &relationship_type,
+                &source_id,
+                &target_id,
+                source_resolved,
+                target_resolved,
+                ordinal,
+                &record_json,
+            );
             relationship_rows.push(RelationshipRow {
                 id: id.clone(),
                 relationship_type,
@@ -1602,10 +1993,7 @@ impl PreparedSnapshot {
                 source_resolved,
                 target_resolved,
                 ordinal,
-                record_witness: digest(
-                    b"elements.structural-cache/relationship/1\0",
-                    &[&record_json],
-                ),
+                record_witness,
                 record_json,
             });
             if source_resolved && target_resolved {
@@ -1859,6 +2247,32 @@ fn insert_snapshot(
 }
 
 fn validate_input(input: &SnapshotInput) -> Result<(), CacheError> {
+    validate_input_header(input)?;
+    let mut normalized_paths = BTreeSet::new();
+    for source in &input.source_inputs {
+        let key = ExtractionKey::from_snapshot_input(input, source)?;
+        if !normalized_paths.insert(key.relative_path) {
+            return Err(invalid(
+                "source relative_path must be unique after normalization",
+            ));
+        }
+        if source.facts_json.len() > MAX_EXTRACTION_FACTS_BYTES {
+            return Err(invalid(format!(
+                "source {} extraction facts exceed {MAX_EXTRACTION_FACTS_BYTES} bytes",
+                source.relative_path
+            )));
+        }
+        serde_json::from_slice::<serde_json::Value>(&source.facts_json).map_err(|error| {
+            invalid(format!(
+                "source {} facts JSON: {error}",
+                source.relative_path
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_input_header(input: &SnapshotInput) -> Result<(), CacheError> {
     if input.project_id.trim().is_empty() {
         return Err(invalid("project_id must not be empty"));
     }
@@ -1883,27 +2297,6 @@ fn validate_input(input: &SnapshotInput) -> Result<(), CacheError> {
         || input.observation_schema_version.trim().is_empty()
     {
         return Err(invalid("authority schema versions must not be empty"));
-    }
-    let mut normalized_paths = BTreeSet::new();
-    for source in &input.source_inputs {
-        let key = ExtractionKey::from_snapshot_input(input, source)?;
-        if !normalized_paths.insert(key.relative_path) {
-            return Err(invalid(
-                "source relative_path must be unique after normalization",
-            ));
-        }
-        if source.facts_json.len() > MAX_EXTRACTION_FACTS_BYTES {
-            return Err(invalid(format!(
-                "source {} extraction facts exceed {MAX_EXTRACTION_FACTS_BYTES} bytes",
-                source.relative_path
-            )));
-        }
-        serde_json::from_slice::<serde_json::Value>(&source.facts_json).map_err(|error| {
-            invalid(format!(
-                "source {} facts JSON: {error}",
-                source.relative_path
-            ))
-        })?;
     }
     Ok(())
 }
@@ -2392,16 +2785,6 @@ fn check_schema_objects(connection: &Connection) -> Result<(), CacheError> {
     Ok(())
 }
 
-fn integrity_check(connection: &Connection) -> Result<(), CacheError> {
-    let result: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    if result != "ok" {
-        return Err(CacheError::Corrupt(format!(
-            "PRAGMA integrity_check returned {result:?}"
-        )));
-    }
-    Ok(())
-}
-
 fn validate_observation_jsonl(bytes: &[u8]) -> Result<(), CacheError> {
     let mut records = Vec::<V6Record>::new();
     for (line_number, line) in BufReader::new(bytes).split(b'\n').enumerate() {
@@ -2594,6 +2977,7 @@ mod tests {
         let first = cache.refresh(&input("one")).unwrap().snapshot;
         let mut bad = input("two");
         bad.source_inputs.push(bad.source_inputs[0].clone());
+        bad.source_content_witness = witness('7');
         assert!(cache.refresh(&bad).is_err());
         assert_eq!(cache.selected_snapshot().unwrap(), Some(first));
     }

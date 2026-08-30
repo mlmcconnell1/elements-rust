@@ -134,7 +134,7 @@ be bounded so it cannot starve checkpoints indefinitely.
 
 ## Schema and indexes
 
-The schema version is `elements.structural_cache/1.0`; `PRAGMA user_version`
+The schema version is `elements.structural_cache/2.0`; `PRAGMA user_version`
 and `cache_meta.schema_version` must agree. The complete column/index inventory
 is machine-readable in the companion schema file. The tables have these roles:
 
@@ -248,9 +248,12 @@ Recovery is typed and lossless with respect to authority:
 * Missing cache: create a new database and rebuild.
 * Schema/application/SQLite incompatibility: report `cache_incompatible` and
   stage a new database; preserve the old file for explicit quarantine/cleanup.
-* `PRAGMA integrity_check` failure, malformed metadata, or witness mismatch:
-  report `cache_corrupt`, retain the bytes for diagnostics, and rebuild from
-  canonical JSONL.
+* Malformed metadata, selected-manifest disagreement, or a served row's logical
+  witness mismatch: report `cache_corrupt`, retain the bytes for diagnostics,
+  and rebuild from canonical JSONL. Whole-database `PRAGMA integrity_check` is
+  an explicit doctor/recovery operation, not per-query startup work; ordinary
+  reads rely on SQLite page checks plus bounded logical validation of every
+  projection they serve.
 * Interrupted staging or process crash: SQLite rolls back the uncommitted
   candidate; select the last complete snapshot after integrity and witness
   checks. If none remains, rebuild.
@@ -291,8 +294,9 @@ source-input rows. Run the complete cache matrix with:
 cargo test -p elements-app --test structural_cache_regression -- --nocapture
 ```
 
-The suite verifies cold rebuild of a missing cache, warm reopen, an unchanged
-refresh, a single-file delta, package-wide boundary invalidation, typed
+The suite verifies cold rebuild of a missing cache, bounded warm reopen, a
+zero-staging unchanged refresh, a single-file delta with deterministic work
+counters, package-wide boundary invalidation, typed
 corruption recovery with quarantine, failed-candidate rollback, bounded page
 conservation, and parity between paged indexed records and the legacy
 `ArchitectureModel` record set. It emits one
@@ -301,8 +305,11 @@ operation timings, cache bytes before and after the delta, query timings, page
 size, and Linux `VmHWM` when available. The byte and memory observations include
 SQLite sidecars where present.
 
-Measurements are reproducible observations, not portable pass/fail timing
-claims. For release evidence, record the host, OS, Rust/SQLite versions,
+The committed corpus also enforces a 128 MiB cache ceiling, a 1 GiB whole-test
+peak-RSS ceiling when Linux exposes `VmHWM`, zero work for an exact unchanged
+refresh, and warm-open/unchanged ratios relative to the same-run cold rebuild.
+Absolute timings remain reproducible observations rather than portable
+pass/fail claims. For release evidence, record the host, OS, Rust/SQLite versions,
 corpus sizes, exact command, and emitted JSON. A useful starting guard on the
 recorded four-core Linux development host is 10 seconds for cold rebuild, 10
 seconds for unchanged or delta refresh, 2 seconds for warm open, 2 seconds for

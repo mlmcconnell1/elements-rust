@@ -6,8 +6,8 @@ use std::{
 };
 
 use elements_app::structural_cache::{
-    ExtractionInvalidation, InvalidationReason, InvalidationScope, SnapshotInput, SourceInput,
-    StructuralCache,
+    ExtractionInvalidation, InvalidationReason, InvalidationScope, RefreshWork, SnapshotInput,
+    SourceInput, StructuralCache,
 };
 use elements_core::ArchitectureModel;
 use elements_schema::{Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
@@ -17,6 +17,8 @@ const LARGE_NODE_COUNT: usize = 2_000;
 const LARGE_EDGE_COUNT: usize = 6_000;
 const PAGE_SIZE: u64 = 256;
 const PAGE_SIZE_USIZE: usize = 256;
+const MAX_REGRESSION_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_REGRESSION_PEAK_RSS_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn witness(seed: usize) -> String {
     format!("sha256:{seed:064x}")
@@ -217,6 +219,10 @@ fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
     drop(cache);
     let mut cache = StructuralCache::open(&path).expect("warm cache open");
     let warm_open = started.elapsed();
+    assert!(
+        warm_open < cold_rebuild / 10,
+        "warm cache open must remain independent of full snapshot validation"
+    );
     assert_eq!(
         cache.selected_snapshot().unwrap(),
         Some(base_snapshot.clone())
@@ -227,6 +233,11 @@ fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
     let unchanged_refresh = started.elapsed();
     assert_eq!(unchanged.snapshot, base_snapshot);
     assert!(unchanged.checkpointed);
+    assert_eq!(unchanged.work, RefreshWork::default());
+    assert!(
+        unchanged_refresh < cold_rebuild / 10,
+        "unchanged refresh must short-circuit before model and row staging"
+    );
 
     let source_keys = source_key_set(&cache, &input);
     assert_eq!(source_keys.len(), LARGE_NODE_COUNT);
@@ -286,6 +297,8 @@ fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
     let changed = cache.refresh(&delta).expect("small delta refresh");
     let delta_refresh = started.elapsed();
     assert_ne!(changed.snapshot.snapshot_id, base_snapshot.snapshot_id);
+    assert_eq!(changed.work.extracted_files, 1);
+    assert_eq!(changed.work.deleted_snapshot_rows, 0);
     assert!(cache.lookup_extraction(&old_changed_key).unwrap().is_some());
     assert!(cache.lookup_extraction(&new_changed_key).unwrap().is_some());
     assert_eq!(
@@ -305,6 +318,14 @@ fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
         bytes_before_delta > 0,
         "cache must have measurable on-disk storage"
     );
+    assert!(bytes_after_delta <= MAX_REGRESSION_CACHE_BYTES);
+    assert!(
+        bytes_after_delta <= bytes_before_delta.saturating_mul(4),
+        "one-file refresh must stay within the documented retained-snapshot storage ceiling"
+    );
+    if let Some(peak_rss) = peak_rss_bytes() {
+        assert!(peak_rss <= MAX_REGRESSION_PEAK_RSS_BYTES);
+    }
     eprintln!(
         "elements.structural-cache-regression/1.0 {}",
         serde_json::json!({
@@ -451,6 +472,7 @@ fn failed_candidate_publication_keeps_the_previous_snapshot_visible() {
             .expect("synthetic node has a locator")
             .repo_relative_path = "src/node-00000.rs".into();
     }
+    invalid.scaffold_content_witness = witness(999_999);
     assert!(cache.refresh(&invalid).is_err());
     assert_eq!(cache.selected_snapshot().unwrap(), Some(expected));
 }

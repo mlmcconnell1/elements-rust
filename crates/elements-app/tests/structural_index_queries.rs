@@ -5,9 +5,10 @@ use elements_app::robot_graph::{
     indexed_graph_response_cancellable,
 };
 use elements_app::structural_cache::{
-    AdjacencyDirection, SnapshotInput, SourceInput, StructuralCache,
+    AdjacencyDirection, CacheErrorKind, SnapshotInput, SourceInput, StructuralCache,
 };
 use elements_schema::{Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
+use rusqlite::Connection;
 use tempfile::tempdir;
 
 fn witness(fill: char) -> String {
@@ -209,6 +210,64 @@ fn indexed_summary_counts_are_grouped_deterministically() {
         ])
     );
     assert_eq!(counts.languages, BTreeMap::from([("rust".into(), 2)]));
+}
+
+#[test]
+fn logical_witnesses_reject_valid_sqlite_projection_tampering() {
+    fn tampered_cache(sql: &str) -> (tempfile::TempDir, StructuralCache) {
+        let root = tempdir().unwrap();
+        let path = root.path().join("cache.sqlite3");
+        let mut cache = StructuralCache::open(&path).unwrap();
+        cache.refresh(&input()).unwrap();
+        drop(cache);
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(sql).unwrap();
+        drop(connection);
+        let cache = StructuralCache::open(&path).unwrap();
+        (root, cache)
+    }
+
+    let (_root, cache) =
+        tampered_cache("UPDATE elements SET name = 'tampered' WHERE element_id = 'element:one'");
+    assert_eq!(
+        cache.element_by_id("element:one").unwrap_err().kind(),
+        CacheErrorKind::Corrupt
+    );
+
+    let (_root, cache) = tampered_cache(
+        "UPDATE relationships SET target_id = 'element:two' WHERE relationship_id = 'dependency:package-one'",
+    );
+    assert_eq!(
+        cache
+            .relationship_by_id("dependency:package-one")
+            .unwrap_err()
+            .kind(),
+        CacheErrorKind::Corrupt
+    );
+
+    let (_root, cache) = tampered_cache(
+        "UPDATE adjacency SET target_id = 'element:two' WHERE relationship_id = 'dependency:package-one' AND direction = 'forward'",
+    );
+    assert_eq!(
+        cache
+            .adjacency_page("element:package", AdjacencyDirection::Forward, 0, 10)
+            .unwrap_err()
+            .kind(),
+        CacheErrorKind::Corrupt
+    );
+
+    let (_root, cache) =
+        tampered_cache("UPDATE paths SET element_id = 'element:two' WHERE path = 'src/one.rs'");
+    assert_eq!(
+        cache.elements_by_path("src/one.rs").unwrap_err().kind(),
+        CacheErrorKind::Corrupt
+    );
+
+    let (_root, cache) = tampered_cache("UPDATE snapshots SET element_count = element_count + 1");
+    assert_eq!(
+        cache.summary_counts().unwrap_err().kind(),
+        CacheErrorKind::Corrupt
+    );
 }
 
 #[test]
