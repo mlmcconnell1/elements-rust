@@ -159,9 +159,10 @@ These tests validate pure values and bytes only. The application-level store
 tests cover durable publication, atomic manifest selection, retry, and
 interruption behavior. The application-layer retention tests additionally
 cover shared chunks, selected snapshots, explicit reader/pin/recovery claims,
-interrupted staging, and false-positive resistance. Reclamation remains
-inspect-only; persistence, migration, import/export commands, and request
-streaming belong to the appropriate implementation beads.
+interrupted staging, and false-positive resistance; reclamation remains
+inspect-only. Persistence, atomic manifest selection, chunk reclamation,
+migration, import/export commands, and request streaming belong to the
+appropriate implementation beads.
 
 ## Bulk request artifacts
 
