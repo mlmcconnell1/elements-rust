@@ -1,0 +1,121 @@
+# Chunked snapshot manifest and content contracts
+
+Status: reviewed schema specification for the chunked intent and observed
+structure work. This document defines wire contracts only. It does not add a
+store, select a manifest, migrate JSONL, or change an existing command.
+
+## Authority boundary
+
+The contract has two dataset kinds:
+
+| Dataset | Authority | Meaning |
+| --- | --- | --- |
+| `intent` | `declared_intent` | Authored, reviewed, imported, or otherwise explicitly retained intent records. |
+| `structure` | `observed_structure` | Analyzer observations and structural facts from a source snapshot. |
+
+The matching `authority` field is mandatory to prevent a reader from treating
+observed structure as authored intent. A manifest can select only one dataset
+kind. Correspondence, reconciliation, and promotion are higher-level contracts
+and cannot be inferred from a manifest or chunk.
+
+## Canonical encoding and witnesses
+
+The manifest schema is `elements.snapshot-manifest/1.0`; the immutable payload
+schema is `elements.content-chunk/1.0`. A content chunk uses
+`json-array-utf8/1`: its witnessed bytes are a compact UTF-8 JSON array of
+`ChunkItem` objects. Object keys are recursively sorted lexicographically by
+UTF-8 bytes; array order is preserved. Each item has an explicit, non-empty `order_key` and
+an opaque JSON `value`, allowing intent and structure records to keep their own
+language-neutral schemas.
+
+The chunk witness is:
+
+```text
+sha256(elements.content-chunk/content/1\0 || canonical chunk item bytes)
+```
+
+The manifest `root_witness` is:
+
+```text
+sha256(elements.snapshot-manifest/root/1\0 || canonical root material)
+```
+
+Root material contains the manifest schema version, snapshot ID, project ID,
+dataset kind, logical counts, and the ordered chunk references. It excludes the
+manifest ID, producer metadata, compatibility metadata, extensions, and the
+root field itself. This makes the root a witness of logical content selection,
+not of operational annotations. `ChunkReference` repeats the chunk witness,
+range, counts, and byte count so a reader can validate a manifest before
+opening payloads.
+
+## Ordering and counts
+
+Chunk ordinals start at zero and are consecutive. Within a chunk, item order
+keys are strictly increasing. Across a manifest, each chunk's first key must be
+after the previous chunk's last key. Empty chunks are not valid; an empty
+logical dataset is represented by an empty chunk list and all-zero counts.
+
+Manifest counts are logical totals, not response sizes. Item, relationship,
+root, revision, and byte counts must equal the sums of the selected chunk
+metadata. A chunk is immutable and content-addressed by its witness; the same
+payload may be referenced by multiple manifests, but duplicate references in
+one manifest are invalid.
+
+`parent_snapshot` carries an exact predecessor snapshot ID and root witness.
+It is a compare-and-set anchor for later mutation work; it does not imply that
+the predecessor remains retained or that a reader should follow a mutable
+pointer.
+
+## Quotas and the v8 transition
+
+The default operational quotas are explicit in the manifest:
+
+| Contract | Default | Scope after chunking |
+| --- | ---: | --- |
+| `MAX_V8_ELEMENTS` | 4096 | `max_chunk_items` and `max_roots_per_chunk`; no logical-total ceiling. |
+| `MAX_V8_SOURCES` | 128 | Sources returned in one page. |
+| `MAX_V8_CONFLICTS` | 512 | Conflicts returned in one page/review projection. |
+| `MAX_V8_CANDIDATES` | 128 | Candidates returned for one page/result. |
+| `MAX_V8_SCOPES` | 128 | Scope values in one page/request projection. |
+| `MAX_V8_SELECTOR_VALUES` | 128 | Selector values in one request. |
+| `MAX_V8_EXTENSIONS` | 128 | Extensions in one chunk/manifest projection. |
+| `MAX_V8_INPUT_WITNESSES` | 128 | Input witnesses in one manifest. |
+
+The new defaults also retain 8 MiB per chunk, 256 items and 1 MiB per page,
+and 1024 items per review batch. These are working-set and response limits.
+They do not cap the manifest's logical item, root, relationship, revision, or
+chunk totals. Large datasets are read as bounded pages/chunks and are never
+required to fit one request, session frame, or inline artifact.
+
+## Provenance, compatibility, and extensions
+
+Every manifest identifies its producer, producer version, creation time, and a
+bounded map of exact input witnesses. Compatibility metadata names the reader
+schema and sorted supported export/features lists. Unsupported versions must be
+rejected by readers; this contract does not define a fallback interpretation.
+
+Unknown top-level fields are malformed. Forward-compatible fields must be
+placed in the explicit `extensions` object under lowercase `x-` names such as
+`x-vendor.example/feature`. Extension values are opaque and do not contribute
+to the root witness. Readers may ignore an extension only after accepting the
+manifest schema and authority; they must not silently reinterpret a known field.
+
+## Validation examples
+
+The schema-layer tests cover:
+
+* a valid intent chunk and manifest round trip with computed witnesses;
+* object-member reordering (same chunk witness) versus item reordering
+  (different witness);
+* duplicate/non-increasing order keys, bad chunk boundaries, count and byte
+  mismatches, and wrong content/root witnesses;
+* non-consecutive or duplicate manifest chunks and mismatched intent versus
+  observed-structure authority;
+* zero quotas, invalid extension names, unsorted compatibility lists, and
+  quota boundaries;
+* a logical count larger than 4096 remaining representable while one chunk is
+  still bounded.
+
+These tests validate pure values and bytes only. Persistence, atomic manifest
+selection, chunk reclamation, migration, import/export, and request streaming
+belong to later beads.
