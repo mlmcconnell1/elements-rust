@@ -7,7 +7,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use elements_core::{
     V8ObservedState, V8ResolutionOptions,
@@ -15,9 +15,11 @@ use elements_core::{
     resolve_v8_correspondence,
 };
 use elements_schema::{
-    ApplicabilityContext, IntentScope, IntentVersionSelection, V6Identity, V8CorrespondenceResult,
+    ApplicabilityContext, ContentWitness, IntentScope, IntentVersionSelection, V6Identity,
+    V8CorrespondenceResult,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     ErrorKind, MachineError,
@@ -27,8 +29,9 @@ use crate::{
         accept_intent_pin, pin_intent_view, reproduce_selected_intent_pin,
     },
     v8_reconciliation::{
-        V8BatchPageRequest, V8BatchResponse, V8ReconciliationReport,
-        planned_correspondences_for_view, reconcile_v8, resolve_v8_correspondence_batch,
+        V8_RECONCILIATION_BATCH_SCHEMA_VERSION, V8BatchCounts, V8BatchPageRequest, V8BatchResponse,
+        V8ReconciliationReport, planned_correspondences_for_view, reconcile_v8,
+        resolve_v8_correspondence_batch,
     },
     working_intent::{WorkingIntentSnapshot, WorkingIntentWorkspace},
 };
@@ -65,6 +68,38 @@ pub struct WorkingIntentObservationSelector {
     pub source: WorkingIntentObservationSource,
 }
 
+/// Exact immutable snapshot identity used by chunked intent reads. Both
+/// fields are required so a continuation cannot silently move to a different
+/// publication that happens to reuse a snapshot ID.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkingIntentSnapshotSelector {
+    pub snapshot_id: V6Identity,
+    pub root_witness: ContentWitness,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkingIntentViewPageRequest {
+    #[serde(default)]
+    pub continuation: Option<String>,
+    #[serde(default = "default_view_page_limit")]
+    pub limit: u64,
+}
+
+const fn default_view_page_limit() -> u64 {
+    256
+}
+
+impl Default for WorkingIntentViewPageRequest {
+    fn default() -> Self {
+        Self {
+            continuation: None,
+            limit: default_view_page_limit(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkingIntentObservationSource {
@@ -83,6 +118,13 @@ pub struct WorkingIntentViewRequest {
     /// Pin identity is explicit because a pin is an object, not an element revision.
     #[serde(default)]
     pub pin_id: Option<V6Identity>,
+    /// Select a retained immutable chunked snapshot. If omitted, the current
+    /// selected chunked snapshot is used when present.
+    #[serde(default)]
+    pub snapshot: Option<WorkingIntentSnapshotSelector>,
+    /// A page is optional to preserve the historical small-project response.
+    #[serde(default)]
+    pub page: Option<WorkingIntentViewPageRequest>,
 }
 
 /// Canonical derive request shared by CLI, session, and provider transports.
@@ -166,6 +208,8 @@ pub struct WorkingIntentViewResponse {
     pub schema_version: &'static str,
     pub operation: &'static str,
     pub view: EffectiveIntentView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<crate::chunked_intent_store::IntentCompositionPage>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -203,10 +247,24 @@ pub fn view(
     repository_root: &Path,
     request: &WorkingIntentViewRequest,
 ) -> Result<WorkingIntentViewResponse, MachineError> {
+    let default_page = WorkingIntentViewPageRequest::default();
+    let page_request = request.page.as_ref().unwrap_or(&default_page);
+    if (request.page.is_some() || chunked_source(repository_root, request)?.is_some())
+        && let Some((page, view)) = select_chunked_page(repository_root, request, page_request)?
+    {
+        return Ok(WorkingIntentViewResponse {
+            schema_version: WORKING_INTENT_VIEW_RESPONSE_SCHEMA,
+            operation: "intent.view",
+            view,
+            page: Some(page),
+        });
+    }
+    let view = select_view(repository_root, request)?;
     Ok(WorkingIntentViewResponse {
         schema_version: WORKING_INTENT_VIEW_RESPONSE_SCHEMA,
         operation: "intent.view",
-        view: select_view(repository_root, request)?,
+        view,
+        page: None,
     })
 }
 
@@ -232,6 +290,29 @@ pub fn resolve(
     repository_root: &Path,
     request: &WorkingIntentResolveRequest,
 ) -> Result<WorkingIntentResolveResponse, MachineError> {
+    if let Some((store, source)) = chunked_source(repository_root, &request.view)? {
+        let (view, planned) = find_chunked_correspondence(
+            &store,
+            &source,
+            &request.view,
+            &request.intent_element_id,
+            &request.applicability,
+        )?;
+        let observed = select_observed_state(
+            repository_root,
+            &request.applicability,
+            request.observed.as_ref(),
+            request.observation,
+        )?;
+        let result = resolve_v8_correspondence(&view, &planned, &observed, &request.options)
+            .map_err(|error| MachineError::from(elements_core::DomainError::from(error)))?;
+        return Ok(WorkingIntentResolveResponse {
+            schema_version: WORKING_INTENT_RESOLVE_RESPONSE_SCHEMA,
+            operation: "correspondence.resolve",
+            view_witness: view.view_witness.clone(),
+            result,
+        });
+    }
     let view = select_view(repository_root, &request.view)?;
     let mut matching = planned_correspondences_for_view(&view, &request.applicability)
         .into_iter()
@@ -269,6 +350,28 @@ pub fn resolve_batch(
     repository_root: &Path,
     request: &WorkingIntentBatchRequest,
 ) -> Result<WorkingIntentBatchResponse, MachineError> {
+    if let Some((store, source)) = chunked_source(repository_root, &request.view)? {
+        let observed = select_observed_state(
+            repository_root,
+            &request.applicability,
+            request.observed.as_ref(),
+            request.observation,
+        )?;
+        let response = resolve_chunked_batch(
+            &store,
+            &source,
+            &request.view,
+            &request.applicability,
+            &observed,
+            &request.options,
+            &request.page,
+        )?;
+        return Ok(WorkingIntentBatchResponse {
+            schema_version: WORKING_INTENT_BATCH_RESPONSE_SCHEMA,
+            operation: "correspondence.resolve_batch",
+            response,
+        });
+    }
     let view = select_view(repository_root, &request.view)?;
     let planned = planned_correspondences_for_view(&view, &request.applicability);
     let observed = select_observed_state(
@@ -295,6 +398,34 @@ pub fn reconcile(
     repository_root: &Path,
     request: &WorkingIntentReconcileRequest,
 ) -> Result<WorkingIntentReconcileResponse, MachineError> {
+    if let Some((store, source)) = chunked_source(repository_root, &request.view)? {
+        let observed = select_observed_state(
+            repository_root,
+            &request.applicability,
+            request.observed.as_ref(),
+            request.observation,
+        )?;
+        let (batch, view) = resolve_chunked_batch_with_view(
+            &store,
+            &source,
+            &request.view,
+            &request.applicability,
+            &observed,
+            &request.options,
+            &request.page,
+        )?;
+        let structure = view.containment_structure_with_bindings(&request.root_bindings);
+        return Ok(WorkingIntentReconcileResponse {
+            schema_version: WORKING_INTENT_RECONCILE_RESPONSE_SCHEMA,
+            operation: "reconcile",
+            report: V8ReconciliationReport {
+                schema_version: elements_schema::V8_INTENT_VIEW_SCHEMA_VERSION.into(),
+                view_witness: view.view_witness.clone(),
+                structure,
+                batch,
+            },
+        });
+    }
     let view = select_view(repository_root, &request.view)?;
     let planned = planned_correspondences_for_view(&view, &request.applicability);
     let observed = select_observed_state(
@@ -348,6 +479,350 @@ fn select_observed_state(
     }
 }
 
+fn core_view_request(request: &WorkingIntentViewRequest) -> IntentViewRequest {
+    IntentViewRequest {
+        version: request.version.clone(),
+        scope: request.scope.clone(),
+        include_history: request.include_history,
+    }
+}
+
+fn chunked_source(
+    repository_root: &Path,
+    request: &WorkingIntentViewRequest,
+) -> Result<
+    Option<(
+        crate::chunked_intent_store::ChunkedIntentStore,
+        crate::chunked_intent_store::IndexedIntentSource,
+    )>,
+    MachineError,
+> {
+    if request.pin_id.is_some()
+        || matches!(request.version, Some(IntentVersionSelection::Pinned { .. }))
+    {
+        return Ok(None);
+    }
+    let root = repository_root.join(crate::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE);
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let store = crate::chunked_intent_store::ChunkedIntentStore::open(root)?;
+    let source = match &request.snapshot {
+        Some(selector) => {
+            store.source_for_snapshot(&selector.snapshot_id, &selector.root_witness)?
+        }
+        None => match store.selected_source()? {
+            Some(source) => source,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some((store, source)))
+}
+
+fn view_from_chunked_page(
+    source: &crate::chunked_intent_store::IndexedIntentSource,
+    page: &crate::chunked_intent_store::IntentCompositionPage,
+) -> EffectiveIntentView {
+    let mut value_source = source.source.clone();
+    value_source.elements.clone_from(&page.elements);
+    EffectiveIntentView {
+        schema_version: elements_schema::V8_INTENT_VIEW_SCHEMA_VERSION,
+        sources: vec![value_source],
+        elements: page.elements.clone(),
+        history: BTreeMap::new(),
+        assembly: page.assembly.clone(),
+        conflicts: page.conflicts.clone(),
+        roots: page.roots.clone(),
+        scope: page.scope.clone(),
+        view_witness: page.view_witness.clone(),
+    }
+}
+
+fn select_chunked_page(
+    repository_root: &Path,
+    request: &WorkingIntentViewRequest,
+    page_request: &WorkingIntentViewPageRequest,
+) -> Result<
+    Option<(
+        crate::chunked_intent_store::IntentCompositionPage,
+        EffectiveIntentView,
+    )>,
+    MachineError,
+> {
+    let Some((store, source)) = chunked_source(repository_root, request)? else {
+        return Ok(None);
+    };
+    if page_request.limit == 0 {
+        return Err(invalid("intent view page limit must be positive"));
+    }
+    let intent_request = core_view_request(request);
+    let first = store.compose_page(
+        std::slice::from_ref(&source),
+        &intent_request,
+        crate::chunked_intent_store::IntentPageRequest {
+            offset: 0,
+            limit: page_request.limit,
+        },
+    )?;
+    let binding = view_page_binding(&first.view_witness, page_request.limit);
+    let offset = decode_offset(
+        page_request.continuation.as_deref(),
+        "chunked-view",
+        &binding,
+    )?;
+    let mut page = if offset == 0 && page_request.continuation.is_none() {
+        first
+    } else {
+        store.compose_page(
+            std::slice::from_ref(&source),
+            &intent_request,
+            crate::chunked_intent_store::IntentPageRequest {
+                offset,
+                limit: page_request.limit,
+            },
+        )?
+    };
+    page.continuation = page
+        .next_offset
+        .map(|next| encode_offset("chunked-view", &binding, next));
+    let view = view_from_chunked_page(&source, &page);
+    Ok(Some((page, view)))
+}
+
+fn find_chunked_correspondence(
+    store: &crate::chunked_intent_store::ChunkedIntentStore,
+    source: &crate::chunked_intent_store::IndexedIntentSource,
+    request: &WorkingIntentViewRequest,
+    identity: &V6Identity,
+    applicability: &ApplicabilityContext,
+) -> Result<
+    (
+        EffectiveIntentView,
+        elements_schema::V8PlannedCorrespondence,
+    ),
+    MachineError,
+> {
+    let intent_request = core_view_request(request);
+    let page_limit = source.manifest.quotas.max_page_items.max(1);
+    let mut offset = 0;
+    loop {
+        let page = store.compose_page(
+            std::slice::from_ref(source),
+            &intent_request,
+            crate::chunked_intent_store::IntentPageRequest {
+                offset,
+                limit: page_limit,
+            },
+        )?;
+        let view = view_from_chunked_page(source, &page);
+        if view
+            .elements
+            .iter()
+            .any(|element| &element.intent_element_id == identity)
+        {
+            let planned = planned_correspondences_for_view(&view, applicability)
+                .into_iter()
+                .find(|planned| &planned.intent_element_id == identity)
+                .ok_or_else(|| not_found("intent element", identity.as_str()))?;
+            return Ok((view, planned));
+        }
+        let Some(next) = page.next_offset else {
+            return Err(not_found("intent element", identity.as_str()));
+        };
+        offset = next;
+    }
+}
+
+fn resolve_chunked_batch(
+    store: &crate::chunked_intent_store::ChunkedIntentStore,
+    source: &crate::chunked_intent_store::IndexedIntentSource,
+    request: &WorkingIntentViewRequest,
+    applicability: &ApplicabilityContext,
+    observed: &V8ObservedState,
+    options: &V8ResolutionOptions,
+    page: &V8BatchPageRequest,
+) -> Result<V8BatchResponse, MachineError> {
+    resolve_chunked_batch_with_view(
+        store,
+        source,
+        request,
+        applicability,
+        observed,
+        options,
+        page,
+    )
+    .map(|(response, _)| response)
+}
+
+fn resolve_chunked_batch_with_view(
+    store: &crate::chunked_intent_store::ChunkedIntentStore,
+    source: &crate::chunked_intent_store::IndexedIntentSource,
+    request: &WorkingIntentViewRequest,
+    applicability: &ApplicabilityContext,
+    observed: &V8ObservedState,
+    options: &V8ResolutionOptions,
+    page: &V8BatchPageRequest,
+) -> Result<(V8BatchResponse, EffectiveIntentView), MachineError> {
+    if page.limit == 0 || page.limit > crate::v8_reconciliation::MAX_V8_BATCH_PAGE {
+        return Err(invalid(format!(
+            "v8 batch page limit must be between 1 and {}",
+            crate::v8_reconciliation::MAX_V8_BATCH_PAGE
+        )));
+    }
+    let intent_request = core_view_request(request);
+    let chunk_page_limit = source
+        .manifest
+        .quotas
+        .max_page_items
+        .clamp(1, elements_schema::MAX_V8_ELEMENTS as u64);
+    let first_page = store.compose_page(
+        std::slice::from_ref(source),
+        &intent_request,
+        crate::chunked_intent_store::IntentPageRequest {
+            offset: 0,
+            limit: chunk_page_limit,
+        },
+    )?;
+    let first_view = view_from_chunked_page(source, &first_page);
+    let binding = batch_page_binding(&first_view, applicability, observed, options, page.limit);
+    let offset = decode_offset(page.continuation.as_deref(), "chunked-batch", &binding)?;
+    if offset > first_page.total_elements {
+        return Err(stale(
+            "chunked batch continuation is beyond the selected snapshot",
+        ));
+    }
+
+    let mut by_finding = BTreeMap::new();
+    let mut pinned = 0;
+    let mut details = Vec::new();
+    let detail_end = offset.saturating_add(page.limit as u64);
+    let mut cursor = 0;
+    loop {
+        let chunk_page = if cursor == 0 {
+            first_page.clone()
+        } else {
+            store.compose_page(
+                std::slice::from_ref(source),
+                &intent_request,
+                crate::chunked_intent_store::IntentPageRequest {
+                    offset: cursor,
+                    limit: chunk_page_limit,
+                },
+            )?
+        };
+        let view = view_from_chunked_page(source, &chunk_page);
+        let planned = planned_correspondences_for_view(&view, applicability);
+        for (index, correspondence) in planned.iter().enumerate() {
+            let result = resolve_v8_correspondence(&view, correspondence, observed, options)
+                .map_err(|error| MachineError::from(elements_core::DomainError::from(error)))?;
+            *by_finding
+                .entry(format!("{:?}", result.finding).to_lowercase())
+                .or_insert(0) += 1;
+            if matches!(
+                result.intent_version_status,
+                elements_schema::IntentVersionStatus::WorkingPinned
+                    | elements_schema::IntentVersionStatus::ProposedPinned
+                    | elements_schema::IntentVersionStatus::AcceptedPinned
+                    | elements_schema::IntentVersionStatus::HistoricalPinned
+            ) {
+                pinned += 1;
+            }
+            let absolute = cursor + index as u64;
+            if absolute >= offset && absolute < detail_end {
+                details.push(result);
+            }
+        }
+        let Some(next) = chunk_page.next_offset else {
+            break;
+        };
+        cursor = next;
+    }
+    let total = usize::try_from(first_page.total_elements)
+        .map_err(|_| invalid("chunked intent total exceeds platform limits"))?;
+    let returned = details.len();
+    let next = (detail_end < total as u64).then_some(detail_end);
+    let response = V8BatchResponse {
+        schema_version: V8_RECONCILIATION_BATCH_SCHEMA_VERSION.into(),
+        view_witness: first_page.view_witness.clone(),
+        observation_witness: witness(observed),
+        counts: V8BatchCounts {
+            total,
+            by_finding,
+            pinned,
+            unpinned: total.saturating_sub(pinned),
+        },
+        results: details,
+        returned,
+        has_more: next.is_some(),
+        continuation: next.map(|value| encode_offset("chunked-batch", &binding, value)),
+        view_conflicts: first_page.conflicts.len(),
+    };
+    Ok((response, first_view))
+}
+
+fn witness<T: Serialize>(value: &T) -> ContentWitness {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.chunked-intent-workflow/1\0");
+    digest.update(bytes);
+    ContentWitness::new(format!("sha256:{:x}", digest.finalize())).expect("sha256 witness is valid")
+}
+
+fn view_page_binding(view_witness: &str, limit: u64) -> String {
+    format!("{view_witness}:{limit}")
+}
+
+fn batch_page_binding(
+    view: &EffectiveIntentView,
+    applicability: &ApplicabilityContext,
+    observed: &V8ObservedState,
+    options: &V8ResolutionOptions,
+    limit: usize,
+) -> String {
+    let bytes = serde_json::to_vec(&(
+        view.view_witness.as_str(),
+        applicability,
+        observed,
+        options,
+        limit,
+    ))
+    .unwrap_or_default();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.chunked-intent-batch/1\0");
+    digest.update(bytes);
+    format!("sha256:{:x}", digest.finalize())
+}
+
+fn encode_offset(kind: &str, binding: &str, offset: u64) -> String {
+    format!("{kind}:{binding}:{offset}")
+}
+
+fn decode_offset(token: Option<&str>, kind: &str, binding: &str) -> Result<u64, MachineError> {
+    let Some(token) = token else {
+        return Ok(0);
+    };
+    let Some(rest) = token.strip_prefix(&format!("{kind}:")) else {
+        return Err(stale(
+            "chunked snapshot continuation has the wrong operation",
+        ));
+    };
+    let Some((actual, offset)) = rest.rsplit_once(':') else {
+        return Err(stale("chunked snapshot continuation is malformed"));
+    };
+    if actual != binding {
+        return Err(stale(
+            "chunked snapshot continuation does not match the request or snapshot",
+        ));
+    }
+    offset
+        .parse()
+        .map_err(|_| stale("chunked snapshot continuation has an invalid offset"))
+}
+
+fn stale(message: impl Into<String>) -> MachineError {
+    MachineError::new(ErrorKind::StaleState, message, true)
+}
+
 pub fn pin(
     repository_root: &Path,
     request: &WorkingIntentPinRequest,
@@ -377,6 +852,11 @@ fn select_view(
         return Err(invalid(
             "pinned intent views require an explicit pin_id selector",
         ));
+    }
+    if let Some((store, source)) = chunked_source(repository_root, request)? {
+        return store
+            .compose(&[source], &core_view_request(request))
+            .map_err(|error| invalid(format!("compose chunked intent view: {error:?}")));
     }
     let workspace = WorkingIntentWorkspace::load(repository_root)?;
     let sources = vec![workspace.source()];
