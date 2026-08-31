@@ -33,7 +33,7 @@ use crate::{ErrorKind, MachineError, chunked_snapshot_store::ChunkedSnapshotStor
 
 /// Conventional location of the rebuildable intent index within a chunk store.
 pub const DEFAULT_INTENT_INDEX_PATH: &str = "intent/index.sqlite3";
-pub const INTENT_INDEX_SCHEMA_VERSION: i64 = 1;
+pub const INTENT_INDEX_SCHEMA_VERSION: i64 = 2;
 const SOURCE_EXTENSION: &str = "x-elements/intent-source";
 
 /// Input for publishing one immutable source manifest.
@@ -78,6 +78,8 @@ pub struct IntentIndexEntry {
     pub project_id: Option<ProjectId>,
     pub repository: Option<V6Identity>,
     pub path: Option<V6Identity>,
+    pub scope_element_ids: Vec<V6Identity>,
+    pub scope_paths: Vec<V6Identity>,
     pub recorded_at: String,
     pub content_witness: Option<elements_schema::ContentWitness>,
 }
@@ -96,6 +98,8 @@ pub struct IntentCompositionPage {
     pub total_history: u64,
     pub roots_truncated: bool,
     pub next_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
     pub view_witness: String,
 }
 
@@ -301,6 +305,59 @@ impl ChunkedIntentStore {
         Ok(Some(self.source(&manifest.manifest_id)?))
     }
 
+    /// Finds one retained intent snapshot by both of its exact immutable
+    /// identities. A snapshot ID alone is not sufficient because a producer
+    /// may reuse an ID across an invalid or competing publication attempt.
+    pub fn source_for_snapshot(
+        &self,
+        snapshot_id: &V6Identity,
+        root_witness: &elements_schema::ContentWitness,
+    ) -> Result<IndexedIntentSource, MachineError> {
+        let manifest_root = self.root().join("intent").join("manifests");
+        let mut matches = Vec::new();
+        let entries = fs::read_dir(&manifest_root)
+            .map_err(|error| io_error("list intent manifests", &manifest_root, &error))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|error| io_error("read intent manifest entry", &manifest_root, &error))?;
+            if !entry
+                .file_type()
+                .map_err(|error| io_error("inspect intent manifest entry", &entry.path(), &error))?
+                .is_file()
+            {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(manifest_id) = decode_manifest_filename(&name) else {
+                continue;
+            };
+            let Ok(manifest_id) = V6Identity::new(manifest_id) else {
+                continue;
+            };
+            let manifest = self
+                .chunks
+                .read_manifest(SnapshotDatasetKind::Intent, &manifest_id)?;
+            if &manifest.snapshot_id == snapshot_id && &manifest.root_witness == root_witness {
+                matches.push(self.source(&manifest.manifest_id)?);
+            }
+        }
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => Err(MachineError::new(
+                ErrorKind::NotFound,
+                format!("intent snapshot {snapshot_id} with root {root_witness} was not found"),
+                false,
+            )),
+            _ => Err(MachineError::new(
+                ErrorKind::Conflict,
+                format!("intent snapshot {snapshot_id} has multiple exact manifests"),
+                false,
+            )),
+        }
+    }
+
     /// Ensures the metadata index exists for an immutable manifest. Rebuilding
     /// reads one bounded chunk at a time and never changes authoritative files.
     #[allow(clippy::too_many_lines)]
@@ -479,6 +536,7 @@ impl ChunkedIntentStore {
 
     /// Composes an arbitrarily large source set using indexed metadata and
     /// materializes only the requested effective page.
+    #[allow(clippy::too_many_lines)]
     pub fn compose_page(
         &self,
         sources: &[IndexedIntentSource],
@@ -548,6 +606,16 @@ impl ChunkedIntentStore {
                 element_id: Some(value.entry.stable_id.to_string()),
             })
             .collect::<Vec<_>>();
+        if roots.is_empty() {
+            let mut digest = Sha256::new();
+            digest.update(b"elements.chunked-intent-virtual-root/1\0");
+            digest.update(view_witness_seed(sources, request));
+            roots.push(elements_core::intent_view::IntentViewRoot {
+                root_id: format!("virtual-root:{:x}", digest.finalize()),
+                origin: RootOrigin::Virtual,
+                element_id: None,
+            });
+        }
         roots.sort_by(|left, right| left.root_id.cmp(&right.root_id));
         let total_roots = roots.len() as u64;
         let root_limit = usize::try_from(requested_limit).unwrap_or(usize::MAX);
@@ -558,7 +626,16 @@ impl ChunkedIntentStore {
             .iter()
             .map(|source| source.manifest.snapshot_id.clone())
             .collect::<Vec<_>>();
-        let view_witness = composition_witness(&snapshot_ids, request, &selected, total_elements);
+        let snapshot_roots = sources
+            .iter()
+            .map(|source| {
+                (
+                    source.manifest.snapshot_id.clone(),
+                    source.manifest.root_witness.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let view_witness = composition_witness(&snapshot_roots, request, &selected, total_elements);
         Ok(IntentCompositionPage {
             snapshot_ids,
             elements,
@@ -571,6 +648,7 @@ impl ChunkedIntentStore {
             total_history: selected.history_count,
             roots_truncated,
             next_offset,
+            continuation: None,
             view_witness,
         })
     }
@@ -648,7 +726,8 @@ impl ChunkedIntentStore {
         let sql = format!(
             "SELECT snapshot_id, manifest_id, source_id, stable_id, revision_id, order_key,
                     chunk_ordinal, item_offset, lifecycle, parent_id, explicit_root,
-                    tombstone, project_id, repository, path, recorded_at, content_witness
+                    tombstone, project_id, repository, path, scope_element_ids, scope_paths,
+                    recorded_at, content_witness
              FROM intent_entries WHERE root_witness = ?1 AND {predicate}
              ORDER BY order_key"
         );
@@ -857,9 +936,11 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> Result<IntentIndexEntry, MachineEr
             .transpose()?,
         repository: optional_identity(row.get(13).map_err(sql_error)?)?,
         path: optional_identity(row.get(14).map_err(sql_error)?)?,
-        recorded_at: row.get(15).map_err(sql_error)?,
+        scope_element_ids: decode_identity_list(&row.get::<_, String>(15).map_err(sql_error)?)?,
+        scope_paths: decode_identity_list(&row.get::<_, String>(16).map_err(sql_error)?)?,
+        recorded_at: row.get(17).map_err(sql_error)?,
         content_witness: row
-            .get::<_, Option<String>>(16)
+            .get::<_, Option<String>>(18)
             .map_err(sql_error)?
             .map(|value| {
                 elements_schema::ContentWitness::new(value)
@@ -875,6 +956,26 @@ fn identity(value: String) -> Result<V6Identity, MachineError> {
 
 fn optional_identity(value: Option<String>) -> Result<Option<V6Identity>, MachineError> {
     value.map(identity).transpose()
+}
+
+fn decode_identity_list(value: &str) -> Result<Vec<V6Identity>, MachineError> {
+    serde_json::from_str::<Vec<String>>(value)
+        .map_err(|error| invalid(format!("decode indexed intent scope: {error}")))?
+        .into_iter()
+        .map(identity)
+        .collect()
+}
+
+fn decode_manifest_filename(name: &str) -> Option<String> {
+    let encoded = name.strip_suffix(".json")?;
+    if encoded.is_empty() || !encoded.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = (0..encoded.len())
+        .step_by(2)
+        .map(|offset| u8::from_str_radix(&encoded[offset..offset + 2], 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    String::from_utf8(bytes).ok()
 }
 
 fn source_sorted(sources: &[(IndexedIntentSource, Vec<IntentIndexEntry>)]) -> Vec<usize> {
@@ -959,6 +1060,7 @@ fn select_entries(
             }
             history_count += 1;
             if !explicitly_pinned
+                && !request.include_history
                 && !matches!(
                     entry.lifecycle,
                     WorkingIntentLifecycle::Working
@@ -1075,7 +1177,16 @@ fn scope_matches(
                         .any(|pattern| path_matches(pattern.as_str(), path.as_str()))
                 }))
     }
-    if !membership(entry, source) || request.is_some_and(|scope| !membership(entry, scope)) {
+    let authored_scope = IntentScope {
+        element_ids: entry.scope_element_ids.clone(),
+        path_patterns: entry.scope_paths.clone(),
+        repository: None,
+        project_id: None,
+    };
+    if !membership(entry, &authored_scope)
+        || !membership(entry, source)
+        || request.is_some_and(|scope| !membership(entry, scope))
+    {
         return false;
     }
     let request_repository = request.and_then(|scope| scope.repository.as_ref());
@@ -1123,7 +1234,7 @@ fn path_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn composition_witness(
-    snapshots: &[V6Identity],
+    snapshots: &[(V6Identity, elements_schema::ContentWitness)],
     request: &IntentViewRequest,
     selected: &SelectedEntries,
     total: u64,
@@ -1141,6 +1252,25 @@ fn composition_witness(
     digest.update(b"elements.chunked-intent-view/1\0");
     digest.update(bytes);
     format!("sha256:{:x}", digest.finalize())
+}
+
+fn view_witness_seed(sources: &[IndexedIntentSource], request: &IntentViewRequest) -> Vec<u8> {
+    serde_json::to_vec(&(
+        sources
+            .iter()
+            .map(|source| {
+                (
+                    &source.manifest.snapshot_id,
+                    &source.manifest.root_witness,
+                    &source.source.source_id,
+                )
+            })
+            .collect::<Vec<_>>(),
+        &request.version,
+        &request.scope,
+        request.include_history,
+    ))
+    .unwrap_or_default()
 }
 
 fn witness_placeholder() -> elements_schema::ContentWitness {
@@ -1431,5 +1561,149 @@ mod tests {
             .unwrap();
         assert!(page.elements.is_empty());
         assert_eq!(page.total_history, 1);
+    }
+
+    #[test]
+    fn pages_conserve_order_and_expose_a_virtual_root() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let source = store
+            .publish_source(
+                &draft(
+                    (0..9)
+                        .map(|index| {
+                            element(
+                                &format!("intent:{index}"),
+                                &format!("revision:{index}"),
+                                WorkingIntentLifecycle::Working,
+                            )
+                        })
+                        .collect(),
+                    SnapshotQuotas {
+                        max_chunk_items: 2,
+                        ..SnapshotQuotas::default()
+                    },
+                ),
+                None,
+            )
+            .unwrap();
+        let source = store.source(&source.manifest_id).unwrap();
+        let mut offset = 0;
+        let mut ids = Vec::new();
+        loop {
+            let page = store
+                .compose_page(
+                    std::slice::from_ref(&source),
+                    &IntentViewRequest::default(),
+                    IntentPageRequest { offset, limit: 3 },
+                )
+                .unwrap();
+            ids.extend(
+                page.elements
+                    .iter()
+                    .map(|element| element.intent_element_id.clone()),
+            );
+            assert_eq!(page.total_elements, 9);
+            assert_eq!(page.total_roots, 1);
+            assert!(!page.roots_truncated);
+            assert_eq!(page.roots[0].origin, RootOrigin::Virtual);
+            let Some(next) = page.next_offset else {
+                break;
+            };
+            offset = next;
+        }
+        assert_eq!(ids.len(), 9);
+        assert_eq!(
+            ids,
+            (0..9)
+                .map(|index| id(&format!("intent:{index}")))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn exact_snapshot_lookup_binds_snapshot_id_and_root_witness() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let first = store
+            .publish_source(
+                &draft(
+                    vec![element(
+                        "intent:a",
+                        "revision:a",
+                        WorkingIntentLifecycle::Working,
+                    )],
+                    SnapshotQuotas::default(),
+                ),
+                None,
+            )
+            .unwrap();
+        let mut next_draft = draft(
+            vec![element(
+                "intent:b",
+                "revision:b",
+                WorkingIntentLifecycle::Working,
+            )],
+            SnapshotQuotas::default(),
+        );
+        next_draft.manifest_id = id("manifest:next");
+        next_draft.snapshot_id = id("snapshot:next");
+        store
+            .publish_source(&next_draft, Some(&first.root_witness))
+            .unwrap();
+
+        let source = store
+            .source_for_snapshot(&id("snapshot:intent"), &first.root_witness)
+            .unwrap();
+        assert_eq!(source.manifest.manifest_id, id("manifest:intent"));
+        let error = store
+            .source_for_snapshot(&id("snapshot:intent"), &witness('f'))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn authored_scope_is_applied_before_page_materialization() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let mut value = element("intent:a", "revision:a", WorkingIntentLifecycle::Working);
+        value.repo_relative_path = Some(id("src/a.rs"));
+        value.scope.path_patterns = vec![id("src/*")];
+        let source = store
+            .publish_source(&draft(vec![value.clone()], SnapshotQuotas::default()), None)
+            .unwrap();
+        let source = store.source(&source.manifest_id).unwrap();
+        assert_eq!(
+            store
+                .compose_page(
+                    std::slice::from_ref(&source),
+                    &IntentViewRequest::default(),
+                    IntentPageRequest::default(),
+                )
+                .unwrap()
+                .total_elements,
+            1
+        );
+        value.scope.path_patterns = vec![id("other/*")];
+        let first_root = source.manifest.root_witness.clone();
+        let mut replacement = draft(vec![value], SnapshotQuotas::default());
+        replacement.manifest_id = id("manifest:scoped");
+        replacement.snapshot_id = id("snapshot:scoped");
+        let scoped = store
+            .publish_source(&replacement, Some(&first_root))
+            .unwrap()
+            .manifest_id;
+        let scoped = store.source(&scoped).unwrap();
+        assert_eq!(
+            store
+                .compose_page(
+                    std::slice::from_ref(&scoped),
+                    &IntentViewRequest::default(),
+                    IntentPageRequest::default(),
+                )
+                .unwrap()
+                .total_elements,
+            0
+        );
     }
 }
