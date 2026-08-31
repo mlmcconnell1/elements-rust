@@ -30,6 +30,15 @@ pub const MAX_FINDINGS: usize = 2_048;
 pub const DOCTOR_DETECTOR_CODES: &[&str] = &[
     "authority.invalid_utf8",
     "authority.missing",
+    "chunked_intent.audit_error",
+    "chunked_intent.containment.cycle",
+    "chunked_intent.correspondence.dangling_intent",
+    "chunked_intent.correspondence.pinned_revision_mismatch",
+    "chunked_intent.correspondence.schema_error",
+    "chunked_intent.identity.duplicate_revision",
+    "chunked_intent.parent.dangling",
+    "chunked_intent.root.multiple_explicit",
+    "chunked_intent.root.parent_conflict",
     "authority.project_identity_changed",
     "correspondence.dangling_assertion_endpoint",
     "correspondence.dangling_element_endpoint",
@@ -262,6 +271,11 @@ pub fn audit(
         &repository_root
             .join(crate::planned_correspondence_gate::DEFAULT_PLANNED_CORRESPONDENCE_STORE),
     )?;
+    if options.deep {
+        audit.scan_chunked_intent(
+            &repository_root.join(crate::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE),
+        );
+    }
     audit.cross_validate();
     if options.deep {
         audit.cross_operation_validate();
@@ -914,6 +928,81 @@ impl<'a> Audit<'a> {
             });
         }
         Ok(())
+    }
+
+    fn scan_chunked_intent(&mut self, path: &Path) {
+        if !path.is_dir() {
+            return;
+        }
+        self.count("chunked_intent_snapshots", 1);
+        let store = match crate::chunked_intent_store::ChunkedIntentStore::open(path) {
+            Ok(store) => store,
+            Err(error) => {
+                self.add(
+                    "chunked_intent.audit_error",
+                    DoctorSeverity::Error,
+                    format!("could not open chunked intent store: {}", error.message),
+                    Some(path),
+                    None,
+                    None,
+                    BTreeMap::new(),
+                );
+                return;
+            }
+        };
+        let report = match store.audit_selected() {
+            Ok(report) => report,
+            Err(error) => {
+                self.add(
+                    "chunked_intent.audit_error",
+                    DoctorSeverity::Error,
+                    format!("could not audit chunked intent store: {}", error.message),
+                    Some(&path.join("intent/selected.json")),
+                    None,
+                    None,
+                    BTreeMap::from([
+                        ("error_kind".into(), format!("{:?}", error.kind).into()),
+                        ("error_code".into(), error.code.into()),
+                    ]),
+                );
+                return;
+            }
+        };
+        let Some(report) = report else {
+            return;
+        };
+        self.count(
+            "chunked_intent_chunks",
+            usize::try_from(report.scanned_chunks).unwrap_or(usize::MAX),
+        );
+        self.count(
+            "chunked_intent_items",
+            usize::try_from(report.scanned_items).unwrap_or(usize::MAX),
+        );
+        let selected_path = path.join("intent/selected.json");
+        for finding in report.findings {
+            let code = format!("chunked_intent.{}", finding.code);
+            let evidence = serde_json::to_value(&finding).unwrap_or(Value::Null);
+            self.add(
+                code,
+                match finding.severity {
+                    crate::chunked_intent_store::IntentValidationSeverity::Error => {
+                        DoctorSeverity::Error
+                    }
+                    crate::chunked_intent_store::IntentValidationSeverity::Warning => {
+                        DoctorSeverity::Warning
+                    }
+                },
+                finding.message.clone(),
+                Some(&selected_path),
+                None,
+                Some(finding.affected_snapshot_id.clone()),
+                BTreeMap::from([
+                    (String::from("validation"), evidence),
+                    (String::from("count"), finding.count.into()),
+                ]),
+            );
+        }
     }
 
     fn cross_validate(&mut self) {

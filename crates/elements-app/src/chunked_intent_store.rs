@@ -8,7 +8,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -21,8 +21,8 @@ use elements_schema::{
     IntentViewConflict, IntentViewConflictKind, IntentViewSource, IntentViewSourceKind, ProjectId,
     RootOrigin, SnapshotAuthority, SnapshotCompatibility, SnapshotCounts, SnapshotDatasetKind,
     SnapshotManifest, SnapshotParent, SnapshotProvenance, SnapshotQuotas, V6Identity,
-    V8IntentElement, WorkingIntentLifecycle, compute_content_chunk_witness,
-    compute_snapshot_root_witness, validate_v8_intent_element,
+    V8IntentElement, V8PlannedCorrespondence, WorkingIntentLifecycle,
+    compute_content_chunk_witness, compute_snapshot_root_witness, validate_v8_intent_element,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,173 @@ use crate::{ErrorKind, MachineError, chunked_snapshot_store::ChunkedSnapshotStor
 pub const DEFAULT_INTENT_INDEX_PATH: &str = "intent/index.sqlite3";
 pub const INTENT_INDEX_SCHEMA_VERSION: i64 = 1;
 const SOURCE_EXTENSION: &str = "x-elements/intent-source";
+
+/// Version of the bounded cross-chunk intent validation report.
+pub const CHUNKED_INTENT_VALIDATION_SCHEMA_VERSION: &str = "elements.chunked-intent-validation/1.0";
+/// Maximum number of concrete examples retained for one invariant.
+pub const CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentValidationSeverity {
+    Error,
+    Warning,
+}
+
+/// One bounded example of a cross-chunk invariant violation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentValidationExample {
+    pub identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_ordinals: Vec<u64>,
+}
+
+/// A stable, grouped finding from indexed intent validation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentValidationFinding {
+    pub code: String,
+    pub severity: IntentValidationSeverity,
+    pub message: String,
+    pub count: u64,
+    pub examples: Vec<IntentValidationExample>,
+    pub affected_snapshot_id: String,
+    pub affected_chunks: Vec<u64>,
+    pub affected_chunks_total: u64,
+    pub remediation: String,
+}
+
+/// Bounded validation output for one immutable intent snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IntentValidationReport {
+    pub schema_version: &'static str,
+    pub snapshot_id: String,
+    pub root_witness: String,
+    pub scanned_chunks: u64,
+    pub scanned_items: u64,
+    pub total_findings: u64,
+    pub findings: Vec<IntentValidationFinding>,
+    pub findings_truncated: bool,
+}
+
+impl IntentValidationReport {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.total_findings == 0
+            || self
+                .findings
+                .iter()
+                .all(|finding| finding.severity == IntentValidationSeverity::Warning)
+    }
+
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        !self.is_valid()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ValidationAccumulator {
+    snapshot_id: String,
+    findings: BTreeMap<String, IntentValidationFinding>,
+    affected_chunk_ids: BTreeMap<String, BTreeSet<u64>>,
+}
+
+impl ValidationAccumulator {
+    fn new(snapshot_id: &V6Identity) -> Self {
+        Self {
+            snapshot_id: snapshot_id.to_string(),
+            findings: BTreeMap::new(),
+            affected_chunk_ids: BTreeMap::new(),
+        }
+    }
+
+    fn add(
+        &mut self,
+        code: &str,
+        severity: IntentValidationSeverity,
+        message: &str,
+        remediation: &str,
+        example: IntentValidationExample,
+    ) {
+        let (new_chunk_ordinals, affected_chunks_total) = {
+            let affected_chunk_ids = self.affected_chunk_ids.entry(code.into()).or_default();
+            let new_chunk_ordinals = example
+                .chunk_ordinals
+                .iter()
+                .filter_map(|ordinal| affected_chunk_ids.insert(*ordinal).then_some(*ordinal))
+                .collect::<Vec<_>>();
+            (new_chunk_ordinals, affected_chunk_ids.len() as u64)
+        };
+        let finding = self
+            .findings
+            .entry(code.into())
+            .or_insert_with(|| IntentValidationFinding {
+                code: code.into(),
+                severity,
+                message: message.into(),
+                count: 0,
+                examples: Vec::new(),
+                affected_snapshot_id: self.snapshot_id.clone(),
+                affected_chunks: Vec::new(),
+                affected_chunks_total: 0,
+                remediation: remediation.into(),
+            });
+        finding.count = finding.count.saturating_add(1);
+        if finding.affected_chunks.len() < CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT {
+            finding.affected_chunks.extend(
+                new_chunk_ordinals
+                    .into_iter()
+                    .take(CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT - finding.affected_chunks.len()),
+            );
+            finding.affected_chunks.sort_unstable();
+            finding.affected_chunks.dedup();
+        }
+        finding.affected_chunks_total = affected_chunks_total;
+        if finding.examples.len() < CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT
+            && !finding.examples.contains(&example)
+        {
+            finding.examples.push(example);
+            finding.examples.sort_by(|left, right| {
+                (&left.identity, &left.revision_id, &left.parent_id).cmp(&(
+                    &right.identity,
+                    &right.revision_id,
+                    &right.parent_id,
+                ))
+            });
+        }
+    }
+
+    fn finish(
+        self,
+        root_witness: &elements_schema::ContentWitness,
+        scanned_chunks: u64,
+        scanned_items: u64,
+    ) -> IntentValidationReport {
+        let affected_chunk_ids = self.affected_chunk_ids;
+        let mut findings = self.findings.into_values().collect::<Vec<_>>();
+        for finding in &mut findings {
+            finding.affected_chunks_total = affected_chunk_ids
+                .get(&finding.code)
+                .map_or(finding.affected_chunks_total, |chunks| chunks.len() as u64);
+        }
+        findings.sort_by(|left, right| left.code.cmp(&right.code));
+        let total_findings = findings.iter().map(|finding| finding.count).sum::<u64>();
+        IntentValidationReport {
+            schema_version: CHUNKED_INTENT_VALIDATION_SCHEMA_VERSION,
+            snapshot_id: self.snapshot_id,
+            root_witness: root_witness.to_string(),
+            scanned_chunks,
+            scanned_items,
+            total_findings,
+            findings,
+            findings_truncated: false,
+        }
+    }
+}
 
 /// Input for publishing one immutable source manifest.
 #[derive(Clone, Debug)]
@@ -210,6 +377,15 @@ impl ChunkedIntentStore {
             item.order_key.clone_from(key);
         }
         let chunks = make_chunks(&draft.manifest_id, &items, &draft.quotas)?;
+        let validation = validate_candidate_elements(
+            &draft.snapshot_id,
+            &witness_placeholder(),
+            &draft.source.elements,
+            &chunks,
+        );
+        if validation.has_errors() {
+            return Err(validation_error_for_publish(&validation));
+        }
         let references = chunks.iter().map(chunk_reference).collect::<Vec<_>>();
         let counts = SnapshotCounts {
             item_count: references.iter().map(|value| value.item_count).sum(),
@@ -264,6 +440,127 @@ impl ChunkedIntentStore {
                 .publish_snapshot_with_chunks(&manifest, &chunks, expected_root)?;
         self.ensure_index(&manifest)?;
         Ok(published)
+    }
+
+    /// Audits the selected intent snapshot without materializing its values.
+    /// Chunks are verified and decoded one at a time; cross-chunk identity and
+    /// containment checks use the persistent `SQLite` index.
+    pub fn audit_selected(&self) -> Result<Option<IntentValidationReport>, MachineError> {
+        let Some(manifest) = self.chunks.selected_manifest(SnapshotDatasetKind::Intent)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.validate_snapshot(&manifest)?))
+    }
+
+    /// Audits one immutable intent snapshot using bounded chunk reads.
+    pub fn validate_snapshot(
+        &self,
+        manifest: &SnapshotManifest,
+    ) -> Result<IntentValidationReport, MachineError> {
+        if manifest.dataset != SnapshotDatasetKind::Intent {
+            return Err(invalid("intent validation requires an intent manifest"));
+        }
+        self.ensure_index(manifest)?;
+        let mut scanned_items = 0_u64;
+        for reference in &manifest.chunks {
+            let chunk = self.chunks.read_snapshot_chunk(manifest, reference)?;
+            for item in &chunk.items {
+                decode_element(&item.value)?;
+                scanned_items = scanned_items.saturating_add(1);
+            }
+        }
+        self.indexed_validation(manifest, manifest.chunks.len() as u64, scanned_items)
+    }
+
+    /// Validates planned v8 correspondence references against one exact
+    /// intent snapshot. Pinned references must match both revision and witness;
+    /// current references must resolve to a retained stable identity.
+    pub fn validate_snapshot_with_correspondences(
+        &self,
+        manifest: &SnapshotManifest,
+        correspondences: &[V8PlannedCorrespondence],
+    ) -> Result<IntentValidationReport, MachineError> {
+        let mut report = self.validate_snapshot(manifest)?;
+        let mut accumulator = ValidationAccumulator::new(&manifest.snapshot_id);
+        for finding in report.findings.drain(..) {
+            accumulator.findings.insert(finding.code.clone(), finding);
+        }
+        let entries = self.all_entries(manifest)?;
+        let by_identity = entries.iter().fold(
+            BTreeMap::<String, Vec<&IntentIndexEntry>>::new(),
+            |mut map, entry| {
+                map.entry(entry.stable_id.to_string())
+                    .or_default()
+                    .push(entry);
+                map
+            },
+        );
+        for correspondence in correspondences {
+            let schema = elements_schema::validate_v8_planned_correspondence(correspondence);
+            if let Some(issue) = schema.issues.first() {
+                accumulator.add(
+                    "correspondence.schema_error",
+                    IntentValidationSeverity::Error,
+                    &issue.to_string(),
+                    "repair the correspondence record before retaining or applying it",
+                    IntentValidationExample {
+                        identity: correspondence.planned_correspondence_id.to_string(),
+                        revision_id: None,
+                        parent_id: None,
+                        chunk_ordinals: Vec::new(),
+                    },
+                );
+                continue;
+            }
+            let Some(candidates) = by_identity.get(correspondence.intent_element_id.as_str())
+            else {
+                accumulator.add(
+                    "correspondence.dangling_intent",
+                    IntentValidationSeverity::Error,
+                    "correspondence references an intent identity absent from the snapshot",
+                    "publish the referenced intent identity in the same snapshot or update the correspondence",
+                    IntentValidationExample {
+                        identity: correspondence.intent_element_id.to_string(),
+                        revision_id: None,
+                        parent_id: None,
+                        chunk_ordinals: Vec::new(),
+                    },
+                );
+                continue;
+            };
+            if let IntentVersionSelection::Pinned {
+                revision_id,
+                witness,
+                ..
+            } = &correspondence.intent_version
+                && !candidates.iter().any(|entry| {
+                    entry.revision_id == *revision_id
+                        && entry.content_witness.as_ref() == Some(witness)
+                })
+            {
+                accumulator.add(
+                    "correspondence.pinned_revision_mismatch",
+                    IntentValidationSeverity::Error,
+                    "pinned correspondence revision or content witness is absent from the snapshot",
+                    "refresh the correspondence against the exact retained intent revision",
+                    IntentValidationExample {
+                        identity: correspondence.intent_element_id.to_string(),
+                        revision_id: Some(revision_id.to_string()),
+                        parent_id: None,
+                        chunk_ordinals: candidates
+                            .iter()
+                            .map(|entry| entry.chunk_ordinal)
+                            .collect(),
+                    },
+                );
+            }
+        }
+        report = accumulator.finish(
+            &manifest.root_witness,
+            report.scanned_chunks,
+            report.scanned_items,
+        );
+        Ok(report)
     }
 
     /// Reads one source manifest and its persisted source metadata.
@@ -359,7 +656,7 @@ impl ChunkedIntentStore {
                 .map_err(|error| internal(format!("encode intent scope: {error}")))?;
                 transaction
                     .execute(
-                        "INSERT OR IGNORE INTO intent_entries(
+                        "INSERT INTO intent_entries(
                          root_witness, snapshot_id, manifest_id, source_id, stable_id,
                          revision_id, order_key, chunk_ordinal, item_offset, lifecycle,
                          parent_id, explicit_root, tombstone, project_id, repository, path,
@@ -674,6 +971,27 @@ impl ChunkedIntentStore {
             .map_err(sql_error)?;
         Ok(connection)
     }
+
+    fn indexed_validation(
+        &self,
+        manifest: &SnapshotManifest,
+        scanned_chunks: u64,
+        scanned_items: u64,
+    ) -> Result<IntentValidationReport, MachineError> {
+        let entries = self.all_entries(manifest)?;
+        let mut records = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            records.push((entry.clone(), entry.chunk_ordinal));
+        }
+        let report = validate_index_entries(
+            &manifest.snapshot_id,
+            &manifest.root_witness,
+            &records,
+            scanned_chunks,
+            scanned_items,
+        );
+        Ok(report)
+    }
 }
 
 const INDEX_SCHEMA_SQL: &str = "\
@@ -691,6 +1009,7 @@ CREATE TABLE IF NOT EXISTS intent_entries (\
     UNIQUE(root_witness, order_key)\
 );\
 CREATE INDEX IF NOT EXISTS intent_entries_identity ON intent_entries(root_witness, stable_id, order_key);\
+CREATE UNIQUE INDEX IF NOT EXISTS intent_entries_revision ON intent_entries(root_witness, revision_id);\
 CREATE INDEX IF NOT EXISTS intent_entries_parent ON intent_entries(root_witness, parent_id, stable_id);\
 CREATE INDEX IF NOT EXISTS intent_entries_lifecycle ON intent_entries(root_witness, lifecycle, stable_id);\
 CREATE INDEX IF NOT EXISTS intent_entries_scope ON intent_entries(root_witness, project_id, repository, path);\
@@ -707,6 +1026,329 @@ fn validate_source(source: &IntentViewSource) -> Result<(), MachineError> {
         }
     }
     Ok(())
+}
+
+fn validate_candidate_elements(
+    snapshot_id: &V6Identity,
+    root_witness: &elements_schema::ContentWitness,
+    elements: &[V8IntentElement],
+    chunks: &[ContentChunk],
+) -> IntentValidationReport {
+    let mut records = Vec::with_capacity(elements.len());
+    for (ordinal, chunk) in chunks.iter().enumerate() {
+        for item in &chunk.items {
+            if let Ok(element) = serde_json::from_value::<V8IntentElement>(item.value.clone()) {
+                records.push((element, ordinal as u64));
+            }
+        }
+    }
+    validate_records(
+        snapshot_id,
+        root_witness,
+        &records,
+        chunks.len() as u64,
+        elements.len() as u64,
+    )
+}
+
+#[allow(clippy::too_many_lines)] // Keep the invariant pass auditable in one deterministic scan.
+fn validate_records(
+    snapshot_id: &V6Identity,
+    root_witness: &elements_schema::ContentWitness,
+    records: &[(V8IntentElement, u64)],
+    scanned_chunks: u64,
+    scanned_items: u64,
+) -> IntentValidationReport {
+    let mut accumulator = ValidationAccumulator::new(snapshot_id);
+    let mut stable_ids = BTreeSet::new();
+    let mut revisions = BTreeMap::<String, (String, u64)>::new();
+    let mut latest = BTreeMap::<String, (&V8IntentElement, u64)>::new();
+
+    for (element, chunk_ordinal) in records {
+        let identity = element.intent_element_id.to_string();
+        let revision = element.revision_id.to_string();
+        stable_ids.insert(identity.clone());
+        if revisions
+            .insert(revision.clone(), (identity.clone(), *chunk_ordinal))
+            .is_some()
+        {
+            accumulator.add(
+                "identity.duplicate_revision",
+                IntentValidationSeverity::Error,
+                "a revision identity occurs more than once in the snapshot",
+                "retain one record for the revision identity and publish a new revision identity for changed content",
+                example_for(element, *chunk_ordinal),
+            );
+        }
+        if element.explicit_root && element.parent_id.is_some() {
+            accumulator.add(
+                "root.parent_conflict",
+                IntentValidationSeverity::Error,
+                "an explicit root must not declare a parent",
+                "remove parent_id from the root or clear explicit_root",
+                example_for(element, *chunk_ordinal),
+            );
+        }
+        let replace = latest.get(identity.as_str()).is_none_or(|(current, _)| {
+            (element.recorded_at.as_str(), element.revision_id.as_str())
+                > (current.recorded_at.as_str(), current.revision_id.as_str())
+        });
+        if replace {
+            latest.insert(identity, (element, *chunk_ordinal));
+        }
+    }
+
+    let explicit_root_count = latest
+        .values()
+        .filter(|(element, _)| element.explicit_root)
+        .count();
+    if explicit_root_count > 1 {
+        accumulator.add(
+            "root.multiple_explicit",
+            IntentValidationSeverity::Warning,
+            "the current snapshot contains multiple explicit roots",
+            "review root binding or retain the roots intentionally; this is valid but may make inferred containment ambiguous",
+            IntentValidationExample {
+                identity: "<multiple>".into(),
+                revision_id: None,
+                parent_id: None,
+                chunk_ordinals: latest
+                    .values()
+                    .filter(|(element, _)| element.explicit_root)
+                    .map(|(_, ordinal)| *ordinal)
+                    .collect(),
+            },
+        );
+    }
+
+    for (element, chunk_ordinal) in records {
+        if let Some(parent_id) = &element.parent_id
+            && !stable_ids.contains(parent_id.as_str())
+        {
+            accumulator.add(
+                "parent.dangling",
+                IntentValidationSeverity::Error,
+                "an intent element references a parent identity absent from the snapshot",
+                "publish the parent identity in the snapshot or remove the parent reference",
+                example_for(element, *chunk_ordinal),
+            );
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    for identity in latest.keys() {
+        if visited.contains(identity) {
+            continue;
+        }
+        let mut path = Vec::<String>::new();
+        let mut positions = BTreeMap::<String, usize>::new();
+        let mut current = identity.as_str();
+        loop {
+            if let Some(position) = positions.get(current) {
+                let cycle = path[*position..].to_vec();
+                let mut chunks = cycle
+                    .iter()
+                    .filter_map(|id| latest.get(id).map(|(_, ordinal)| *ordinal))
+                    .collect::<Vec<_>>();
+                chunks.sort_unstable();
+                chunks.dedup();
+                accumulator.add(
+                    "containment.cycle",
+                    IntentValidationSeverity::Error,
+                    "the current parent graph contains a containment cycle",
+                    "break the parent cycle and publish a snapshot with an acyclic current containment graph",
+                    IntentValidationExample {
+                        identity: cycle.join(" -> "),
+                        revision_id: None,
+                        parent_id: None,
+                        chunk_ordinals: chunks,
+                    },
+                );
+                break;
+            }
+            if !visited.insert(current.to_owned()) {
+                break;
+            }
+            positions.insert(current.to_owned(), path.len());
+            path.push(current.to_owned());
+            let Some((element, _)) = latest.get(current) else {
+                break;
+            };
+            let Some(parent) = element.parent_id.as_ref() else {
+                break;
+            };
+            current = parent.as_str();
+        }
+        visited.extend(path);
+    }
+
+    accumulator.finish(root_witness, scanned_chunks, scanned_items)
+}
+
+fn validate_index_entries(
+    snapshot_id: &V6Identity,
+    root_witness: &elements_schema::ContentWitness,
+    entries: &[(IntentIndexEntry, u64)],
+    scanned_chunks: u64,
+    scanned_items: u64,
+) -> IntentValidationReport {
+    let mut stable_ids = BTreeSet::new();
+    let mut revisions = BTreeSet::new();
+    let mut latest = BTreeMap::<String, (&IntentIndexEntry, u64)>::new();
+    let mut accumulator = ValidationAccumulator::new(snapshot_id);
+    for (entry, chunk_ordinal) in entries {
+        let identity = entry.stable_id.to_string();
+        stable_ids.insert(identity.clone());
+        if !revisions.insert(entry.revision_id.to_string()) {
+            accumulator.add(
+                "identity.duplicate_revision",
+                IntentValidationSeverity::Error,
+                "a revision identity occurs more than once in the snapshot index",
+                "rebuild the snapshot with one record for each revision identity",
+                example_for_entry(entry, *chunk_ordinal),
+            );
+        }
+        if entry.explicit_root && entry.parent_id.is_some() {
+            accumulator.add(
+                "root.parent_conflict",
+                IntentValidationSeverity::Error,
+                "an explicit root must not declare a parent",
+                "remove parent_id from the root or clear explicit_root",
+                example_for_entry(entry, *chunk_ordinal),
+            );
+        }
+        let replace = latest.get(identity.as_str()).is_none_or(|(current, _)| {
+            (entry.recorded_at.as_str(), entry.revision_id.as_str())
+                > (current.recorded_at.as_str(), current.revision_id.as_str())
+        });
+        if replace {
+            latest.insert(identity, (entry, *chunk_ordinal));
+        }
+    }
+    for (entry, chunk_ordinal) in entries {
+        if let Some(parent_id) = &entry.parent_id
+            && !stable_ids.contains(parent_id.as_str())
+        {
+            accumulator.add(
+                "parent.dangling",
+                IntentValidationSeverity::Error,
+                "an intent element references a parent identity absent from the snapshot index",
+                "publish the parent identity in the snapshot or remove the parent reference",
+                example_for_entry(entry, *chunk_ordinal),
+            );
+        }
+    }
+    let explicit_root_count = latest
+        .values()
+        .filter(|(entry, _)| entry.explicit_root)
+        .count();
+    if explicit_root_count > 1 {
+        accumulator.add(
+            "root.multiple_explicit",
+            IntentValidationSeverity::Warning,
+            "the current snapshot contains multiple explicit roots",
+            "review root binding or retain the roots intentionally; this is valid but may make inferred containment ambiguous",
+            IntentValidationExample {
+                identity: "<multiple>".into(),
+                revision_id: None,
+                parent_id: None,
+                chunk_ordinals: latest
+                    .values()
+                    .filter(|(entry, _)| entry.explicit_root)
+                    .map(|(_, ordinal)| *ordinal)
+                    .collect(),
+            },
+        );
+    }
+    detect_index_cycles(&latest, &mut accumulator);
+    accumulator.finish(root_witness, scanned_chunks, scanned_items)
+}
+
+fn detect_index_cycles(
+    latest: &BTreeMap<String, (&IntentIndexEntry, u64)>,
+    accumulator: &mut ValidationAccumulator,
+) {
+    let mut visited = BTreeSet::new();
+    for identity in latest.keys() {
+        if visited.contains(identity) {
+            continue;
+        }
+        let mut path = Vec::<String>::new();
+        let mut positions = BTreeMap::<String, usize>::new();
+        let mut current = identity.as_str();
+        loop {
+            if let Some(position) = positions.get(current) {
+                let cycle = path[*position..].to_vec();
+                let mut chunks = cycle
+                    .iter()
+                    .filter_map(|id| latest.get(id).map(|(_, ordinal)| *ordinal))
+                    .collect::<Vec<_>>();
+                chunks.sort_unstable();
+                chunks.dedup();
+                accumulator.add(
+                    "containment.cycle",
+                    IntentValidationSeverity::Error,
+                    "the current parent graph contains a containment cycle",
+                    "break the parent cycle and publish a snapshot with an acyclic current containment graph",
+                    IntentValidationExample {
+                        identity: cycle.join(" -> "),
+                        revision_id: None,
+                        parent_id: None,
+                        chunk_ordinals: chunks,
+                    },
+                );
+                break;
+            }
+            if !visited.insert(current.to_owned()) {
+                break;
+            }
+            positions.insert(current.to_owned(), path.len());
+            path.push(current.to_owned());
+            let Some((entry, _)) = latest.get(current) else {
+                break;
+            };
+            let Some(parent) = entry.parent_id.as_ref() else {
+                break;
+            };
+            current = parent.as_str();
+        }
+        visited.extend(path);
+    }
+}
+
+fn example_for(element: &V8IntentElement, chunk_ordinal: u64) -> IntentValidationExample {
+    IntentValidationExample {
+        identity: element.intent_element_id.to_string(),
+        revision_id: Some(element.revision_id.to_string()),
+        parent_id: element.parent_id.as_ref().map(ToString::to_string),
+        chunk_ordinals: vec![chunk_ordinal],
+    }
+}
+
+fn example_for_entry(entry: &IntentIndexEntry, chunk_ordinal: u64) -> IntentValidationExample {
+    IntentValidationExample {
+        identity: entry.stable_id.to_string(),
+        revision_id: Some(entry.revision_id.to_string()),
+        parent_id: entry.parent_id.as_ref().map(ToString::to_string),
+        chunk_ordinals: vec![chunk_ordinal],
+    }
+}
+
+fn validation_error_for_publish(report: &IntentValidationReport) -> MachineError {
+    let first = report
+        .findings
+        .iter()
+        .find(|finding| finding.severity == IntentValidationSeverity::Error);
+    let mut error = invalid("intent snapshot cross-chunk validation failed")
+        .with_detail("validation_schema", report.schema_version)
+        .with_detail("finding_count", report.total_findings.to_string());
+    if let Some(finding) = first {
+        error = error
+            .with_detail("validation_code", &finding.code)
+            .with_detail("validation_message", &finding.message)
+            .with_detail("remediation", &finding.remediation);
+    }
+    error
 }
 
 fn make_chunks(
@@ -1404,6 +2046,234 @@ mod tests {
                 .manifest
                 .manifest_id,
             first.manifest_id
+        );
+    }
+
+    #[test]
+    fn rejects_cross_chunk_dangling_parent_before_publication() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let mut child = element(
+            "intent:child",
+            "revision:child",
+            WorkingIntentLifecycle::Working,
+        );
+        child.parent_id = Some(id("intent:missing"));
+        let error = store
+            .publish_source(&draft(vec![child], SnapshotQuotas::default()), None)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert_eq!(
+            error.details.get("validation_code").map(String::as_str),
+            Some("parent.dangling")
+        );
+        assert!(store.selected_source().unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_duplicate_revision_identity_before_publication() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let error = store
+            .publish_source(
+                &draft(
+                    vec![
+                        element(
+                            "intent:first",
+                            "revision:shared",
+                            WorkingIntentLifecycle::Working,
+                        ),
+                        element(
+                            "intent:second",
+                            "revision:shared",
+                            WorkingIntentLifecycle::Working,
+                        ),
+                    ],
+                    SnapshotQuotas {
+                        max_chunk_items: 1,
+                        ..SnapshotQuotas::default()
+                    },
+                ),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.details.get("validation_code").map(String::as_str),
+            Some("identity.duplicate_revision")
+        );
+        assert!(store.selected_source().unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_explicit_root_with_parent_before_publication() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let mut root_element =
+            element("intent:root", "revision:a", WorkingIntentLifecycle::Working);
+        root_element.explicit_root = true;
+        root_element.parent_id = Some(id("intent:parent"));
+        let error = store
+            .publish_source(
+                &draft(
+                    vec![
+                        root_element,
+                        element(
+                            "intent:parent",
+                            "revision:b",
+                            WorkingIntentLifecycle::Working,
+                        ),
+                    ],
+                    SnapshotQuotas {
+                        max_chunk_items: 1,
+                        ..SnapshotQuotas::default()
+                    },
+                ),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.details.get("validation_code").map(String::as_str),
+            Some("root.parent_conflict")
+        );
+        assert!(store.selected_source().unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_current_containment_cycle_across_chunks() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let mut left = element("intent:left", "revision:a", WorkingIntentLifecycle::Working);
+        left.parent_id = Some(id("intent:right"));
+        let mut right = element(
+            "intent:right",
+            "revision:b",
+            WorkingIntentLifecycle::Working,
+        );
+        right.parent_id = Some(id("intent:left"));
+        let error = store
+            .publish_source(
+                &draft(
+                    vec![left, right],
+                    SnapshotQuotas {
+                        max_chunk_items: 1,
+                        ..SnapshotQuotas::default()
+                    },
+                ),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.details.get("validation_code").map(String::as_str),
+            Some("containment.cycle")
+        );
+        assert!(store.selected_source().unwrap().is_none());
+    }
+
+    #[test]
+    fn reports_multiple_explicit_roots_as_bounded_warning() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let mut first = element(
+            "intent:first",
+            "revision:a",
+            WorkingIntentLifecycle::Accepted,
+        );
+        first.explicit_root = true;
+        let mut second = element(
+            "intent:second",
+            "revision:b",
+            WorkingIntentLifecycle::Accepted,
+        );
+        second.explicit_root = true;
+        let published = store
+            .publish_source(
+                &draft(
+                    vec![first, second],
+                    SnapshotQuotas {
+                        max_chunk_items: 1,
+                        ..SnapshotQuotas::default()
+                    },
+                ),
+                None,
+            )
+            .unwrap();
+        let report = store
+            .validate_snapshot(&store.source(&published.manifest_id).unwrap().manifest)
+            .unwrap();
+        assert!(report.is_valid());
+        assert_eq!(report.total_findings, 1);
+        assert_eq!(report.findings[0].code, "root.multiple_explicit");
+        assert_eq!(report.findings[0].affected_chunks_total, 2);
+        assert!(report.findings[0].examples.len() <= CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT);
+    }
+
+    #[test]
+    fn validates_correspondence_identity_and_pinned_revision_across_chunks() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let first = element(
+            "intent:first",
+            "revision:a",
+            WorkingIntentLifecycle::Accepted,
+        );
+        let second = element(
+            "intent:second",
+            "revision:b",
+            WorkingIntentLifecycle::Accepted,
+        );
+        let published = store
+            .publish_source(
+                &draft(
+                    vec![first, second],
+                    SnapshotQuotas {
+                        max_chunk_items: 1,
+                        ..SnapshotQuotas::default()
+                    },
+                ),
+                None,
+            )
+            .unwrap();
+        let manifest = store.source(&published.manifest_id).unwrap().manifest;
+        let correspondence = serde_json::from_value::<V8PlannedCorrespondence>(serde_json::json!({
+            "schema_version": elements_schema::V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION,
+            "record_type": "planned_correspondence",
+            "planned_correspondence_id": "planned:missing",
+            "intent_element_id": "intent:missing",
+            "intent_version": {"mode": "current"},
+            "applicability": {"project_id": "project:test"},
+            "match": {"element_kind": "kind:service", "cardinality": "one"}
+        }))
+        .unwrap();
+        let pinned_mismatch =
+            serde_json::from_value::<V8PlannedCorrespondence>(serde_json::json!({
+                "schema_version": elements_schema::V8_PLANNED_CORRESPONDENCE_SCHEMA_VERSION,
+                "record_type": "planned_correspondence",
+                "planned_correspondence_id": "planned:pinned-mismatch",
+                "intent_element_id": "intent:first",
+                "intent_version": {
+                    "mode": "pinned",
+                    "revision_id": "revision:missing",
+                    "witness": format!("sha256:{}", "f".repeat(64))
+                },
+                "applicability": {"project_id": "project:test"},
+                "match": {"element_kind": "kind:service", "cardinality": "one"}
+            }))
+            .unwrap();
+        let report = store
+            .validate_snapshot_with_correspondences(&manifest, &[correspondence, pinned_mismatch])
+            .unwrap();
+        assert!(report.has_errors());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "correspondence.dangling_intent")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "correspondence.pinned_revision_mismatch")
         );
     }
 
