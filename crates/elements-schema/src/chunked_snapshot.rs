@@ -29,6 +29,76 @@ pub const BULK_ARTIFACT_HANDLE_RECORD_TYPE: &str = "bulk_artifact_handle";
 pub const BULK_ARTIFACT_NDJSON_ENCODING: &str = "ndjson-utf8/1";
 pub const BULK_ARTIFACT_CHUNK_WITNESS_DOMAIN: &[u8] = b"elements.bulk-artifact/chunk/1\0";
 pub const BULK_ARTIFACT_WITNESS_DOMAIN: &[u8] = b"elements.bulk-artifact/content/1\0";
+pub const SNAPSHOT_MIGRATION_SCHEMA_VERSION: &str = "elements.snapshot-migration/1.0";
+pub const SNAPSHOT_MIGRATION_RECORD_TYPE: &str = "snapshot_migration_evidence";
+
+/// Interchange streams accepted by the chunked snapshot migration service.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotMigrationSourceFormat {
+    IntentJsonl,
+    V8IntentJsonl,
+    ScaffoldJsonl,
+    ObservationJsonl,
+}
+
+impl SnapshotMigrationSourceFormat {
+    #[must_use]
+    pub const fn dataset(self) -> SnapshotDatasetKind {
+        match self {
+            Self::IntentJsonl | Self::V8IntentJsonl => SnapshotDatasetKind::Intent,
+            Self::ScaffoldJsonl | Self::ObservationJsonl => SnapshotDatasetKind::Structure,
+        }
+    }
+
+    #[must_use]
+    pub const fn schema_versions(self) -> &'static [&'static str] {
+        match self {
+            Self::IntentJsonl => &[
+                "1.0",
+                "1.1",
+                "elements.intent/2.0",
+                "elements.intent/3.0",
+                "elements.intent-element/8.0",
+            ],
+            Self::V8IntentJsonl => &["elements.intent-element/8.0"],
+            Self::ScaffoldJsonl => &["elements.scaffold/8.0"],
+            Self::ObservationJsonl => &["elements.graph/2.0"],
+        }
+    }
+
+    #[must_use]
+    pub const fn export_format(self) -> &'static str {
+        match self {
+            Self::IntentJsonl | Self::V8IntentJsonl => "elements.intent-element/8.0-jsonl",
+            Self::ScaffoldJsonl => "elements.scaffold/8.0-jsonl",
+            Self::ObservationJsonl => "elements.graph/2.0-jsonl",
+        }
+    }
+}
+
+/// Append-only evidence that binds an interchange stream to its published
+/// manifest. The source and export witnesses are exact byte witnesses; the
+/// root witness is the logical target authority witness.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotMigrationEvidence {
+    pub schema_version: String,
+    pub record_type: String,
+    pub migration_id: V6Identity,
+    pub source_format: SnapshotMigrationSourceFormat,
+    pub dataset: SnapshotDatasetKind,
+    pub source_schema_versions: Vec<String>,
+    pub source_content_witness: ContentWitness,
+    pub source_byte_count: u64,
+    pub target_manifest_id: V6Identity,
+    pub target_snapshot_id: V6Identity,
+    pub target_root_witness: ContentWitness,
+    pub target_export_format: String,
+    pub target_export_witness: ContentWitness,
+    pub target_export_byte_count: u64,
+    pub migrated_item_count: u64,
+}
 
 /// The logical authority represented by a manifest and its chunks.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

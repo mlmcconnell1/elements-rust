@@ -837,6 +837,8 @@ enum PrimaryCommand {
     /// Request bodies use a 4 MiB default, intent-set transaction plans use an
     /// 8 MiB exception, and the outer viewer-session frame is limited to 16 MiB.
     Capabilities(PrimaryCapabilitiesCli),
+    /// Migrate supported JSONL authorities into chunked snapshots and export them.
+    Snapshot(PrimarySnapshotCli),
     /// Audit canonical Elements authorities without changing repository state.
     Doctor(PrimaryDoctorCli),
     /// Author, inspect, and validate semantic annotations for observed Elements.
@@ -973,6 +975,72 @@ struct PrimaryCapabilitiesCli {
         hide = true
     )]
     project_metadata: PathBuf,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimarySnapshotCli {
+    #[command(subcommand)]
+    command: PrimarySnapshotCommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PrimarySnapshotCommand {
+    /// Show supported migration input/output versions and authority formats.
+    Capabilities,
+    /// Preview a migration, or apply it with --apply after the source is checked again.
+    Migrate(PrimarySnapshotMigrateCli),
+    /// Export the currently selected snapshot as canonical JSONL.
+    Export(PrimarySnapshotExportCli),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum SnapshotMigrationFormatCli {
+    Intent,
+    V8Intent,
+    Scaffold,
+    Observation,
+}
+
+impl From<SnapshotMigrationFormatCli> for arch_schema::SnapshotMigrationSourceFormat {
+    fn from(value: SnapshotMigrationFormatCli) -> Self {
+        match value {
+            SnapshotMigrationFormatCli::Intent => Self::IntentJsonl,
+            SnapshotMigrationFormatCli::V8Intent => Self::V8IntentJsonl,
+            SnapshotMigrationFormatCli::Scaffold => Self::ScaffoldJsonl,
+            SnapshotMigrationFormatCli::Observation => Self::ObservationJsonl,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimarySnapshotMigrateCli {
+    #[arg(long, value_name = "PATH")]
+    source: PathBuf,
+    #[arg(long, value_enum)]
+    format: SnapshotMigrationFormatCli,
+    #[arg(long = "project-id")]
+    project_id: String,
+    #[arg(
+        long,
+        default_value = arch_app::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE
+    )]
+    store: PathBuf,
+    #[arg(long)]
+    apply: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimarySnapshotExportCli {
+    #[arg(long, value_enum)]
+    format: SnapshotMigrationFormatCli,
+    #[arg(
+        long,
+        default_value = arch_app::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE
+    )]
+    store: PathBuf,
+    /// Output path, or `-` for stdout.
+    #[arg(long, default_value = "-")]
+    out: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -6893,6 +6961,12 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::Snapshot(options) => {
+            return match run_primary_snapshot(options, working_directory, stdout) {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Doctor(options) => {
             return run_primary_doctor(options, working_directory, stdout, stderr);
         }
@@ -7143,6 +7217,7 @@ fn run_primary(
         PrimaryCommand::Enrich(_)
         | PrimaryCommand::Intent(_)
         | PrimaryCommand::Capabilities(_)
+        | PrimaryCommand::Snapshot(_)
         | PrimaryCommand::Doctor(_)
         | PrimaryCommand::ReviewPacket(_) => {
             unreachable!("capabilities, doctor, and enrich handled before structural dispatch")
@@ -7473,6 +7548,84 @@ fn run_change(
             run_change_mutation(&command, arguments, cwd, stdout, stderr)
         }
         _ => mutation_error(stderr, &format!("unknown change command {command:?}")),
+    }
+}
+
+fn run_primary_snapshot(
+    options: &PrimarySnapshotCli,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    match &options.command {
+        PrimarySnapshotCommand::Capabilities => write_primary_json(
+            &arch_app::chunked_snapshot_migration::capabilities(),
+            stdout,
+        ),
+        PrimarySnapshotCommand::Migrate(options) => {
+            let source = resolve_cli_path(&options.source, cwd);
+            let store = resolve_cli_path(&options.store, cwd);
+            let source_bytes = fs::read(&source).map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::NotFound,
+                    format!("read migration source {}: {error}", source.display()),
+                    false,
+                )
+                .with_detail("path", source.display().to_string())
+            })?;
+            let project_id = arch_schema::ProjectId::new(options.project_id.clone())
+                .map_err(|error| invalid(&format!("invalid migration project ID: {error}")))?;
+            let request = arch_app::chunked_snapshot_migration::MigrationRequest {
+                source_format: options.format.into(),
+                source_name: source.display().to_string(),
+                source_bytes: source_bytes.clone(),
+                project_id,
+            };
+            let plan = arch_app::chunked_snapshot_migration::plan(&request)?;
+            if options.apply {
+                write_primary_json(
+                    &arch_app::chunked_snapshot_migration::apply(&store, plan, &source_bytes)?,
+                    stdout,
+                )
+            } else {
+                write_primary_json(&plan, stdout)
+            }
+        }
+        PrimarySnapshotCommand::Export(options) => {
+            let format: arch_schema::SnapshotMigrationSourceFormat = options.format.into();
+            let bytes = arch_app::chunked_snapshot_migration::export_selected(
+                resolve_cli_path(&options.store, cwd),
+                format.dataset(),
+                format,
+            )?;
+            if options.out.as_os_str() == "-" {
+                stdout.write_all(&bytes).map_err(|error| {
+                    MachineError::new(
+                        arch_app::ErrorKind::Internal,
+                        format!("write migration export: {error}"),
+                        true,
+                    )
+                })?;
+                Ok(())
+            } else {
+                let output = resolve_cli_path(&options.out, cwd);
+                if let Some(parent) = output.parent() {
+                    fs::create_dir_all(parent).map_err(|error| {
+                        MachineError::new(
+                            arch_app::ErrorKind::Internal,
+                            format!("create migration export directory: {error}"),
+                            true,
+                        )
+                    })?;
+                }
+                fs::write(&output, bytes).map_err(|error| {
+                    MachineError::new(
+                        arch_app::ErrorKind::Internal,
+                        format!("write migration export {}: {error}", output.display()),
+                        true,
+                    )
+                })
+            }
+        }
     }
 }
 

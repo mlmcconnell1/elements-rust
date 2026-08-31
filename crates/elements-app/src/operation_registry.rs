@@ -773,6 +773,7 @@ pub struct CapabilityDiscoveryDocument {
     pub operations: Vec<CapabilityDiscoveryOperation>,
     pub recipes: Vec<CapabilityRecipe>,
     pub lifecycle_policy: elements_core::planned_assertions::AssertionLifecyclePolicyCapability,
+    pub snapshot_migration: crate::chunked_snapshot_migration::MigrationCapabilities,
 }
 
 impl CapabilityDiscoveryDocument {
@@ -2416,6 +2417,7 @@ pub fn capability_document_for(
         ],
         lifecycle_policy: elements_core::planned_assertions::assertion_lifecycle_policy_capability(
         ),
+        snapshot_migration: crate::chunked_snapshot_migration::capabilities(),
     };
     document.recipes.retain(|recipe| {
         recipe.steps.iter().all(|step| {

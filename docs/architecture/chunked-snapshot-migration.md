@@ -1,0 +1,38 @@
+# Chunked snapshot migration
+
+The `elements-app::chunked_snapshot_migration` service is the compatibility
+boundary for moving existing JSONL authorities into manifest-selected storage.
+Migration is staged:
+
+1. `plan` parses and validates the source without creating a store, selecting a
+   manifest, or changing a legacy artifact.
+2. `apply` compares the current source bytes with the plan's exact source
+   witness, stages immutable chunks, and publishes through the existing
+   manifest compare-and-swap.
+3. Apply appends `migration/evidence.jsonl` only after publication. Repeating
+   the same migration ID with identical evidence is idempotent; a different
+   result for that ID is a conflict.
+
+The CLI equivalents are:
+
+```text
+elr snapshot capabilities
+elr snapshot migrate --source PATH --format v8-intent --project-id ID
+elr snapshot migrate --source PATH --format v8-intent --project-id ID --apply
+elr snapshot export --format v8-intent
+```
+
+Supported sources are legacy intent JSONL (supported `elements.intent` schema
+versions), v8 intent-element JSONL, scaffold JSONL, and semantic observation
+JSONL. Legacy planned Elements are projected to v8 intent elements while the
+complete original record is retained under the explicit
+`x-elements/legacy-intent` extension. Legacy records such as planned
+relationships that have no lossless v8 element representation are rejected
+with the `unsupported` error kind; they are never silently dropped.
+
+Exports are deterministic newline-delimited JSON. Intent exports contain v8
+intent elements. Structural exports select either the scaffold or observation
+stream from the same structural snapshot, preserving the authority boundary.
+The evidence record binds source bytes, source schema versions, target
+manifest/snapshot/root witnesses, and export bytes. Unsupported schema
+versions are rejected before any chunk or selection write.
