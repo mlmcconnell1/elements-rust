@@ -19,7 +19,7 @@ pub const MAX_OPERATION_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_INTENT_SET_PLAN_INPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_OPERATION_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// The outer Content-Length ceiling for one viewer-session frame.
-pub const MAX_SESSION_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SESSION_FRAME_BYTES: usize = elements_schema::MAX_SESSION_FRAME_BYTES;
 /// Version of the primary CLI capability-discovery projection.
 pub const CAPABILITY_DISCOVERY_SCHEMA_VERSION: &str = "elements.capabilities/4.0";
 /// Hard encoded response ceiling for registry discovery.

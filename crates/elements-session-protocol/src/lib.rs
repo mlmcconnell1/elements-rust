@@ -13,7 +13,7 @@ use serde_json::Value;
 pub const PROTOCOL_NAME: &str = "elements-viewer-session";
 pub const PROTOCOL_MAJOR: u32 = 1;
 pub const PROTOCOL_MINOR: u32 = 2;
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = elements_schema::MAX_SESSION_FRAME_BYTES;
 
 pub mod error_code {
     pub const PARSE_ERROR: i32 = -32700;

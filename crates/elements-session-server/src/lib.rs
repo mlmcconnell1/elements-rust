@@ -6599,6 +6599,70 @@ mod tests {
     }
 
     #[test]
+    fn frame_reader_accepts_the_shared_transport_ceiling() {
+        assert_eq!(
+            protocol::MAX_FRAME_BYTES,
+            operation_registry::MAX_SESSION_FRAME_BYTES
+        );
+        let payload_prefix = br#"{"jsonrpc":"2.0"}"#;
+        let mut payload = Vec::with_capacity(protocol::MAX_FRAME_BYTES);
+        payload.extend_from_slice(payload_prefix);
+        payload.resize(protocol::MAX_FRAME_BYTES, b' ');
+        let mut framed =
+            format!("Content-Length: {}\r\n\r\n", protocol::MAX_FRAME_BYTES).into_bytes();
+        framed.extend_from_slice(&payload);
+
+        let message = read_frame(&mut BufReader::new(Cursor::new(framed)))
+            .expect("boundary frame should be readable")
+            .expect("boundary frame should not be EOF");
+        assert_eq!(message.jsonrpc, JSON_RPC);
+    }
+
+    #[test]
+    fn frame_reader_rejects_one_byte_over_the_shared_transport_ceiling() {
+        let framed = format!("Content-Length: {}\r\n\r\n", protocol::MAX_FRAME_BYTES + 1);
+        let error = read_frame(&mut BufReader::new(Cursor::new(framed)))
+            .expect_err("oversized frame must be rejected before payload allocation");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "session frame too large");
+    }
+
+    #[test]
+    fn frame_writer_accepts_the_shared_transport_ceiling() {
+        let mut message = request(1, method::SHUTDOWN, json!({"padding": ""}));
+        let empty_size = serde_json::to_vec(&message).unwrap().len();
+        if let Some(Value::Object(params)) = message.params.as_mut() {
+            params.insert(
+                "padding".into(),
+                Value::String("x".repeat(protocol::MAX_FRAME_BYTES - empty_size)),
+            );
+        }
+        let payload = serde_json::to_vec(&message).unwrap();
+        assert_eq!(payload.len(), protocol::MAX_FRAME_BYTES);
+
+        let mut output = Vec::new();
+        write_frame(&mut output, &message).expect("boundary frame should be writable");
+        let header = format!("Content-Length: {}\r\n\r\n", payload.len());
+        assert_eq!(output.len(), header.len() + protocol::MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn frame_writer_rejects_one_byte_over_the_shared_transport_ceiling() {
+        let mut message = request(1, method::SHUTDOWN, json!({"padding": ""}));
+        let empty_size = serde_json::to_vec(&message).unwrap().len();
+        if let Some(Value::Object(params)) = message.params.as_mut() {
+            params.insert(
+                "padding".into(),
+                Value::String("x".repeat(protocol::MAX_FRAME_BYTES + 1 - empty_size)),
+            );
+        }
+        let error = write_frame(&mut Vec::new(), &message)
+            .expect_err("oversized frame must be rejected before emitting headers");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "session frame too large");
+    }
+
+    #[test]
     fn rejects_requests_before_initialize_and_incompatible_versions() {
         let messages = [
             request(1, method::NODE, json!({"session_id":"s", "id":"x"})),

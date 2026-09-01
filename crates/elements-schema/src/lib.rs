@@ -41,5 +41,11 @@ pub use specification_v72::*;
 /// Stable crate identity used by initial workspace dependency checks.
 pub const CRATE_NAME: &str = "elements-schema";
 
+/// Maximum encoded Content-Length payload for one viewer-session frame.
+///
+/// The session protocol and the operation registry both expose this shared
+/// value so the advertised transport ceiling cannot drift from enforcement.
+pub const MAX_SESSION_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// The current canonical model version emitted by the Rust architecture engine.
 pub const CCSM_VERSION: &str = "0.1.0";
