@@ -7,7 +7,11 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    path::Path,
+};
 
 use elements_core::{
     V8ObservedState, V8ResolutionOptions,
@@ -16,7 +20,7 @@ use elements_core::{
 };
 use elements_schema::{
     ApplicabilityContext, ContentWitness, IntentScope, IntentVersionSelection, V6Identity,
-    V8CorrespondenceResult,
+    V8CorrespondenceResult, V8IntentElement, validate_v8_intent_element,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,6 +62,13 @@ pub const WORKING_INTENT_PIN_RESPONSE_SCHEMA: &str = "elements.working-intent.pi
 pub const WORKING_INTENT_ACCEPT_REQUEST_SCHEMA: &str = "elements.working-intent.accept.request/1.0";
 pub const WORKING_INTENT_ACCEPT_RESPONSE_SCHEMA: &str =
     "elements.working-intent.accept.response/1.0";
+pub const WORKING_INTENT_IMPORT_REQUEST_SCHEMA: &str = "elements.working-intent.import.request/1.0";
+pub const WORKING_INTENT_UPSERT_REQUEST_SCHEMA: &str = "elements.intent-element/8.0";
+pub const WORKING_INTENT_MUTATION_RESPONSE_SCHEMA: &str =
+    "elements.working-intent.mutation.response/1.0";
+const WORKING_INTENT_MUTATION_LOCK: &str = ".elements/elements.working-intent.jsonl.lock";
+pub const WORKING_INTENT_VALIDATION_RESPONSE_SCHEMA: &str =
+    "elements.working-intent.validation.response/1.0";
 
 /// Selects observation evidence owned by the repository-backed Elements
 /// session.  The selector is deliberately closed: callers cannot smuggle
@@ -201,6 +212,326 @@ pub struct WorkingIntentPinRequest {
 pub struct WorkingIntentAcceptRequest {
     #[serde(flatten)]
     pub acceptance: IntentAcceptanceRequest,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct WorkingIntentMutationSummary {
+    pub created: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub dry_run: bool,
+    pub changed_ids: Vec<String>,
+    pub element_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkingIntentMutationResponse {
+    pub schema_version: &'static str,
+    pub operation: &'static str,
+    pub summary: WorkingIntentMutationSummary,
+    /// Witness of the complete prospective state. Dry runs return the same
+    /// witness an applied mutation would publish without expanding that state
+    /// into an unbounded transport response.
+    pub snapshot: WorkingIntentSnapshot,
+}
+
+/// Canonical typed batch request advertised for `architecture.intent.import`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkingIntentImportRequest {
+    pub schema_version: String,
+    pub elements: Vec<V8IntentElement>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkingIntentValidationDiagnostic {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkingIntentValidationResponse {
+    pub schema_version: &'static str,
+    pub operation: &'static str,
+    pub valid: bool,
+    pub record_count: usize,
+    pub diagnostics: Vec<WorkingIntentValidationDiagnostic>,
+}
+
+/// Decode one object, an array, or a JSONL stream of native Specification 8
+/// intent elements.
+pub fn parse_mutation_input(input: &[u8]) -> Result<Vec<V8IntentElement>, MachineError> {
+    let text = std::str::from_utf8(input)
+        .map_err(|error| invalid(format!("working-intent input is not UTF-8: {error}")))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("no working-intent records found"));
+    }
+    if trimmed.starts_with('[') {
+        return serde_json::from_str(trimmed)
+            .map_err(|error| invalid(format!("invalid Specification 8 intent array: {error}")));
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && value.is_object()
+    {
+        return serde_json::from_value(value)
+            .map(|record| vec![record])
+            .map_err(|error| invalid(format!("invalid Specification 8 intent record: {error}")));
+    }
+    trimmed
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
+            serde_json::from_str(line).map_err(|error| {
+                invalid(format!(
+                    "invalid Specification 8 intent record at line {}: {error}",
+                    index + 1
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Decode the canonical typed import request. Bare object, array, and JSONL
+/// inputs remain supported direct-CLI conveniences, but capability consumers
+/// can rely on this versioned wire shape.
+pub fn parse_import_input(input: &[u8]) -> Result<Vec<V8IntentElement>, MachineError> {
+    if let Ok(request) = serde_json::from_slice::<WorkingIntentImportRequest>(input) {
+        if request.schema_version != WORKING_INTENT_IMPORT_REQUEST_SCHEMA {
+            return Err(invalid(format!(
+                "working-intent import expected schema_version {WORKING_INTENT_IMPORT_REQUEST_SCHEMA}"
+            )));
+        }
+        return Ok(request.elements);
+    }
+    parse_mutation_input(input)
+}
+
+/// Validate a complete native Specification 8 working-intent stream using the
+/// same element, store, and effective-view checks as the live working view.
+#[must_use]
+pub fn validate(elements: &[V8IntentElement]) -> WorkingIntentValidationResponse {
+    let mut diagnostics = Vec::new();
+    let mut identities = BTreeSet::new();
+    for element in elements {
+        let record_id = element.intent_element_id.to_string();
+        for issue in validate_v8_intent_element(element).issues {
+            diagnostics.push(WorkingIntentValidationDiagnostic {
+                record_id: Some(record_id.clone()),
+                code: issue.code.into(),
+                field: Some(issue.field.into()),
+                message: issue.message,
+            });
+        }
+        if !identities.insert(record_id.clone()) {
+            diagnostics.push(WorkingIntentValidationDiagnostic {
+                record_id: Some(record_id),
+                code: "working_intent.duplicate_identity".into(),
+                field: Some("intent_element_id".into()),
+                message: "working intent contains a duplicate stable identity".into(),
+            });
+        }
+    }
+    if elements.len() > elements_schema::MAX_V8_ELEMENTS {
+        diagnostics.push(WorkingIntentValidationDiagnostic {
+            record_id: None,
+            code: "working_intent.bound_exceeded".into(),
+            field: Some("elements".into()),
+            message: format!(
+                "working intent exceeds {} elements",
+                elements_schema::MAX_V8_ELEMENTS
+            ),
+        });
+    }
+    if diagnostics.is_empty() {
+        let applicable_validation =
+            WorkingIntentWorkspace::in_memory(Path::new("."), elements.iter().cloned())
+                .and_then(|workspace| workspace.view(Vec::new(), &IntentViewRequest::default()));
+        if let Err(error) = applicable_validation {
+            diagnostics.push(WorkingIntentValidationDiagnostic {
+                record_id: None,
+                code: "working_intent.invalid".into(),
+                field: None,
+                message: error.message,
+            });
+        }
+    }
+    WorkingIntentValidationResponse {
+        schema_version: WORKING_INTENT_VALIDATION_RESPONSE_SCHEMA,
+        operation: "intent.validate",
+        valid: diagnostics.is_empty(),
+        record_count: elements.len(),
+        diagnostics,
+    }
+}
+
+pub fn import(
+    repository_root: &Path,
+    elements: Vec<V8IntentElement>,
+    dry_run: bool,
+) -> Result<WorkingIntentMutationResponse, MachineError> {
+    mutate(repository_root, elements, dry_run, "intent.import")
+}
+
+pub fn upsert(
+    repository_root: &Path,
+    element: V8IntentElement,
+    dry_run: bool,
+) -> Result<WorkingIntentMutationResponse, MachineError> {
+    mutate(repository_root, vec![element], dry_run, "intent.upsert")
+}
+
+fn mutate(
+    repository_root: &Path,
+    incoming: Vec<V8IntentElement>,
+    dry_run: bool,
+    operation: &'static str,
+) -> Result<WorkingIntentMutationResponse, MachineError> {
+    if incoming.is_empty() {
+        return Err(invalid("no working-intent records found"));
+    }
+    let mut incoming_ids = BTreeSet::new();
+    for element in &incoming {
+        if !incoming_ids.insert(element.intent_element_id.to_string()) {
+            return Err(invalid(format!(
+                "working-intent batch contains duplicate identity {}",
+                element.intent_element_id
+            )));
+        }
+    }
+    // Validate the complete incoming batch before an applied mutation creates
+    // or locks any repository artifact. Dry runs remain wholly read-only.
+    WorkingIntentWorkspace::in_memory(repository_root, incoming.iter().cloned())?;
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(acquire_mutation_lock(repository_root)?)
+    };
+    let mut workspace = WorkingIntentWorkspace::load(repository_root)?;
+    #[cfg(test)]
+    if !dry_run {
+        after_mutation_lock(repository_root);
+    }
+    let existing = workspace
+        .elements()
+        .into_iter()
+        .map(|element| (element.intent_element_id.to_string(), element))
+        .collect::<BTreeMap<_, _>>();
+    let mut prospective = existing.clone();
+    let mut summary = WorkingIntentMutationSummary {
+        dry_run,
+        ..WorkingIntentMutationSummary::default()
+    };
+    for element in incoming {
+        let id = element.intent_element_id.to_string();
+        match existing.get(&id) {
+            None => {
+                summary.created += 1;
+                summary.changed_ids.push(id.clone());
+            }
+            Some(current) if current == &element => summary.unchanged += 1,
+            Some(current) if current.revision_id == element.revision_id => {
+                return Err(MachineError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "working-intent revision {} for {} already identifies different content",
+                        element.revision_id, element.intent_element_id
+                    ),
+                    false,
+                ));
+            }
+            Some(_) => {
+                summary.updated += 1;
+                summary.changed_ids.push(id.clone());
+            }
+        }
+        prospective.insert(id, element);
+    }
+    let elements = prospective.into_values().collect::<Vec<_>>();
+    let snapshot = if dry_run {
+        WorkingIntentWorkspace::in_memory(repository_root, elements.clone())?.snapshot()
+    } else {
+        workspace.replace_all(elements.clone())?
+    };
+    summary.element_count = elements.len();
+    Ok(WorkingIntentMutationResponse {
+        schema_version: WORKING_INTENT_MUTATION_RESPONSE_SCHEMA,
+        operation,
+        summary,
+        snapshot,
+    })
+}
+
+fn acquire_mutation_lock(repository_root: &Path) -> Result<fs::File, MachineError> {
+    let path = repository_root.join(WORKING_INTENT_MUTATION_LOCK);
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("working-intent lock path has no parent"))?;
+    fs::create_dir_all(parent).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!(
+                "create working-intent lock directory {}: {error}",
+                parent.display()
+            ),
+            true,
+        )
+    })?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("open working-intent lock {}: {error}", path.display()),
+                true,
+            )
+        })?;
+    file.lock().map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("lock working-intent store {}: {error}", path.display()),
+            true,
+        )
+    })?;
+    Ok(file)
+}
+
+#[cfg(test)]
+type MutationLockHook = (
+    std::path::PathBuf,
+    std::sync::Arc<std::sync::Barrier>,
+    std::sync::Arc<std::sync::Barrier>,
+);
+
+#[cfg(test)]
+static MUTATION_LOCK_HOOK: std::sync::Mutex<Option<MutationLockHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn after_mutation_lock(repository_root: &Path) {
+    let hook = {
+        let mut hook = MUTATION_LOCK_HOOK.lock().unwrap();
+        if hook
+            .as_ref()
+            .is_some_and(|(root, _, _)| root == repository_root)
+        {
+            hook.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, acquired, release)) = hook {
+        acquired.wait();
+        release.wait();
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -969,6 +1300,200 @@ mod tests {
             .unwrap(),
             save,
         }
+    }
+
+    #[test]
+    fn native_import_upsert_and_dry_run_are_atomic() {
+        let preview_root = tempdir().unwrap();
+        let fresh_preview = upsert(preview_root.path(), element(), true).unwrap();
+        assert!(fresh_preview.summary.dry_run);
+        assert!(!preview_root.path().join(".elements").exists());
+
+        let root = tempdir().unwrap();
+        let first = element();
+        let mut second = element();
+        second.intent_element_id = V6Identity::new("intent:worker").unwrap();
+        second.revision_id = V6Identity::new("revision:worker:1").unwrap();
+
+        let imported = import(root.path(), vec![first.clone(), second], false).unwrap();
+        assert_eq!(imported.summary.created, 2);
+        let path = root
+            .path()
+            .join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE);
+        let before_dry_run = fs::read(&path).unwrap();
+
+        let mut update = first.clone();
+        update.revision_id = V6Identity::new("revision:service:2").unwrap();
+        update.name = Some("renamed service".into());
+        let preview = upsert(root.path(), update.clone(), true).unwrap();
+        assert_eq!(preview.summary.updated, 1);
+        assert!(preview.summary.dry_run);
+        assert_eq!(fs::read(&path).unwrap(), before_dry_run);
+
+        let applied = upsert(root.path(), update, false).unwrap();
+        assert_eq!(applied.summary.updated, 1);
+        assert_eq!(preview.snapshot, applied.snapshot);
+        assert_eq!(
+            WorkingIntentWorkspace::load(root.path())
+                .unwrap()
+                .elements()[0]
+                .name,
+            Some("renamed service".into())
+        );
+
+        let mut conflicting = first;
+        conflicting.name = Some("different bytes, reused revision".into());
+        let before_conflict = fs::read(&path).unwrap();
+        let error = import(root.path(), vec![conflicting.clone(), conflicting], false).unwrap_err();
+        assert!(error.message.contains("duplicate identity"));
+        assert_eq!(fs::read(&path).unwrap(), before_conflict);
+
+        let mut reused_revision = WorkingIntentWorkspace::load(root.path())
+            .unwrap()
+            .elements()[0]
+            .clone();
+        reused_revision.name = Some("different content".into());
+        let error = upsert(root.path(), reused_revision, false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(
+            error
+                .message
+                .contains("already identifies different content")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before_conflict);
+    }
+
+    #[test]
+    fn concurrent_distinct_mutations_are_serialized_without_lost_updates() {
+        let root = tempdir().unwrap();
+        let acquired = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        *MUTATION_LOCK_HOOK.lock().unwrap() =
+            Some((root.path().to_path_buf(), acquired.clone(), release.clone()));
+
+        let first_root = root.path().to_path_buf();
+        let first = std::thread::spawn(move || {
+            let mut value = element();
+            value.intent_element_id = V6Identity::new("intent:first-writer").unwrap();
+            value.revision_id = V6Identity::new("revision:first-writer:1").unwrap();
+            upsert(&first_root, value, false)
+        });
+        acquired.wait();
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(WORKING_INTENT_MUTATION_LOCK))
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock().unwrap_err(),
+            std::fs::TryLockError::WouldBlock
+        ));
+
+        let second_root = root.path().to_path_buf();
+        let (second_started_tx, second_started_rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            second_started_tx.send(()).unwrap();
+            let mut value = element();
+            value.intent_element_id = V6Identity::new("intent:second-writer").unwrap();
+            value.revision_id = V6Identity::new("revision:second-writer:1").unwrap();
+            upsert(&second_root, value, false)
+        });
+        second_started_rx.recv().unwrap();
+        release.wait();
+
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        let elements = WorkingIntentWorkspace::load(root.path())
+            .unwrap()
+            .elements();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(
+            elements
+                .iter()
+                .map(|element| element.intent_element_id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["intent:first-writer", "intent:second-writer"])
+        );
+        assert!(
+            fs::read_dir(root.path().join(".elements"))
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".working-intent."))
+        );
+    }
+
+    #[test]
+    fn mutation_input_accepts_v8_shapes_and_rejects_legacy_records() {
+        let first = element();
+        let object = serde_json::to_vec(&first).unwrap();
+        assert_eq!(parse_mutation_input(&object).unwrap(), vec![first.clone()]);
+        let array = serde_json::to_vec(&vec![first.clone()]).unwrap();
+        assert_eq!(parse_mutation_input(&array).unwrap(), vec![first.clone()]);
+        let jsonl = format!("{}\n", serde_json::to_string(&first).unwrap());
+        assert_eq!(parse_mutation_input(jsonl.as_bytes()).unwrap(), vec![first]);
+        let error = parse_mutation_input(br#"{"record_type":"planned_element","name":"legacy"}"#)
+            .unwrap_err();
+        assert!(error.message.contains("Specification 8"));
+
+        let request = WorkingIntentImportRequest {
+            schema_version: WORKING_INTENT_IMPORT_REQUEST_SCHEMA.into(),
+            elements: vec![element()],
+        };
+        assert_eq!(
+            parse_import_input(&serde_json::to_vec(&request).unwrap()).unwrap(),
+            request.elements
+        );
+        let wrong_version = serde_json::json!({
+            "schema_version": "elements.working-intent.import.request/9.0",
+            "elements": [element()]
+        });
+        assert!(
+            parse_import_input(&serde_json::to_vec(&wrong_version).unwrap())
+                .unwrap_err()
+                .message
+                .contains(WORKING_INTENT_IMPORT_REQUEST_SCHEMA)
+        );
+    }
+
+    #[test]
+    fn native_validation_reports_stable_element_and_batch_diagnostics() {
+        let mut invalid = element();
+        invalid.tombstone = true;
+        invalid.content = serde_json::json!({"purpose": "must be absent"});
+        let duplicate = invalid.clone();
+
+        let response = validate(&[invalid, duplicate]);
+        assert!(!response.valid);
+        assert_eq!(response.record_count, 2);
+        assert_eq!(response.diagnostics.len(), 3);
+        assert_eq!(response.diagnostics[0].code, "v8.tombstone_content");
+        assert_eq!(response.diagnostics[0].field.as_deref(), Some("content"));
+        assert_eq!(response.diagnostics[1].code, "v8.tombstone_content");
+        assert_eq!(
+            response.diagnostics[2].code,
+            "working_intent.duplicate_identity"
+        );
+        assert_eq!(
+            response.diagnostics[2].field.as_deref(),
+            Some("intent_element_id")
+        );
+    }
+
+    #[test]
+    fn native_validation_accepts_the_same_records_as_the_working_view() {
+        let record = element();
+        let response = validate(std::slice::from_ref(&record));
+        assert!(response.valid);
+        assert!(response.diagnostics.is_empty());
+        assert!(
+            WorkingIntentWorkspace::in_memory(Path::new("."), [record])
+                .unwrap()
+                .view(Vec::new(), &IntentViewRequest::default())
+                .is_ok()
+        );
     }
 
     #[test]

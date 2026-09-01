@@ -70,6 +70,10 @@ aligned:
 - `operation_registry::tests::lifecycle_policy_wire_schema_and_complete_snapshot_are_stable`
 - `operation_registry::tests::specification_8_capabilities_match_the_canonical_workflow_contracts`
 - `working_intent_workflow::tests::derive_request_carries_the_write_selector_and_preview_remains_write_free`
+- `working_intent_workflow::tests::native_import_upsert_and_dry_run_are_atomic`
+- `working_intent_workflow::tests::concurrent_distinct_mutations_are_serialized_without_lost_updates`
+- `working_intent_workflow::tests::mutation_input_accepts_v8_shapes_and_rejects_legacy_records`
+- `lifecycle_workflows::native_working_intent_mutations_cover_file_stdin_dry_run_and_atomic_failure`
 - `main::tests::specification_8_cli_matches_canonical_view_and_derive_results`
 - `tests::working_intent_session_matches_canonical_view_and_derive_results`
 - `rosetta_provider::tests::working_intent_provider_matches_canonical_view_and_derive_results`

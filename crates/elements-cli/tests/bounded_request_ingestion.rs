@@ -8,6 +8,7 @@ use std::{
 use elements_app::operation_registry::{
     MAX_INTENT_SET_PLAN_INPUT_BYTES, MAX_OPERATION_INPUT_BYTES,
 };
+use elements_app::working_intent::MAX_WORKING_INTENT_STORE_BYTES;
 
 fn run_file(root: &Path, arguments: &[&str], bytes: &[u8]) -> Output {
     let path = root.join("request.json");
@@ -62,6 +63,23 @@ fn assert_decoded_at_limit(output: &Output) {
     );
 }
 
+fn assert_native_validation_reached(output: &Output) {
+    assert!(
+        !output.status.success(),
+        "oversized v8 record unexpectedly validated"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("native validation response");
+    assert_eq!(response["operation"], "intent.validate");
+    assert_eq!(response["valid"], false);
+    assert_eq!(response["diagnostics"][0]["code"], "v8.bound_exceeded");
+}
+
 fn assert_legacy_oversized(output: &Output) {
     assert!(!output.status.success(), "request unexpectedly succeeded");
     assert!(output.stdout.is_empty(), "failed request wrote stdout");
@@ -101,6 +119,45 @@ fn primary_gate_and_workflow_inputs_are_bounded_for_files_and_stdin() {
 }
 
 #[test]
+fn working_intent_validation_uses_the_canonical_store_byte_bound() {
+    let root = tempfile::tempdir().expect("temporary repository");
+    let prefix = br#"{"schema_version":"elements.intent-element/8.0","record_type":"intent_element","intent_element_id":"intent:large","revision_id":"revision:large:1","lifecycle":"working","kind":"semantic/service","payload":""#;
+    let suffix = br#""}"#;
+    let mut above_operation_limit = Vec::with_capacity(MAX_OPERATION_INPUT_BYTES + 1_024);
+    above_operation_limit.extend_from_slice(prefix);
+    above_operation_limit.resize(MAX_OPERATION_INPUT_BYTES + 512, b'x');
+    above_operation_limit.extend_from_slice(suffix);
+    assert!(above_operation_limit.len() > MAX_OPERATION_INPUT_BYTES);
+    assert!(above_operation_limit.len() < MAX_WORKING_INTENT_STORE_BYTES);
+
+    assert_native_validation_reached(&run_file(
+        root.path(),
+        &["intent", "validate", "--file", "request.json"],
+        &above_operation_limit,
+    ));
+    assert_native_validation_reached(&run_file(
+        root.path(),
+        &["intent", "validate", "--input", "request.json"],
+        &above_operation_limit,
+    ));
+    assert_native_validation_reached(&run_stdin(
+        root.path(),
+        &["intent", "validate", "--stdin"],
+        &above_operation_limit,
+    ));
+
+    let above_store_limit = vec![b' '; MAX_WORKING_INTENT_STORE_BYTES + 1];
+    assert_oversized(
+        &run_file(
+            root.path(),
+            &["intent", "validate", "--input", "request.json"],
+            &above_store_limit,
+        ),
+        MAX_WORKING_INTENT_STORE_BYTES,
+    );
+}
+
+#[test]
 fn intent_set_transaction_inputs_use_the_eight_mib_exception() {
     let root = tempfile::tempdir().expect("temporary repository");
     let exact_exception = vec![b' '; MAX_INTENT_SET_PLAN_INPUT_BYTES];
@@ -113,7 +170,7 @@ fn intent_set_transaction_inputs_use_the_eight_mib_exception() {
 
 #[test]
 #[allow(clippy::too_many_lines)] // Keep the file/stdin mutation matrix together.
-fn legacy_mutation_inputs_reject_oversized_files_and_stdin_before_writes() {
+fn mutation_inputs_reject_oversized_files_and_stdin_before_writes() {
     let root = tempfile::tempdir().expect("temporary repository");
     fs::create_dir_all(root.path().join(".elements")).expect("create elements directory");
     let scaffold = root.path().join("scaffold.jsonl");
@@ -124,6 +181,30 @@ fn legacy_mutation_inputs_reject_oversized_files_and_stdin_before_writes() {
     .expect("write scaffold");
 
     let oversized = vec![b' '; MAX_OPERATION_INPUT_BYTES + 1];
+    let working_intent = root.path().join(".elements/elements.working-intent.jsonl");
+    fs::write(&working_intent, b"working intent authority sentinel\n")
+        .expect("write working-intent authority sentinel");
+    assert_oversized(
+        &run_file(
+            root.path(),
+            &["intent", "import", "--input", "request.json"],
+            &oversized,
+        ),
+        MAX_OPERATION_INPUT_BYTES,
+    );
+    assert_eq!(
+        fs::read(&working_intent).unwrap(),
+        b"working intent authority sentinel\n"
+    );
+    assert_oversized(
+        &run_stdin(root.path(), &["intent", "import", "--stdin"], &oversized),
+        MAX_OPERATION_INPUT_BYTES,
+    );
+    assert_eq!(
+        fs::read(&working_intent).unwrap(),
+        b"working intent authority sentinel\n"
+    );
+
     let cases = [
         (
             vec![
@@ -135,17 +216,6 @@ fn legacy_mutation_inputs_reject_oversized_files_and_stdin_before_writes() {
                 "request.json",
             ],
             "change-ledger.jsonl",
-        ),
-        (
-            vec![
-                "intent",
-                "import",
-                "--file",
-                "intent.jsonl",
-                "--input",
-                "request.json",
-            ],
-            "intent.jsonl",
         ),
         (
             vec![
@@ -216,16 +286,6 @@ fn legacy_mutation_inputs_reject_oversized_files_and_stdin_before_writes() {
                 "--stdin",
             ],
             "change-stdin.jsonl",
-        ),
-        (
-            vec![
-                "intent",
-                "import",
-                "--file",
-                "intent-stdin.jsonl",
-                "--stdin",
-            ],
-            "intent-stdin.jsonl",
         ),
         (
             vec![

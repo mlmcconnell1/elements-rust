@@ -2,8 +2,9 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 const PROJECT_ID: &str = "project:demo";
@@ -308,6 +309,226 @@ fn registry_entry(root: &Path, repository_path: &str) -> serde_json::Value {
                 })
         })
         .unwrap_or_else(|| panic!("registry entry for {repository_path}"))
+}
+
+fn native_intent(id: &str, revision: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": "elements.intent-element/8.0",
+        "record_type": "intent_element",
+        "intent_element_id": id,
+        "revision_id": revision,
+        "lifecycle": "working",
+        "kind": "semantic/service",
+        "name": name,
+        "content": {"purpose": name},
+        "recorded_at": "2026-09-01T00:00:00Z"
+    })
+}
+
+fn run_with_stdin(root: &Path, arguments: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elr"))
+        .current_dir(root)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lifecycle command");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input)
+        .expect("write lifecycle stdin");
+    child.wait_with_output().expect("finish lifecycle command")
+}
+
+#[test]
+fn native_working_intent_mutations_cover_file_stdin_dry_run_and_atomic_failure() {
+    let scenario = Scenario::rust("native-intent-mutation", &[("src/lib.rs", "")]);
+    scenario.bootstrap();
+    let initial = serde_json::json!({
+        "schema_version": "elements.working-intent.import.request/1.0",
+        "elements": [
+            native_intent("intent:first", "revision:first:1", "first"),
+            native_intent("intent:second", "revision:second:1", "second")
+        ]
+    });
+    write(
+        scenario.root(),
+        "initial.json",
+        &serde_json::to_string(&initial).unwrap(),
+    );
+    let imported = scenario
+        .json(["intent", "import", "--input", "initial.json", "--repo", "."].map(OsStr::new));
+    assert_eq!(imported["summary"]["created"], 2);
+    let initial_view =
+        scenario.json(["intent", "view", "--working-intent", "--repo", "."].map(OsStr::new));
+    assert_eq!(
+        initial_view["view"]["elements"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(initial_view["view"]["elements"][0]["name"], "first");
+    let authority = scenario
+        .root()
+        .join(".elements/elements.working-intent.jsonl");
+    let before_preview = fs::read(&authority).unwrap();
+
+    let update = serde_json::to_vec(&native_intent(
+        "intent:first",
+        "revision:first:2",
+        "updated first",
+    ))
+    .unwrap();
+    let preview = run_with_stdin(
+        scenario.root(),
+        &["intent", "upsert", "--stdin", "--dry-run"],
+        &update,
+    );
+    assert!(preview.status.success());
+    assert_eq!(fs::read(&authority).unwrap(), before_preview);
+    let preview: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["summary"]["updated"], 1);
+
+    let applied = run_with_stdin(scenario.root(), &["intent", "upsert", "--stdin"], &update);
+    assert!(applied.status.success());
+    let applied: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(applied["summary"]["updated"], 1);
+    write(
+        scenario.root(),
+        "update.json",
+        &native_intent("intent:first", "revision:first:3", "file updated first").to_string(),
+    );
+    let file_upsert = scenario.json(["intent", "upsert", "--input", "update.json"].map(OsStr::new));
+    assert_eq!(file_upsert["summary"]["updated"], 1);
+    let third =
+        serde_json::to_vec(&native_intent("intent:third", "revision:third:1", "third")).unwrap();
+    let stdin_import = run_with_stdin(scenario.root(), &["intent", "import", "--stdin"], &third);
+    assert!(stdin_import.status.success());
+    let stdin_import: serde_json::Value = serde_json::from_slice(&stdin_import.stdout).unwrap();
+    assert_eq!(stdin_import["summary"]["created"], 1);
+    let resulting_view =
+        scenario.json(["intent", "view", "--working-intent", "--repo", "."].map(OsStr::new));
+    assert_eq!(
+        resulting_view["view"]["elements"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        resulting_view["view"]["elements"][0]["name"],
+        "file updated first"
+    );
+    let before_failure = fs::read(&authority).unwrap();
+
+    let invalid_batch = serde_json::json!([
+        native_intent("intent:third", "revision:third:1", "third"),
+        {"record_type": "planned_element", "name": "legacy"}
+    ]);
+    let failed = run_with_stdin(
+        scenario.root(),
+        &["intent", "import", "--stdin"],
+        &serde_json::to_vec(&invalid_batch).unwrap(),
+    );
+    assert!(!failed.status.success());
+    assert_eq!(fs::read(&authority).unwrap(), before_failure);
+
+    let help = scenario.run(["intent", "upsert", "--help"].map(OsStr::new));
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("Usage: elr intent upsert"));
+    assert!(help.contains("elements.working-intent.jsonl"));
+    let capabilities = scenario.json(["capabilities"].map(OsStr::new));
+    for operation in ["architecture.intent.import", "architecture.intent.upsert"] {
+        assert!(
+            capabilities["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["operation_id"] == operation)
+        );
+    }
+}
+
+#[test]
+fn native_working_intent_validation_covers_every_input_source_and_view_rules() {
+    let scenario = Scenario::rust("native-intent-validation", &[("src/lib.rs", "")]);
+    scenario.bootstrap();
+    let valid = native_intent("intent:valid", "revision:valid:1", "valid");
+    write(scenario.root(), "valid.json", &valid.to_string());
+    scenario.succeeds(["intent", "upsert", "--input", "valid.json", "--repo", "."].map(OsStr::new));
+
+    let default_file = scenario.json(["intent", "validate"].map(OsStr::new));
+    assert_eq!(default_file["valid"], true);
+    assert_eq!(default_file["record_count"], 1);
+    let explicit_file =
+        scenario.json(["intent", "validate", "--file", "valid.json"].map(OsStr::new));
+    assert_eq!(explicit_file, default_file);
+    let input = scenario.json(["intent", "validate", "--input", "valid.json"].map(OsStr::new));
+    assert_eq!(input, default_file);
+    let stdin = run_with_stdin(
+        scenario.root(),
+        &["intent", "validate", "--stdin"],
+        valid.to_string().as_bytes(),
+    );
+    assert!(stdin.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&stdin.stdout).unwrap(),
+        default_file
+    );
+
+    let mut invalid = valid;
+    invalid["tombstone"] = serde_json::Value::Bool(true);
+    let invalid_bytes = serde_json::to_vec(&invalid).unwrap();
+    let invalid_validation = run_with_stdin(
+        scenario.root(),
+        &["intent", "validate", "--stdin"],
+        &invalid_bytes,
+    );
+    assert!(!invalid_validation.status.success());
+    assert!(invalid_validation.stderr.is_empty());
+    let diagnostics: serde_json::Value =
+        serde_json::from_slice(&invalid_validation.stdout).unwrap();
+    assert_eq!(diagnostics["valid"], false);
+    assert_eq!(
+        diagnostics["diagnostics"][0]["code"],
+        "v8.tombstone_content"
+    );
+    assert_eq!(diagnostics["diagnostics"][0]["field"], "content");
+    assert_eq!(diagnostics["diagnostics"][0]["record_id"], "intent:valid");
+
+    let legacy = run_with_stdin(
+        scenario.root(),
+        &["intent", "validate", "--stdin"],
+        br#"{"record_type":"planned_element","name":"legacy"}"#,
+    );
+    assert!(!legacy.status.success());
+    assert!(legacy.stdout.is_empty());
+    let legacy_error: serde_json::Value = serde_json::from_slice(&legacy.stderr).unwrap();
+    assert_eq!(legacy_error["error"]["kind"], "invalid_input");
+    assert!(
+        legacy_error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Specification 8")
+    );
+
+    write(
+        scenario.root(),
+        ".elements/elements.working-intent.jsonl",
+        &invalid.to_string(),
+    );
+    let invalid_view =
+        scenario.run(["intent", "view", "--working-intent", "--repo", "."].map(OsStr::new));
+    assert!(!invalid_view.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_view.stderr).contains("v8.tombstone_content"),
+        "{}",
+        String::from_utf8_lossy(&invalid_view.stderr)
+    );
+
+    let help = scenario.run(["intent", "validate", "--help"].map(OsStr::new));
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("Usage: elr intent validate"));
+    assert!(help.contains("elements.working-intent.jsonl"));
+    assert!(help.contains("Specification 8"));
 }
 
 #[test]

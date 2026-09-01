@@ -59,6 +59,9 @@ use sha2::{Digest, Sha256};
 
 const JSON_RPC: &str = "2.0";
 const REQUEST_QUEUE_CAPACITY: usize = 64;
+const REQUEST_QUEUE_MAX_BYTES: usize = protocol::MAX_FRAME_BYTES;
+const MAX_REJECTED_REQUEST_ID_BYTES: usize = 1024;
+const CANCELLATION_REGISTRY_CAPACITY: usize = 64;
 const SESSION_READ_CACHE_MAX_ENTRIES: usize = 16;
 const SESSION_READ_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -225,6 +228,10 @@ fn missing_v6_workflow_authority(authority: &str) -> MachineError {
 /// # Errors
 /// Returns an I/O or invalid-data error for malformed, truncated, or oversized frames.
 pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
+    read_frame_sized(reader).map(|frame| frame.map(|(message, _)| message))
+}
+
+fn read_frame_sized<R: BufRead>(reader: &mut R) -> io::Result<Option<(Message, usize)>> {
     const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
     const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -286,7 +293,7 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
     let mut payload = vec![0; length];
     reader.read_exact(&mut payload)?;
     serde_json::from_slice(&payload)
-        .map(Some)
+        .map(|message| Some((message, length)))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
@@ -338,19 +345,22 @@ fn canonical_session_params_size(params: &Value) -> io::Result<usize> {
     Ok(sink.bytes)
 }
 
-fn enforce_session_operation_input_bound(message: &Message, method_name: &str) -> io::Result<()> {
+fn session_operation_input_error(
+    message: &Message,
+    method_name: &str,
+) -> io::Result<Option<MachineError>> {
     let Some(operation) = session_operation(method_name) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(params) = message.params.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     let observed_bytes = canonical_session_params_size(params)?;
     let maximum_bytes = operation.bounds.maximum_input_bytes;
     if observed_bytes <= maximum_bytes {
-        return Ok(());
+        return Ok(None);
     }
-    Err(machine_io(
+    Ok(Some(
         MachineError::new(
             elements_app::ErrorKind::InvalidInput,
             "input exceeds the maximum byte limit",
@@ -364,6 +374,111 @@ fn enforce_session_operation_input_bound(message: &Message, method_name: &str) -
         .with_detail("observed_bytes", observed_bytes.to_string())
         .with_detail("operation", operation.id.as_str()),
     ))
+}
+
+fn enforce_session_operation_input_bound(message: &Message, method_name: &str) -> io::Result<()> {
+    if let Some(error) = session_operation_input_error(message, method_name)? {
+        return Err(machine_io(error));
+    }
+    Ok(())
+}
+
+enum QueuedRequest {
+    Admitted {
+        message: Message,
+        frame_bytes: usize,
+    },
+    Rejected {
+        id: Option<RequestId>,
+        error: MachineError,
+    },
+}
+
+fn bounded_rejected_request_id(id: Option<RequestId>) -> Option<RequestId> {
+    match id {
+        Some(RequestId::String(value)) if value.len() > MAX_REJECTED_REQUEST_ID_BYTES => None,
+        id => id,
+    }
+}
+
+fn queue_saturated_error(maximum_bytes: usize, observed_bytes: usize) -> MachineError {
+    MachineError::new(
+        elements_app::ErrorKind::Internal,
+        "session request queue byte budget exceeded",
+        true,
+    )
+    .with_detail("error_code", "request_queue_full")
+    .with_detail("maximum_bytes", maximum_bytes.to_string())
+    .with_detail("observed_bytes", observed_bytes.to_string())
+}
+
+fn read_request_stream<R: BufRead>(
+    reader: &mut R,
+    sender: &mpsc::SyncSender<QueuedRequest>,
+    cancelled: &Arc<Mutex<BTreeSet<RequestId>>>,
+    pending: &Arc<Mutex<BTreeSet<RequestId>>>,
+    queued_bytes: &Arc<Mutex<usize>>,
+    maximum_queue_bytes: usize,
+) -> io::Result<()> {
+    while let Some((message, frame_bytes)) = read_frame_sized(reader)? {
+        if message.method.as_deref() == Some(method::CANCEL)
+            && let Ok(params) = parse::<CancelParams>(message.params.clone())
+        {
+            let is_pending = pending.lock().unwrap().contains(&params.id);
+            let mut cancellations = cancelled.lock().unwrap();
+            if is_pending || cancellations.len() < CANCELLATION_REGISTRY_CAPACITY {
+                cancellations.insert(params.id);
+            }
+            continue;
+        }
+
+        let operation_error = message
+            .method
+            .as_deref()
+            .map(|name| session_operation_input_error(&message, name))
+            .transpose()?
+            .flatten();
+        let request_id = message.id.clone();
+        let queued = if let Some(error) = operation_error {
+            QueuedRequest::Rejected {
+                id: bounded_rejected_request_id(request_id.clone()),
+                error,
+            }
+        } else {
+            let mut queued_bytes = queued_bytes.lock().unwrap();
+            let observed_bytes = queued_bytes.saturating_add(frame_bytes);
+            if observed_bytes <= maximum_queue_bytes {
+                *queued_bytes = observed_bytes;
+                QueuedRequest::Admitted {
+                    message,
+                    frame_bytes,
+                }
+            } else {
+                QueuedRequest::Rejected {
+                    id: bounded_rejected_request_id(request_id.clone()),
+                    error: queue_saturated_error(maximum_queue_bytes, observed_bytes),
+                }
+            }
+        };
+        let pending_id = match &queued {
+            QueuedRequest::Admitted { message, .. } => message.id.clone(),
+            QueuedRequest::Rejected { id, .. } => id.clone(),
+        };
+        if let Some(id) = pending_id.as_ref() {
+            pending.lock().unwrap().insert(id.clone());
+        }
+        if let Err(error) = sender.send(queued) {
+            if let QueuedRequest::Admitted { frame_bytes, .. } = error.0 {
+                let mut queued_bytes = queued_bytes.lock().unwrap();
+                *queued_bytes = queued_bytes.saturating_sub(frame_bytes);
+            }
+            if let Some(id) = pending_id.as_ref() {
+                pending.lock().unwrap().remove(id);
+            }
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn storage_role_diagnostics() -> Vec<protocol::Diagnostic> {
@@ -557,7 +672,9 @@ impl<W: Write, P: Write> Server<W, P> {
     /// Serves frames until `exit` or clean EOF.
     ///
     /// # Errors
-    /// Returns an error only for transport failures; request failures are framed responses.
+    /// Returns an error only for transport failures; request failures, including operation-level
+    /// `input_too_large` failures, are framed responses. Malformed frames and frames above the
+    /// shared transport ceiling are fatal because their request identity cannot be trusted.
     ///
     /// # Panics
     /// Panics only if a session worker previously panicked while holding the cancellation registry.
@@ -565,45 +682,65 @@ impl<W: Write, P: Write> Server<W, P> {
         let (sender, receiver) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
         let cancelled = Arc::clone(&self.cancelled);
         let pending = Arc::clone(&self.pending);
+        let queued_bytes = Arc::new(Mutex::new(0_usize));
+        let reader_queued_bytes = Arc::clone(&queued_bytes);
         let read_error = Arc::new(Mutex::new(None));
         let reader_error = Arc::clone(&read_error);
         std::thread::scope(|scope| -> io::Result<()> {
             scope.spawn(move || {
-                loop {
-                    match read_frame(reader) {
-                        Ok(Some(message)) => {
-                            if message.method.as_deref() == Some(method::CANCEL)
-                                && let Ok(params) = parse::<CancelParams>(message.params.clone())
-                            {
-                                let is_pending = pending.lock().unwrap().contains(&params.id);
-                                let mut cancellations = cancelled.lock().unwrap();
-                                if is_pending || cancellations.len() < REQUEST_QUEUE_CAPACITY {
-                                    cancellations.insert(params.id);
-                                }
-                                continue;
-                            }
-                            let request_id = message.id.clone();
-                            if let Some(id) = request_id.as_ref() {
-                                pending.lock().unwrap().insert(id.clone());
-                            }
-                            if sender.send(message).is_err() {
-                                if let Some(id) = request_id.as_ref() {
-                                    pending.lock().unwrap().remove(id);
-                                }
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            *reader_error.lock().unwrap() = Some(error);
-                            break;
-                        }
-                    }
+                if let Err(error) = read_request_stream(
+                    reader,
+                    &sender,
+                    &cancelled,
+                    &pending,
+                    &reader_queued_bytes,
+                    REQUEST_QUEUE_MAX_BYTES,
+                ) {
+                    *reader_error.lock().unwrap() = Some(error);
                 }
             });
-            while let Ok(message) = receiver.recv() {
-                let request_id = message.id.clone();
-                let exit = self.handle(message)?;
+            while let Ok(queued) = receiver.recv() {
+                let (request_id, exit) = match queued {
+                    QueuedRequest::Admitted {
+                        message,
+                        frame_bytes,
+                    } => {
+                        let mut queued_bytes = queued_bytes.lock().unwrap();
+                        *queued_bytes = queued_bytes.saturating_sub(frame_bytes);
+                        drop(queued_bytes);
+                        let request_id = message.id.clone();
+                        let exit = self.handle(message)?;
+                        (request_id, exit)
+                    }
+                    QueuedRequest::Rejected { id, error } => {
+                        if id
+                            .as_ref()
+                            .is_some_and(|id| self.cancelled.lock().unwrap().remove(id))
+                        {
+                            self.error(
+                                id.clone(),
+                                error_code::REQUEST_CANCELLED,
+                                "request cancelled",
+                                "request_cancelled",
+                                true,
+                                None,
+                            )?;
+                        } else {
+                            self.error(
+                                id.clone(),
+                                error.code,
+                                &error.message,
+                                error.kind.as_str(),
+                                error.recoverable,
+                                Some(
+                                    serde_json::to_value(&error.details)
+                                        .map_err(io::Error::other)?,
+                                ),
+                            )?;
+                        }
+                        (id, false)
+                    }
+                };
                 if let Some(id) = request_id.as_ref() {
                     self.pending.lock().unwrap().remove(id);
                 }
@@ -6795,6 +6932,53 @@ mod tests {
     }
 
     #[test]
+    fn byte_bounded_admission_reads_cancellation_behind_ordinary_traffic() {
+        let first = request(1, "test/ordinary", json!({"padding": "x".repeat(128)}));
+        let maximum_queue_bytes = serde_json::to_vec(&first).unwrap().len();
+        let messages = [
+            first,
+            request(2, "test/ordinary", json!({"padding": "x".repeat(128)})),
+            request(3, "test/ordinary", json!({"padding": "x".repeat(128)})),
+            Message {
+                jsonrpc: JSON_RPC.into(),
+                id: None,
+                method: Some(method::CANCEL.into()),
+                params: Some(json!({"id": 1})),
+                result: None,
+                error: None,
+            },
+        ];
+        let (sender, receiver) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
+        let cancelled = Arc::new(Mutex::new(BTreeSet::new()));
+        let pending = Arc::new(Mutex::new(BTreeSet::new()));
+        let queued_bytes = Arc::new(Mutex::new(0_usize));
+        read_request_stream(
+            &mut BufReader::new(Cursor::new(input(&messages))),
+            &sender,
+            &cancelled,
+            &pending,
+            &queued_bytes,
+            maximum_queue_bytes,
+        )
+        .unwrap();
+
+        assert!(
+            cancelled.lock().unwrap().contains(&RequestId::Number(1)),
+            "cancellation behind saturated ordinary traffic must be observed by the reader"
+        );
+        assert_eq!(*queued_bytes.lock().unwrap(), maximum_queue_bytes);
+        let queued = receiver.try_iter().collect::<Vec<_>>();
+        assert_eq!(queued.len(), 3);
+        assert!(matches!(queued[0], QueuedRequest::Admitted { .. }));
+        for rejected in &queued[1..] {
+            let QueuedRequest::Rejected { error, .. } = rejected else {
+                panic!("requests beyond the byte budget must be lightweight rejections");
+            };
+            assert_eq!(error.details["error_code"], "request_queue_full");
+        }
+    }
+
+    #[test]
     fn frame_reader_bounds_header_lines_and_aggregate_headers() {
         let oversized_line = [b"Content-Length: ".as_slice(), &vec![b'1'; 8 * 1024]].concat();
         let error = read_frame(&mut BufReader::new(Cursor::new(oversized_line)))
@@ -7249,7 +7433,7 @@ mod tests {
     #[test]
     fn cancellation_registry_is_bounded_under_unknown_flood() {
         let mut messages = Vec::new();
-        for id in 0..(REQUEST_QUEUE_CAPACITY * 4) {
+        for id in 0..(CANCELLATION_REGISTRY_CAPACITY * 4) {
             messages.push(Message {
                 jsonrpc: JSON_RPC.into(),
                 id: None,
@@ -7266,7 +7450,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             server.cancelled.lock().unwrap().len(),
-            REQUEST_QUEUE_CAPACITY
+            CANCELLATION_REGISTRY_CAPACITY
         );
     }
 

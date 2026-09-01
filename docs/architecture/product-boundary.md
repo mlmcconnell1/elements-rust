@@ -148,7 +148,8 @@ Where a family contains different outcomes, the exact leaf classification is:
 
 | Leaf operations | Classification |
 | --- | --- |
-| `intent validate`, `view`, `import`, `upsert` | **replace** with retained v6 assertion validation/read/mutation services |
+| `intent validate`, `import`, `upsert`, and `view --working-intent` | **retain** as native v8 working-intent validation/read/mutation services |
+| legacy `intent view` without `--working-intent` | **compatibility-only** retained planned-intent read path |
 | `intent resolve` | **compatibility-only** legacy planned-element provider |
 | `intent mapping` | **retire** heuristic observed-to-plan suggestion |
 | `intent promotion`, `promote` | **replace** with decision-gate plan/approve/apply |

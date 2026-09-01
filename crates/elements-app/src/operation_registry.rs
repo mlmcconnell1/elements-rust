@@ -89,6 +89,8 @@ pub enum OperationId {
     ArchitectureAssertionShow,
     ArchitectureIntentView,
     ArchitectureIntentDerive,
+    ArchitectureIntentImport,
+    ArchitectureIntentUpsert,
     ArchitectureIntentPin,
     ArchitectureIntentAccept,
     ArchitectureCorrespondenceApply,
@@ -162,6 +164,8 @@ impl OperationId {
             Self::ArchitectureAssertionShow => "architecture.assertion.show",
             Self::ArchitectureIntentView => "architecture.intent.view",
             Self::ArchitectureIntentDerive => "architecture.intent.derive",
+            Self::ArchitectureIntentImport => "architecture.intent.import",
+            Self::ArchitectureIntentUpsert => "architecture.intent.upsert",
             Self::ArchitectureIntentPin => "architecture.intent.pin",
             Self::ArchitectureIntentAccept => "architecture.intent.accept",
             Self::ArchitectureCorrespondenceApply => "architecture.correspondence.apply",
@@ -255,6 +259,8 @@ impl OperationId {
         match self {
             Self::ArchitectureIntentView
             | Self::ArchitectureIntentDerive
+            | Self::ArchitectureIntentImport
+            | Self::ArchitectureIntentUpsert
             | Self::ArchitectureIntentPin
             | Self::ArchitectureIntentAccept
             | Self::ArchitectureCorrespondenceResolve
@@ -1184,6 +1190,17 @@ static OPERATIONS: &[OperationDescriptor] = &[
         &[],
     ),
     descriptor(
+        OperationId::ArchitectureIntentImport,
+        crate::working_intent_workflow::WORKING_INTENT_IMPORT_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_MUTATION_RESPONSE_SCHEMA,
+        MutabilityClass::GuardedMutation,
+        OperationBounds::bounded_collection(elements_schema::MAX_V8_ELEMENTS),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(Transport::DirectCli, "intent", Some("import"))],
+        &[],
+    ),
+    descriptor(
         OperationId::ArchitectureIntentPin,
         crate::working_intent_workflow::WORKING_INTENT_PIN_REQUEST_SCHEMA,
         crate::working_intent_workflow::WORKING_INTENT_PIN_RESPONSE_SCHEMA,
@@ -1196,6 +1213,17 @@ static OPERATIONS: &[OperationDescriptor] = &[
             binding(Transport::Session, "architecture.intent.pin", None),
             binding(Transport::Provider, "architecture.intent.pin", None),
         ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentUpsert,
+        crate::working_intent_workflow::WORKING_INTENT_UPSERT_REQUEST_SCHEMA,
+        crate::working_intent_workflow::WORKING_INTENT_MUTATION_RESPONSE_SCHEMA,
+        MutabilityClass::GuardedMutation,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(Transport::DirectCli, "intent", Some("upsert"))],
         &[],
     ),
     descriptor(
@@ -2535,7 +2563,9 @@ mod tests {
         "architecture.intent.addition.apply",
         "architecture.intent.addition.plan",
         "architecture.intent.derive",
+        "architecture.intent.import",
         "architecture.intent.pin",
+        "architecture.intent.upsert",
         "architecture.intent.view",
         "architecture.intent.withdrawal.apply",
         "architecture.intent.withdrawal.candidates",
@@ -2811,6 +2841,27 @@ mod tests {
         assert_eq!(
             capabilities.operations[0].projection_modes,
             ["summary", "full_with_bounded_omissions"]
+        );
+
+        let import = operation("architecture.intent.import").unwrap();
+        assert_eq!(
+            import.application_service,
+            ApplicationService::WorkingIntentWorkflow
+        );
+        assert_eq!(import.mutability, MutabilityClass::GuardedMutation);
+        assert_eq!(
+            import.bounds.maximum_items,
+            elements_schema::MAX_V8_ELEMENTS
+        );
+        assert!(!import.bounds.supports_continuation);
+        assert_eq!(import.transports.len(), 1);
+        assert_eq!(import.transports[0].transport, Transport::DirectCli);
+
+        let upsert = operation("architecture.intent.upsert").unwrap();
+        assert_eq!(upsert.bounds.maximum_items, 1);
+        assert_eq!(
+            upsert.input_contract.as_str(),
+            crate::working_intent_workflow::WORKING_INTENT_UPSERT_REQUEST_SCHEMA
         );
 
         let reconcile = operation("architecture.reconcile").unwrap();

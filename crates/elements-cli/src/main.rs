@@ -515,17 +515,6 @@ struct MigrationV6ApplyCli {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "elr intent validate")]
-struct IntentValidateCli {
-    #[arg(long, default_value = DEFAULT_INTENT)]
-    file: PathBuf,
-    #[arg(long, conflicts_with = "stdin")]
-    input: Option<PathBuf>,
-    #[arg(long, conflicts_with = "input")]
-    stdin: bool,
-}
-
-#[derive(Clone, Debug, Parser)]
 #[command(name = "elr intent resolve")]
 struct IntentResolveCli {
     #[arg(long, default_value = arch_app::DEFAULT_SCAFFOLD)]
@@ -578,32 +567,6 @@ struct IntentViewCli {
     stdin: bool,
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-}
-
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elr intent import")]
-struct IntentImportCli {
-    #[arg(long, default_value = DEFAULT_INTENT)]
-    file: PathBuf,
-    #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
-    input: Option<PathBuf>,
-    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
-    stdin: bool,
-    #[arg(long)]
-    dry_run: bool,
-}
-
-#[derive(Clone, Debug, Parser)]
-#[command(name = "elr intent upsert")]
-struct IntentUpsertCli {
-    #[arg(long, default_value = DEFAULT_INTENT)]
-    file: PathBuf,
-    #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
-    input: Option<PathBuf>,
-    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
-    stdin: bool,
-    #[arg(long)]
-    dry_run: bool,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -1379,6 +1342,8 @@ struct PrimaryIntentCli {
 
 #[derive(Clone, Debug, Subcommand)]
 enum PrimaryIntentCommand {
+    /// Validate native Specification 8 working-intent records without writing.
+    Validate(PrimaryIntentValidateCli),
     /// Construct the effective current or explicitly pinned intent view.
     View(PrimaryIntentViewCli),
     /// Preview or save working intent derived from current observations.
@@ -1387,6 +1352,69 @@ enum PrimaryIntentCommand {
     Pin(PrimaryIntentMutationCli),
     /// Accept one exact previously pinned working-intent view.
     Accept(PrimaryIntentMutationCli),
+    /// Atomically merge native Specification 8 records into working intent.
+    Import(PrimaryIntentImportCli),
+    /// Atomically insert or replace one native Specification 8 working-intent record.
+    Upsert(PrimaryIntentUpsertCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryIntentValidateCli {
+    /// Working-intent file to validate when --input and --stdin are omitted.
+    #[arg(
+        long,
+        default_value = arch_app::working_intent::DEFAULT_WORKING_INTENT_STORE,
+        conflicts_with_all = ["input", "stdin"]
+    )]
+    file: PathBuf,
+    /// Read Specification 8 intent records from PATH (object, array, or JSONL).
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["file", "stdin"])]
+    input: Option<PathBuf>,
+    /// Read Specification 8 intent records from standard input.
+    #[arg(long, conflicts_with_all = ["file", "input"])]
+    stdin: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(group(
+    ArgGroup::new("request_source")
+        .required(true)
+        .args(["input", "stdin"])
+))]
+struct PrimaryIntentImportCli {
+    /// Read a versioned import request from PATH; bare object, array, or JSONL is also accepted.
+    #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
+    input: Option<PathBuf>,
+    /// Read Specification 8 intent records from standard input.
+    #[arg(long, conflicts_with = "input")]
+    stdin: bool,
+    /// Repository whose canonical .elements/elements.working-intent.jsonl is mutated.
+    #[arg(long, default_value = ".", value_name = "PATH")]
+    repo: PathBuf,
+    /// Validate and return the complete prospective result without writing.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(group(
+    ArgGroup::new("request_source")
+        .required(true)
+        .args(["input", "stdin"])
+))]
+struct PrimaryIntentUpsertCli {
+    /// Read exactly one elements.intent-element/8.0 object from PATH.
+    #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
+    input: Option<PathBuf>,
+    /// Read exactly one elements.intent-element/8.0 object from standard input.
+    #[arg(long, conflicts_with = "input")]
+    stdin: bool,
+    /// Repository whose canonical .elements/elements.working-intent.jsonl is mutated.
+    #[arg(long, default_value = ".", value_name = "PATH")]
+    repo: PathBuf,
+    /// Validate and return the prospective snapshot witness without writing.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -6248,12 +6276,51 @@ fn build_primary_planned_correspondence_template(
     Ok(revision)
 }
 
+fn run_primary_intent_validate(
+    options: &PrimaryIntentValidateCli,
+    working_directory: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<ExitStatus, MachineError> {
+    let source = options.input.as_deref().or(Some(options.file.as_path()));
+    let bytes = if options.stdin {
+        arch_app::bounded_input::read(
+            io::stdin().lock(),
+            arch_app::working_intent::MAX_WORKING_INTENT_STORE_BYTES,
+        )
+    } else {
+        let path = source.ok_or_else(|| invalid("intent validate requires a source"))?;
+        arch_app::bounded_input::read_file(
+            resolve_cli_path(path, working_directory),
+            arch_app::working_intent::MAX_WORKING_INTENT_STORE_BYTES,
+        )
+    }
+    .map_err(|mut error| {
+        error.message = format!(
+            "read Specification 8 working-intent validation input: {}",
+            error.message
+        );
+        error
+    })?;
+    let records = arch_app::working_intent_workflow::parse_mutation_input(&bytes)?;
+    let response = arch_app::working_intent_workflow::validate(&records);
+    let status = if response.valid {
+        ExitStatus::Success
+    } else {
+        ExitStatus::Failure
+    };
+    write_primary_json(&response, stdout)?;
+    Ok(status)
+}
+
 fn run_primary_intent(
     options: &PrimaryIntentCli,
     working_directory: &Path,
     stdout: &mut impl io::Write,
-) -> Result<(), MachineError> {
+) -> Result<ExitStatus, MachineError> {
     match &options.command {
+        PrimaryIntentCommand::Validate(options) => {
+            run_primary_intent_validate(options, working_directory, stdout)
+        }
         PrimaryIntentCommand::View(options) => {
             let root = primary_gate_root(&options.repo, working_directory);
             let request = match (options.input.as_deref(), options.stdin) {
@@ -6263,7 +6330,7 @@ fn run_primary_intent(
                 (input, stdin) => read_primary_gate_request(input, stdin, working_directory)?,
             };
             let response = arch_app::working_intent_workflow::view(&root, &request)?;
-            write_primary_json(&response, stdout)
+            write_primary_json(&response, stdout).map(|()| ExitStatus::Success)
         }
         PrimaryIntentCommand::Derive(options) => {
             let request: arch_app::as_built_working::AsBuiltWorkingDerivationRequest =
@@ -6281,20 +6348,60 @@ fn run_primary_intent(
                 },
             )?;
             write_primary_intent_derive_response(&response, options, stdout)
+                .map(|()| ExitStatus::Success)
         }
         PrimaryIntentCommand::Pin(options) => {
             let request: arch_app::working_intent_workflow::WorkingIntentPinRequest =
                 read_primary_gate_request(Some(&options.input), false, working_directory)?;
             let root = primary_gate_root(&options.repo, working_directory);
             let response = arch_app::working_intent_workflow::pin(&root, &request)?;
-            write_primary_json(&response, stdout)
+            write_primary_json(&response, stdout).map(|()| ExitStatus::Success)
         }
         PrimaryIntentCommand::Accept(options) => {
             let request: arch_app::working_intent_workflow::WorkingIntentAcceptRequest =
                 read_primary_gate_request(Some(&options.input), false, working_directory)?;
             let root = primary_gate_root(&options.repo, working_directory);
             let response = arch_app::working_intent_workflow::accept(&root, &request)?;
-            write_primary_json(&response, stdout)
+            write_primary_json(&response, stdout).map(|()| ExitStatus::Success)
+        }
+        PrimaryIntentCommand::Import(options) => {
+            let bytes = read_primary_request_bytes(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+                arch_app::operation_registry::OperationId::ArchitectureIntentImport,
+                "read Specification 8 working-intent import",
+                "intent import requires --input or --stdin",
+            )?;
+            let records = arch_app::working_intent_workflow::parse_import_input(&bytes)?;
+            let root = primary_gate_root(&options.repo, working_directory);
+            let response =
+                arch_app::working_intent_workflow::import(&root, records, options.dry_run)?;
+            write_primary_json(&response, stdout).map(|()| ExitStatus::Success)
+        }
+        PrimaryIntentCommand::Upsert(options) => {
+            let bytes = read_primary_request_bytes(
+                options.input.as_deref(),
+                options.stdin,
+                working_directory,
+                arch_app::operation_registry::OperationId::ArchitectureIntentUpsert,
+                "read Specification 8 working-intent upsert",
+                "intent upsert requires --input or --stdin",
+            )?;
+            let mut records = arch_app::working_intent_workflow::parse_mutation_input(&bytes)?;
+            if records.len() != 1 {
+                return Err(invalid(&format!(
+                    "intent upsert expects exactly 1 Specification 8 record, got {}",
+                    records.len()
+                )));
+            }
+            let root = primary_gate_root(&options.repo, working_directory);
+            let response = arch_app::working_intent_workflow::upsert(
+                &root,
+                records.remove(0),
+                options.dry_run,
+            )?;
+            write_primary_json(&response, stdout).map(|()| ExitStatus::Success)
         }
     }
 }
@@ -7254,7 +7361,7 @@ fn run_primary(
         }
         PrimaryCommand::Intent(options) => {
             return match run_primary_intent(options, working_directory, stdout) {
-                Ok(()) => ExitStatus::Success,
+                Ok(status) => status,
                 Err(error) => machine_failure(stderr, error),
             };
         }
@@ -7729,6 +7836,14 @@ where
     match first {
         Some("merge") => run_merge(arguments, working_directory, stdout, stderr),
         Some("change") => run_change(arguments, working_directory, stdout, stderr),
+        Some("intent")
+            if arguments
+                .get(2)
+                .and_then(|value| value.to_str())
+                .is_some_and(|command| matches!(command, "validate" | "import" | "upsert")) =>
+        {
+            run_primary(arguments, working_directory, stdout, stderr)
+        }
         Some("intent") => run_intent(arguments, working_directory, stdout, stderr),
         Some("intent-withdrawal-candidates") => {
             run_primary_withdrawal_candidates(arguments, working_directory, stdout, stderr)
@@ -7800,14 +7915,11 @@ fn run_intent(
     }
     arguments.drain(1..=2);
     match command.as_str() {
-        "validate" => run_intent_validate(arguments, cwd, stdout, stderr),
         "resolve" => run_intent_resolve(arguments, cwd, stdout, stderr),
         "view" => run_intent_view(arguments, cwd, stdout, stderr),
         "derive" => run_primary_intent_derive_compat(arguments, cwd, stdout, stderr),
         "pin" => run_primary_intent_pin_compat(arguments, cwd, stdout, stderr),
         "accept" => run_primary_intent_accept_compat(arguments, cwd, stdout, stderr),
-        "import" => run_intent_import(arguments, cwd, stdout, stderr),
-        "upsert" => run_intent_upsert(arguments, cwd, stdout, stderr),
         "mapping" => run_intent_mapping(arguments, cwd, stdout, stderr),
         "promotion" => run_intent_promotion(arguments, cwd, stdout, stderr),
         "promote" => run_intent_promote(arguments, cwd, stdout, stderr),
@@ -8324,7 +8436,7 @@ fn write_change_mutation_response(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage native Specification 8 working intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate an intent file or input stream\n  view                 Inspect the effective native v8 view; add --working-intent for live intent\n  derive               Preview or save Specification 8 working intent from observations\n  pin                  Pin a Specification 8 working-intent view without accepting it\n  accept               Accept one exact Specification 8 intent pin\n  import               Atomically merge a working-intent batch\n  upsert               Atomically insert or replace one working-intent record\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage native Specification 8 working intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate native Specification 8 working-intent records\n  view                 Inspect the effective native v8 view; add --working-intent for live intent\n  derive               Preview or save Specification 8 working intent from observations\n  pin                  Pin a Specification 8 working-intent view without accepting it\n  accept               Accept one exact Specification 8 intent pin\n  import               Atomically merge a working-intent batch\n  upsert               Atomically insert or replace one working-intent record\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn run_intent_resolve(
@@ -8394,46 +8506,6 @@ fn write_json_stdout(
     }
 }
 
-fn intent_input(
-    input: Option<&std::path::Path>,
-    stdin: bool,
-    cwd: &std::path::Path,
-) -> Result<Vec<arch_schema::IntentRecord>, String> {
-    let stdin_path = std::path::Path::new("-");
-    read_mutation_input(
-        if stdin { Some(stdin_path) } else { input },
-        cwd,
-        arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
-        "read intent input",
-    )
-    .and_then(|bytes| {
-        arch_app::intent_mutation::parse_intent_input(&bytes).map_err(|error| error.message)
-    })
-}
-
-fn run_intent_validate(
-    arguments: Vec<OsString>,
-    cwd: &std::path::Path,
-    stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> ExitStatus {
-    let cli = match IntentValidateCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => return clap_status(&error, stdout, stderr),
-    };
-    let response = if cli.input.is_some() || cli.stdin {
-        intent_input(cli.input.as_deref(), cli.stdin, cwd)
-            .map(|records| arch_app::intent_mutation::validate(&records))
-    } else {
-        arch_app::intent_mutation::validate_file(&intent_path(&cli.file, cwd))
-            .map_err(|error| error.message)
-    };
-    match response {
-        Ok(response) => write_json_stdout(stdout, stderr, &response),
-        Err(error) => mutation_error(stderr, &error),
-    }
-}
-
 fn run_intent_view(
     arguments: Vec<OsString>,
     cwd: &std::path::Path,
@@ -8492,7 +8564,7 @@ fn run_primary_intent_derive_compat(
         cwd,
         stdout,
     ) {
-        Ok(()) => ExitStatus::Success,
+        Ok(status) => status,
         Err(error) => machine_failure(stderr, error),
     }
 }
@@ -8514,7 +8586,7 @@ fn run_primary_intent_pin_compat(
         cwd,
         stdout,
     ) {
-        Ok(()) => ExitStatus::Success,
+        Ok(status) => status,
         Err(error) => mutation_error(stderr, &error.message),
     }
 }
@@ -8536,68 +8608,7 @@ fn run_primary_intent_accept_compat(
         cwd,
         stdout,
     ) {
-        Ok(()) => ExitStatus::Success,
-        Err(error) => mutation_error(stderr, &error.message),
-    }
-}
-
-fn run_intent_import(
-    arguments: Vec<OsString>,
-    cwd: &std::path::Path,
-    stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> ExitStatus {
-    let cli = match IntentImportCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => return clap_status(&error, stdout, stderr),
-    };
-    let records = match intent_input(cli.input.as_deref(), cli.stdin, cwd) {
-        Ok(records) => records,
-        Err(error) => return mutation_error(stderr, &error),
-    };
-    match arch_app::intent_mutation::import_intent(
-        &intent_path(&cli.file, cwd),
-        records,
-        &arch_app::intent_mutation::MutationOptions {
-            dry_run: cli.dry_run,
-        },
-    ) {
-        Ok(response) => write_json_stdout(stdout, stderr, &response),
-        Err(error) => mutation_error(stderr, &error.message),
-    }
-}
-
-fn run_intent_upsert(
-    arguments: Vec<OsString>,
-    cwd: &std::path::Path,
-    stdout: &mut impl io::Write,
-    stderr: &mut impl io::Write,
-) -> ExitStatus {
-    let cli = match IntentUpsertCli::try_parse_from(arguments) {
-        Ok(cli) => cli,
-        Err(error) => return clap_status(&error, stdout, stderr),
-    };
-    let mut records = match intent_input(cli.input.as_deref(), cli.stdin, cwd) {
-        Ok(records) => records,
-        Err(error) => return mutation_error(stderr, &error),
-    };
-    if records.len() != 1 {
-        return mutation_error(
-            stderr,
-            &format!(
-                "intent upsert expects exactly 1 record, got {}",
-                records.len()
-            ),
-        );
-    }
-    match arch_app::intent_mutation::upsert_intent(
-        &intent_path(&cli.file, cwd),
-        records.remove(0),
-        &arch_app::intent_mutation::MutationOptions {
-            dry_run: cli.dry_run,
-        },
-    ) {
-        Ok(response) => write_json_stdout(stdout, stderr, &response),
+        Ok(status) => status,
         Err(error) => mutation_error(stderr, &error.message),
     }
 }
@@ -11567,17 +11578,30 @@ mod tests {
         assert!(stderr.is_empty());
     }
 
-    fn intent_layer(id: &str, rank: i32) -> String {
-        format!(
-            r#"{{"schema_version":"1.0","record_type":"layer","id":"{id}","provenance":"declared","name":"{id}","rank":{rank},"members":{{"path_globs":["src/**"]}}}}"#
-        )
+    fn working_intent_element(id: &str, revision: &str, name: &str) -> String {
+        serde_json::json!({
+            "schema_version": "elements.intent-element/8.0",
+            "record_type": "intent_element",
+            "intent_element_id": id,
+            "revision_id": revision,
+            "lifecycle": "working",
+            "kind": "semantic/service",
+            "name": name,
+            "content": {"purpose": name},
+            "recorded_at": "2026-09-01T00:00:00Z"
+        })
+        .to_string()
     }
 
     #[test]
     fn intent_dry_run_emits_json_without_writing() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join(".elements")).unwrap();
-        fs::write(root.path().join("input.json"), intent_layer("one", 1)).unwrap();
+        fs::write(
+            root.path().join("input.json"),
+            working_intent_element("intent:one", "revision:one:1", "one"),
+        )
+        .unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
@@ -11599,7 +11623,12 @@ mod tests {
         let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(response["summary"]["created"], 1);
         assert_eq!(response["summary"]["dry_run"], true);
-        assert!(!root.path().join(DEFAULT_INTENT).exists());
+        assert!(
+            !root
+                .path()
+                .join(arch_app::working_intent::DEFAULT_WORKING_INTENT_STORE)
+                .exists()
+        );
         assert!(stderr.is_empty());
     }
 
@@ -11609,7 +11638,11 @@ mod tests {
         fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
             root.path().join("import.json"),
-            format!("[{},{}]", intent_layer("one", 1), intent_layer("two", 2)),
+            format!(
+                "[{},{}]",
+                working_intent_element("intent:one", "revision:one:1", "one"),
+                working_intent_element("intent:two", "revision:two:1", "two")
+            ),
         )
         .unwrap();
         let mut stdout = Vec::new();
@@ -11623,7 +11656,11 @@ mod tests {
             ),
             ExitStatus::Success
         );
-        fs::write(root.path().join("update.json"), intent_layer("one", 9)).unwrap();
+        fs::write(
+            root.path().join("update.json"),
+            working_intent_element("intent:one", "revision:one:2", "updated one"),
+        )
+        .unwrap();
         stdout.clear();
         assert_eq!(
             run_from(
@@ -11636,27 +11673,12 @@ mod tests {
         );
         let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(response["summary"]["updated"], 1);
-        assert_eq!(response["records"][0]["id"], "one");
-        assert_eq!(response["records"][0]["rank"], 9);
-        assert_eq!(response["records"][1]["id"], "two");
+        assert_eq!(response["summary"]["element_count"], 2);
 
         stdout.clear();
         assert_eq!(
             run_from(
-                ["x", "intent", "validate"],
-                root.path(),
-                &mut stdout,
-                &mut stderr,
-            ),
-            ExitStatus::Success
-        );
-        let validation: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(validation["valid"], true);
-
-        stdout.clear();
-        assert_eq!(
-            run_from(
-                ["x", "intent", "view", "--id", "two", "--limit", "1"],
+                ["x", "intent", "view", "--working-intent", "--repo", "."],
                 root.path(),
                 &mut stdout,
                 &mut stderr,
@@ -11664,8 +11686,8 @@ mod tests {
             ExitStatus::Success
         );
         let view: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(view["records"][0]["id"], "two");
-        assert_eq!(view["total_matches"], 1);
+        assert_eq!(view["view"]["elements"].as_array().unwrap().len(), 2);
+        assert_eq!(view["view"]["elements"][0]["name"], "updated one");
     }
 
     #[test]
@@ -11773,16 +11795,23 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join(".elements")).unwrap();
         fs::write(
-            root.path().join(DEFAULT_INTENT),
-            format!("{}\n", intent_layer("one", 1)),
+            root.path()
+                .join(arch_app::working_intent::DEFAULT_WORKING_INTENT_STORE),
+            format!(
+                "{}\n",
+                working_intent_element("intent:one", "revision:one:1", "one")
+            ),
         )
         .unwrap();
         fs::write(
             root.path().join("invalid.json"),
-            r#"{"schema_version":"1.0","record_type":"applicability","id":"apply","provenance":"declared","intent_ids":["missing"]}"#,
+            r#"{"schema_version":"elements.intent-element/8.0","record_type":"intent_element","intent_element_id":"intent:one","revision_id":"revision:one:2","lifecycle":"working","kind":""}"#,
         )
         .unwrap();
-        let before = fs::read(root.path().join(DEFAULT_INTENT)).unwrap();
+        let working_path = root
+            .path()
+            .join(arch_app::working_intent::DEFAULT_WORKING_INTENT_STORE);
+        let before = fs::read(&working_path).unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
@@ -11795,8 +11824,8 @@ mod tests {
             ExitStatus::Failure
         );
         assert!(stdout.is_empty());
-        assert!(String::from_utf8_lossy(&stderr).contains("unknown intent"));
-        assert_eq!(fs::read(root.path().join(DEFAULT_INTENT)).unwrap(), before);
+        assert!(String::from_utf8_lossy(&stderr).contains("identity must not be blank"));
+        assert_eq!(fs::read(&working_path).unwrap(), before);
 
         stderr.clear();
         assert_eq!(

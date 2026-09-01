@@ -78,6 +78,59 @@ elr intent derive --repo . --input working-derivation.json --save
 elr intent view --working-intent --repo .
 ```
 
+Validate native `elements.intent-element/8.0` records without mutating any
+authority. With no source option, `validate` reads the canonical
+`.elements/elements.working-intent.jsonl`; `--file` selects another stream,
+while `--input` and `--stdin` accept an object, array, or JSONL batch. Invalid
+typed records produce deterministic JSON diagnostics and a non-zero status:
+
+```bash
+elr intent validate
+elr intent validate --file proposed-working-intent.jsonl
+elr intent validate --input one-intent-element.json
+elr intent validate --stdin < proposed-working-intent.jsonl
+```
+
+This command uses the same element, whole-store, and effective-view validation
+as `elr intent view --working-intent`. It does not silently fall back to the
+legacy planned-intent record family.
+
+Edit the canonical working overlay directly with native
+`elements.intent-element/8.0` records. `upsert` accepts exactly one object.
+The canonical `import` wire shape is an
+`elements.working-intent.import.request/1.0` object with an `elements` array;
+the direct CLI also accepts a bare object, array, or JSONL batch. Import
+preserves unrelated records. Both commands default to
+`.elements/elements.working-intent.jsonl` under `--repo`, validate the complete
+prospective store, and support a write-free `--dry-run`:
+
+```bash
+elr intent upsert --repo . --input one-intent-element.json --dry-run
+elr intent upsert --repo . --input one-intent-element.json
+elr intent import --repo . --input intent-elements.jsonl --dry-run
+elr intent import --repo . --stdin < intent-elements.jsonl
+```
+
+The canonical import request is:
+
+```json
+{
+  "schema_version": "elements.working-intent.import.request/1.0",
+  "elements": [
+    { "schema_version": "elements.intent-element/8.0", "record_type": "intent_element" }
+  ]
+}
+```
+
+The abbreviated element above shows the envelope only; each array item must be
+a complete valid Specification 8 intent element. Applied mutations serialize
+on the canonical working-intent store before reloading and merging, so distinct
+concurrent writers cannot silently overwrite each other. Dry runs take no lock
+and write no repository artifact.
+
+Legacy `planned_element` and other pre-v8 records are rejected by these native
+mutation commands; retained legacy authorities remain recovery-only.
+
 The default derive response is a compact summary with exact source and plan
 witnesses plus selected/omitted counts by kind and reason. `--detail full`
 returns selected records and at most `--omission-limit` individual omissions;

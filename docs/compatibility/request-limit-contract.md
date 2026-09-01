@@ -69,7 +69,9 @@ does not carry a JSON body itself.
 | `architecture.intent.addition.apply` | default | `intent-addition-apply` | `architecture.intent.addition.apply` |
 | `architecture.intent.addition.plan` | default | `intent-addition-plan` | `architecture.intent.addition.plan` |
 | `architecture.intent.derive` | default | `intent derive` | `architecture.intent.derive` |
+| `architecture.intent.import` | default | `intent import` | — |
 | `architecture.intent.pin` | default | `intent pin` | `architecture.intent.pin` |
+| `architecture.intent.upsert` | default | `intent upsert` | — |
 | `architecture.intent.view` | default | `intent view` | `architecture.intent.view` |
 | `architecture.intent.withdrawal.apply` | default | `intent-withdrawal-apply` | `architecture.intent.withdrawal.apply` |
 | `architecture.intent.withdrawal.candidates` | default | `intent-withdrawal-candidates` | — |
@@ -129,7 +131,8 @@ evidence that a particular reader enforces it yet.
 |---|---|---|---|
 | `read_primary_workflow_request` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin` | strict `reconcile` and expert `explain` workflow requests | Enforces the 4 MiB default with a maximum-plus-one read and typed oversize details |
 | `read_primary_gate_request` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin` | canonical architecture, correspondence, intent, change, review, and intent-set JSON requests | Enforces the profile selected by the operation ID before decoding |
-| `read_mutation_input` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin`/`-` | enrichment import/upsert, change mutations, and compatibility intent import/upsert | Enforces the operation profile before decoding; these compatibility families use the 4 MiB default |
+| `read_primary_request_bytes` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin` | native working-intent import/upsert and primary architecture operations | Enforces the profile selected by the registered operation ID before decoding; canonical import uses `elements.working-intent.import.request/1.0` while the direct CLI also accepts documented bare-record conveniences |
+| `read_mutation_input` in `crates/elements-cli/src/main.rs` | `--input PATH`, `--stdin`/`-` | enrichment import/upsert and change mutations | Enforces the operation profile before decoding; these families use the 4 MiB default |
 | `read_migration_sources`, `read_review_decisions`, and reviewed-audit input | named file paths | v5/v6 migration and audit request inputs | Enforces the 4 MiB default per named input before decoding; aggregate multi-file quota semantics remain a separate concern |
 | `intent_migration::prepare_records` | named legacy source path | v4 migration and migration-check source input | Enforces the 4 MiB default before parsing the legacy stream |
 | `read_optional_bytes` in `crates/elements-cli/src/main.rs` and v6 migration destination reads | named repository artifact paths | existing migration targets and migration-link ledgers | Intentionally unbounded and excluded: these are pre-existing authorities/artifacts whose complete bytes are required for exact prefix/digest comparison, not request ingress |

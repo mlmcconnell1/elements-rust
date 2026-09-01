@@ -135,6 +135,9 @@ Use the native workflow while intent is being authored or regenerated:
 
 ```bash
 elements-rust intent derive --input derive.json --repo . --save
+elements-rust intent validate
+elements-rust intent import --input working-intent-import.json --repo . --dry-run
+elements-rust intent upsert --input one-intent-element.json --repo .
 elements-rust intent view --repo .
 elements-rust correspondence resolve-batch --input resolve.json --repo .
 elements-rust reconcile --working-intent --input reconcile.json --repo .
@@ -142,9 +145,16 @@ elements-rust intent pin --input pin.json --repo .
 elements-rust intent accept --input accept.json --repo .
 ```
 
-Derivation writes only when `--save` is explicit. View, correspondence, and
-reconciliation are read-only; pinning and acceptance are separate optional
-durability and governance boundaries. A populated `.elements/elements.v6.jsonl`
+Derivation writes only when `--save` is explicit. Validate reads native
+`elements.intent-element/8.0` records from the canonical working-intent file by
+default and never writes. Import's canonical request is a versioned
+`elements.working-intent.import.request/1.0` envelope; upsert accepts one native
+record. Applied mutations serialize and atomically update the canonical
+`.elements/elements.working-intent.jsonl`;
+`--dry-run` validates the same prospective state without writing. View,
+correspondence, and reconciliation are read-only; pinning and acceptance are
+separate optional durability and governance boundaries. A populated
+`.elements/elements.v6.jsonl`
 or `.elements/elements.planned-correspondence.jsonl` cannot change these native
 v8 results.
 
