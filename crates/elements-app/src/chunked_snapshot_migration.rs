@@ -17,10 +17,10 @@ use std::{
 
 use elements_schema::{
     ContentWitness, IntentRecord, IntentScope, IntentViewSource, IntentViewSourceKind, ProjectId,
-    Record, SnapshotCompatibility, SnapshotDatasetKind, SnapshotMigrationEvidence,
-    SnapshotMigrationSourceFormat, SnapshotQuotas, V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity,
-    V8_INTENT_ELEMENT_SCHEMA_VERSION, V8IntentElement, V8Selector, WorkingIntentLifecycle,
-    validate_v8_intent_element,
+    Record, SnapshotCompatibility, SnapshotDatasetKind, SnapshotManifest,
+    SnapshotMigrationEvidence, SnapshotMigrationSourceFormat, SnapshotQuotas,
+    V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity, V8_INTENT_ELEMENT_SCHEMA_VERSION,
+    V8IntentElement, V8Selector, WorkingIntentLifecycle, validate_v8_intent_element,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -311,7 +311,12 @@ fn apply_verified(
         SnapshotDatasetKind::Intent => apply_intent(root, &plan)?,
         SnapshotDatasetKind::Structure => apply_structure(root, &plan)?,
     };
-    let export = export_selected(root, plan.dataset, plan.source_format)?;
+    // Publication returns the exact immutable manifest that won the CAS. Do
+    // not export through the mutable selection record here: another writer
+    // may select a different snapshot before evidence is appended.
+    let store = ChunkedSnapshotStore::open(root)?;
+    let manifest = store.read_manifest(plan.dataset, &published.manifest_id)?;
+    let export = export_manifest(&store, &manifest, plan.source_format)?;
     let evidence = SnapshotMigrationEvidence {
         schema_version: elements_schema::SNAPSHOT_MIGRATION_SCHEMA_VERSION.into(),
         record_type: elements_schema::SNAPSHOT_MIGRATION_RECORD_TYPE.into(),
@@ -414,11 +419,28 @@ pub fn export_selected(
     let manifest = store
         .selected_manifest(dataset)?
         .ok_or_else(|| not_found("selected snapshot for export"))?;
+    export_manifest(&store, &manifest, source_format)
+}
+
+/// Export one exact immutable manifest in the canonical format corresponding
+/// to the supplied migration source format. The caller must retain the
+/// manifest identity it intends to export; this deliberately does not consult
+/// the mutable per-dataset selection record.
+fn export_manifest(
+    store: &ChunkedSnapshotStore,
+    manifest: &SnapshotManifest,
+    source_format: SnapshotMigrationSourceFormat,
+) -> Result<Vec<u8>, MachineError> {
+    if manifest.dataset != source_format.dataset() {
+        return Err(invalid(
+            "migration export format does not match manifest dataset",
+        ));
+    }
     let mut rows = Vec::<(u64, String, Value)>::new();
     for reference in &manifest.chunks {
-        let chunk = store.read_snapshot_chunk(&manifest, reference)?;
+        let chunk = store.read_snapshot_chunk(manifest, reference)?;
         for item in chunk.items {
-            match dataset {
+            match manifest.dataset {
                 SnapshotDatasetKind::Intent => rows.push((0, item.order_key, item.value)),
                 SnapshotDatasetKind::Structure => {
                     let stream = item.value.get("stream").and_then(Value::as_str);
@@ -1027,6 +1049,58 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn evidence_export_uses_published_manifest_after_selection_changes() {
+        let root = tempdir().unwrap();
+        let first_bytes = format!("{}\n", v8("intent:first")).into_bytes();
+        let first_request = MigrationRequest {
+            source_format: SnapshotMigrationSourceFormat::V8IntentJsonl,
+            source_name: "first.jsonl".into(),
+            source_bytes: first_bytes.clone(),
+            project_id: project(),
+        };
+        let first = apply(root.path(), plan(&first_request).unwrap(), &first_bytes).unwrap();
+
+        // A later writer may replace the mutable selection immediately after
+        // the migration CAS succeeds. The migration's evidence must still be
+        // computed from its own immutable manifest.
+        let second_bytes = format!("{}\n", v8("intent:second")).into_bytes();
+        let second_request = MigrationRequest {
+            source_format: SnapshotMigrationSourceFormat::V8IntentJsonl,
+            source_name: "second.jsonl".into(),
+            source_bytes: second_bytes.clone(),
+            project_id: project(),
+        };
+        apply(root.path(), plan(&second_request).unwrap(), &second_bytes).unwrap();
+
+        let store = ChunkedSnapshotStore::open(root.path()).unwrap();
+        let first_manifest = store
+            .read_manifest(SnapshotDatasetKind::Intent, &first.published.manifest_id)
+            .unwrap();
+        let exact = export_manifest(
+            &store,
+            &first_manifest,
+            SnapshotMigrationSourceFormat::V8IntentJsonl,
+        )
+        .unwrap();
+        let selected = export_selected(
+            root.path(),
+            SnapshotDatasetKind::Intent,
+            SnapshotMigrationSourceFormat::V8IntentJsonl,
+        )
+        .unwrap();
+
+        assert_eq!(
+            serde_json::from_slice::<Value>(exact.trim_ascii_end()).unwrap()["intent_element_id"],
+            "intent:first"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(selected.trim_ascii_end()).unwrap()["intent_element_id"],
+            "intent:second"
+        );
+        assert_eq!(first.evidence.target_export_witness, export_witness(&exact));
     }
 
     #[test]
