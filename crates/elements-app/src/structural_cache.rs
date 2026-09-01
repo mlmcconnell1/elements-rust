@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use elements_core::{jsonl, registry::Registry};
+use elements_core::{ArchitectureModel, OrphanMode, Overlay, jsonl, registry::Registry};
 use elements_schema::{
     ChunkItem, ChunkReference, ContentChunk, ContentWitness, ProjectId, ProjectMetadata, Record,
     RecordType, SnapshotAuthority, SnapshotCompatibility, SnapshotCounts, SnapshotDatasetKind,
@@ -337,6 +337,17 @@ pub struct CachedExtraction {
     pub key: ExtractionKey,
     pub facts_json: Vec<u8>,
     pub facts_content_witness: String,
+}
+
+/// A complete snapshot-scoped projection produced during refresh.
+///
+/// Keeping global answers as witness-bound JSON lets cache-first readers avoid
+/// reconstructing an `ArchitectureModel` from all indexed rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexedGlobalProjection {
+    pub kind: String,
+    pub content_witness: String,
+    pub json: Vec<u8>,
 }
 
 /// Validated canonical inputs used to build one deterministic snapshot.
@@ -978,8 +989,52 @@ impl StructuralCache {
     /// Schema 4 stores adjacency but not those precomputed global projections,
     /// so a cache-first impact route must conservatively fall back.
     #[must_use]
-    pub const fn supports_complete_impact_projection(&self) -> bool {
-        false
+    pub fn supports_complete_impact_projection(&self) -> bool {
+        self.global_projection("impact").ok().flatten().is_some()
+    }
+
+    /// Read one witness-validated global projection from the selected
+    /// snapshot. A malformed projection is corruption, not a cache miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError::Corrupt`] for a tampered projection and a typed
+    /// storage error when the selected snapshot cannot be read.
+    pub fn global_projection(
+        &self,
+        kind: &str,
+    ) -> Result<Option<IndexedGlobalProjection>, CacheError> {
+        let Some(snapshot_id) = self.selected_snapshot_id()? else {
+            return Ok(None);
+        };
+        let row: Option<(String, Vec<u8>)> = self
+            .connection
+            .query_row(
+                "SELECT content_witness, projection_json FROM global_projections WHERE snapshot_id = ?1 AND projection_kind = ?2",
+                params![snapshot_id, kind],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((content_witness, json)) = row else {
+            return Ok(None);
+        };
+        let expected = digest(
+            b"elements.structural-cache/global-projection/1\0",
+            &[snapshot_id.as_bytes(), kind.as_bytes(), &json],
+        );
+        if expected != content_witness {
+            return Err(CacheError::Corrupt(format!(
+                "global projection {kind:?} witness mismatch"
+            )));
+        }
+        serde_json::from_slice::<serde_json::Value>(&json).map_err(|error| {
+            CacheError::Corrupt(format!("global projection {kind:?} JSON: {error}"))
+        })?;
+        Ok(Some(IndexedGlobalProjection {
+            kind: kind.to_owned(),
+            content_witness,
+            json,
+        }))
     }
 
     /// Read the atomically selected snapshot, if this cache has been populated.
@@ -2552,6 +2607,7 @@ struct PreparedSnapshot {
     invalidation_scope: InvalidationScope,
     global_relationship_resolution: bool,
     compacted_lineage: bool,
+    global_projections: Vec<GlobalProjectionRow>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2652,6 +2708,118 @@ struct AdjacencyRow {
     target_id: String,
     relationship_id: String,
     ordinal: i64,
+}
+
+#[derive(Clone, Debug)]
+struct GlobalProjectionRow {
+    kind: String,
+    json: Vec<u8>,
+    content_witness: String,
+}
+
+#[derive(Serialize)]
+struct ImpactProjection {
+    hotspot_ids: Vec<String>,
+    cycles: Vec<Vec<String>>,
+}
+
+fn build_global_projections(
+    records: &[Record],
+    snapshot_id: &str,
+) -> Result<Vec<GlobalProjectionRow>, CacheError> {
+    let model = ArchitectureModel::from_records(records.to_vec())
+        .map_err(|error| invalid(format!("build global structural projections: {error}")))?;
+    let overlay = Overlay::build(&model, Vec::new(), OrphanMode::Warn)
+        .map_err(|error| invalid(format!("build global projection overlay: {error}")))?;
+    let context = crate::DatasetContext {
+        artifact_root: PathBuf::from("/.elements-cache-projection"),
+        repository_root: None,
+        dataset_path: PathBuf::new(),
+        annotation_path: PathBuf::new(),
+        structural_freshness: crate::freshness::structural_freshness(None, Some(&model)),
+        model,
+        overlay,
+        identity_registry: None,
+    };
+    let filter = crate::robot_graph::GraphFilter::default();
+    let summary = serde_json::to_vec(&crate::robot_read::summary(
+        &context,
+        &crate::robot_read::RobotFilter::default(),
+    ))
+    .map_err(|error| invalid(format!("serialize indexed summary: {error}")))?;
+    let cycles = serde_json::to_vec(&crate::robot_graph::cycles_response(
+        &context.model,
+        &filter,
+    ))
+    .map_err(|error| invalid(format!("serialize indexed cycles: {error}")))?;
+    let cli_cycles = serde_json::to_vec(&crate::robot_graph::cycles_response(
+        &context.model,
+        &crate::robot_graph::GraphFilter {
+            kinds: [
+                elements_schema::ElementKind::File,
+                elements_schema::ElementKind::Package,
+            ]
+            .into_iter()
+            .collect(),
+            ..filter.clone()
+        },
+    ))
+    .map_err(|error| invalid(format!("serialize indexed CLI cycles: {error}")))?;
+    let layers = serde_json::to_vec(&crate::robot_layers::layers(
+        &context,
+        &crate::robot_layers::LayersOptions::default(),
+    ))
+    .map_err(|error| invalid(format!("serialize indexed layers: {error}")))?;
+    let cli_layers = serde_json::to_vec(&crate::robot_layers::layers(
+        &context,
+        &crate::robot_layers::LayersOptions {
+            kinds: [
+                elements_schema::ElementKind::File,
+                elements_schema::ElementKind::Package,
+            ]
+            .into_iter()
+            .collect(),
+            scope: "all".into(),
+            ..crate::robot_layers::LayersOptions::default()
+        },
+    ))
+    .map_err(|error| invalid(format!("serialize indexed CLI layers: {error}")))?;
+    let hotspot_response = crate::robot_graph::hotspots_response(
+        &context.model,
+        &crate::robot_graph::GraphFilter {
+            limit: Some(20),
+            ..filter.clone()
+        },
+    );
+    let cycle_response = crate::robot_graph::cycles_response(&context.model, &filter);
+    let impact = serde_json::to_vec(&ImpactProjection {
+        hotspot_ids: hotspot_response
+            .hotspots
+            .into_iter()
+            .map(|hotspot| hotspot.id)
+            .collect(),
+        cycles: cycle_response.cycles,
+    })
+    .map_err(|error| invalid(format!("serialize indexed impact decorations: {error}")))?;
+
+    Ok([
+        ("summary", summary),
+        ("cycles", cycles),
+        ("cycles_cli", cli_cycles),
+        ("layers", layers),
+        ("layers_cli", cli_layers),
+        ("impact", impact),
+    ]
+    .into_iter()
+    .map(|(kind, json)| GlobalProjectionRow {
+        content_witness: digest(
+            b"elements.structural-cache/global-projection/1\0",
+            &[snapshot_id.as_bytes(), kind.as_bytes(), &json],
+        ),
+        kind: kind.into(),
+        json,
+    })
+    .collect::<Vec<_>>())
 }
 
 impl PreparedSnapshot {
@@ -2962,6 +3130,8 @@ impl PreparedSnapshot {
             relationship_count: relationship_ordinals.len() as u64,
             source_input_count: source_paths.len() as u64,
         };
+        let global_projections =
+            build_global_projections(&input.scaffold_records, &summary.snapshot_id)?;
         let source_languages = input
             .source_inputs
             .iter()
@@ -3025,6 +3195,7 @@ impl PreparedSnapshot {
             invalidation_scope,
             global_relationship_resolution,
             compacted_lineage: scope.compacted_lineage,
+            global_projections,
         })
     }
 }
@@ -3419,6 +3590,12 @@ fn insert_snapshot(
         transaction.execute(
             "INSERT OR IGNORE INTO adjacency (snapshot_id, direction, source_id, target_id, relationship_id, ordinal) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![snapshot.snapshot_id, row.direction, row.source_id, row.target_id, row.relationship_id, row.ordinal],
+        )?;
+    }
+    for row in &prepared.global_projections {
+        transaction.execute(
+            "INSERT OR REPLACE INTO global_projections (snapshot_id, projection_kind, content_witness, projection_json) VALUES (?1, ?2, ?3, ?4)",
+            params![snapshot.snapshot_id, row.kind, row.content_witness, row.json],
         )?;
     }
     for row in &prepared.tombstones {
@@ -4002,6 +4179,13 @@ fn create_schema(connection: &Connection) -> Result<(), CacheError> {
          );
          CREATE INDEX idx_adjacency_forward ON adjacency(snapshot_id, direction, source_id, ordinal, target_id);
          CREATE INDEX idx_adjacency_target ON adjacency(snapshot_id, direction, target_id, ordinal, source_id);
+         CREATE TABLE global_projections (
+           snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+           projection_kind TEXT NOT NULL,
+           content_witness TEXT NOT NULL,
+           projection_json BLOB NOT NULL,
+           PRIMARY KEY (snapshot_id, projection_kind)
+         );
          CREATE VIEW snapshot_lineage AS
            WITH RECURSIVE lineage(root_snapshot_id, snapshot_id, depth, visited) AS (
              SELECT snapshot_id, snapshot_id, 0, '|' || snapshot_id || '|'
@@ -4162,6 +4346,7 @@ fn check_schema_objects(connection: &Connection) -> Result<(), CacheError> {
         "locators",
         "paths",
         "adjacency",
+        "global_projections",
     ];
     let actual = connection
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?

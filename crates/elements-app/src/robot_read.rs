@@ -9,7 +9,7 @@ use elements_schema::{
     Containment, ContainmentType, Dependency, DependencyEvidence, Element, ElementKind, Origin,
     Provenance, Record, RelationshipReference,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,7 +43,7 @@ pub struct RobotFilter {
     pub tags: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SummaryResponse {
     pub total_nodes: usize,
     pub total_edges: usize,
@@ -67,17 +67,17 @@ pub struct SummaryResponse {
     pub packages: Vec<PackageSummary>,
     pub hierarchy: Vec<HierarchyItem>,
     /// Capability state for static Python packaging entry-point analysis.
-    pub packaging_entrypoints_status: &'static str,
+    pub packaging_entrypoints_status: String,
     pub packaging_entrypoints: Vec<PackagingEntrypoint>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub packaging_entrypoint_diagnostics: Vec<String>,
     pub scope: String,
     pub kinds: Vec<String>,
-    pub coverage_mode: &'static str,
-    pub scaffold_status: &'static str,
+    pub coverage_mode: String,
+    pub scaffold_status: String,
     pub follow_ups: Vec<Value>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Hotspot {
     pub id: String,
     pub path: String,
@@ -92,7 +92,7 @@ pub struct Hotspot {
     /// Distinct target nodes this node depends on.
     pub unique_dependency_nodes: usize,
     /// Formula used by `score`.
-    pub score_basis: &'static str,
+    pub score_basis: String,
     pub score: usize,
 }
 #[derive(Debug, Serialize)]
@@ -106,14 +106,14 @@ pub struct Entrypoint {
     pub entry_point_score: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct PackagingEntrypoint {
     pub name: String,
     pub group: String,
     pub declared_target: String,
     pub module: String,
     pub symbol: String,
-    pub resolution_status: &'static str,
+    pub resolution_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,7 +121,7 @@ pub struct PackagingEntrypoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct PackageSummary {
     pub id: String,
     pub path: String,
@@ -153,7 +153,7 @@ pub struct PackageSummary {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub layer: String,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct HierarchyItem {
     pub id: String,
     pub kind: String,
@@ -401,7 +401,7 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
                 unique_dependent_nodes: metrics.unique_fan_in,
                 outgoing_edges: fo,
                 unique_dependency_nodes: metrics.unique_fan_out,
-                score_basis: "incoming_edges + outgoing_edges",
+                score_basis: "incoming_edges + outgoing_edges".into(),
                 score: fi + fo,
             }
         })
@@ -507,7 +507,7 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         hotspots,
         packages,
         hierarchy,
-        packaging_entrypoints_status: packaging.status,
+        packaging_entrypoints_status: packaging.status.into(),
         packaging_entrypoints: packaging.items,
         packaging_entrypoint_diagnostics: packaging.diagnostics,
         scope: f.scope.clone(),
@@ -516,11 +516,12 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
         } else {
             f.kinds.clone()
         },
-        coverage_mode: "effective_architecture",
+        coverage_mode: "effective_architecture".into(),
         scaffold_status: crate::scaffold::artifact_freshness_status(
             ctx.repository_root.as_deref(),
             &ctx.dataset_path,
-        ),
+        )
+        .into(),
         follow_ups: vec![],
     }
 }
@@ -538,12 +539,60 @@ pub fn indexed_summary(
     ctx: &LazyDatasetContext,
     f: &RobotFilter,
 ) -> Result<Option<SummaryResponse>, MachineError> {
-    let _ = (ctx, f);
-    // The cache does not yet persist weak components, SCCs, recursive package
-    // rollups, hotspots, or packaging entry-point analysis. Returning only the
-    // cardinalities would silently change the command's answer, so callers
-    // must use the canonical implementation until all fields are index-backed.
-    Ok(None)
+    // Filters and annotation overlays alter the global projection. The
+    // persisted default projection is exact only for the unfiltered view;
+    // callers retain the canonical fallback for all other semantics.
+    if !(f.scope.is_empty() || f.scope == "all")
+        || !f.kinds.is_empty()
+        || f.limit.is_some()
+        || f.compact
+        || !f.path_prefix.is_empty()
+        || !f.language.is_empty()
+        || f.is_test.is_some()
+        || f.is_generated.is_some()
+        || !f.layer.is_empty()
+        || f.in_cycle.is_some()
+        || !f.package.is_empty()
+        || !f.tags.is_empty()
+        || ctx.annotation_path.is_file()
+    {
+        return Ok(None);
+    }
+    let Some(cache) = ctx.selected_cache() else {
+        return Ok(None);
+    };
+    // Packaging entry points require the repository manifest, which is not an
+    // authority input available to the cache refresh API. Keep those answers
+    // on the canonical path whenever Python extraction is present.
+    let has_python = cache
+        .source_languages()
+        .map_err(|error| MachineError::new(ErrorKind::Internal, error.to_string(), true))?
+        .contains("python")
+        || ctx
+            .repository_root
+            .as_ref()
+            .is_some_and(|root| root.join("pyproject.toml").is_file());
+    if has_python {
+        return Ok(None);
+    }
+    let Some(projection) = cache
+        .global_projection("summary")
+        .map_err(|error| MachineError::new(ErrorKind::Internal, error.to_string(), true))?
+    else {
+        return Ok(None);
+    };
+    let mut response: SummaryResponse =
+        serde_json::from_slice(&projection.json).map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("decode indexed summary projection: {error}"),
+                true,
+            )
+        })?;
+    response.scope.clone_from(&f.scope);
+    response.kinds = vec!["all".into()];
+    response.scaffold_status = ctx.structural_freshness.legacy_status().into();
+    Ok(Some(response))
 }
 
 struct PackagingEntrypointAnalysis {
@@ -715,7 +764,7 @@ fn resolve_packaging_entrypoint(
             declared_target,
             module,
             symbol,
-            resolution_status: "unresolved",
+            resolution_status: "unresolved".into(),
             target_id: Some(element.common.id.clone()),
             target_path: Some(path(element)),
             diagnostic: Some(format!(
@@ -729,7 +778,7 @@ fn resolve_packaging_entrypoint(
         declared_target,
         module,
         symbol,
-        resolution_status: "resolved",
+        resolution_status: "resolved".into(),
         target_id: Some(element.common.id.clone()),
         target_path: Some(path(element)),
         diagnostic: None,
@@ -748,7 +797,7 @@ fn unresolved_entrypoint(
         declared_target,
         module: String::new(),
         symbol: String::new(),
-        resolution_status: "unresolved",
+        resolution_status: "unresolved".into(),
         target_id: None,
         target_path: None,
         diagnostic: Some(diagnostic.into()),

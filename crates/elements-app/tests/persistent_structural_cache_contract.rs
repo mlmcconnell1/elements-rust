@@ -26,6 +26,7 @@ fn cache_contract_schema_is_valid_and_complete() {
         "cache_meta",
         "elements",
         "extraction_cache",
+        "global_projections",
         "locators",
         "paths",
         "relationships",

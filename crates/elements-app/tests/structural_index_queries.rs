@@ -239,6 +239,27 @@ fn indexed_summary_counts_are_grouped_deterministically() {
 }
 
 #[test]
+fn refresh_persists_witness_bound_global_projections() {
+    let root = tempdir().unwrap();
+    let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+    cache.refresh(&input()).unwrap();
+
+    for kind in ["summary", "cycles", "layers", "impact"] {
+        let projection = cache
+            .global_projection(kind)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing {kind} projection"));
+        assert_eq!(projection.kind, kind);
+        assert!(projection.content_witness.starts_with("sha256:"));
+        assert!(serde_json::from_slice::<serde_json::Value>(&projection.json).is_ok());
+    }
+    let cycles = indexed_cycles_response(&cache, &GraphFilter::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(cycles.cycle_count, 0);
+}
+
+#[test]
 fn logical_witnesses_reject_valid_sqlite_projection_tampering() {
     fn tampered_cache(sql: &str) -> (tempfile::TempDir, StructuralCache) {
         let root = tempdir().unwrap();

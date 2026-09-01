@@ -170,6 +170,10 @@ is machine-readable in the companion schema file. The tables have these roles:
   relationships whose two endpoints resolve in the same snapshot. It is
   deliberately explicit even though it can be derived from relationships so
   frontier queries do not materialize the complete graph.
+* `global_projections` stores complete, witness-bound JSON projections for
+  summary counts and rollups, SCC/cycle identities, effective layer groups,
+  and impact hotspot/cycle decorations. These rows are rebuilt transactionally
+  with every selected snapshot; readers validate their witness before decode.
 
 Every snapshot-scoped primary key begins with `snapshot_id`. Foreign keys use
 `ON DELETE CASCADE` only inside the disposable cache. Canonical JSON is stored
@@ -283,13 +287,14 @@ relationship identities remain eligible for file-scoped deltas.
 
 ## Resource bounds and observability
 
-Primary one-shot cache-first routing is deliberately limited to projections
-whose complete canonical answer is represented by bounded index reads:
-unannotated search, node neighborhoods, and anchored graphs. Summary, cycles,
-layers, and impact retain the canonical path until the cache persists their
-global SCC, hotspot, recursive-package, overlay-inheritance, and packaging
-projections. An incomplete indexed approximation must return `None` and fall
-back; it must never fill canonical fields with zero or empty placeholders.
+Primary one-shot cache-first routing is available for projections whose
+complete canonical answer is represented by bounded index reads:
+unannotated search, node neighborhoods, anchored graphs, and the persisted
+global summary/cycle/layer/impact projections. Requests requiring annotation
+overlays, filters not represented by a stored projection, or unsupported
+packaging context retain the canonical path. An incomplete indexed
+approximation must return `None` and fall back; it must never fill canonical
+fields with zero or empty placeholders.
 
 Cache selection uses a metadata-v2 scaffold marker. On Unix this includes
 size, nanosecond mtime and ctime, device, and inode, so ordinary rewrites and

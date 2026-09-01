@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use elements_core::ArchitectureGraph;
 use elements_schema::{Element, ElementKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{DatasetContext, LazyDatasetContext, structural_cache::StructuralCache};
 
@@ -21,7 +21,7 @@ pub struct LayersOptions {
     pub allowed_ids: Option<BTreeSet<String>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct LayerNode {
     pub id: String,
     pub kind: ElementKind,
@@ -29,7 +29,7 @@ pub struct LayerNode {
     pub display_name: String,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct LayerGroup {
     pub layer: String,
     pub source: String,
@@ -45,11 +45,11 @@ pub struct LayerGroup {
     pub top_dirs: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct LayersResponse {
     pub scope: String,
     pub kinds: Vec<String>,
-    pub coverage_mode: &'static str,
+    pub coverage_mode: String,
     pub direct_annotated: usize,
     pub inherited_covered: usize,
     pub architectural_node_total: usize,
@@ -276,7 +276,7 @@ pub fn layers(context: &DatasetContext, options: &LayersOptions) -> LayersRespon
         } else {
             options.kind_names.clone()
         },
-        coverage_mode: "effective_layer_assignment",
+        coverage_mode: "effective_layer_assignment".into(),
         direct_annotated,
         inherited_covered,
         architectural_node_total,
@@ -311,8 +311,25 @@ pub fn indexed_layers(
     cache: &StructuralCache,
     options: &LayersOptions,
 ) -> Result<Option<LayersResponse>, String> {
-    let _ = (context, cache, options);
-    Ok(None)
+    if context.annotation_path.is_file()
+        || (!options.scope.is_empty() && options.scope != "all")
+        || !options.kind_names.is_empty()
+        || !options.kinds.is_empty()
+        || options.limit.is_some()
+        || options.compact
+        || options.allowed_ids.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(projection) = cache
+        .global_projection("layers")
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&projection.json)
+        .map(Some)
+        .map_err(|error| format!("decode indexed layers projection: {error}"))
 }
 
 /// Cache-first layer projection used by the lazy CLI context. It intentionally
@@ -327,11 +344,25 @@ pub fn indexed_layers_lazy(
     cache: &StructuralCache,
     options: &LayersOptions,
 ) -> Result<Option<LayersResponse>, String> {
-    let _ = (context, cache, options);
-    // Effective layers include inherited overlay assignments. The structural
-    // cache does not retain that projection, so a direct-policy-only answer is
-    // not equivalent to the canonical command.
-    Ok(None)
+    if context.annotation_path.is_file()
+        || (!options.scope.is_empty() && options.scope != "all")
+        || !options.kind_names.is_empty()
+        || !options.kinds.is_empty()
+        || options.limit.is_some()
+        || options.compact
+        || options.allowed_ids.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(projection) = cache
+        .global_projection("layers_cli")
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&projection.json)
+        .map(Some)
+        .map_err(|error| format!("decode indexed layers projection: {error}"))
 }
 
 fn architectural(node: &Element) -> bool {

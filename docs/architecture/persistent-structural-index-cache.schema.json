@@ -225,6 +225,18 @@
       "foreign_keys": ["(snapshot_id, relationship_id) REFERENCES relationships(snapshot_id, relationship_id)"],
       "checks": ["direction IN ('forward', 'reverse')", "adjacency contains only relationships with both endpoints resolved"],
       "indexes": ["idx_adjacency_forward(snapshot_id, direction, source_id, ordinal, target_id)", "idx_adjacency_target(snapshot_id, direction, target_id, ordinal, source_id)"]
+    },
+    {
+      "name": "global_projections",
+      "purpose": "complete witness-bound summary, SCC, layer, and impact decorations for cache-first reads",
+      "primary_key": ["snapshot_id", "projection_kind"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL REFERENCES snapshots(snapshot_id)"],
+        ["projection_kind", "TEXT", "NOT NULL"],
+        ["content_witness", "TEXT", "NOT NULL"],
+        ["projection_json", "BLOB", "NOT NULL"]
+      ],
+      "checks": ["projection_json is canonical JSON validated before serving"]
     }
   ],
   "limits": {

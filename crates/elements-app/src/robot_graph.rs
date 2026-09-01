@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use elements_core::{ArchitectureGraph, ArchitectureModel, cycles, degree_metrics};
 use elements_schema::{Element, ElementKind, Provenance, Record};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::structural_cache::{AdjacencyDirection, StructuralCache};
@@ -57,7 +57,7 @@ impl GraphFilter {
     }
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct NodeRef {
     pub id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -310,7 +310,7 @@ fn decode_graph_budget_token(token: Option<&str>, witness: &str) -> Result<usize
     Ok(offset.unwrap_or_default())
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct CycleEntry {
     pub node_ids: Vec<String>,
     pub nodes: Vec<NodeRef>,
@@ -325,7 +325,7 @@ pub struct CycleEntry {
     /// Explicit semantic qualification; an SCC is not itself a policy violation.
     pub interpretation: String,
 }
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct CyclesResponse {
     pub cycles: Vec<Vec<String>>,
     pub cycle_entries: Vec<CycleEntry>,
@@ -516,11 +516,38 @@ pub fn indexed_cycles_response(
     cache: &StructuralCache,
     filter: &GraphFilter,
 ) -> Result<Option<CyclesResponse>, String> {
-    let _ = (cache, filter);
-    // SCC analysis is global. Until SCC identities are persisted in the index,
-    // materializing every indexed row into a replacement ArchitectureModel is
-    // not an indexed query and must be handled by the canonical route.
-    Ok(None)
+    if filter.production_only
+        || filter.tests_only
+        || !filter.kinds.is_empty()
+        || filter.allowed_ids.is_some()
+        || filter.anchor_id.is_some()
+    {
+        return Ok(None);
+    }
+    let projection_kind = if filter.kinds.is_empty() {
+        "cycles"
+    } else if filter.kinds.len() == 2
+        && filter.kinds.contains(&ElementKind::File)
+        && filter.kinds.contains(&ElementKind::Package)
+    {
+        "cycles_cli"
+    } else {
+        return Ok(None);
+    };
+    let Some(projection) = cache
+        .global_projection(projection_kind)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let mut response: CyclesResponse = serde_json::from_slice(&projection.json)
+        .map_err(|error| format!("decode indexed cycles projection: {error}"))?;
+    if let Some(limit) = filter.limit {
+        response.cycles.truncate(limit);
+        response.cycle_entries.truncate(limit);
+        response.truncated = response.cycles.len() < response.cycle_count;
+    }
+    Ok(Some(response))
 }
 
 /// Return a deterministic bounded graph neighborhood for long-lived viewers.

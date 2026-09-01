@@ -8,7 +8,7 @@ use std::{
 
 use elements_core::{ArchitectureGraph, cycles, hotspots_where, reverse_distances};
 use elements_schema::{Element, ElementKind, Record};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     DatasetContext, ErrorKind, LazyDatasetContext, MachineError,
@@ -149,6 +149,12 @@ pub struct ImpactResponse {
     pub summary: ImpactSummary,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct IndexedImpactProjection {
+    hotspot_ids: Vec<String>,
+    cycles: Vec<Vec<String>>,
 }
 
 impl ImpactResponse {
@@ -564,11 +570,18 @@ pub fn indexed_analyze_lazy(
             if distance >= max_depth || state.len() as u64 >= MAX_INDEXED_IMPACT_RECORDS {
                 continue;
             }
-            let page = cache
-                .adjacency_page(&id, AdjacencyDirection::Reverse, 0, 256)
-                .map_err(indexed_impact_error)?;
-            for row in page.items {
-                queue.push_back((row.target_id, distance + 1));
+            let mut offset = 0;
+            loop {
+                let page = cache
+                    .adjacency_page(&id, AdjacencyDirection::Reverse, offset, 256)
+                    .map_err(indexed_impact_error)?;
+                for row in page.items {
+                    queue.push_back((row.target_id, distance + 1));
+                }
+                let Some(next) = page.next_offset else {
+                    break;
+                };
+                offset = next;
             }
         }
     }
@@ -652,6 +665,38 @@ pub fn indexed_analyze_lazy(
             .cmp(&right.distance)
             .then_with(|| left.id.cmp(&right.id))
     });
+    let decorations = cache
+        .global_projection("impact")
+        .map_err(indexed_impact_error)?
+        .map(|projection| {
+            serde_json::from_slice::<IndexedImpactProjection>(&projection.json).map_err(|error| {
+                MachineError::new(
+                    ErrorKind::Internal,
+                    format!("decode indexed impact projection: {error}"),
+                    true,
+                )
+            })
+        })
+        .transpose()?;
+    let hotspots_touched = decorations.as_ref().map_or_else(Vec::new, |projection| {
+        let ids = projection.hotspot_ids.iter().collect::<BTreeSet<_>>();
+        impacted
+            .iter()
+            .filter(|node| ids.contains(&node.id))
+            .cloned()
+            .collect()
+    });
+    let impacted_ids = impacted
+        .iter()
+        .map(|node| node.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let cycles_touched = decorations.map_or_else(Vec::new, |projection| {
+        projection
+            .cycles
+            .into_iter()
+            .filter(|cycle| cycle.iter().any(|id| impacted_ids.contains(id.as_str())))
+            .collect()
+    });
     let summary = ImpactSummary {
         files_changed: changes.len(),
         files_unresolved: changes.iter().filter(|change| !change.resolved).count(),
@@ -668,8 +713,8 @@ pub fn indexed_analyze_lazy(
         impacted_nodes: impacted,
         impacted_packages,
         affected_tests,
-        hotspots_touched: Vec::new(),
-        cycles_touched: Vec::new(),
+        hotspots_touched,
+        cycles_touched,
         cycle_member_totals: Vec::new(),
         cycles_truncated: false,
         summary,

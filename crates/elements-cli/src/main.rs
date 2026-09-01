@@ -2771,8 +2771,13 @@ fn execute_structural(
     let value = match &invocation.command {
         StructuralCommand::Summary => {
             let filter = read_filter(&invocation.options);
-            let context = canonical_context(invocation)?;
-            serde_json::to_value(summary(&context, &filter))
+            match arch_app::robot_read::indexed_summary(&invocation.dataset, &filter)? {
+                Some(response) => serde_json::to_value(response),
+                None => {
+                    let context = canonical_context(invocation)?;
+                    serde_json::to_value(summary(&context, &filter))
+                }
+            }
         }
         StructuralCommand::Node(query) => {
             let filter = read_filter(&invocation.options);
@@ -2871,9 +2876,19 @@ fn execute_structural(
         }
         StructuralCommand::Cycles => {
             let filter = graph_filter_without_context(&invocation.options);
-            let context = canonical_context(invocation)?;
-            let cycles = cycles_response(&context.model, &filter);
-            serde_json::to_value(cycles)
+            if let Some(cache) = invocation.dataset.selected_cache() {
+                if let Some(cycles) = arch_app::robot_graph::indexed_cycles_response(cache, &filter)
+                    .map_err(|error| invalid(&format!("query structural index: {error}")))?
+                {
+                    serde_json::to_value(cycles)
+                } else {
+                    let context = canonical_context(invocation)?;
+                    serde_json::to_value(cycles_response(&context.model, &filter))
+                }
+            } else {
+                let context = canonical_context(invocation)?;
+                serde_json::to_value(cycles_response(&context.model, &filter))
+            }
         }
         StructuralCommand::Layers => {
             let options = LayersOptions {
@@ -2884,28 +2899,76 @@ fn execute_structural(
                 compact: invocation.options.compact,
                 allowed_ids: None,
             };
-            let context = canonical_context(invocation)?;
-            let filter = graph_filter(&invocation.options, &context);
-            let options = LayersOptions {
-                kinds: filter.kinds.clone(),
-                allowed_ids: Some(filtered_ids(&context, &read_filter(&invocation.options))),
-                ..options
-            };
-            let layers = layers_response(&context, &options);
-            serde_json::to_value(layers)
+            let indexed_layers = invocation
+                .dataset
+                .selected_cache()
+                .map(|cache| {
+                    arch_app::robot_layers::indexed_layers_lazy(
+                        &invocation.dataset,
+                        cache,
+                        &options,
+                    )
+                })
+                .transpose()
+                .map_err(|error| invalid(&format!("query structural index: {error}")))?;
+            if let Some(layers) = indexed_layers.flatten() {
+                serde_json::to_value(layers)
+            } else {
+                let context = canonical_context(invocation)?;
+                let filter = graph_filter(&invocation.options, &context);
+                let options = LayersOptions {
+                    kinds: filter.kinds.clone(),
+                    allowed_ids: Some(filtered_ids(&context, &read_filter(&invocation.options))),
+                    ..options
+                };
+                serde_json::to_value(layers_response(&context, &options))
+            }
         }
         StructuralCommand::Impact {
             mode,
             max_depth,
             require_current,
         } => {
-            let context = canonical_context(invocation)?;
-            let mut response = ImpactService::default().analyze_with_options(
-                &context,
-                mode,
-                *max_depth,
-                *require_current,
-            )?;
+            let indexed = invocation.dataset.selected_cache().and_then(|cache| {
+                let root = invocation.dataset.repository_root.as_deref()?;
+                let changes = GitChangeSource.changes(root, mode).ok()?;
+                let range = arch_app::robot_impact::ChangeRange {
+                    mode: match mode {
+                        ChangeMode::Worktree => "worktree",
+                        ChangeMode::Staged => "staged",
+                        ChangeMode::RefPair { .. } => "ref-pair",
+                    }
+                    .into(),
+                    base_ref: match mode {
+                        ChangeMode::RefPair { base, .. } => Some(base.clone()),
+                        _ => None,
+                    },
+                    head_ref: match mode {
+                        ChangeMode::RefPair { head, .. } => Some(head.clone()),
+                        _ => None,
+                    },
+                };
+                arch_app::robot_impact::indexed_analyze_lazy(
+                    &invocation.dataset,
+                    cache,
+                    range,
+                    changes,
+                    max_depth.unwrap_or(arch_app::robot_impact::DEFAULT_IMPACT_DEPTH),
+                )
+                .ok()
+                .flatten()
+            });
+            let mut response = if let Some(response) = indexed {
+                response
+            } else {
+                let context = canonical_context(invocation)?;
+                ImpactService::default().analyze_with_options(
+                    &context,
+                    mode,
+                    *max_depth,
+                    *require_current,
+                )?
+            };
             if *require_current
                 && response.changed_code.completeness
                     != arch_app::robot_impact::ImpactCompleteness::Complete
