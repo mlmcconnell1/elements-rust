@@ -2196,13 +2196,18 @@ impl StructuralCache {
     }
 
     fn has_global_projections(&self, snapshot_id: &str) -> Result<bool, CacheError> {
-        let count: i64 = self.connection.query_row(
-            "SELECT COUNT(DISTINCT projection_kind) FROM global_projections WHERE snapshot_id = ?1",
-            params![snapshot_id],
-            |row| row.get(0),
+        let mut statement = self.connection.prepare(
+            "SELECT projection_kind FROM global_projections
+             WHERE snapshot_id = ?1 ORDER BY projection_kind",
         )?;
-        let expected = i64::try_from(GLOBAL_PROJECTION_KINDS.len()).unwrap_or(i64::MAX);
-        Ok(count == expected)
+        let actual = statement
+            .query_map(params![snapshot_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let expected = GLOBAL_PROJECTION_KINDS
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        Ok(expected.is_subset(&actual))
     }
 
     fn extraction_miss_count(

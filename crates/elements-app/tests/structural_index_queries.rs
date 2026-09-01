@@ -272,6 +272,17 @@ fn refresh_persists_witness_bound_global_projections() {
     .unwrap()
     .unwrap();
     assert_eq!(cli_cycles.cycle_count, 0);
+    assert!(
+        indexed_cycles_response(
+            &cache,
+            &GraphFilter {
+                limit: Some(1),
+                ..GraphFilter::default()
+            },
+        )
+        .unwrap()
+        .is_none()
+    );
 }
 
 #[test]

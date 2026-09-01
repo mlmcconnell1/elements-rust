@@ -520,6 +520,7 @@ pub fn indexed_cycles_response(
         || filter.tests_only
         || filter.allowed_ids.is_some()
         || filter.anchor_id.is_some()
+        || filter.limit.is_some()
     {
         return Ok(None);
     }
@@ -539,13 +540,8 @@ pub fn indexed_cycles_response(
     else {
         return Ok(None);
     };
-    let mut response: CyclesResponse = serde_json::from_slice(&projection.json)
+    let response: CyclesResponse = serde_json::from_slice(&projection.json)
         .map_err(|error| format!("decode indexed cycles projection: {error}"))?;
-    if let Some(limit) = filter.limit {
-        response.cycles.truncate(limit);
-        response.cycle_entries.truncate(limit);
-        response.truncated = response.cycles.len() < response.cycle_count;
-    }
     Ok(Some(response))
 }
 

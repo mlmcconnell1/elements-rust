@@ -255,6 +255,10 @@ selects a partial cache snapshot.
 Recovery is typed and lossless with respect to authority:
 
 * Missing cache: create a new database and rebuild.
+* Schema 4 cache: transactionally add the schema 5 global-projection table and
+  advance both version markers in place. Existing snapshot rows remain usable;
+  the next refresh detects missing named projections and regenerates all six
+  before treating an unchanged snapshot as complete.
 * Schema/application/SQLite incompatibility: report `cache_incompatible` and
   stage a new database; preserve the old file for explicit quarantine/cleanup.
 * Malformed metadata, selected-manifest disagreement, or a served row's logical
@@ -303,7 +307,10 @@ scaffold. Platforms without an equally strong bounded marker conservatively
 use the canonical path. Indexed one-shot responses retain the recorded source
 witness but report source freshness as unknown/uninspected; an exact current
 source witness requires the explicit canonical repository walk used by
-currentness-sensitive commands. An authority-identical refresh repairs a
+currentness-sensitive commands, including summary and impact when eligible for
+a global cache-first projection. That walk is an explicit freshness cost; it
+does not parse the scaffold or construct an architecture model. An
+authority-identical refresh repairs a
 changed metadata marker (for example, after an atomic byte-identical scaffold
 replacement) without rebuilding or restaging snapshot rows.
 
