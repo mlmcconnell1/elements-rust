@@ -500,9 +500,8 @@ pub fn indexed_analyze(
 
 /// Cache-first impact propagation. Reverse reachability is walked directly
 /// through paged adjacency and only the impacted element records are decoded.
-/// Global hotspot/SCC decoration is omitted here because it cannot be answered
-/// from a bounded frontier; callers requiring those enrichment sections use
-/// the canonical fallback path.
+/// Snapshot-scoped hotspot and SCC decorations are joined from the persisted
+/// global projection after the bounded frontier is materialized.
 ///
 /// # Errors
 /// Returns an internal error when indexed adjacency or element records cannot
