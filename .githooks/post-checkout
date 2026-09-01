@@ -1,0 +1,47 @@
+#!/bin/sh
+
+# Provision local Cargo settings after `git worktree add`. Ordinary checkouts in
+# an already-configured worktree are harmless because an existing config is
+# never overwritten.
+
+worktree_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+common_git_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
+
+worktree_root=$(cd "$worktree_root" && pwd -P) || exit 0
+common_root=$(cd "$common_git_dir/.." && pwd -P) || exit 0
+
+# The primary checkout has its own operator-managed Cargo configuration.
+[ "$worktree_root" = "$common_root" ] && exit 0
+
+config_dir="$worktree_root/.cargo"
+config_file="$config_dir/config.toml"
+[ -e "$config_file" ] && exit 0
+
+repository_name=${common_root##*/}
+worktree_name=${worktree_root##*/}
+
+case "$worktree_name" in
+    "$repository_name-agent-"*) target_name=${worktree_name#"$repository_name-agent-"} ;;
+    "$repository_name-"*) target_name=${worktree_name#"$repository_name-"} ;;
+    *) target_name=$worktree_name ;;
+esac
+
+# Keep the generated path within one directory component even when a custom
+# worktree name contains spaces or punctuation.
+target_name=$(printf '%s' "$target_name" | sed 's/[^A-Za-z0-9._-]/-/g')
+[ -n "$target_name" ] || exit 0
+
+if ! mkdir -p "$config_dir"; then
+    printf '%s\n' "warning: could not create $config_dir" >&2
+    exit 0
+fi
+
+# Noclobber closes the small race between the existence check and creation.
+if (set -C; umask 022; printf '%s\n' \
+    '[build]' \
+    "target-dir = \"/data/cargo-targets/elements-rust/$target_name\"" \
+    'rustc-wrapper = "sccache"' >"$config_file") 2>/dev/null; then
+    printf '%s\n' "Configured Cargo target directory for worktree: $target_name"
+fi
+
+exit 0

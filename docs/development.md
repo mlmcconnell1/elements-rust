@@ -20,6 +20,32 @@ Rust commands automatically use the toolchain pinned in
 Do not advance the pin as an incidental part of another change. A toolchain
 update is a reviewed compatibility change and must pass all gates below.
 
+### Cargo artifacts in linked worktrees
+
+Install `sccache` and ensure it is available on `PATH`, then enable the tracked
+Git hooks once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+After `git worktree add`, the `post-checkout` hook creates an ignored
+`.cargo/config.toml` in the new linked worktree. It gives each worktree a
+separate target directory under `/data/cargo-targets/elements-rust/` and uses
+`sccache` as Cargo's Rust compiler wrapper. For example, a worktree named
+`elements-rust-agent-cache-index-parity` receives:
+
+```toml
+[build]
+target-dir = "/data/cargo-targets/elements-rust/cache-index-parity"
+rustc-wrapper = "sccache"
+```
+
+The hook does not change the primary checkout and never overwrites an existing
+worktree `.cargo/config.toml`. Because `.cargo/` is ignored, these absolute,
+machine-local paths are not committed. Existing linked worktrees must be
+configured separately or recreated after the hook is enabled.
+
 ## Starting work
 
 The issue database lives in this repository's `.beads` directory:
