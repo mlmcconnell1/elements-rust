@@ -929,6 +929,7 @@ impl<W: Write, P: Write> Server<W, P> {
         let request_id = message.id.clone();
         match dispatch_name {
             method::OPEN => self.open(message)?,
+            canonical_method::SNAPSHOT_MIGRATE_BULK => self.snapshot_migrate_bulk(message)?,
             canonical_method::ARCHITECTURE_ASSERTION_LIST => {
                 self.native_architecture_assertion_list(message)?;
             }
@@ -2946,6 +2947,69 @@ impl<W: Write, P: Write> Server<W, P> {
         ))
     }
 
+    fn snapshot_migrate_bulk(&mut self, message: Message) -> io::Result<()> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            session_id: String,
+            revision: u64,
+            source_format: elements_schema::SnapshotMigrationSourceFormat,
+            #[serde(default)]
+            source_name: String,
+            artifact_handle: elements_schema::BulkArtifactHandle,
+            project_id: elements_schema::ProjectId,
+            #[serde(default)]
+            apply: bool,
+        }
+
+        let params: Params = parse(message.params)?;
+        self.require_session(&params.session_id)?;
+        self.require_revision(params.revision)?;
+        let repository_root = self.context()?.repository_root.clone().ok_or_else(|| {
+            machine_io(MachineError::new(
+                elements_app::ErrorKind::Internal,
+                "repository-backed session authority is unavailable",
+                true,
+            ))
+        })?;
+        let store_root = repository_root
+            .join(elements_app::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE);
+        let bulk_store =
+            elements_app::bulk_artifact::BulkArtifactStore::open(store_root.join("bulk-artifacts"))
+                .map_err(machine_io)?;
+        let request = elements_app::chunked_snapshot_migration::BulkMigrationRequest {
+            source_format: params.source_format,
+            source_name: if params.source_name.is_empty() {
+                "session:bulk-artifact".into()
+            } else {
+                params.source_name
+            },
+            artifact_store: &bulk_store,
+            artifact_handle: &params.artifact_handle,
+            project_id: params.project_id,
+        };
+        let plan =
+            elements_app::chunked_snapshot_migration::plan_bulk(&request).map_err(machine_io)?;
+        let value = if params.apply {
+            serde_json::to_value(
+                elements_app::chunked_snapshot_migration::apply_bulk(
+                    &store_root,
+                    plan,
+                    &bulk_store,
+                    &params.artifact_handle,
+                )
+                .map_err(machine_io)?,
+            )
+            .map_err(io::Error::other)?
+        } else {
+            serde_json::to_value(plan).map_err(io::Error::other)?
+        };
+        self.result(
+            message.id,
+            json!({"revision": self.revision, "data": value}),
+        )
+    }
+
     fn open(&mut self, message: Message) -> io::Result<()> {
         let params: OpenParams = parse(message.params)?;
         let conventional = params.input.trim().is_empty();
@@ -4382,6 +4446,75 @@ mod tests {
             .unwrap();
         assert!(opened.error.is_none(), "{opened:?}");
         assert_eq!(opened.result.as_ref().unwrap()["session_id"], "session-1");
+    }
+
+    #[test]
+    fn bulk_snapshot_migration_session_route_keeps_source_out_of_the_frame() {
+        let root = tempfile::tempdir().unwrap();
+        initialize_git_repository(root.path());
+        write_current_scaffold(root.path());
+        fs::write(
+            root.path()
+                .join(elements_app::working_intent::DEFAULT_WORKING_INTENT_STORE),
+            "{\"schema_version\":\"elements.intent-element/8.0\",\"record_type\":\"intent_element\",\"intent_element_id\":\"intent:session\",\"revision_id\":\"revision:session:1\",\"lifecycle\":\"working\",\"kind\":\"semantic/service\"}\n",
+        )
+        .unwrap();
+        let source = b"{\"schema_version\":\"elements.intent-element/8.0\",\"record_type\":\"intent_element\",\"intent_element_id\":\"intent:bulk-session\",\"revision_id\":\"revision:bulk-session:1\",\"lifecycle\":\"working\",\"kind\":\"semantic/service\"}\n";
+        let store_root = root
+            .path()
+            .join(elements_app::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE);
+        let bulk_store =
+            elements_app::bulk_artifact::BulkArtifactStore::open(store_root.join("bulk-artifacts"))
+                .unwrap();
+        let mut upload = bulk_store
+            .begin_upload(elements_app::bulk_artifact::BulkUploadRequest {
+                upload_id: elements_schema::V6Identity::new("upload:session-bulk").unwrap(),
+                artifact_id: elements_schema::V6Identity::new("artifact:session-bulk").unwrap(),
+                scope_id: elements_schema::V6Identity::new("scope:session-bulk").unwrap(),
+                expected_content_witness: None,
+                limits: elements_schema::BulkArtifactLimits::default(),
+            })
+            .unwrap();
+        upload.ingest(Cursor::new(source)).unwrap();
+        let manifest = upload
+            .manifest(elements_schema::V6Identity::new("manifest:session-bulk").unwrap())
+            .unwrap();
+        let handle = upload.finalize(&manifest).unwrap();
+
+        let output = replies_in(
+            &[
+                initialize_request(1),
+                request(2, method::OPEN, json!({"input": ""})),
+                request(
+                    3,
+                    canonical_method::SNAPSHOT_MIGRATE_BULK,
+                    json!({
+                        "session_id": "session-1",
+                        "revision": 1,
+                        "source_format": "v8_intent_jsonl",
+                        "artifact_handle": handle,
+                        "project_id": "project:session-bulk",
+                        "apply": true
+                    }),
+                ),
+            ],
+            root.path().to_path_buf(),
+        );
+        let reply = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap();
+        assert!(reply.error.is_none(), "{reply:?}");
+        assert_eq!(
+            reply.result.as_ref().unwrap()["data"]["evidence"]["migrated_item_count"],
+            1
+        );
+        assert!(
+            root.path()
+                .join(store_root.strip_prefix(root.path()).unwrap())
+                .join("intent/selected.json")
+                .exists()
+        );
     }
 
     #[test]

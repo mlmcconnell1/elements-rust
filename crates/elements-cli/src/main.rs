@@ -7873,14 +7873,10 @@ fn run_primary_snapshot(
                 .map_err(|error| invalid(&format!("invalid migration project ID: {error}")))?;
             if let Some(source_option) = &options.source {
                 let source = resolve_cli_path(source_option, cwd);
-                let source_bytes = fs::read(&source).map_err(|error| {
-                    MachineError::new(
-                        arch_app::ErrorKind::NotFound,
-                        format!("read migration source {}: {error}", source.display()),
-                        false,
-                    )
-                    .with_detail("path", source.display().to_string())
-                })?;
+                let source_bytes = arch_app::bounded_input::read_file(
+                    &source,
+                    arch_app::operation_registry::MAX_OPERATION_INPUT_BYTES,
+                )?;
                 let request = arch_app::chunked_snapshot_migration::MigrationRequest {
                     source_format: options.format.into(),
                     source_name: source.display().to_string(),

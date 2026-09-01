@@ -464,6 +464,16 @@ pub struct SnapshotSummary {
     pub source_input_count: u64,
 }
 
+/// One normalized structural row supplied to bounded snapshot publication.
+/// The callback-based publisher retains only the current chunk of these rows.
+#[derive(Clone, Debug)]
+pub struct StructuralSnapshotItem {
+    pub item: ChunkItem,
+    pub relationship_count: u64,
+    pub root_count: u64,
+    pub revision_count: u64,
+}
+
 /// Result of a successful candidate publication.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RefreshResult {
@@ -618,6 +628,169 @@ pub fn publish_structural_snapshot(
     manifest.root_witness = compute_snapshot_root_witness(&manifest)
         .map_err(|error| snapshot_internal(format!("compute structural snapshot root: {error}")))?;
     store.publish_snapshot_with_chunks(&manifest, &chunks, expected_root)
+}
+
+/// Publish normalized structural rows without retaining the complete row or
+/// content-chunk vectors. Rows must be strictly ordered by `item.order_key`.
+pub fn publish_structural_snapshot_stream(
+    store: &ChunkedSnapshotStore,
+    snapshot: &SnapshotSummary,
+    mut next: impl FnMut() -> Result<Option<StructuralSnapshotItem>, MachineError>,
+) -> Result<PublishedSnapshot, MachineError> {
+    let current = store.selected_manifest(SnapshotDatasetKind::Structure)?;
+    let expected_root = current.as_ref().map(|manifest| &manifest.root_witness);
+    if let Some(current) = current.as_ref()
+        && current.snapshot_id.as_str() == snapshot.snapshot_id
+        && current
+            .chunks
+            .iter()
+            .all(|reference| store.read_snapshot_chunk(current, reference).is_ok())
+    {
+        return Ok(PublishedSnapshot {
+            dataset: SnapshotDatasetKind::Structure,
+            manifest_id: current.manifest_id.clone(),
+            root_witness: current.root_witness.clone(),
+        });
+    }
+    let mut entries = Vec::new();
+    let mut references = Vec::new();
+    let mut counts = SnapshotCounts::default();
+    let mut previous_order_key = None::<String>;
+    let quotas = SnapshotQuotas::default();
+    loop {
+        let Some(row) = next()? else { break };
+        if previous_order_key
+            .as_ref()
+            .is_some_and(|previous| previous >= &row.item.order_key)
+        {
+            return Err(snapshot_invalid(
+                "streamed structural rows must be strictly ordered by order_key",
+            ));
+        }
+        previous_order_key = Some(row.item.order_key.clone());
+        let item_bytes = canonical_chunk_bytes(std::slice::from_ref(&row.item))
+            .map_err(|error| snapshot_internal(format!("encode structural item: {error}")))?;
+        let candidate_bytes = entries
+            .iter()
+            .map(|entry: &StructuralChunkEntry| &entry.item)
+            .collect::<Vec<_>>();
+        let candidate_byte_count = if entries.is_empty() {
+            item_bytes.len()
+        } else {
+            canonical_chunk_bytes(
+                &candidate_bytes
+                    .into_iter()
+                    .cloned()
+                    .chain(std::iter::once(row.item.clone()))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|error| snapshot_internal(format!("encode structural chunk: {error}")))?
+            .len()
+        };
+        let exceeds = entries.len() as u64 + 1 > quotas.max_chunk_items
+            || candidate_byte_count as u64 > quotas.max_chunk_bytes;
+        if exceeds && !entries.is_empty() {
+            let chunk = structural_chunk(&entries)?;
+            store.put_chunk(&chunk)?;
+            let ordinal = references.len() as u64;
+            references.push(chunk_reference(ordinal, &chunk));
+            counts.item_count += chunk.item_count;
+            counts.relationship_count += chunk.relationship_count;
+            counts.root_count += chunk.root_count;
+            counts.revision_count += chunk.revision_count;
+            counts.byte_count += chunk.byte_count;
+            entries.clear();
+        }
+        if item_bytes.len() as u64 > quotas.max_chunk_bytes {
+            return Err(snapshot_invalid(
+                "one structural record exceeds the chunk byte quota",
+            ));
+        }
+        entries.push(StructuralChunkEntry {
+            item: row.item,
+            relationship_count: row.relationship_count,
+            root_count: row.root_count,
+            revision_count: row.revision_count,
+        });
+    }
+    if !entries.is_empty() {
+        let chunk = structural_chunk(&entries)?;
+        store.put_chunk(&chunk)?;
+        let ordinal = references.len() as u64;
+        references.push(chunk_reference(ordinal, &chunk));
+        counts.item_count += chunk.item_count;
+        counts.relationship_count += chunk.relationship_count;
+        counts.root_count += chunk.root_count;
+        counts.revision_count += chunk.revision_count;
+        counts.byte_count += chunk.byte_count;
+    }
+    if references.is_empty() {
+        return Err(snapshot_invalid("structural snapshot contains no records"));
+    }
+    counts.chunk_count = references.len() as u64;
+    let snapshot_id = V6Identity::new(snapshot.snapshot_id.clone())
+        .map_err(|error| snapshot_invalid(format!("snapshot identity: {error}")))?;
+    let project_id = ProjectId::new(snapshot.project_id.clone())
+        .map_err(|error| snapshot_invalid(format!("project identity: {error}")))?;
+    let parent_snapshot = current.as_ref().map(|manifest| SnapshotParent {
+        snapshot_id: manifest.snapshot_id.clone(),
+        root_witness: manifest.root_witness.clone(),
+    });
+    let empty = snapshot_witness('0');
+    let mut manifest = SnapshotManifest {
+        schema_version: elements_schema::SNAPSHOT_MANIFEST_SCHEMA_VERSION.into(),
+        record_type: elements_schema::SNAPSHOT_MANIFEST_RECORD_TYPE.into(),
+        manifest_id: V6Identity::new(format!("manifest:structure:{}", snapshot.snapshot_id))
+            .map_err(|error| snapshot_invalid(format!("manifest identity: {error}")))?,
+        snapshot_id,
+        project_id,
+        dataset: SnapshotDatasetKind::Structure,
+        authority: SnapshotAuthority::ObservedStructure,
+        parent_snapshot,
+        root_witness: empty,
+        counts,
+        chunks: references,
+        provenance: SnapshotProvenance {
+            producer_id: V6Identity::new("elements.structural-index")
+                .expect("built-in producer identity is valid"),
+            producer_version: V6Identity::new(format!(
+                "elements-app/{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .expect("package version is a valid identity"),
+            created_at: V6Identity::new("content-addressed")
+                .expect("built-in timestamp identity is valid"),
+            input_witnesses: [
+                ("observation", snapshot.observation_content_witness.clone()),
+                ("registry", snapshot.registry_content_witness.clone()),
+                ("scaffold", snapshot.scaffold_content_witness.clone()),
+                ("source", snapshot.source_content_witness.clone()),
+            ]
+            .into_iter()
+            .map(|(name, value)| {
+                ContentWitness::new(value)
+                    .map(|witness| (name.to_owned(), witness))
+                    .map_err(|error| snapshot_invalid(format!("{name} witness: {error}")))
+            })
+            .collect::<Result<_, _>>()?,
+        },
+        compatibility: SnapshotCompatibility {
+            reader_schema_version: elements_schema::SNAPSHOT_MANIFEST_SCHEMA_VERSION.into(),
+            export_formats: vec![
+                "elements.graph-jsonl/2".into(),
+                "elements.scaffold-jsonl/1".into(),
+            ],
+            features: vec![
+                "cross-chunk-relationships".into(),
+                "structural-index".into(),
+            ],
+        },
+        quotas,
+        extensions: BTreeMap::new(),
+    };
+    manifest.root_witness = compute_snapshot_root_witness(&manifest)
+        .map_err(|error| snapshot_internal(format!("compute structural snapshot root: {error}")))?;
+    store.publish_snapshot(&manifest, expected_root)
 }
 
 #[derive(Clone, Debug)]
@@ -5075,5 +5248,33 @@ mod tests {
                 .unwrap(),
             selected
         );
+    }
+
+    #[test]
+    fn structural_stream_publishes_without_a_complete_chunk_vector() {
+        let root = tempdir().unwrap();
+        let store = ChunkedSnapshotStore::open(root.path().join("snapshots")).unwrap();
+        let input = input("stream");
+        let snapshot = StructuralCache::open(root.path().join("cache.sqlite3"))
+            .unwrap()
+            .refresh(&input)
+            .unwrap()
+            .snapshot;
+        let entries = structural_chunk_entries(&input.scaffold_records, &[]).unwrap();
+        let mut entries = entries.into_iter();
+        let published = publish_structural_snapshot_stream(&store, &snapshot, || {
+            Ok(entries.next().map(|entry| StructuralSnapshotItem {
+                item: entry.item,
+                relationship_count: entry.relationship_count,
+                root_count: entry.root_count,
+                revision_count: entry.revision_count,
+            }))
+        })
+        .unwrap();
+        let manifest = store
+            .read_manifest(SnapshotDatasetKind::Structure, &published.manifest_id)
+            .unwrap();
+        assert_eq!(manifest.counts.item_count, 1);
+        assert_eq!(manifest.chunks.len(), 1);
     }
 }

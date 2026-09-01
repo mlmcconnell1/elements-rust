@@ -25,6 +25,11 @@ elr snapshot migrate --bulk-handle HANDLE.json --format v8-intent --project-id I
 elr snapshot export --format v8-intent
 ```
 
+The session route `snapshot.migrate.bulk` accepts the same path-free handle,
+format, project, revision, and apply fields. It resolves the artifact store
+under the repository opened by `session/open`, so source bytes do not cross a
+session frame.
+
 For sources larger than the CLI/session inline bound, a finalized bulk artifact
 handle is the bounded ingress. `plan_bulk` and `apply_bulk` open the handle only
 through the repository-authorized `BulkArtifactStore`, validate its immutable
@@ -38,12 +43,14 @@ streams a regular source file through the upload chunker, applies the supplied
 artifact/chunk/line quotas, and emits only the small handle metadata. A failed
 upload leaves an inspectable staged upload; no cleanup or selection is implicit.
 
-After parsing, the current migration publisher still retains decoded records and
-the candidate publication chunk set in memory. Their aggregate working set
-therefore still scales with the logical dataset size; per-chunk quotas do not
-bound that total. Iterator-based parsing and publication remain unfinished
-scope for `j4a1.13` and can be added later without changing the handle or
-stale-witness contract.
+Bulk apply performs one bounded validation pass into a disk-backed staging
+table, then reads those normalized rows in order while installing immutable
+content chunks one at a time. The migration plan retains only source metadata;
+the staged rows and current publication chunk are bounded working sets, while
+the manifest retains only chunk references. Bulk evidence hashes the canonical
+export through a bounded writer as well. Inline migration keeps its existing
+in-memory compatibility path and remains capped by the CLI/session operation
+input limit.
 
 Supported sources are legacy intent JSONL (supported `elements.intent` schema
 versions), v8 intent-element JSONL, scaffold JSONL, and semantic observation

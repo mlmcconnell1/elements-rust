@@ -548,6 +548,142 @@ impl ChunkedIntentStore {
         Ok(published)
     }
 
+    /// Publishes an intent source supplied by a bounded callback.
+    ///
+    /// The callback must yield elements in `intent_order_key` order. Only the
+    /// current content chunk is retained while immutable chunks are installed;
+    /// the manifest keeps the small reference list required to describe the
+    /// logical snapshot. The index and deep cross-chunk checks run before the
+    /// selected-manifest CAS, so rejected candidates never become visible.
+    pub fn publish_source_stream(
+        &self,
+        draft: &IntentSnapshotDraft,
+        mut next: impl FnMut() -> Result<Option<V8IntentElement>, MachineError>,
+        expected_root: Option<&elements_schema::ContentWitness>,
+    ) -> Result<crate::chunked_snapshot_store::PublishedSnapshot, MachineError> {
+        if draft.source.source_id.as_str().trim().is_empty() {
+            return Err(invalid("intent source identity must not be empty"));
+        }
+        if let Some(existing) = self
+            .selected_source()?
+            .filter(|source| source.manifest.manifest_id == draft.manifest_id)
+        {
+            return Ok(crate::chunked_snapshot_store::PublishedSnapshot {
+                dataset: SnapshotDatasetKind::Intent,
+                manifest_id: existing.manifest.manifest_id,
+                root_witness: existing.manifest.root_witness,
+            });
+        }
+        let mut current = Vec::<(String, ChunkItem)>::new();
+        let mut references = Vec::new();
+        let mut counts = SnapshotCounts::default();
+        let mut previous_key = None::<String>;
+        loop {
+            let Some(element) = next()? else { break };
+            let validation = validate_v8_intent_element(&element);
+            if let Some(issue) = validation.issues.first() {
+                return Err(invalid(issue.to_string()));
+            }
+            let value = serde_json::to_value(&element)
+                .map_err(|error| internal(format!("encode intent element: {error}")))?;
+            let key = intent_order_key(&element, &value)?;
+            if previous_key
+                .as_ref()
+                .is_some_and(|previous| previous >= &key)
+            {
+                return Err(invalid(
+                    "streamed intent elements must be strictly ordered by intent_order_key",
+                ));
+            }
+            previous_key = Some(key.clone());
+            let item = ChunkItem {
+                order_key: key.clone(),
+                value,
+            };
+            let mut candidate = current
+                .iter()
+                .map(|(_, item)| item.clone())
+                .collect::<Vec<_>>();
+            candidate.push(item.clone());
+            let candidate_bytes = elements_schema::canonical_chunk_bytes(&candidate)
+                .map_err(|error| internal(format!("encode intent chunk: {error}")))?;
+            let exceeds = candidate.len() as u64 > draft.quotas.max_chunk_items
+                || candidate_bytes.len() as u64 > draft.quotas.max_chunk_bytes;
+            if exceeds && !current.is_empty() {
+                let items = current.drain(..).map(|(_, item)| item).collect();
+                let chunk = build_chunk(&draft.manifest_id, references.len() as u64, items)?;
+                references.push(chunk_reference(references.len() as u64, &chunk));
+                self.chunks.put_chunk(&chunk)?;
+                add_chunk_totals(&mut counts, &chunk);
+            }
+            if 1 > draft.quotas.max_chunk_items
+                || elements_schema::canonical_chunk_bytes(std::slice::from_ref(&item))
+                    .map_err(|error| internal(format!("encode intent chunk: {error}")))?
+                    .len() as u64
+                    > draft.quotas.max_chunk_bytes
+            {
+                return Err(invalid(
+                    "one intent element exceeds the configured chunk quota",
+                ));
+            }
+            current.push((key, item));
+        }
+        if !current.is_empty() {
+            let items = current.drain(..).map(|(_, item)| item).collect();
+            let chunk = build_chunk(&draft.manifest_id, references.len() as u64, items)?;
+            references.push(chunk_reference(references.len() as u64, &chunk));
+            self.chunks.put_chunk(&chunk)?;
+            add_chunk_totals(&mut counts, &chunk);
+        }
+        if counts.item_count == 0 {
+            return Err(invalid("an indexed intent source must contain an element"));
+        }
+        counts.chunk_count = references.len() as u64;
+        let mut extensions = BTreeMap::new();
+        extensions.insert(
+            SOURCE_EXTENSION.into(),
+            serde_json::to_value(StoredSourceMetadata {
+                source_id: draft.source.source_id.clone(),
+                kind: draft.source.kind,
+                precedence: draft.source.precedence,
+                version: draft.source.version.clone(),
+                lifecycle: draft.source.lifecycle,
+                scope: draft.source.scope.clone(),
+            })
+            .map_err(|error| internal(format!("encode intent source metadata: {error}")))?,
+        );
+        let mut manifest = SnapshotManifest {
+            schema_version: elements_schema::SNAPSHOT_MANIFEST_SCHEMA_VERSION.into(),
+            record_type: elements_schema::SNAPSHOT_MANIFEST_RECORD_TYPE.into(),
+            manifest_id: draft.manifest_id.clone(),
+            snapshot_id: draft.snapshot_id.clone(),
+            project_id: draft.project_id.clone(),
+            dataset: SnapshotDatasetKind::Intent,
+            authority: SnapshotAuthority::DeclaredIntent,
+            parent_snapshot: draft.parent_snapshot.clone(),
+            root_witness: witness_placeholder(),
+            counts,
+            chunks: references,
+            provenance: SnapshotProvenance {
+                producer_id: draft.producer_id.clone(),
+                producer_version: draft.producer_version.clone(),
+                created_at: draft.created_at.clone(),
+                input_witnesses: draft.input_witnesses.clone(),
+            },
+            compatibility: draft.compatibility.clone(),
+            quotas: draft.quotas,
+            extensions,
+        };
+        manifest.root_witness = compute_snapshot_root_witness(&manifest)
+            .map_err(|error| internal(format!("compute intent snapshot witness: {error}")))?;
+        self.ensure_index(&manifest)?;
+        let validation = self.validate_snapshot(&manifest)?;
+        if validation.has_errors() {
+            return Err(validation_error_for_publish(&validation));
+        }
+        self.chunks.publish_snapshot(&manifest, expected_root)
+    }
+
     /// Audits the selected intent snapshot without materializing its values.
     /// Chunks are verified and decoded one at a time; cross-chunk identity and
     /// containment checks use the persistent `SQLite` index.
@@ -1913,6 +2049,16 @@ fn chunk_reference(ordinal: u64, chunk: &ContentChunk) -> ChunkReference {
         revision_count: chunk.revision_count,
         byte_count: chunk.byte_count,
     }
+}
+
+fn add_chunk_totals(counts: &mut SnapshotCounts, chunk: &ContentChunk) {
+    counts.item_count = counts.item_count.saturating_add(chunk.item_count);
+    counts.relationship_count = counts
+        .relationship_count
+        .saturating_add(chunk.relationship_count);
+    counts.root_count = counts.root_count.saturating_add(chunk.root_count);
+    counts.revision_count = counts.revision_count.saturating_add(chunk.revision_count);
+    counts.byte_count = counts.byte_count.saturating_add(chunk.byte_count);
 }
 
 pub(crate) fn intent_order_key(

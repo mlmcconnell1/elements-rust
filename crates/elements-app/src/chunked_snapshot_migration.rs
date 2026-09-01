@@ -22,6 +22,7 @@ use elements_schema::{
     V6_SEMANTIC_GRAPH_SCHEMA_VERSION, V6Identity, V8_INTENT_ELEMENT_SCHEMA_VERSION,
     V8IntentElement, V8Selector, WorkingIntentLifecycle, validate_v8_intent_element,
 };
+use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -31,7 +32,10 @@ use crate::{
     bulk_artifact::BulkArtifactStore,
     chunked_intent_store::{ChunkedIntentStore, IntentSnapshotDraft},
     chunked_snapshot_store::{ChunkedSnapshotStore, PublishedSnapshot},
-    structural_cache::{SnapshotSummary, publish_structural_snapshot},
+    structural_cache::{
+        SnapshotSummary, StructuralSnapshotItem, publish_structural_snapshot,
+        publish_structural_snapshot_stream,
+    },
 };
 use elements_schema::BulkArtifactHandle;
 
@@ -82,6 +86,372 @@ pub struct MigrationPlan {
     scaffold_records: Vec<Record>,
     #[serde(skip_serializing)]
     observation_records: Vec<elements_schema::V6Record>,
+}
+
+/// Metadata produced by a streaming source validation pass.
+#[derive(Clone, Debug, Default)]
+struct SourceSummary {
+    schema_versions: Vec<String>,
+    item_count: u64,
+}
+
+enum ScannedRecord {
+    Intent {
+        element: V8IntentElement,
+    },
+    Scaffold {
+        ordinal: u64,
+        record: Record,
+    },
+    Observation {
+        ordinal: u64,
+        record: elements_schema::V6Record,
+    },
+}
+
+/// Disk-backed normalized rows used only while applying one bulk migration.
+/// The source handle remains the immutable authority; this table is a
+/// rebuildable ordering/validation workspace and contains no selection state.
+struct BulkMigrationStage {
+    connection: Connection,
+    stage_id: String,
+}
+
+struct ExportSummary {
+    witness: ContentWitness,
+    byte_count: u64,
+}
+
+struct ExportHasher {
+    digest: Sha256,
+    byte_count: u64,
+}
+
+impl ExportHasher {
+    fn new() -> Self {
+        let mut digest = Sha256::new();
+        digest.update(MIGRATION_EXPORT_WITNESS_DOMAIN);
+        Self {
+            digest,
+            byte_count: 0,
+        }
+    }
+
+    fn finish(self) -> ExportSummary {
+        ExportSummary {
+            witness: ContentWitness::new(format!("sha256:{:x}", self.digest.finalize()))
+                .expect("SHA-256 witness has the required shape"),
+            byte_count: self.byte_count,
+        }
+    }
+}
+
+impl Write for ExportHasher {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.digest.update(bytes);
+        self.byte_count = self.byte_count.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const BULK_STAGE_SCHEMA: &str = "elements.bulk-migration-stage/1.0";
+
+impl BulkMigrationStage {
+    fn open(root: &Path, stage_id: &V6Identity) -> Result<Self, MachineError> {
+        fs::create_dir_all(root)
+            .map_err(|error| io_error("create bulk migration stage", root, &error))?;
+        let path = root.join(".bulk-migration.sqlite3");
+        let connection = Connection::open(&path).map_err(|error| {
+            io_error("open bulk migration stage", &path, &io::Error::other(error))
+        })?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS bulk_migration_rows(
+                    stage_id TEXT NOT NULL,
+                    stream TEXT NOT NULL,
+                    source_ordinal INTEGER NOT NULL,
+                    order_key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY(stage_id, order_key)
+                );
+                CREATE INDEX IF NOT EXISTS bulk_migration_order
+                    ON bulk_migration_rows(stage_id, order_key);",
+            )
+            .map_err(|error| internal(format!("initialize {BULK_STAGE_SCHEMA}: {error}")))?;
+        Ok(Self {
+            connection,
+            stage_id: stage_id.to_string(),
+        })
+    }
+
+    fn populate(
+        &mut self,
+        format: SnapshotMigrationSourceFormat,
+        reader: impl Read,
+    ) -> Result<SourceSummary, MachineError> {
+        let transaction = self.connection.transaction().map_err(sql_error)?;
+        transaction
+            .execute(
+                "DELETE FROM bulk_migration_rows WHERE stage_id = ?1",
+                params![self.stage_id],
+            )
+            .map_err(sql_error)?;
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO bulk_migration_rows(stage_id, stream, source_ordinal, order_key, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(sql_error)?;
+        let summary = scan_source(format, reader, |record| {
+            let (stream, ordinal, order_key, value) = match record {
+                ScannedRecord::Intent { element } => {
+                    let value = serde_json::to_value(&element).map_err(|error| {
+                        internal(format!("encode staged intent element: {error}"))
+                    })?;
+                    let order_key =
+                        crate::chunked_intent_store::intent_order_key(&element, &value)?;
+                    ("intent", 0, order_key, value)
+                }
+                ScannedRecord::Scaffold { ordinal, record } => {
+                    let value = serde_json::to_value(&record).map_err(|error| {
+                        internal(format!("encode staged scaffold record: {error}"))
+                    })?;
+                    let record_id = value.get("id").and_then(Value::as_str).unwrap_or("unknown");
+                    ("scaffold", ordinal, format!("scaffold:{record_id}"), value)
+                }
+                ScannedRecord::Observation { ordinal, record } => {
+                    let value = serde_json::to_value(&record).map_err(|error| {
+                        internal(format!("encode staged observation record: {error}"))
+                    })?;
+                    let revision = record.revision_id().unwrap_or("");
+                    (
+                        "semantic",
+                        ordinal,
+                        format!("semantic:{}:{revision}", record.record_id()),
+                        value,
+                    )
+                }
+            };
+            let value = serde_json::to_string(&value)
+                .map_err(|error| internal(format!("encode staged migration row: {error}")))?;
+            insert
+                .execute(params![
+                    self.stage_id,
+                    stream,
+                    i64::try_from(ordinal)
+                        .map_err(|_| invalid("bulk source ordinal exceeds SQLite range"))?,
+                    order_key,
+                    value
+                ])
+                .map_err(|error| {
+                    if let rusqlite::Error::SqliteFailure(_, _) = error {
+                        conflict("bulk migration source contains a duplicate order key")
+                    } else {
+                        sql_error(error)
+                    }
+                })?;
+            Ok(())
+        })?;
+        drop(insert);
+        transaction.commit().map_err(sql_error)?;
+        Ok(summary)
+    }
+
+    fn clear(&self) -> Result<(), MachineError> {
+        self.connection
+            .execute(
+                "DELETE FROM bulk_migration_rows WHERE stage_id = ?1",
+                params![self.stage_id],
+            )
+            .map_err(sql_error)?;
+        Ok(())
+    }
+
+    fn export_summary(
+        &self,
+        format: SnapshotMigrationSourceFormat,
+    ) -> Result<ExportSummary, MachineError> {
+        let (stream, order) = match format {
+            SnapshotMigrationSourceFormat::IntentJsonl
+            | SnapshotMigrationSourceFormat::V8IntentJsonl => ("intent", "order_key"),
+            SnapshotMigrationSourceFormat::ScaffoldJsonl => ("scaffold", "source_ordinal"),
+            SnapshotMigrationSourceFormat::ObservationJsonl => ("semantic", "source_ordinal"),
+        };
+        let query = format!(
+            "SELECT value FROM bulk_migration_rows WHERE stage_id = ?1 AND stream = ?2 ORDER BY {order}, order_key"
+        );
+        let mut statement = self.connection.prepare(&query).map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![self.stage_id, stream])
+            .map_err(sql_error)?;
+        let mut output = ExportHasher::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let value: String = row.get(0).map_err(sql_error)?;
+            let value: Value = serde_json::from_str(&value)
+                .map_err(|error| invalid(format!("decode staged export row: {error}")))?;
+            serde_json::to_writer(&mut output, &value)
+                .map_err(|error| internal(format!("encode staged migration export: {error}")))?;
+            output.write_all(b"\n").map_err(|error| {
+                io_error(
+                    "write staged migration export",
+                    Path::new("<stage>"),
+                    &error,
+                )
+            })?;
+        }
+        Ok(output.finish())
+    }
+
+    fn publish_intent(
+        &self,
+        root: &Path,
+        plan: &MigrationPlan,
+    ) -> Result<(PublishedSnapshot, ExportSummary), MachineError> {
+        let store = ChunkedIntentStore::open(root)?;
+        let source = IntentViewSource {
+            source_id: identity(format!(
+                "source:migration:{}",
+                short_digest(&plan.source_content_witness)
+            ))?,
+            kind: IntentViewSourceKind::Imported,
+            precedence: 0,
+            version: None,
+            lifecycle: None,
+            elements: Vec::new(),
+            scope: IntentScope::default(),
+        };
+        let draft = IntentSnapshotDraft {
+            manifest_id: plan.target_manifest_id.clone(),
+            snapshot_id: plan.target_snapshot_id.clone(),
+            project_id: plan.project_id.clone(),
+            source,
+            parent_snapshot: selected_parent(root, SnapshotDatasetKind::Intent)?,
+            producer_id: identity("elements.snapshot-migration")?,
+            producer_version: identity(format!("elements-app/{}", env!("CARGO_PKG_VERSION")))?,
+            created_at: identity("migration")?,
+            input_witnesses: BTreeMap::from([(
+                "source".into(),
+                plan.source_content_witness.clone(),
+            )]),
+            compatibility: SnapshotCompatibility {
+                reader_schema_version: elements_schema::SNAPSHOT_MANIFEST_SCHEMA_VERSION.into(),
+                export_formats: vec!["elements.intent-element/8.0-jsonl".into()],
+                features: vec!["legacy-source-witness-extension".into()],
+            },
+            quotas: SnapshotQuotas::default(),
+        };
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT value FROM bulk_migration_rows WHERE stage_id = ?1 AND stream = 'intent' ORDER BY order_key",
+            )
+            .map_err(sql_error)?;
+        let mut rows = statement.query(params![self.stage_id]).map_err(sql_error)?;
+        let export = self.export_summary(plan.source_format)?;
+        let published = store.publish_source_stream(
+            &draft,
+            || {
+                let Some(row) = rows.next().map_err(sql_error)? else {
+                    return Ok(None);
+                };
+                let value: String = row.get(0).map_err(sql_error)?;
+                let value = serde_json::from_str(&value)
+                    .map_err(|error| invalid(format!("decode staged intent element: {error}")))?;
+                Ok(Some(value))
+            },
+            parent_root(root, SnapshotDatasetKind::Intent)?.as_ref(),
+        )?;
+        drop(rows);
+        drop(statement);
+        self.clear()?;
+        Ok((published, export))
+    }
+
+    fn publish_structure(
+        &self,
+        root: &Path,
+        plan: &MigrationPlan,
+    ) -> Result<(PublishedSnapshot, ExportSummary), MachineError> {
+        let store = ChunkedSnapshotStore::open(root)?;
+        let summary = structural_summary(plan);
+        let export = self.export_summary(plan.source_format)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT source_ordinal, order_key, stream, value,
+                    CASE WHEN stream = 'scaffold'
+                        AND json_extract(value, '$.record_type') = 'element'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM bulk_migration_rows AS parent
+                            WHERE parent.stage_id = ?1
+                              AND parent.stream = 'scaffold'
+                              AND json_extract(parent.value, '$.record_type') = 'containment'
+                              AND json_extract(parent.value, '$.is_primary') = 1
+                              AND json_extract(parent.value, '$.child') = json_extract(value, '$.id')
+                        ) THEN 1 ELSE 0 END AS is_root
+                 FROM bulk_migration_rows
+                 WHERE stage_id = ?1
+                 ORDER BY order_key",
+            )
+            .map_err(sql_error)?;
+        let mut rows = statement.query(params![self.stage_id]).map_err(sql_error)?;
+        let published = publish_structural_snapshot_stream(&store, &summary, || {
+            let Some(row) = rows.next().map_err(sql_error)? else {
+                return Ok(None);
+            };
+            let ordinal: i64 = row.get(0).map_err(sql_error)?;
+            let order_key: String = row.get(1).map_err(sql_error)?;
+            let stream: String = row.get(2).map_err(sql_error)?;
+            let value: String = row.get(3).map_err(sql_error)?;
+            let is_root: bool = row.get::<_, i64>(4).map_err(sql_error)? != 0;
+            let raw: Value = serde_json::from_str(&value)
+                .map_err(|error| invalid(format!("decode staged structural row: {error}")))?;
+            let (record, relationship_count, root_count, revision_count) = if stream == "scaffold" {
+                let record: Record = serde_json::from_value(raw.clone())
+                    .map_err(|error| invalid(format!("decode staged scaffold row: {error}")))?;
+                (
+                    serde_json::json!({"export_ordinal": ordinal, "record": raw, "stream": "scaffold"}),
+                    u64::from(matches!(
+                        record,
+                        Record::Containment(_) | Record::Dependency(_)
+                    )),
+                    u64::from(is_root),
+                    0,
+                )
+            } else {
+                let record: elements_schema::V6Record = serde_json::from_value(raw.clone())
+                    .map_err(|error| invalid(format!("decode staged observation row: {error}")))?;
+                (
+                    serde_json::json!({"export_ordinal": ordinal, "record": raw, "stream": "semantic"}),
+                    u64::from(matches!(
+                        record,
+                        elements_schema::V6Record::ObservedRelationship(_)
+                    )),
+                    0,
+                    1,
+                )
+            };
+            Ok(Some(StructuralSnapshotItem {
+                item: elements_schema::ChunkItem {
+                    order_key,
+                    value: record,
+                },
+                relationship_count,
+                root_count,
+                revision_count,
+            }))
+        })?;
+        self.clear()?;
+        Ok((published, export))
+    }
+}
+
+fn sql_error(error: rusqlite::Error) -> MachineError {
+    internal(format!("bulk migration stage SQLite error: {error}"))
 }
 
 /// The result returned by an applied migration.
@@ -172,7 +542,7 @@ pub fn plan_bulk(request: &BulkMigrationRequest<'_>) -> Result<MigrationPlan, Ma
         .artifact_store
         .open_artifact(request.artifact_handle)?;
     let mut hashing = MigrationHashingReader::new(&mut source);
-    let parsed = parse_source_reader(request.source_format, &mut hashing)?;
+    let summary = scan_source(request.source_format, &mut hashing, |_| Ok(()))?;
     if hashing.byte_count != manifest.byte_count {
         return Err(conflict(
             "bulk artifact byte count changed during migration",
@@ -180,13 +550,13 @@ pub fn plan_bulk(request: &BulkMigrationRequest<'_>) -> Result<MigrationPlan, Ma
     }
     let source_byte_count = hashing.byte_count;
     let source_content_witness = hashing.finish();
-    build_plan(
+    build_plan_from_summary(
         request.source_format,
         &request.source_name,
         request.project_id.clone(),
         source_content_witness,
         source_byte_count,
-        parsed,
+        summary,
     )
 }
 
@@ -198,7 +568,33 @@ fn build_plan(
     source_byte_count: u64,
     parsed: ParsedSource,
 ) -> Result<MigrationPlan, MachineError> {
-    let source_schema_versions = parsed.schema_versions;
+    let summary = SourceSummary {
+        schema_versions: parsed.schema_versions,
+        item_count: parsed.item_count,
+    };
+    let mut plan = build_plan_from_summary(
+        source_format,
+        source_name,
+        project_id,
+        source_content_witness,
+        source_byte_count,
+        summary,
+    )?;
+    plan.intent_elements = parsed.intent_elements;
+    plan.scaffold_records = parsed.scaffold_records;
+    plan.observation_records = parsed.observation_records;
+    Ok(plan)
+}
+
+fn build_plan_from_summary(
+    source_format: SnapshotMigrationSourceFormat,
+    source_name: &str,
+    project_id: ProjectId,
+    source_content_witness: ContentWitness,
+    source_byte_count: u64,
+    summary: SourceSummary,
+) -> Result<MigrationPlan, MachineError> {
+    let source_schema_versions = summary.schema_versions;
     let digest = migration_digest(&source_content_witness, &project_id, source_format);
     let dataset = source_format.dataset();
     let target_snapshot_id = identity(format!("snapshot:{}:{digest}", dataset_name(dataset)))?;
@@ -216,10 +612,10 @@ fn build_plan(
         dataset,
         target_manifest_id,
         target_snapshot_id,
-        migrated_item_count: parsed.item_count,
-        intent_elements: parsed.intent_elements,
-        scaffold_records: parsed.scaffold_records,
-        observation_records: parsed.observation_records,
+        migrated_item_count: summary.item_count,
+        intent_elements: Vec::new(),
+        scaffold_records: Vec::new(),
+        observation_records: Vec::new(),
     })
 }
 
@@ -260,6 +656,12 @@ pub fn apply_bulk(
     artifact_store: &BulkArtifactStore,
     artifact_handle: &BulkArtifactHandle,
 ) -> Result<MigrationResult, MachineError> {
+    if plan.schema_version != elements_schema::SNAPSHOT_MIGRATION_SCHEMA_VERSION {
+        return Err(unsupported(
+            "migration plan schema version",
+            &plan.schema_version,
+        ));
+    }
     let manifest = artifact_store.read_manifest(artifact_handle)?;
     if manifest.encoding != elements_schema::BULK_ARTIFACT_NDJSON_ENCODING {
         return Err(unsupported(
@@ -267,15 +669,12 @@ pub fn apply_bulk(
             &manifest.encoding,
         ));
     }
+    let root = store_root.as_ref();
+    fs::create_dir_all(root).map_err(|error| io_error("create migration store", root, &error))?;
+    let mut stage = BulkMigrationStage::open(root, &plan.migration_id)?;
     let mut source = artifact_store.open_artifact(artifact_handle)?;
     let mut hashing = MigrationHashingReader::new(&mut source);
-    io::copy(&mut hashing, &mut io::sink()).map_err(|error| {
-        io_error(
-            "read bulk migration source",
-            Path::new("<bulk-artifact>"),
-            &error,
-        )
-    })?;
+    let summary = stage.populate(plan.source_format, &mut hashing)?;
     if hashing.byte_count != manifest.byte_count {
         return Err(conflict(
             "bulk artifact byte count changed during migration",
@@ -284,6 +683,8 @@ pub fn apply_bulk(
     let actual_witness = hashing.finish();
     if actual_witness != plan.source_content_witness
         || manifest.byte_count != plan.source_byte_count
+        || summary.item_count != plan.migrated_item_count
+        || summary.schema_versions != plan.source_schema_versions
     {
         return Err(stale("bulk migration artifact changed after planning")
             .with_detail(
@@ -292,7 +693,11 @@ pub fn apply_bulk(
             )
             .with_detail("actual_source_witness", actual_witness.to_string()));
     }
-    apply_verified(store_root, plan)
+    let (published, export) = match plan.dataset {
+        SnapshotDatasetKind::Intent => stage.publish_intent(root, &plan)?,
+        SnapshotDatasetKind::Structure => stage.publish_structure(root, &plan)?,
+    };
+    finish_verified(root, plan, published, export)
 }
 
 fn apply_verified(
@@ -311,12 +716,25 @@ fn apply_verified(
         SnapshotDatasetKind::Intent => apply_intent(root, &plan)?,
         SnapshotDatasetKind::Structure => apply_structure(root, &plan)?,
     };
+    let store = ChunkedSnapshotStore::open(root)?;
+    let manifest = store.read_manifest(plan.dataset, &published.manifest_id)?;
+    let export_bytes = export_manifest(&store, &manifest, plan.source_format)?;
+    let export = ExportSummary {
+        witness: export_witness(&export_bytes),
+        byte_count: export_bytes.len() as u64,
+    };
+    finish_verified(root, plan, published, export)
+}
+
+fn finish_verified(
+    root: &Path,
+    plan: MigrationPlan,
+    published: PublishedSnapshot,
+    export: ExportSummary,
+) -> Result<MigrationResult, MachineError> {
     // Publication returns the exact immutable manifest that won the CAS. Do
     // not export through the mutable selection record here: another writer
     // may select a different snapshot before evidence is appended.
-    let store = ChunkedSnapshotStore::open(root)?;
-    let manifest = store.read_manifest(plan.dataset, &published.manifest_id)?;
-    let export = export_manifest(&store, &manifest, plan.source_format)?;
     let evidence = SnapshotMigrationEvidence {
         schema_version: elements_schema::SNAPSHOT_MIGRATION_SCHEMA_VERSION.into(),
         record_type: elements_schema::SNAPSHOT_MIGRATION_RECORD_TYPE.into(),
@@ -330,8 +748,8 @@ fn apply_verified(
         target_snapshot_id: plan.target_snapshot_id.clone(),
         target_root_witness: published.root_witness.clone(),
         target_export_format: plan.source_format.export_format().into(),
-        target_export_witness: export_witness(&export),
-        target_export_byte_count: export.len() as u64,
+        target_export_witness: export.witness,
+        target_export_byte_count: export.byte_count,
         migrated_item_count: plan.migrated_item_count,
     };
     append_evidence(root, &evidence)?;
@@ -489,12 +907,181 @@ fn parse_source_reader(
     format: SnapshotMigrationSourceFormat,
     reader: impl Read,
 ) -> Result<ParsedSource, MachineError> {
-    match format {
-        SnapshotMigrationSourceFormat::IntentJsonl
-        | SnapshotMigrationSourceFormat::V8IntentJsonl => parse_intent(format, reader),
-        SnapshotMigrationSourceFormat::ScaffoldJsonl => parse_scaffold(reader),
-        SnapshotMigrationSourceFormat::ObservationJsonl => parse_observations(reader),
+    let mut parsed = ParsedSource {
+        schema_versions: Vec::new(),
+        item_count: 0,
+        intent_elements: Vec::new(),
+        scaffold_records: Vec::new(),
+        observation_records: Vec::new(),
+    };
+    let summary = scan_source(format, reader, |record| {
+        match record {
+            ScannedRecord::Intent { element } => parsed.intent_elements.push(element),
+            ScannedRecord::Scaffold { record, .. } => parsed.scaffold_records.push(record),
+            ScannedRecord::Observation { record, .. } => parsed.observation_records.push(record),
+        }
+        Ok(())
+    })?;
+    parsed.schema_versions = summary.schema_versions;
+    parsed.item_count = summary.item_count;
+    Ok(parsed)
+}
+
+fn scan_source(
+    format: SnapshotMigrationSourceFormat,
+    reader: impl Read,
+    mut visit: impl FnMut(ScannedRecord) -> Result<(), MachineError>,
+) -> Result<SourceSummary, MachineError> {
+    let mut versions = BTreeSet::new();
+    let mut item_count = 0_u64;
+    let mut source_ordinal = 0_u64;
+    for (line_number, line) in BufReader::new(reader).split(b'\n').enumerate() {
+        let line =
+            line.map_err(|error| io_error("read migration source", Path::new("<source>"), &error))?;
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if format == SnapshotMigrationSourceFormat::ScaffoldJsonl {
+            let text = std::str::from_utf8(&line).map_err(|error| {
+                invalid(format!(
+                    "scaffold line {} is not UTF-8: {error}",
+                    line_number + 1
+                ))
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            let record = serde_json::from_str::<Record>(text).map_err(|error| {
+                invalid(format!(
+                    "decode scaffold migration line {}: {error}",
+                    line_number + 1
+                ))
+            })?;
+            if let Some(issue) = record
+                .validate()
+                .issues
+                .into_iter()
+                .find(|issue| issue.severity == elements_schema::Severity::Error)
+            {
+                return Err(invalid(format!(
+                    "scaffold line {}: {issue}",
+                    line_number + 1
+                )));
+            }
+            visit(ScannedRecord::Scaffold {
+                ordinal: source_ordinal,
+                record,
+            })?;
+        } else if format == SnapshotMigrationSourceFormat::ObservationJsonl {
+            let text = std::str::from_utf8(&line).map_err(|error| {
+                invalid(format!(
+                    "observation line {} is not UTF-8: {error}",
+                    line_number + 1
+                ))
+            })?;
+            let record = elements_schema::decode_v6_record(text).map_err(|error| {
+                invalid(format!(
+                    "decode observation migration line {}: {error}",
+                    line_number + 1
+                ))
+            })?;
+            visit(ScannedRecord::Observation {
+                ordinal: source_ordinal,
+                record,
+            })?;
+        } else {
+            let value: Value = serde_json::from_slice(&line).map_err(|error| {
+                invalid(format!(
+                    "intent migration line {} is invalid JSON: {error}",
+                    line_number + 1
+                ))
+            })?;
+            let schema = value
+                .get("schema_version")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "intent migration line {} has no schema_version",
+                        line_number + 1
+                    ))
+                })?
+                .to_owned();
+            if !format.schema_versions().contains(&schema.as_str()) {
+                return Err(unsupported("intent source schema version", &schema)
+                    .with_detail("line", (line_number + 1).to_string()));
+            }
+            let element = decode_intent_value(format, value, line_number + 1)?;
+            visit(ScannedRecord::Intent { element })?;
+            versions.insert(schema);
+        }
+        item_count = item_count.saturating_add(1);
+        source_ordinal = source_ordinal.saturating_add(1);
     }
+    if item_count == 0 {
+        return Err(invalid(match format {
+            SnapshotMigrationSourceFormat::IntentJsonl
+            | SnapshotMigrationSourceFormat::V8IntentJsonl => {
+                "intent migration contains no records"
+            }
+            SnapshotMigrationSourceFormat::ScaffoldJsonl => {
+                "scaffold migration contains no records"
+            }
+            SnapshotMigrationSourceFormat::ObservationJsonl => {
+                "observation migration contains no records"
+            }
+        }));
+    }
+    if format == SnapshotMigrationSourceFormat::ScaffoldJsonl {
+        versions.insert("elements.scaffold/8.0".into());
+    } else if format == SnapshotMigrationSourceFormat::ObservationJsonl {
+        versions.insert(V6_SEMANTIC_GRAPH_SCHEMA_VERSION.into());
+    }
+    Ok(SourceSummary {
+        schema_versions: versions.into_iter().collect(),
+        item_count,
+    })
+}
+
+fn decode_intent_value(
+    format: SnapshotMigrationSourceFormat,
+    value: Value,
+    sequence: usize,
+) -> Result<V8IntentElement, MachineError> {
+    let schema = value
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let element = if schema == V8_INTENT_ELEMENT_SCHEMA_VERSION {
+        serde_json::from_value::<V8IntentElement>(value)
+            .map_err(|error| invalid(format!("decode v8 intent line {sequence}: {error}")))?
+    } else {
+        if format == SnapshotMigrationSourceFormat::V8IntentJsonl {
+            return Err(unsupported("intent source schema version", schema));
+        }
+        if value.get("record_type").and_then(Value::as_str) != Some("planned_element") {
+            return Err(unsupported(
+                "legacy intent record type",
+                value
+                    .get("record_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<missing>"),
+            )
+            .with_detail("representable_as", "intent_element"));
+        }
+        let record = serde_json::from_value::<IntentRecord>(value)
+            .map_err(|error| invalid(format!("decode legacy intent line {sequence}: {error}")))?;
+        if record.validate().has_errors() {
+            return Err(invalid(format!(
+                "legacy intent line {sequence} fails validation"
+            )));
+        }
+        legacy_element(record, sequence)?
+    };
+    if let Some(issue) = validate_v8_intent_element(&element).issues.first() {
+        return Err(invalid(format!("intent line {sequence}: {issue}")));
+    }
+    Ok(element)
 }
 
 struct ParsedSource {
@@ -503,93 +1090,6 @@ struct ParsedSource {
     intent_elements: Vec<V8IntentElement>,
     scaffold_records: Vec<Record>,
     observation_records: Vec<elements_schema::V6Record>,
-}
-
-fn parse_intent(
-    format: SnapshotMigrationSourceFormat,
-    reader: impl Read,
-) -> Result<ParsedSource, MachineError> {
-    let mut elements = Vec::new();
-    let mut versions = BTreeSet::new();
-    for (line_number, line) in BufReader::new(reader).split(b'\n').enumerate() {
-        let line = line.map_err(|error| {
-            io_error(
-                "read intent migration source",
-                Path::new("<source>"),
-                &error,
-            )
-        })?;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let value: Value = serde_json::from_slice(&line).map_err(|error| {
-            invalid(format!(
-                "intent migration line {} is invalid JSON: {error}",
-                line_number + 1
-            ))
-        })?;
-        let schema = value
-            .get("schema_version")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "intent migration line {} has no schema_version",
-                    line_number + 1
-                ))
-            })?;
-        if !format.schema_versions().contains(&schema) {
-            return Err(unsupported("intent source schema version", schema)
-                .with_detail("line", (line_number + 1).to_string()));
-        }
-        versions.insert(schema.to_owned());
-        let element = if schema == V8_INTENT_ELEMENT_SCHEMA_VERSION {
-            serde_json::from_value::<V8IntentElement>(value).map_err(|error| {
-                invalid(format!(
-                    "decode v8 intent line {}: {error}",
-                    line_number + 1
-                ))
-            })?
-        } else {
-            if value.get("record_type").and_then(Value::as_str) != Some("planned_element") {
-                return Err(unsupported(
-                    "legacy intent record type",
-                    value
-                        .get("record_type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("<missing>"),
-                )
-                .with_detail("representable_as", "intent_element"));
-            }
-            let record = serde_json::from_value::<IntentRecord>(value).map_err(|error| {
-                invalid(format!(
-                    "decode legacy intent line {}: {error}",
-                    line_number + 1
-                ))
-            })?;
-            if record.validate().has_errors() {
-                return Err(invalid(format!(
-                    "legacy intent line {} fails validation",
-                    line_number + 1
-                )));
-            }
-            legacy_element(record, line_number + 1)?
-        };
-        let validation = validate_v8_intent_element(&element);
-        if let Some(issue) = validation.issues.first() {
-            return Err(invalid(format!("intent line {}: {issue}", line_number + 1)));
-        }
-        elements.push(element);
-    }
-    if elements.is_empty() {
-        return Err(invalid("intent migration contains no records"));
-    }
-    Ok(ParsedSource {
-        schema_versions: versions.into_iter().collect(),
-        item_count: elements.len() as u64,
-        intent_elements: elements,
-        scaffold_records: Vec::new(),
-        observation_records: Vec::new(),
-    })
 }
 
 fn legacy_element(record: IntentRecord, sequence: usize) -> Result<V8IntentElement, MachineError> {
@@ -706,80 +1206,6 @@ fn legacy_selector(
     }
 }
 
-fn parse_scaffold(reader: impl Read) -> Result<ParsedSource, MachineError> {
-    let report = elements_core::jsonl::read(reader).map_err(|error| {
-        io_error(
-            "read scaffold migration source",
-            Path::new("<source>"),
-            &error,
-        )
-    })?;
-    if let Some(diagnostic) = report.diagnostics.first() {
-        return Err(invalid(format!("scaffold migration source: {diagnostic}")));
-    }
-    if report.records.is_empty() {
-        return Err(invalid("scaffold migration contains no records"));
-    }
-    Ok(ParsedSource {
-        schema_versions: vec!["elements.scaffold/8.0".into()],
-        item_count: report.records.len() as u64,
-        intent_elements: Vec::new(),
-        scaffold_records: report.records,
-        observation_records: Vec::new(),
-    })
-}
-
-fn parse_observations(reader: impl Read) -> Result<ParsedSource, MachineError> {
-    let mut records = Vec::new();
-    for (line_number, line) in BufReader::new(reader).split(b'\n').enumerate() {
-        let line = line.map_err(|error| {
-            io_error(
-                "read observation migration source",
-                Path::new("<source>"),
-                &error,
-            )
-        })?;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let text = std::str::from_utf8(&line).map_err(|error| {
-            invalid(format!(
-                "observation line {} is not UTF-8: {error}",
-                line_number + 1
-            ))
-        })?;
-        let record = elements_schema::decode_v6_record(text).map_err(|error| {
-            let schema = serde_json::from_str::<Value>(text).ok().and_then(|value| {
-                value
-                    .get("schema_version")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-            if let Some(schema) = schema
-                && schema != V6_SEMANTIC_GRAPH_SCHEMA_VERSION
-            {
-                return unsupported("observation source schema version", &schema)
-                    .with_detail("line", (line_number + 1).to_string());
-            }
-            invalid(format!(
-                "decode observation line {}: {error}",
-                line_number + 1
-            ))
-        })?;
-        records.push(record);
-    }
-    if records.is_empty() {
-        return Err(invalid("observation migration contains no records"));
-    }
-    Ok(ParsedSource {
-        schema_versions: vec![V6_SEMANTIC_GRAPH_SCHEMA_VERSION.into()],
-        item_count: records.len() as u64,
-        intent_elements: Vec::new(),
-        scaffold_records: Vec::new(),
-        observation_records: records,
-    })
-}
-
 fn structural_summary(plan: &MigrationPlan) -> SnapshotSummary {
     let empty = source_witness(&[]);
     let scaffold = if plan.source_format == SnapshotMigrationSourceFormat::ScaffoldJsonl {
@@ -802,7 +1228,11 @@ fn structural_summary(plan: &MigrationPlan) -> SnapshotSummary {
         observation_content_witness: observations.to_string(),
         extractor_config_witness: empty.to_string(),
         content_witness: plan.source_content_witness.to_string(),
-        element_count: plan.scaffold_records.len() as u64,
+        element_count: if plan.source_format == SnapshotMigrationSourceFormat::ScaffoldJsonl {
+            plan.migrated_item_count
+        } else {
+            0
+        },
         relationship_count: 0,
         source_input_count: 0,
     }
@@ -1231,5 +1661,23 @@ mod tests {
         .unwrap();
         assert_eq!(plan.source_byte_count, source.len() as u64);
         assert_eq!(plan.migrated_item_count, 600);
+        assert!(plan.intent_elements.is_empty());
+        let migration_id = plan.migration_id.clone();
+        let applied = apply_bulk(root.path(), plan, &bulk_store, &handle).unwrap();
+        let store = ChunkedSnapshotStore::open(root.path()).unwrap();
+        let manifest = store
+            .read_manifest(SnapshotDatasetKind::Intent, &applied.published.manifest_id)
+            .unwrap();
+        assert!(manifest.chunks.len() > 1);
+        assert_eq!(manifest.counts.item_count, 600);
+        let staged_rows: i64 = Connection::open(root.path().join(".bulk-migration.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM bulk_migration_rows WHERE stage_id = ?1",
+                params![migration_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged_rows, 0);
     }
 }

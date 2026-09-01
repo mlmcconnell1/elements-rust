@@ -87,6 +87,11 @@ pub mod canonical_method {
     pub const STRUCTURAL_SCAFFOLD_REFRESH: &str = "structural.scaffold.refresh";
     pub const STRUCTURAL_SEARCH: &str = "structural.search";
     pub const STRUCTURAL_SUMMARY: &str = "structural.summary";
+    /// Apply or preview a repository-authorized bulk snapshot artifact.
+    ///
+    /// The request carries only the path-free artifact handle. Artifact bytes
+    /// stay in the repository bulk store and never cross the session frame.
+    pub const SNAPSHOT_MIGRATE_BULK: &str = "snapshot.migrate.bulk";
 }
 
 pub mod event {
