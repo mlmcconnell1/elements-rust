@@ -382,10 +382,19 @@ impl BulkUpload {
 
     /// Splits an arbitrary reader into bounded, complete NDJSON chunks while
     /// retaining only one input line and one bounded chunk in memory.
+    ///
+    /// A retry must replay the input from its beginning. Any chunks already
+    /// staged by an interrupted attempt are matched by ordinal and bytes via
+    /// [`Self::append_chunk`], making an exact replay idempotent while making
+    /// divergent replay a conflict.
     pub fn ingest<R: Read>(&mut self, mut reader: R) -> Result<(), MachineError> {
         let mut read_buffer = [0_u8; 16 * 1024];
         let mut line = Vec::new();
         let mut chunk = Vec::new();
+        // Ordinals belong to the input stream, not to the number of chunks
+        // currently persisted. This is what lets an exact retry replay the
+        // persisted prefix without appending a duplicate copy after it.
+        let mut ordinal = 0_u64;
         loop {
             let count = reader
                 .read(&mut read_buffer)
@@ -403,8 +412,8 @@ impl BulkUpload {
                         && chunk.len() as u64 + line.len() as u64
                             > self.state.request.limits.max_chunk_bytes
                     {
-                        let ordinal = self.state.chunks.len() as u64;
                         self.append_chunk(ordinal, &chunk)?;
+                        ordinal += 1;
                         chunk.clear();
                     }
                     chunk.extend_from_slice(&line);
@@ -416,7 +425,6 @@ impl BulkUpload {
             return Err(invalid("bulk NDJSON must end each record with LF"));
         }
         if !chunk.is_empty() {
-            let ordinal = self.state.chunks.len() as u64;
             self.append_chunk(ordinal, &chunk)?;
         }
         Ok(())
@@ -927,6 +935,38 @@ mod tests {
     use std::{io::Cursor, thread, time::Duration};
     use tempfile::tempdir;
 
+    struct FailingReader {
+        input: Cursor<Vec<u8>>,
+        fail_after: usize,
+        consumed: usize,
+    }
+
+    impl FailingReader {
+        fn new(input: &[u8], fail_after: usize) -> Self {
+            Self {
+                input: Cursor::new(input.to_vec()),
+                fail_after,
+                consumed: 0,
+            }
+        }
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.consumed >= self.fail_after {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "injected read failure",
+                ));
+            }
+            let remaining = self.fail_after - self.consumed;
+            let amount = remaining.min(buffer.len());
+            let count = self.input.read(&mut buffer[..amount])?;
+            self.consumed += count;
+            Ok(count)
+        }
+    }
+
     fn id(value: &str) -> V6Identity {
         V6Identity::new(value).unwrap()
     }
@@ -1033,6 +1073,76 @@ mod tests {
             wrong_upload.finalize(&manifest).unwrap_err().kind,
             ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn ingestion_rejects_incomplete_final_line_without_staging_it() {
+        let directory = tempdir().unwrap();
+        let store = BulkArtifactStore::open(directory.path()).unwrap();
+        let mut upload = store.begin_upload(request()).unwrap();
+        let error = upload
+            .ingest(Cursor::new(
+                br#"{"id":1}
+partial"#,
+            ))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(upload.chunks().is_empty());
+    }
+
+    #[test]
+    fn ingestion_rejects_an_oversized_line_after_a_persisted_prefix() {
+        let directory = tempdir().unwrap();
+        let store = BulkArtifactStore::open(directory.path()).unwrap();
+        let mut upload = store.begin_upload(request()).unwrap();
+        let input = br#"{"id":1}
+{"id":2}
+{"id":3}
+{"id":4}
+{"id":"012345678901234567890"}
+"#;
+        let error = upload.ingest(Cursor::new(input)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert_eq!(error.details["error_code"], "quota_exceeded");
+        assert_eq!(upload.chunks().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_ingestion_exact_replay_is_idempotent_and_divergent_prefix_conflicts() {
+        let directory = tempdir().unwrap();
+        let store = BulkArtifactStore::open(directory.path()).unwrap();
+        let mut upload = store.begin_upload(request()).unwrap();
+        let input = br#"{"id":1}
+{"id":2}
+{"id":3}
+{"id":4}
+"#;
+
+        let error = upload
+            .ingest(FailingReader::new(input, input.len()))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert_eq!(upload.chunks().len(), 1);
+
+        upload.ingest(Cursor::new(input)).unwrap();
+        assert_eq!(upload.chunks().len(), 2);
+        let manifest = upload.manifest(id("manifest:retry")).unwrap();
+        assert_eq!(manifest.byte_count, input.len() as u64);
+
+        let mut divergent_request = request();
+        divergent_request.upload_id = id("upload:divergent");
+        let mut divergent = store.begin_upload(divergent_request).unwrap();
+        divergent
+            .ingest(FailingReader::new(input, input.len()))
+            .unwrap_err();
+        let divergent_input = br#"{"id":1}
+{"id":2}
+{"id":99}
+{"id":4}
+"#;
+        let error = divergent.ingest(Cursor::new(divergent_input)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(divergent.chunks().len(), 1);
     }
 
     #[test]
