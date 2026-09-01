@@ -299,7 +299,22 @@ fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
     let delta_refresh = started.elapsed();
     assert_ne!(changed.snapshot.snapshot_id, base_snapshot.snapshot_id);
     assert_eq!(changed.work.extracted_files, 1);
+    assert_eq!(changed.work.staged_source_rows, 1);
+    assert_eq!(changed.work.staged_element_rows, 1);
+    assert_eq!(changed.work.staged_relationship_rows, 0);
+    assert_eq!(changed.work.staged_locator_rows, 0);
+    assert_eq!(changed.work.staged_path_rows, 0);
+    assert_eq!(changed.work.staged_adjacency_rows, 0);
     assert_eq!(changed.work.deleted_snapshot_rows, 0);
+    assert_eq!(
+        changed.work.invalidation_scope,
+        elements_app::structural_cache::InvalidationScope::File
+    );
+    assert!(!changed.work.global_relationship_resolution);
+    assert!(
+        delta_refresh < cold_rebuild,
+        "one-file delta must stay below cold rebuild time"
+    );
     assert!(cache.lookup_extraction(&old_changed_key).unwrap().is_some());
     assert!(cache.lookup_extraction(&new_changed_key).unwrap().is_some());
     assert_eq!(
@@ -312,6 +327,17 @@ fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
             })
             .as_deref(),
         Some("node-00000-changed")
+    );
+    let changed_canonical = ArchitectureModel::from_records(delta.scaffold_records.clone())
+        .expect("changed synthetic canonical model");
+    assert_eq!(
+        canonical_record_set(
+            collect_elements(&cache)
+                .into_iter()
+                .chain(collect_relationships(&cache))
+        ),
+        canonical_record_set(changed_canonical.records().cloned()),
+        "one-file delta must preserve the exact canonical snapshot projection"
     );
 
     let bytes_after_delta = cache_bytes(&path);
@@ -341,9 +367,22 @@ fn large_cache_refresh_reopen_delta_and_query_regression_is_bounded() {
             "cache_bytes_before_delta": bytes_before_delta,
             "cache_bytes_after_delta": bytes_after_delta,
             "peak_rss_bytes": peak_rss_bytes(),
-            "page_size": PAGE_SIZE
+            "page_size": PAGE_SIZE,
+            "host_name": std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
+            "host_platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" }
         })
     );
+    if !cfg!(debug_assertions) {
+        assert!(
+            unchanged_refresh < cold_rebuild / 10,
+            "release unchanged refresh budget exceeded on recorded host"
+        );
+        assert!(
+            delta_refresh < cold_rebuild / 2,
+            "release one-file delta budget exceeded on recorded host"
+        );
+    }
 }
 
 #[test]
@@ -361,6 +400,7 @@ fn package_boundary_changes_invalidate_the_complete_package_only() {
             source.package_boundary_witness = witness(500_000);
         }
     }
+    changed.source_content_witness = witness(9);
     let new_keys = source_key_set(&cache, &changed);
     for index in 0..changed.source_inputs.len() {
         let invalidation = new_keys[index].invalidation_against(&old_keys[index]);
@@ -384,7 +424,20 @@ fn package_boundary_changes_invalidate_the_complete_package_only() {
             assert!(cache.lookup_extraction(&new_keys[index]).unwrap().is_some());
         }
     }
-    cache.refresh(&changed).unwrap();
+    let refreshed = cache.refresh(&changed).unwrap();
+    assert_eq!(refreshed.work.extracted_files, 6);
+    assert_eq!(refreshed.work.staged_source_rows, 6);
+    assert_eq!(refreshed.work.staged_element_rows, 0);
+    assert_eq!(refreshed.work.staged_relationship_rows, 0);
+    assert_eq!(refreshed.work.staged_locator_rows, 0);
+    assert_eq!(refreshed.work.staged_path_rows, 0);
+    assert_eq!(refreshed.work.staged_adjacency_rows, 0);
+    assert_eq!(refreshed.work.deleted_snapshot_rows, 0);
+    assert_eq!(
+        refreshed.work.invalidation_scope,
+        elements_app::structural_cache::InvalidationScope::Package
+    );
+    assert!(!refreshed.work.global_relationship_resolution);
     assert_eq!(
         cache
             .selected_snapshot()
@@ -393,6 +446,31 @@ fn package_boundary_changes_invalidate_the_complete_package_only() {
             .source_input_count,
         12
     );
+}
+
+#[test]
+fn global_invalidators_rerun_relationship_resolution_and_stage_global_rows() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("cache.sqlite3");
+    let input = synthetic_input(12, 8);
+    let mut cache = StructuralCache::open(&path).unwrap();
+    cache.refresh(&input).unwrap();
+
+    let mut changed = input.clone();
+    changed.registry_content_witness = witness(700_000);
+    let refreshed = cache.refresh(&changed).unwrap();
+    assert_eq!(refreshed.work.extracted_files, 12);
+    assert_eq!(refreshed.work.staged_source_rows, 12);
+    assert_eq!(refreshed.work.staged_element_rows, 0);
+    assert_eq!(refreshed.work.staged_relationship_rows, 8 + 12);
+    assert_eq!(refreshed.work.staged_adjacency_rows, 2 * (8 + 12));
+    assert_eq!(refreshed.work.deleted_snapshot_rows, 0);
+    assert_eq!(
+        refreshed.work.invalidation_scope,
+        elements_app::structural_cache::InvalidationScope::Snapshot
+    );
+    assert!(refreshed.work.global_relationship_resolution);
+    assert_eq!(cache.selected_snapshot().unwrap(), Some(refreshed.snapshot));
 }
 
 #[test]

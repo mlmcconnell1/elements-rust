@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use elements_core::{ArchitectureModel, jsonl, registry::Registry};
+use elements_core::{jsonl, registry::Registry};
 use elements_schema::{
     ChunkItem, ChunkReference, ContentChunk, ContentWitness, ProjectId, ProjectMetadata, Record,
     RecordType, SnapshotAuthority, SnapshotCompatibility, SnapshotCounts, SnapshotDatasetKind,
@@ -38,14 +38,14 @@ use crate::{
 /// The cache artifact location relative to a project root.
 pub const DEFAULT_CACHE_PATH: &str = ".elements/elements.structural.sqlite3";
 /// Version of the disposable `SQLite` schema.
-pub const CACHE_SCHEMA_VERSION: i64 = 3;
+pub const CACHE_SCHEMA_VERSION: i64 = 4;
 /// Application ID written into every cache database (`ELRS`).
 pub const CACHE_APPLICATION_ID: i64 = 0x454C_5253;
 /// Minimum `SQLite` release required by the cache contract.
 pub const MINIMUM_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
 /// Maximum rows returned by one indexed page.
 pub const MAX_QUERY_PAGE_ROWS: u64 = 256;
-const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/3.0";
+const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/4.0";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTION_FACTS_BYTES: usize = 8 * 1024 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -453,13 +453,37 @@ pub struct RefreshResult {
 }
 
 /// Rows and source files materially processed by one refresh.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RefreshWork {
     pub extracted_files: u64,
     pub staged_source_rows: u64,
     pub staged_element_rows: u64,
     pub staged_relationship_rows: u64,
+    pub staged_locator_rows: u64,
+    pub staged_path_rows: u64,
+    pub staged_adjacency_rows: u64,
+    /// Logical rows removed from the selected projection by this delta's
+    /// tombstones. Older immutable snapshot rows remain retained for rollback.
     pub deleted_snapshot_rows: u64,
+    pub invalidation_scope: InvalidationScope,
+    pub global_relationship_resolution: bool,
+}
+
+impl Default for RefreshWork {
+    fn default() -> Self {
+        Self {
+            extracted_files: 0,
+            staged_source_rows: 0,
+            staged_element_rows: 0,
+            staged_relationship_rows: 0,
+            staged_locator_rows: 0,
+            staged_path_rows: 0,
+            staged_adjacency_rows: 0,
+            deleted_snapshot_rows: 0,
+            invalidation_scope: InvalidationScope::None,
+            global_relationship_resolution: false,
+        }
+    }
 }
 
 /// Publish the canonical scaffold and semantic observations as one selected
@@ -1013,7 +1037,7 @@ impl StructuralCache {
         let row = self
             .connection
             .query_row(
-                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM elements WHERE snapshot_id = ?1 AND element_id = ?2",
+                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM visible_elements WHERE snapshot_id = ?1 AND element_id = ?2",
                 params![snapshot_id, element_id],
                 |row| {
                     Ok((
@@ -1065,7 +1089,7 @@ impl StructuralCache {
         };
         let row = self.connection
             .query_row(
-                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM elements WHERE snapshot_id = ?1 AND element_id = ?2",
+                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM visible_elements WHERE snapshot_id = ?1 AND element_id = ?2",
                 params![snapshot_id, element_id],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, String>(6)?, row.get::<_, Vec<u8>>(7)?)),
             )
@@ -1112,12 +1136,12 @@ impl StructuralCache {
         })?;
         let direction = direction.as_str();
         let total: i64 = self.connection.query_row(
-            "SELECT COUNT(*) FROM adjacency WHERE snapshot_id = ?1 AND direction = ?2 AND source_id = ?3",
+            "SELECT COUNT(*) FROM visible_adjacency WHERE snapshot_id = ?1 AND direction = ?2 AND source_id = ?3",
             params![snapshot_id, direction, node_id],
             |row| row.get(0),
         )?;
         let mut statement = self.connection.prepare(
-            "SELECT a.source_id, a.target_id, a.relationship_id, a.ordinal, r.relationship_type, r.source_id, r.target_id, r.source_resolved, r.target_resolved, r.ordinal, r.record_content_witness, r.record_json FROM adjacency AS a JOIN relationships AS r ON r.snapshot_id = a.snapshot_id AND r.relationship_id = a.relationship_id WHERE a.snapshot_id = ?1 AND a.direction = ?2 AND a.source_id = ?3 ORDER BY a.ordinal, a.target_id, a.relationship_id LIMIT ?4 OFFSET ?5",
+            "SELECT a.source_id, a.target_id, a.relationship_id, a.ordinal, r.relationship_type, r.source_id, r.target_id, r.source_resolved, r.target_resolved, r.ordinal, r.record_content_witness, r.record_json FROM visible_adjacency AS a JOIN visible_relationships AS r ON r.snapshot_id = a.snapshot_id AND r.relationship_id = a.relationship_id WHERE a.snapshot_id = ?1 AND a.direction = ?2 AND a.source_id = ?3 ORDER BY a.ordinal, a.target_id, a.relationship_id LIMIT ?4 OFFSET ?5",
         )?;
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
@@ -1253,7 +1277,7 @@ impl StructuralCache {
         let row = self
             .connection
             .query_row(
-                "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM relationships WHERE snapshot_id = ?1 AND relationship_id = ?2",
+                "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM visible_relationships WHERE snapshot_id = ?1 AND relationship_id = ?2",
                 params![snapshot_id, relationship_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get::<_, i64>(4)? != 0, row.get::<_, i64>(5)? != 0, row.get(6)?, row.get(7)?, row.get(8)?)),
             )
@@ -1306,7 +1330,12 @@ impl StructuralCache {
         })?;
         // These identifiers are private, fixed call-site values; they are not
         // derived from request input.
-        let count_sql = format!("SELECT COUNT(*) FROM {table} WHERE snapshot_id = ?1");
+        let visible_table = if table == "elements" {
+            "visible_elements"
+        } else {
+            "visible_relationships"
+        };
+        let count_sql = format!("SELECT COUNT(*) FROM {visible_table} WHERE snapshot_id = ?1");
         let total: i64 = self
             .connection
             .query_row(&count_sql, params![snapshot_id], |row| row.get(0))?;
@@ -1314,7 +1343,7 @@ impl StructuralCache {
         let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let items = if table == "elements" {
             let page_sql = format!(
-                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM elements WHERE snapshot_id = ?1 ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
+                "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM visible_elements WHERE snapshot_id = ?1 ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
             );
             let mut statement = self.connection.prepare(&page_sql)?;
             let rows = statement
@@ -1338,7 +1367,7 @@ impl StructuralCache {
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             let page_sql = format!(
-                "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM relationships WHERE snapshot_id = ?1 ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
+                "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM visible_relationships WHERE snapshot_id = ?1 ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
             );
             let mut statement = self.connection.prepare(&page_sql)?;
             let rows = statement
@@ -1400,13 +1429,13 @@ impl StructuralCache {
             CacheError::Unavailable("cannot query an unpopulated structural cache".into())
         })?;
         let (where_sql, values) = indexed_search_predicate(&snapshot_id, query, path_prefix, kinds);
-        let count_sql = format!("SELECT COUNT(*) FROM elements WHERE {where_sql}");
+        let count_sql = format!("SELECT COUNT(*) FROM visible_elements WHERE {where_sql}");
         let total_matches: i64 = self
             .connection
             .prepare(&count_sql)?
             .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))?;
         let page_sql = format!(
-            "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM elements WHERE {where_sql} ORDER BY (kind != 'file'), path, element_id LIMIT ? OFFSET ?"
+            "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM visible_elements WHERE {where_sql} ORDER BY (kind != 'file'), path, element_id LIMIT ? OFFSET ?"
         );
         let mut statement = self.connection.prepare(&page_sql)?;
         let mut bind_values = values;
@@ -1486,7 +1515,7 @@ impl StructuralCache {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let (actual_nodes, actual_relationships): (i64, i64) = self.connection.query_row(
-            "SELECT (SELECT COUNT(*) FROM elements WHERE snapshot_id = ?1), (SELECT COUNT(*) FROM relationships WHERE snapshot_id = ?1)",
+            "SELECT (SELECT COUNT(*) FROM visible_elements WHERE snapshot_id = ?1), (SELECT COUNT(*) FROM visible_relationships WHERE snapshot_id = ?1)",
             params![snapshot_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -1497,7 +1526,7 @@ impl StructuralCache {
         }
         let mut node_kinds = BTreeMap::new();
         let mut statement = self.connection.prepare(
-            "SELECT kind, COUNT(*) FROM elements WHERE snapshot_id = ?1 GROUP BY kind ORDER BY kind",
+            "SELECT kind, COUNT(*) FROM visible_elements WHERE snapshot_id = ?1 GROUP BY kind ORDER BY kind",
         )?;
         for row in statement.query_map(params![snapshot_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -1507,7 +1536,7 @@ impl StructuralCache {
         }
         let mut languages = BTreeMap::new();
         let mut statement = self.connection.prepare(
-            "SELECT json_extract(record_json, '$.language'), COUNT(*) FROM elements WHERE snapshot_id = ?1 AND json_extract(record_json, '$.language') IS NOT NULL AND json_extract(record_json, '$.language') != '' GROUP BY json_extract(record_json, '$.language') ORDER BY json_extract(record_json, '$.language')",
+            "SELECT json_extract(record_json, '$.language'), COUNT(*) FROM visible_elements WHERE snapshot_id = ?1 AND json_extract(record_json, '$.language') IS NOT NULL AND json_extract(record_json, '$.language') != '' GROUP BY json_extract(record_json, '$.language') ORDER BY json_extract(record_json, '$.language')",
         )?;
         for row in statement.query_map(params![snapshot_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -1557,7 +1586,7 @@ impl StructuralCache {
             "locators"
         };
         let sql = format!(
-            "SELECT e.element_id, e.kind, e.name, e.parent_id, e.locator, e.path, e.record_content_witness, e.record_json FROM {lookup_table} AS lookup JOIN elements AS e ON e.snapshot_id = lookup.snapshot_id AND e.element_id = lookup.element_id WHERE lookup.snapshot_id = ?1 AND lookup.{column} = ?2 ORDER BY e.element_id"
+            "SELECT e.element_id, e.kind, e.name, e.parent_id, e.locator, e.path, e.record_content_witness, e.record_json FROM visible_{lookup_table} AS lookup JOIN visible_elements AS e ON e.snapshot_id = lookup.snapshot_id AND e.element_id = lookup.element_id WHERE lookup.snapshot_id = ?1 AND lookup.{column} = ?2 ORDER BY e.element_id"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement
@@ -1618,10 +1647,10 @@ impl StructuralCache {
             CacheError::Unavailable("cannot query an unpopulated structural cache".into())
         })?;
         let sql = format!(
-            "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment' ORDER BY ordinal, relationship_id LIMIT ?3 OFFSET ?4"
+            "SELECT relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json FROM visible_relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment' ORDER BY ordinal, relationship_id LIMIT ?3 OFFSET ?4"
         );
         let count_sql = format!(
-            "SELECT COUNT(*) FROM relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment'"
+            "SELECT COUNT(*) FROM visible_relationships WHERE snapshot_id = ?1 AND {column} = ?2 AND json_extract(record_json, '$.record_type') = 'containment'"
         );
         let total: i64 =
             self.connection
@@ -1814,13 +1843,31 @@ impl StructuralCache {
                 work: RefreshWork::default(),
             });
         }
-        let prepared = PreparedSnapshot::prepare(input)?;
+        let previous_snapshot = self.selected_snapshot()?;
+        let previous_snapshot_id = previous_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.snapshot_id.clone());
+        let previous_rows = previous_snapshot_id
+            .as_deref()
+            .map(|snapshot_id| self.snapshot_rows(snapshot_id))
+            .transpose()?;
+        let prepared = PreparedSnapshot::prepare(
+            input,
+            previous_snapshot.as_ref(),
+            previous_snapshot_id.as_deref(),
+            previous_rows.as_ref(),
+        )?;
         let work = RefreshWork {
             extracted_files: self.extraction_miss_count(input)?,
             staged_source_rows: prepared.source_rows.len() as u64,
             staged_element_rows: prepared.element_rows.len() as u64,
             staged_relationship_rows: prepared.relationship_rows.len() as u64,
-            deleted_snapshot_rows: self.snapshot_row_count(&prepared.summary.snapshot_id)?,
+            staged_locator_rows: prepared.locator_rows.len() as u64,
+            staged_path_rows: prepared.path_rows.len() as u64,
+            staged_adjacency_rows: prepared.adjacency_rows.len() as u64,
+            deleted_snapshot_rows: prepared.tombstones.len() as u64,
+            invalidation_scope: prepared.invalidation_scope,
+            global_relationship_resolution: prepared.global_relationship_resolution,
         };
         let tx = self
             .connection
@@ -1883,13 +1930,121 @@ impl StructuralCache {
         Ok(misses)
     }
 
-    fn snapshot_row_count(&self, snapshot_id: &str) -> Result<u64, CacheError> {
-        let count: i64 = self.connection.query_row(
-            "SELECT (SELECT COUNT(*) FROM source_inputs WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM elements WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM relationships WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM locators WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM paths WHERE snapshot_id = ?1) + (SELECT COUNT(*) FROM adjacency WHERE snapshot_id = ?1)",
-            params![snapshot_id],
-            |row| row.get(0),
+    #[allow(clippy::too_many_lines)]
+    fn snapshot_rows(&self, snapshot_id: &str) -> Result<ExistingSnapshotRows, CacheError> {
+        let extractor_registry_witness = self
+            .connection
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'extractor_registry_witness' AND value_kind = 'witness'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut rows = ExistingSnapshotRows {
+            extractor_registry_witness,
+            ..ExistingSnapshotRows::default()
+        };
+        let mut statement = self.connection.prepare(
+            "SELECT relative_path, identity_id, language, content_witness, context_witness, extractor_version, config_witness, package_boundary_witness, extraction_key, byte_count FROM visible_source_inputs WHERE snapshot_id = ?1",
         )?;
-        nonnegative_count(count, 0).map_err(CacheError::from)
+        for row in statement.query_map(params![snapshot_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, i64>(9)?,
+            ))
+        })? {
+            let (
+                path,
+                identity_id,
+                language,
+                source_body_witness,
+                dependency_scope_witness,
+                extractor_version,
+                config_witness,
+                package_boundary_witness,
+                extraction_key,
+                byte_count,
+            ) = row?;
+            rows.sources.insert(
+                path,
+                ExistingSourceRow {
+                    identity_id,
+                    language,
+                    content_witness: source_body_witness,
+                    context_witness: dependency_scope_witness,
+                    extractor_version,
+                    config_witness,
+                    package_boundary_witness,
+                    extraction_key,
+                    byte_count,
+                },
+            );
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT element_id, record_content_witness FROM visible_elements WHERE snapshot_id = ?1",
+        )?;
+        for row in statement.query_map(params![snapshot_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (id, witness) = row?;
+            rows.elements.insert(id, witness);
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT relationship_id, record_content_witness FROM visible_relationships WHERE snapshot_id = ?1",
+        )?;
+        for row in statement.query_map(params![snapshot_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (id, witness) = row?;
+            rows.relationships.insert(id, witness);
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT locator, locator_kind, element_id FROM visible_locators WHERE snapshot_id = ?1",
+        )?;
+        for row in statement.query_map(params![snapshot_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })? {
+            rows.locators.insert(row?);
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT path, path_kind, element_id FROM visible_paths WHERE snapshot_id = ?1",
+        )?;
+        for row in statement.query_map(params![snapshot_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })? {
+            rows.paths.insert(row?);
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT direction, source_id, target_id, relationship_id, ordinal FROM visible_adjacency WHERE snapshot_id = ?1",
+        )?;
+        for row in statement.query_map(params![snapshot_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })? {
+            rows.adjacency.insert(row?);
+        }
+        Ok(rows)
     }
 
     /// Rebuild a missing, incompatible, or corrupt cache without changing authority inputs.
@@ -2110,6 +2265,7 @@ fn escape_like(value: impl AsRef<str>) -> String {
 #[derive(Clone, Debug)]
 struct PreparedSnapshot {
     summary: SnapshotSummary,
+    parent_snapshot_id: Option<String>,
     extractor_registry_witness: String,
     source_rows: Vec<SourceRow>,
     element_rows: Vec<ElementRow>,
@@ -2117,6 +2273,44 @@ struct PreparedSnapshot {
     locator_rows: Vec<LocatorRow>,
     path_rows: Vec<PathRow>,
     adjacency_rows: Vec<AdjacencyRow>,
+    tombstones: Vec<SnapshotTombstone>,
+    source_languages: BTreeSet<String>,
+    invalidation_scope: InvalidationScope,
+    global_relationship_resolution: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExistingSnapshotRows {
+    extractor_registry_witness: Option<String>,
+    sources: BTreeMap<String, ExistingSourceRow>,
+    elements: BTreeMap<String, String>,
+    relationships: BTreeMap<String, String>,
+    locators: BTreeSet<(String, String, String)>,
+    paths: BTreeSet<(String, String, String)>,
+    adjacency: BTreeSet<(String, String, String, String, i64)>,
+}
+
+#[derive(Clone, Debug)]
+struct ExistingSourceRow {
+    identity_id: Option<String>,
+    language: String,
+    content_witness: String,
+    context_witness: String,
+    extractor_version: String,
+    config_witness: String,
+    package_boundary_witness: String,
+    extraction_key: String,
+    byte_count: i64,
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotTombstone {
+    table_name: &'static str,
+    key1: String,
+    key2: String,
+    key3: String,
+    key4: String,
+    key5: String,
 }
 
 #[derive(Clone, Debug)]
@@ -2176,10 +2370,13 @@ struct AdjacencyRow {
 
 impl PreparedSnapshot {
     #[allow(clippy::too_many_lines)] // preparation keeps all deterministic row derivation together
-    fn prepare(input: &SnapshotInput) -> Result<Self, CacheError> {
+    fn prepare(
+        input: &SnapshotInput,
+        previous_snapshot: Option<&SnapshotSummary>,
+        parent_snapshot_id: Option<&str>,
+        previous_rows: Option<&ExistingSnapshotRows>,
+    ) -> Result<Self, CacheError> {
         validate_input(input)?;
-        let model = ArchitectureModel::from_records(input.scaffold_records.clone())
-            .map_err(|error| invalid(format!("scaffold model: {error}")))?;
         let parent_ids = input
             .scaffold_records
             .iter()
@@ -2190,14 +2387,19 @@ impl PreparedSnapshot {
                 _ => None,
             })
             .collect::<BTreeMap<_, _>>();
-        let element_ids = model
-            .element_ids()
-            .map(str::to_owned)
+        let element_ids = input
+            .scaffold_records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Element(value) => Some(value.common.id.clone()),
+                _ => None,
+            })
             .collect::<BTreeSet<_>>();
 
         let mut element_rows = Vec::new();
         let mut locator_rows = Vec::new();
         let mut path_rows = Vec::new();
+        let mut seen_locators = BTreeSet::new();
         for record in &input.scaffold_records {
             let Record::Element(element) = record else {
                 continue;
@@ -2219,6 +2421,12 @@ impl PreparedSnapshot {
                     Some(locator.repo_relative_path.clone())
                 }
             });
+            if !locator.is_empty() && !seen_locators.insert((locator.clone(), kind.clone())) {
+                return Err(invalid(format!(
+                    "duplicate semantic locator for element {}",
+                    element.common.id
+                )));
+            }
             element_rows.push(ElementRow {
                 id: element.common.id.clone(),
                 kind: kind.clone(),
@@ -2419,8 +2627,45 @@ impl PreparedSnapshot {
             relationship_count: relationship_rows.len() as u64,
             source_input_count: source_rows.len() as u64,
         };
+        let source_languages = source_rows
+            .iter()
+            .map(|row| row.input.language.clone())
+            .collect::<BTreeSet<_>>();
+        let global_relationship_resolution = previous_rows.is_some_and(|previous| {
+            previous.elements.keys().collect::<BTreeSet<_>>() != element_ids.iter().collect()
+                || previous_snapshot.is_some_and(|snapshot| {
+                    snapshot.project_id != input.project_id
+                        || snapshot.registry_content_witness != input.registry_content_witness
+                        || snapshot.observation_content_witness != input.observation_content_witness
+                        || snapshot.extractor_config_witness != input.extractor_config_witness
+                        || previous.extractor_registry_witness.as_deref()
+                            != Some(input.extractor_registry_witness.as_str())
+                })
+        });
+        let (
+            source_rows,
+            element_rows,
+            relationship_rows,
+            locator_rows,
+            path_rows,
+            adjacency_rows,
+            tombstones,
+            invalidation_scope,
+        ) = delta_rows(
+            input,
+            previous_snapshot,
+            previous_rows,
+            source_rows,
+            element_rows,
+            relationship_rows,
+            locator_rows,
+            path_rows,
+            adjacency_rows,
+            global_relationship_resolution,
+        );
         Ok(Self {
             summary,
+            parent_snapshot_id: parent_snapshot_id.map(str::to_owned),
             extractor_registry_witness: input.extractor_registry_witness.clone(),
             source_rows,
             element_rows,
@@ -2428,7 +2673,273 @@ impl PreparedSnapshot {
             locator_rows,
             path_rows,
             adjacency_rows,
+            tombstones,
+            source_languages,
+            invalidation_scope,
+            global_relationship_resolution,
         })
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::type_complexity
+)]
+fn delta_rows(
+    input: &SnapshotInput,
+    previous_snapshot: Option<&SnapshotSummary>,
+    previous: Option<&ExistingSnapshotRows>,
+    source_rows: Vec<SourceRow>,
+    element_rows: Vec<ElementRow>,
+    relationship_rows: Vec<RelationshipRow>,
+    locator_rows: Vec<LocatorRow>,
+    path_rows: Vec<PathRow>,
+    adjacency_rows: Vec<AdjacencyRow>,
+    global_relationship_resolution: bool,
+) -> (
+    Vec<SourceRow>,
+    Vec<ElementRow>,
+    Vec<RelationshipRow>,
+    Vec<LocatorRow>,
+    Vec<PathRow>,
+    Vec<AdjacencyRow>,
+    Vec<SnapshotTombstone>,
+    InvalidationScope,
+) {
+    let Some(previous) = previous else {
+        return (
+            source_rows,
+            element_rows,
+            relationship_rows,
+            locator_rows,
+            path_rows,
+            adjacency_rows,
+            Vec::new(),
+            InvalidationScope::None,
+        );
+    };
+
+    let new_source_keys = source_rows
+        .iter()
+        .map(|row| (row.input.relative_path.clone(), row.extraction_key.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let changed_source_rows = source_rows
+        .into_iter()
+        .filter(|row| {
+            previous
+                .sources
+                .get(&row.input.relative_path)
+                .is_none_or(|old| {
+                    old.extraction_key != row.extraction_key
+                        || old.byte_count
+                            != i64::try_from(row.input.facts_json.len()).unwrap_or(i64::MAX)
+                })
+        })
+        .collect::<Vec<_>>();
+
+    let new_element_keys = element_rows
+        .iter()
+        .map(|row| row.id.clone())
+        .collect::<BTreeSet<_>>();
+    let changed_element_rows = element_rows
+        .into_iter()
+        .filter(|row| previous.elements.get(&row.id) != Some(&row.record_witness))
+        .collect::<Vec<_>>();
+
+    let new_relationship_keys = relationship_rows
+        .iter()
+        .map(|row| row.id.clone())
+        .collect::<BTreeSet<_>>();
+    let staged_relationship_rows = relationship_rows
+        .into_iter()
+        .filter(|row| {
+            global_relationship_resolution
+                || previous.relationships.get(&row.id) != Some(&row.record_witness)
+        })
+        .collect::<Vec<_>>();
+
+    let new_locator_keys = locator_rows
+        .iter()
+        .map(|row| {
+            (
+                row.locator.clone(),
+                row.locator_kind.clone(),
+                row.element_id.clone(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let staged_locator_rows = locator_rows
+        .into_iter()
+        .filter(|row| {
+            !previous.locators.contains(&(
+                row.locator.clone(),
+                row.locator_kind.clone(),
+                row.element_id.clone(),
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    let new_path_keys = path_rows
+        .iter()
+        .map(|row| {
+            (
+                row.path.clone(),
+                row.path_kind.clone(),
+                row.element_id.clone(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let staged_path_rows = path_rows
+        .into_iter()
+        .filter(|row| {
+            !previous.paths.contains(&(
+                row.path.clone(),
+                row.path_kind.clone(),
+                row.element_id.clone(),
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    let new_adjacency_keys = adjacency_rows
+        .iter()
+        .map(|row| {
+            (
+                row.direction.to_owned(),
+                row.source_id.clone(),
+                row.target_id.clone(),
+                row.relationship_id.clone(),
+                row.ordinal,
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let staged_adjacency_rows = adjacency_rows
+        .into_iter()
+        .filter(|row| {
+            global_relationship_resolution
+                || !previous.adjacency.contains(&(
+                    row.direction.to_owned(),
+                    row.source_id.clone(),
+                    row.target_id.clone(),
+                    row.relationship_id.clone(),
+                    row.ordinal,
+                ))
+        })
+        .collect::<Vec<_>>();
+
+    let mut tombstones = Vec::new();
+    for key in previous.sources.keys() {
+        if !new_source_keys.contains_key(key) {
+            tombstones.push(tombstone("source_inputs", key, "", "", "", ""));
+        }
+    }
+    for key in previous.elements.keys() {
+        if !new_element_keys.contains(key) {
+            tombstones.push(tombstone("elements", key, "", "", "", ""));
+        }
+    }
+    for key in previous.relationships.keys() {
+        if !new_relationship_keys.contains(key) {
+            tombstones.push(tombstone("relationships", key, "", "", "", ""));
+        }
+    }
+    for (key1, key2, key3) in previous.locators.difference(&new_locator_keys) {
+        tombstones.push(tombstone("locators", key1, key2, key3, "", ""));
+    }
+    for (key1, key2, key3) in previous.paths.difference(&new_path_keys) {
+        tombstones.push(tombstone("paths", key1, key2, key3, "", ""));
+    }
+    for (direction, source, target, relationship, ordinal) in
+        previous.adjacency.difference(&new_adjacency_keys)
+    {
+        tombstones.push(tombstone(
+            "adjacency",
+            direction,
+            source,
+            target,
+            relationship,
+            &ordinal.to_string(),
+        ));
+    }
+
+    let global_invalidator = previous_snapshot.is_some_and(|snapshot| {
+        snapshot.project_id != input.project_id
+            || snapshot.registry_content_witness != input.registry_content_witness
+            || snapshot.observation_content_witness != input.observation_content_witness
+            || snapshot.extractor_config_witness != input.extractor_config_witness
+            || previous.extractor_registry_witness.as_deref()
+                != Some(input.extractor_registry_witness.as_str())
+    });
+    let source_file_changed = input.source_inputs.iter().any(|source| {
+        previous
+            .sources
+            .get(&source.relative_path)
+            .is_none_or(|old| {
+                old.identity_id != source.identity_id
+                    || old.language != source.language
+                    || old.content_witness != source.content_witness
+                    || old.extractor_version != source.extractor_version
+                    || old.config_witness != source.config_witness
+                    || old.extraction_key
+                        != ExtractionKey::from_snapshot_input(input, source)
+                            .map(|key| key.digest())
+                            .unwrap_or_default()
+                    || old.byte_count != i64::try_from(source.facts_json.len()).unwrap_or(i64::MAX)
+            })
+    });
+    let package_changed = input.source_inputs.iter().any(|source| {
+        previous
+            .sources
+            .get(&source.relative_path)
+            .is_some_and(|old| {
+                old.context_witness != source.context_witness
+                    || old.package_boundary_witness != source.package_boundary_witness
+            })
+    });
+    let any_changed = !changed_source_rows.is_empty()
+        || !changed_element_rows.is_empty()
+        || !staged_relationship_rows.is_empty()
+        || !staged_locator_rows.is_empty()
+        || !staged_path_rows.is_empty()
+        || !staged_adjacency_rows.is_empty()
+        || !tombstones.is_empty();
+    let invalidation_scope = if global_invalidator {
+        InvalidationScope::Snapshot
+    } else if package_changed {
+        InvalidationScope::Package
+    } else if source_file_changed || any_changed {
+        InvalidationScope::File
+    } else {
+        InvalidationScope::None
+    };
+
+    (
+        changed_source_rows,
+        changed_element_rows,
+        staged_relationship_rows,
+        staged_locator_rows,
+        staged_path_rows,
+        staged_adjacency_rows,
+        tombstones,
+        invalidation_scope,
+    )
+}
+
+fn tombstone(
+    table_name: &'static str,
+    key1: &str,
+    key2: &str,
+    key3: &str,
+    key4: &str,
+    key5: &str,
+) -> SnapshotTombstone {
+    SnapshotTombstone {
+        table_name,
+        key1: key1.into(),
+        key2: key2.into(),
+        key3: key3.into(),
+        key4: key4.into(),
+        key5: key5.into(),
     }
 }
 
@@ -2439,17 +2950,10 @@ fn insert_snapshot(
 ) -> Result<(), CacheError> {
     let snapshot = &prepared.summary;
     transaction.execute(
-        "DELETE FROM selected_snapshot WHERE snapshot_id = ?1",
-        params![snapshot.snapshot_id],
-    )?;
-    transaction.execute(
-        "DELETE FROM snapshots WHERE snapshot_id = ?1",
-        params![snapshot.snapshot_id],
-    )?;
-    transaction.execute(
-        "INSERT INTO snapshots (snapshot_id, project_id, source_content_witness, registry_content_witness, scaffold_content_witness, scaffold_file_signature, observation_content_witness, extractor_config_witness, content_witness, element_count, relationship_count, source_input_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT OR IGNORE INTO snapshots (snapshot_id, parent_snapshot_id, project_id, source_content_witness, registry_content_witness, scaffold_content_witness, scaffold_file_signature, observation_content_witness, extractor_config_witness, content_witness, element_count, relationship_count, source_input_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             snapshot.snapshot_id,
+            prepared.parent_snapshot_id,
             snapshot.project_id,
             snapshot.source_content_witness,
             snapshot.registry_content_witness,
@@ -2467,7 +2971,7 @@ fn insert_snapshot(
     )?;
     for row in &prepared.source_rows {
         transaction.execute(
-            "INSERT INTO source_inputs (snapshot_id, relative_path, identity_id, language, content_witness, context_witness, extractor_version, config_witness, package_boundary_witness, extraction_key, byte_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT OR IGNORE INTO source_inputs (snapshot_id, relative_path, identity_id, language, content_witness, context_witness, extractor_version, config_witness, package_boundary_witness, extraction_key, byte_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 snapshot.snapshot_id,
                 row.input.relative_path,
@@ -2502,7 +3006,7 @@ fn insert_snapshot(
     }
     for row in &prepared.element_rows {
         transaction.execute(
-            "INSERT INTO elements (snapshot_id, element_id, kind, name, parent_id, locator, path, source_content_witness, record_content_witness, record_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR IGNORE INTO elements (snapshot_id, element_id, kind, name, parent_id, locator, path, source_content_witness, record_content_witness, record_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 snapshot.snapshot_id,
                 row.id,
@@ -2519,7 +3023,7 @@ fn insert_snapshot(
     }
     for row in &prepared.relationship_rows {
         transaction.execute(
-            "INSERT INTO relationships (snapshot_id, relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR IGNORE INTO relationships (snapshot_id, relationship_id, relationship_type, source_id, target_id, source_resolved, target_resolved, ordinal, record_content_witness, record_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 snapshot.snapshot_id,
                 row.id,
@@ -2536,13 +3040,13 @@ fn insert_snapshot(
     }
     for row in &prepared.locator_rows {
         transaction.execute(
-            "INSERT INTO locators (snapshot_id, locator, locator_kind, element_id) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO locators (snapshot_id, locator, locator_kind, element_id) VALUES (?1, ?2, ?3, ?4)",
             params![snapshot.snapshot_id, row.locator, row.locator_kind, row.element_id],
         )?;
     }
     for row in &prepared.path_rows {
         transaction.execute(
-            "INSERT INTO paths (snapshot_id, path, path_kind, element_id) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO paths (snapshot_id, path, path_kind, element_id) VALUES (?1, ?2, ?3, ?4)",
             params![
                 snapshot.snapshot_id,
                 row.path,
@@ -2553,8 +3057,22 @@ fn insert_snapshot(
     }
     for row in &prepared.adjacency_rows {
         transaction.execute(
-            "INSERT INTO adjacency (snapshot_id, direction, source_id, target_id, relationship_id, ordinal) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR IGNORE INTO adjacency (snapshot_id, direction, source_id, target_id, relationship_id, ordinal) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![snapshot.snapshot_id, row.direction, row.source_id, row.target_id, row.relationship_id, row.ordinal],
+        )?;
+    }
+    for row in &prepared.tombstones {
+        transaction.execute(
+            "INSERT OR IGNORE INTO snapshot_tombstones (snapshot_id, table_name, key1, key2, key3, key4, key5) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                snapshot.snapshot_id,
+                row.table_name,
+                row.key1,
+                row.key2,
+                row.key3,
+                row.key4,
+                row.key5,
+            ],
         )?;
     }
     let metadata = [
@@ -2581,11 +3099,9 @@ fn insert_snapshot(
             "source_languages",
             "text",
             &prepared
-                .source_rows
+                .source_languages
                 .iter()
-                .map(|row| row.input.language.as_str())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
+                .cloned()
                 .collect::<Vec<_>>()
                 .join(","),
         ),
@@ -2991,6 +3507,7 @@ fn create_schema(connection: &Connection) -> Result<(), CacheError> {
          CREATE TABLE cache_meta (key TEXT PRIMARY KEY NOT NULL, value_kind TEXT NOT NULL, value TEXT NOT NULL);
          CREATE TABLE snapshots (
            snapshot_id TEXT PRIMARY KEY NOT NULL,
+           parent_snapshot_id TEXT REFERENCES snapshots(snapshot_id),
            project_id TEXT NOT NULL,
            source_content_witness TEXT NOT NULL,
            registry_content_witness TEXT NOT NULL,
@@ -3008,6 +3525,17 @@ fn create_schema(connection: &Connection) -> Result<(), CacheError> {
            snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id),
            content_witness TEXT NOT NULL
          );
+         CREATE TABLE snapshot_tombstones (
+           snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+           table_name TEXT NOT NULL,
+           key1 TEXT NOT NULL,
+           key2 TEXT NOT NULL,
+           key3 TEXT NOT NULL,
+           key4 TEXT NOT NULL,
+           key5 TEXT NOT NULL,
+           PRIMARY KEY (snapshot_id, table_name, key1, key2, key3, key4, key5)
+         );
+         CREATE INDEX idx_snapshot_tombstones_lookup ON snapshot_tombstones(snapshot_id, table_name, key1, key2, key3, key4, key5);
          CREATE TABLE source_inputs (
            snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
            relative_path TEXT NOT NULL,
@@ -3096,7 +3624,150 @@ fn create_schema(connection: &Connection) -> Result<(), CacheError> {
            FOREIGN KEY (snapshot_id, relationship_id) REFERENCES relationships(snapshot_id, relationship_id) ON DELETE CASCADE
          );
          CREATE INDEX idx_adjacency_forward ON adjacency(snapshot_id, direction, source_id, ordinal, target_id);
-         CREATE INDEX idx_adjacency_target ON adjacency(snapshot_id, direction, target_id, ordinal, source_id);",
+         CREATE INDEX idx_adjacency_target ON adjacency(snapshot_id, direction, target_id, ordinal, source_id);
+         CREATE VIEW snapshot_lineage AS
+           WITH RECURSIVE lineage(root_snapshot_id, snapshot_id, depth, visited) AS (
+             SELECT snapshot_id, snapshot_id, 0, '|' || snapshot_id || '|'
+             FROM snapshots
+             UNION ALL
+             SELECT lineage.root_snapshot_id, parent.snapshot_id, lineage.depth + 1,
+                    lineage.visited || parent.snapshot_id || '|'
+             FROM lineage
+             JOIN snapshots AS child ON child.snapshot_id = lineage.snapshot_id
+             JOIN snapshots AS parent ON parent.snapshot_id = child.parent_snapshot_id
+             WHERE instr(lineage.visited, '|' || parent.snapshot_id || '|') = 0
+           )
+           SELECT root_snapshot_id, snapshot_id, depth FROM lineage;
+         CREATE VIEW visible_source_inputs AS
+           WITH candidates AS (
+             SELECT l.root_snapshot_id AS snapshot_id, s.relative_path, s.identity_id,
+                    s.language, s.content_witness, s.context_witness,
+                    s.extractor_version, s.config_witness, s.package_boundary_witness,
+                    s.extraction_key, s.byte_count, l.depth
+             FROM snapshot_lineage AS l
+             JOIN source_inputs AS s ON s.snapshot_id = l.snapshot_id
+             WHERE NOT EXISTS (
+               SELECT 1 FROM snapshot_lineage AS blocked
+               JOIN snapshot_tombstones AS t ON t.snapshot_id = blocked.snapshot_id
+               WHERE blocked.root_snapshot_id = l.root_snapshot_id
+                 AND blocked.depth <= l.depth AND t.table_name = 'source_inputs'
+                 AND t.key1 = s.relative_path
+             )
+           ), ranked AS (
+             SELECT candidates.*, row_number() OVER (
+               PARTITION BY snapshot_id, relative_path ORDER BY depth
+             ) AS candidate_rank FROM candidates
+           )
+           SELECT snapshot_id, relative_path, identity_id, language, content_witness,
+                  context_witness, extractor_version, config_witness,
+                  package_boundary_witness, extraction_key, byte_count
+           FROM ranked WHERE candidate_rank = 1;
+         CREATE VIEW visible_elements AS
+           WITH candidates AS (
+             SELECT l.root_snapshot_id AS snapshot_id, e.element_id, e.kind, e.name,
+                    e.parent_id, e.locator, e.path, e.source_content_witness,
+                    e.record_content_witness, e.record_json, l.depth
+             FROM snapshot_lineage AS l JOIN elements AS e ON e.snapshot_id = l.snapshot_id
+             WHERE NOT EXISTS (
+               SELECT 1 FROM snapshot_lineage AS blocked
+               JOIN snapshot_tombstones AS t ON t.snapshot_id = blocked.snapshot_id
+               WHERE blocked.root_snapshot_id = l.root_snapshot_id
+                 AND blocked.depth <= l.depth AND t.table_name = 'elements'
+                 AND t.key1 = e.element_id
+             )
+           ), ranked AS (
+             SELECT candidates.*, row_number() OVER (
+               PARTITION BY snapshot_id, element_id ORDER BY depth
+             ) AS candidate_rank FROM candidates
+           )
+           SELECT snapshot_id, element_id, kind, name, parent_id, locator, path,
+                  source_content_witness, record_content_witness, record_json
+           FROM ranked WHERE candidate_rank = 1;
+         CREATE VIEW visible_relationships AS
+           WITH candidates AS (
+             SELECT l.root_snapshot_id AS snapshot_id, r.relationship_id,
+                    r.relationship_type, r.source_id, r.target_id,
+                    r.source_resolved, r.target_resolved, r.ordinal,
+                    r.record_content_witness, r.record_json, l.depth
+             FROM snapshot_lineage AS l
+             JOIN relationships AS r ON r.snapshot_id = l.snapshot_id
+             WHERE NOT EXISTS (
+               SELECT 1 FROM snapshot_lineage AS blocked
+               JOIN snapshot_tombstones AS t ON t.snapshot_id = blocked.snapshot_id
+               WHERE blocked.root_snapshot_id = l.root_snapshot_id
+                 AND blocked.depth <= l.depth AND t.table_name = 'relationships'
+                 AND t.key1 = r.relationship_id
+             )
+           ), ranked AS (
+             SELECT candidates.*, row_number() OVER (
+               PARTITION BY snapshot_id, relationship_id ORDER BY depth
+             ) AS candidate_rank FROM candidates
+           )
+           SELECT snapshot_id, relationship_id, relationship_type, source_id, target_id,
+                  source_resolved, target_resolved, ordinal, record_content_witness,
+                  record_json FROM ranked WHERE candidate_rank = 1;
+         CREATE VIEW visible_locators AS
+           WITH candidates AS (
+             SELECT l.root_snapshot_id AS snapshot_id, x.locator, x.locator_kind,
+                    x.element_id, l.depth
+             FROM snapshot_lineage AS l JOIN locators AS x ON x.snapshot_id = l.snapshot_id
+             WHERE NOT EXISTS (
+               SELECT 1 FROM snapshot_lineage AS blocked
+               JOIN snapshot_tombstones AS t ON t.snapshot_id = blocked.snapshot_id
+               WHERE blocked.root_snapshot_id = l.root_snapshot_id
+                 AND blocked.depth <= l.depth AND t.table_name = 'locators'
+                 AND t.key1 = x.locator AND t.key2 = x.locator_kind
+                 AND t.key3 = x.element_id
+             )
+           ), ranked AS (
+             SELECT candidates.*, row_number() OVER (
+               PARTITION BY snapshot_id, locator, locator_kind ORDER BY depth
+             ) AS candidate_rank FROM candidates
+           )
+           SELECT snapshot_id, locator, locator_kind, element_id
+           FROM ranked WHERE candidate_rank = 1;
+         CREATE VIEW visible_paths AS
+           WITH candidates AS (
+             SELECT l.root_snapshot_id AS snapshot_id, x.path, x.path_kind,
+                    x.element_id, l.depth
+             FROM snapshot_lineage AS l JOIN paths AS x ON x.snapshot_id = l.snapshot_id
+             WHERE NOT EXISTS (
+               SELECT 1 FROM snapshot_lineage AS blocked
+               JOIN snapshot_tombstones AS t ON t.snapshot_id = blocked.snapshot_id
+               WHERE blocked.root_snapshot_id = l.root_snapshot_id
+                 AND blocked.depth <= l.depth AND t.table_name = 'paths'
+                 AND t.key1 = x.path AND t.key2 = x.path_kind
+                 AND t.key3 = x.element_id
+             )
+           ), ranked AS (
+             SELECT candidates.*, row_number() OVER (
+               PARTITION BY snapshot_id, path, path_kind, element_id ORDER BY depth
+             ) AS candidate_rank FROM candidates
+           )
+           SELECT snapshot_id, path, path_kind, element_id
+           FROM ranked WHERE candidate_rank = 1;
+         CREATE VIEW visible_adjacency AS
+           WITH candidates AS (
+             SELECT l.root_snapshot_id AS snapshot_id, x.direction, x.source_id,
+                    x.target_id, x.relationship_id, x.ordinal, l.depth
+             FROM snapshot_lineage AS l JOIN adjacency AS x ON x.snapshot_id = l.snapshot_id
+             WHERE NOT EXISTS (
+               SELECT 1 FROM snapshot_lineage AS blocked
+               JOIN snapshot_tombstones AS t ON t.snapshot_id = blocked.snapshot_id
+               WHERE blocked.root_snapshot_id = l.root_snapshot_id
+                 AND blocked.depth <= l.depth AND t.table_name = 'adjacency'
+                 AND t.key1 = x.direction AND t.key2 = x.source_id
+                 AND t.key3 = x.target_id AND t.key4 = x.relationship_id
+                 AND t.key5 = CAST(x.ordinal AS TEXT)
+             )
+           ), ranked AS (
+             SELECT candidates.*, row_number() OVER (
+               PARTITION BY snapshot_id, direction, source_id, target_id,
+                            relationship_id, ordinal ORDER BY depth
+             ) AS candidate_rank FROM candidates
+           )
+           SELECT snapshot_id, direction, source_id, target_id, relationship_id, ordinal
+           FROM ranked WHERE candidate_rank = 1;",
     )?;
     Ok(())
 }
@@ -3106,6 +3777,7 @@ fn check_schema_objects(connection: &Connection) -> Result<(), CacheError> {
         "cache_meta",
         "snapshots",
         "selected_snapshot",
+        "snapshot_tombstones",
         "source_inputs",
         "extraction_cache",
         "elements",
@@ -3135,6 +3807,7 @@ fn check_schema_objects(connection: &Connection) -> Result<(), CacheError> {
         "idx_paths_element",
         "idx_adjacency_forward",
         "idx_adjacency_target",
+        "idx_snapshot_tombstones_lookup",
     ];
     let indexes = connection
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?
@@ -3144,6 +3817,26 @@ fn check_schema_objects(connection: &Connection) -> Result<(), CacheError> {
         if !indexes.contains(name) {
             return Err(CacheError::Corrupt(format!(
                 "required index {name:?} is missing"
+            )));
+        }
+    }
+    let expected_views = [
+        "snapshot_lineage",
+        "visible_source_inputs",
+        "visible_elements",
+        "visible_relationships",
+        "visible_locators",
+        "visible_paths",
+        "visible_adjacency",
+    ];
+    let views = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'view'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for name in expected_views {
+        if !views.contains(name) {
+            return Err(CacheError::Corrupt(format!(
+                "required view {name:?} is missing"
             )));
         }
     }
