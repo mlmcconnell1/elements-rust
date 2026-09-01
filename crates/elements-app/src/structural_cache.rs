@@ -632,6 +632,17 @@ pub fn publish_structural_snapshot(
 
 /// Publish normalized structural rows without retaining the complete row or
 /// content-chunk vectors. Rows must be strictly ordered by `item.order_key`.
+///
+/// # Errors
+///
+/// Returns a typed error when a row is invalid, exceeds the structural chunk
+/// quota, or cannot be persisted atomically.
+///
+/// # Panics
+///
+/// Panics only if a built-in producer identity is invalid, which indicates a
+/// programming error in this crate.
+#[allow(clippy::too_many_lines)]
 pub fn publish_structural_snapshot_stream(
     store: &ChunkedSnapshotStore,
     snapshot: &SnapshotSummary,
@@ -657,8 +668,8 @@ pub fn publish_structural_snapshot_stream(
     let mut counts = SnapshotCounts::default();
     let mut previous_order_key = None::<String>;
     let quotas = SnapshotQuotas::default();
-    loop {
-        let Some(row) = next()? else { break };
+    let mut current_byte_count = 2_usize;
+    while let Some(row) = next()? {
         if previous_order_key
             .as_ref()
             .is_some_and(|previous| previous >= &row.item.order_key)
@@ -670,23 +681,9 @@ pub fn publish_structural_snapshot_stream(
         previous_order_key = Some(row.item.order_key.clone());
         let item_bytes = canonical_chunk_bytes(std::slice::from_ref(&row.item))
             .map_err(|error| snapshot_internal(format!("encode structural item: {error}")))?;
-        let candidate_bytes = entries
-            .iter()
-            .map(|entry: &StructuralChunkEntry| &entry.item)
-            .collect::<Vec<_>>();
-        let candidate_byte_count = if entries.is_empty() {
-            item_bytes.len()
-        } else {
-            canonical_chunk_bytes(
-                &candidate_bytes
-                    .into_iter()
-                    .cloned()
-                    .chain(std::iter::once(row.item.clone()))
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|error| snapshot_internal(format!("encode structural chunk: {error}")))?
-            .len()
-        };
+        let candidate_byte_count = current_byte_count
+            .saturating_add(usize::from(!entries.is_empty()))
+            .saturating_add(item_bytes.len().saturating_sub(2));
         let exceeds = entries.len() as u64 + 1 > quotas.max_chunk_items
             || candidate_byte_count as u64 > quotas.max_chunk_bytes;
         if exceeds && !entries.is_empty() {
@@ -700,6 +697,7 @@ pub fn publish_structural_snapshot_stream(
             counts.revision_count += chunk.revision_count;
             counts.byte_count += chunk.byte_count;
             entries.clear();
+            current_byte_count = 2;
         }
         if item_bytes.len() as u64 > quotas.max_chunk_bytes {
             return Err(snapshot_invalid(
@@ -712,6 +710,9 @@ pub fn publish_structural_snapshot_stream(
             root_count: row.root_count,
             revision_count: row.revision_count,
         });
+        current_byte_count = current_byte_count
+            .saturating_add(usize::from(entries.len() > 1))
+            .saturating_add(item_bytes.len().saturating_sub(2));
     }
     if !entries.is_empty() {
         let chunk = structural_chunk(&entries)?;

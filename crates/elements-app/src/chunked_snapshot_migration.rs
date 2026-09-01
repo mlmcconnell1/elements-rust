@@ -95,6 +95,7 @@ struct SourceSummary {
     item_count: u64,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ScannedRecord {
     Intent {
         element: V8IntentElement,
@@ -450,6 +451,7 @@ impl BulkMigrationStage {
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn sql_error(error: rusqlite::Error) -> MachineError {
     internal(format!("bulk migration stage SQLite error: {error}"))
 }
@@ -927,6 +929,7 @@ fn parse_source_reader(
     Ok(parsed)
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan_source(
     format: SnapshotMigrationSourceFormat,
     reader: impl Read,
@@ -1433,6 +1436,20 @@ mod tests {
         })
     }
 
+    fn scaffold_element(id: &str) -> Value {
+        serde_json::json!({
+            "record_type": "element",
+            "id": id,
+            "kind": "file",
+            "name": id,
+            "semantic_locator": {
+                "kind": "file",
+                "language": "rust",
+                "repo_relative_path": format!("src/{id}.rs")
+            }
+        })
+    }
+
     #[test]
     fn plan_is_write_free_and_deterministic() {
         let bytes = format!("{}\n", v8("intent:a")).into_bytes();
@@ -1679,5 +1696,83 @@ mod tests {
             )
             .unwrap();
         assert_eq!(staged_rows, 0);
+    }
+
+    #[test]
+    fn bulk_scaffold_migration_round_trips_structural_counts_and_witness() {
+        let root = tempdir().unwrap();
+        let bulk_store = BulkArtifactStore::open(root.path().join("bulk-artifacts")).unwrap();
+        let mut source = Vec::new();
+        for index in 0..600 {
+            let mut record = scaffold_element(&format!("element:bulk:{index:04}"));
+            record["summary"] = Value::String("x".repeat(15 * 1024));
+            serde_json::to_writer(&mut source, &record).unwrap();
+            source.push(b'\n');
+        }
+        let limits = elements_schema::BulkArtifactLimits {
+            max_artifact_bytes: source.len() as u64 + 1,
+            max_chunk_bytes: 256 * 1024,
+            max_line_bytes: 32 * 1024,
+            max_chunks: 256,
+        };
+        let mut upload = bulk_store
+            .begin_upload(crate::bulk_artifact::BulkUploadRequest {
+                upload_id: identity("upload:bulk-scaffold-migration").unwrap(),
+                artifact_id: identity("artifact:bulk-scaffold-migration").unwrap(),
+                scope_id: identity("scope:bulk-scaffold-migration").unwrap(),
+                expected_content_witness: None,
+                limits,
+            })
+            .unwrap();
+        upload.ingest(Cursor::new(&source)).unwrap();
+        assert!(upload.chunks().len() > 1);
+        let manifest = upload
+            .manifest(identity("manifest:bulk:scaffold-migration").unwrap())
+            .unwrap();
+        let handle = upload.finalize(&manifest).unwrap();
+        let plan = plan_bulk(&BulkMigrationRequest {
+            source_format: SnapshotMigrationSourceFormat::ScaffoldJsonl,
+            source_name: "bulk:scaffold.jsonl".into(),
+            artifact_store: &bulk_store,
+            artifact_handle: &handle,
+            project_id: project(),
+        })
+        .unwrap();
+        assert_eq!(plan.dataset, SnapshotDatasetKind::Structure);
+        assert_eq!(plan.migrated_item_count, 600);
+        assert!(plan.scaffold_records.is_empty());
+
+        let applied = apply_bulk(root.path(), plan, &bulk_store, &handle).unwrap();
+        let store = ChunkedSnapshotStore::open(root.path()).unwrap();
+        let selected = store
+            .read_manifest(
+                SnapshotDatasetKind::Structure,
+                &applied.published.manifest_id,
+            )
+            .unwrap();
+        assert_eq!(selected.counts.item_count, 600);
+        assert!(selected.chunks.len() > 1);
+        assert_eq!(selected.counts.relationship_count, 0);
+        assert_eq!(selected.counts.root_count, 600);
+
+        let exported = export_selected(
+            root.path(),
+            SnapshotDatasetKind::Structure,
+            SnapshotMigrationSourceFormat::ScaffoldJsonl,
+        )
+        .unwrap();
+        assert_eq!(exported.lines().count(), 600);
+        assert_eq!(
+            applied.evidence.source_content_witness,
+            source_witness(&source)
+        );
+        assert_eq!(
+            applied.evidence.target_export_witness,
+            export_witness(&exported)
+        );
+        assert_eq!(
+            applied.evidence.target_export_byte_count,
+            exported.len() as u64
+        );
     }
 }

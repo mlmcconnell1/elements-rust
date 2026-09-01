@@ -555,6 +555,7 @@ impl ChunkedIntentStore {
     /// the manifest keeps the small reference list required to describe the
     /// logical snapshot. The index and deep cross-chunk checks run before the
     /// selected-manifest CAS, so rejected candidates never become visible.
+    #[allow(clippy::too_many_lines)]
     pub fn publish_source_stream(
         &self,
         draft: &IntentSnapshotDraft,
@@ -578,8 +579,8 @@ impl ChunkedIntentStore {
         let mut references = Vec::new();
         let mut counts = SnapshotCounts::default();
         let mut previous_key = None::<String>;
-        loop {
-            let Some(element) = next()? else { break };
+        let mut current_byte_count = 2_usize;
+        while let Some(element) = next()? {
             let validation = validate_v8_intent_element(&element);
             if let Some(issue) = validation.issues.first() {
                 return Err(invalid(issue.to_string()));
@@ -600,32 +601,31 @@ impl ChunkedIntentStore {
                 order_key: key.clone(),
                 value,
             };
-            let mut candidate = current
-                .iter()
-                .map(|(_, item)| item.clone())
-                .collect::<Vec<_>>();
-            candidate.push(item.clone());
-            let candidate_bytes = elements_schema::canonical_chunk_bytes(&candidate)
+            let item_bytes = elements_schema::canonical_chunk_bytes(std::slice::from_ref(&item))
                 .map_err(|error| internal(format!("encode intent chunk: {error}")))?;
-            let exceeds = candidate.len() as u64 > draft.quotas.max_chunk_items
-                || candidate_bytes.len() as u64 > draft.quotas.max_chunk_bytes;
+            let candidate_byte_count = current_byte_count
+                .saturating_add(usize::from(!current.is_empty()))
+                .saturating_add(item_bytes.len().saturating_sub(2));
+            let exceeds = current.len() as u64 + 1 > draft.quotas.max_chunk_items
+                || candidate_byte_count as u64 > draft.quotas.max_chunk_bytes;
             if exceeds && !current.is_empty() {
                 let items = current.drain(..).map(|(_, item)| item).collect();
                 let chunk = build_chunk(&draft.manifest_id, references.len() as u64, items)?;
                 references.push(chunk_reference(references.len() as u64, &chunk));
                 self.chunks.put_chunk(&chunk)?;
                 add_chunk_totals(&mut counts, &chunk);
+                current_byte_count = 2;
             }
             if 1 > draft.quotas.max_chunk_items
-                || elements_schema::canonical_chunk_bytes(std::slice::from_ref(&item))
-                    .map_err(|error| internal(format!("encode intent chunk: {error}")))?
-                    .len() as u64
-                    > draft.quotas.max_chunk_bytes
+                || item_bytes.len() as u64 > draft.quotas.max_chunk_bytes
             {
                 return Err(invalid(
                     "one intent element exceeds the configured chunk quota",
                 ));
             }
+            current_byte_count = current_byte_count
+                .saturating_add(usize::from(!current.is_empty()))
+                .saturating_add(item_bytes.len().saturating_sub(2));
             current.push((key, item));
         }
         if !current.is_empty() {
@@ -2630,6 +2630,53 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn streamed_publication_enforces_exact_canonical_chunk_byte_quota() {
+        let element = element(
+            "intent:boundary",
+            "revision:bounda",
+            WorkingIntentLifecycle::Working,
+        );
+        let value = serde_json::to_value(&element).unwrap();
+        let item = ChunkItem {
+            order_key: intent_order_key(&element, &value).unwrap(),
+            value,
+        };
+        let exact_bytes = elements_schema::canonical_chunk_bytes(std::slice::from_ref(&item))
+            .unwrap()
+            .len() as u64;
+
+        let too_small_root = tempdir().unwrap();
+        let too_small_store = ChunkedIntentStore::open(too_small_root.path()).unwrap();
+        let too_small = draft(
+            Vec::new(),
+            SnapshotQuotas {
+                max_chunk_bytes: exact_bytes - 1,
+                ..SnapshotQuotas::default()
+            },
+        );
+        let mut next = Some(element.clone());
+        let error = too_small_store
+            .publish_source_stream(&too_small, || Ok(next.take()), None)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+
+        let exact_root = tempdir().unwrap();
+        let exact_store = ChunkedIntentStore::open(exact_root.path()).unwrap();
+        let exact = draft(
+            Vec::new(),
+            SnapshotQuotas {
+                max_chunk_bytes: exact_bytes,
+                ..SnapshotQuotas::default()
+            },
+        );
+        let mut next = Some(element);
+        let published = exact_store
+            .publish_source_stream(&exact, || Ok(next.take()), None)
+            .unwrap();
+        assert_eq!(published.dataset, SnapshotDatasetKind::Intent);
     }
 
     #[test]

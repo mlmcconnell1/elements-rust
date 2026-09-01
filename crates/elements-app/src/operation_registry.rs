@@ -138,6 +138,7 @@ pub enum OperationId {
     ChangeInvalidate,
     ChangeResolve,
     ChangeSupersede,
+    SnapshotMigrateBulk,
     StructuralCycles,
     StructuralCurrent,
     StructuralFreshness,
@@ -234,6 +235,7 @@ impl OperationId {
             Self::ChangeInvalidate => "change.invalidate",
             Self::ChangeResolve => "change.resolve",
             Self::ChangeSupersede => "change.supersede",
+            Self::SnapshotMigrateBulk => "snapshot.migrate.bulk",
             Self::StructuralCycles => "structural.cycles",
             Self::StructuralCurrent => "structural.current",
             Self::StructuralFreshness => "structural.freshness",
@@ -274,7 +276,8 @@ impl OperationId {
             | Self::ArchitectureReconciliationList
             | Self::ArchitectureRelationshipList
             | Self::ArchitectureDoctor
-            | Self::StructuralSnapshotList => ApplicationService::WorkflowV6,
+            | Self::StructuralSnapshotList
+            | Self::SnapshotMigrateBulk => ApplicationService::WorkflowV6,
             Self::ArchitecturePlannedCorrespondenceApply
             | Self::ArchitecturePlannedCorrespondenceApprove
             | Self::ArchitecturePlannedCorrespondencePlan => {
@@ -1716,6 +1719,17 @@ static OPERATIONS: &[OperationDescriptor] = &[
         &[],
     ),
     descriptor(
+        OperationId::SnapshotMigrateBulk,
+        "elements.snapshot-migration.bulk.request/1.0",
+        "elements.snapshot-migration.bulk.response/1.0",
+        MutabilityClass::GuardedMutation,
+        OperationBounds::single(),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(Transport::Session, "snapshot.migrate.bulk", None)],
+        &[],
+    ),
+    descriptor(
         OperationId::StructuralCurrent,
         "elements.structural.current.request/1.0",
         "elements.structural.current.response/1.0",
@@ -2554,6 +2568,7 @@ mod tests {
         "change.invalidate",
         "change.resolve",
         "change.supersede",
+        "snapshot.migrate.bulk",
         "structural.current",
         "structural.cycles",
         "structural.freshness",

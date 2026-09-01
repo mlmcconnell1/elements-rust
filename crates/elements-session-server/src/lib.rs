@@ -123,6 +123,7 @@ fn canonical_session_dispatch(operation: OperationId) -> Option<&'static str> {
             Some(canonical_method::ARCHITECTURE_RECONCILIATION_LIST)
         }
         OperationId::ChangeInspect => Some(method::ELEMENT_CHANGE),
+        OperationId::SnapshotMigrateBulk => Some(canonical_method::SNAPSHOT_MIGRATE_BULK),
         OperationId::StructuralCycles => Some(method::CYCLES),
         OperationId::StructuralGraph => Some(method::GRAPH),
         OperationId::StructuralImpact => Some(method::IMPACT),
