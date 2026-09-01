@@ -266,6 +266,23 @@ an explicit later operation, not an implicit side effect of opening or reading.
 
 ## Resource bounds and observability
 
+Primary one-shot cache-first routing is deliberately limited to projections
+whose complete canonical answer is represented by bounded index reads:
+unannotated search, node neighborhoods, and anchored graphs. Summary, cycles,
+layers, and impact retain the canonical path until the cache persists their
+global SCC, hotspot, recursive-package, overlay-inheritance, and packaging
+projections. An incomplete indexed approximation must return `None` and fall
+back; it must never fill canonical fields with zero or empty placeholders.
+
+Cache selection uses a metadata-v2 scaffold marker. On Unix this includes
+size, nanosecond mtime and ctime, device, and inode, so ordinary rewrites and
+same-size replacements cannot reuse stale rows without reading the complete
+scaffold. Platforms without an equally strong bounded marker conservatively
+use the canonical path. Indexed one-shot responses retain the recorded source
+witness but report source freshness as unknown/uninspected; an exact current
+source witness requires the explicit canonical repository walk used by
+currentness-sensitive commands.
+
 Initial defaults are intentionally explicit and configurable: 4 GiB maximum
 cache file size, 8 MiB maximum serialized extraction-facts value, 10 million
 elements and 20 million relationships per snapshot, 256 rows and 1 MiB per

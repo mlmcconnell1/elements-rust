@@ -17,6 +17,7 @@ use std::{
 };
 
 const MAX_LOOKUP_AMBIGUITY_CANDIDATES: usize = 20;
+const MAX_INDEXED_NODE_ADJACENCY_ROWS: u64 = 100_000;
 
 #[derive(Serialize)]
 struct LookupAmbiguityCandidate {
@@ -537,83 +538,12 @@ pub fn indexed_summary(
     ctx: &LazyDatasetContext,
     f: &RobotFilter,
 ) -> Result<Option<SummaryResponse>, MachineError> {
-    if f.scope != "all"
-        || !f.kinds.is_empty()
-        || !f.path_prefix.is_empty()
-        || !f.language.is_empty()
-        || f.is_test.is_some()
-        || f.is_generated.is_some()
-        || !f.layer.is_empty()
-        || f.in_cycle.is_some()
-        || !f.package.is_empty()
-        || !f.tags.is_empty()
-        || ctx.annotation_path.is_file()
-    {
-        return Ok(None);
-    }
-    let Some(cache) = ctx.selected_cache() else {
-        return Ok(None);
-    };
-    let counts = cache
-        .summary_counts()
-        .map_err(indexed_read_error)?
-        .ok_or_else(|| {
-            MachineError::new(
-                ErrorKind::Internal,
-                "selected structural index is empty",
-                true,
-            )
-        })?;
-    let total_nodes = usize::try_from(counts.total_nodes).map_err(|_| {
-        MachineError::new(
-            ErrorKind::Internal,
-            "indexed node count exceeds platform limits",
-            false,
-        )
-    })?;
-    let total_edges = usize::try_from(counts.total_relationships).map_err(|_| {
-        MachineError::new(
-            ErrorKind::Internal,
-            "indexed relationship count exceeds platform limits",
-            false,
-        )
-    })?;
-    let node_kinds = counts
-        .node_kinds
-        .into_iter()
-        .map(|(kind, count)| (kind, usize::try_from(count).unwrap_or(usize::MAX)))
-        .collect();
-    let languages = counts
-        .languages
-        .into_iter()
-        .map(|(language, count)| (language, usize::try_from(count).unwrap_or(usize::MAX)))
-        .collect();
-    Ok(Some(SummaryResponse {
-        total_nodes,
-        total_edges,
-        boundary_edges: 0,
-        components: 0,
-        weakly_connected_components: 0,
-        node_kinds,
-        languages,
-        production_files: 0,
-        test_files: 0,
-        generated_files: 0,
-        top_level_dirs: Vec::new(),
-        cycle_count: 0,
-        cycle_highlights: Vec::new(),
-        hotspots: Vec::new(),
-        packages: Vec::new(),
-        hierarchy: Vec::new(),
-        packaging_entrypoints_status: "unsupported",
-        packaging_entrypoints: Vec::new(),
-        packaging_entrypoint_diagnostics: Vec::new(),
-        scope: f.scope.clone(),
-        kinds: vec!["all".into()],
-        coverage_mode: "effective_architecture",
-        scaffold_status: ctx.structural_freshness.legacy_status(),
-        follow_ups: Vec::new(),
-    }))
+    let _ = (ctx, f);
+    // The cache does not yet persist weak components, SCCs, recursive package
+    // rollups, hotspots, or packaging entry-point analysis. Returning only the
+    // cardinalities would silently change the command's answer, so callers
+    // must use the canonical implementation until all fields are index-backed.
+    Ok(None)
 }
 
 struct PackagingEntrypointAnalysis {
@@ -1052,34 +982,9 @@ pub fn indexed_node(
             element.clone()
         }
     };
-    let mut records = vec![Record::Element(anchor.clone())];
-    let mut ids = BTreeSet::from([anchor.common.id.clone()]);
-    let mut relationship_ids = BTreeSet::new();
-    for direction in [AdjacencyDirection::Forward, AdjacencyDirection::Reverse] {
-        let page = cache
-            .adjacency_page(&anchor.common.id, direction, 0, 256)
-            .map_err(indexed_read_error)?;
-        for row in page.items {
-            if !relationship_ids.insert(row.relationship_id.clone()) {
-                continue;
-            }
-            ids.insert(row.target_id);
-            if let Some(record) = cache
-                .relationship_by_id(&row.relationship_id)
-                .map_err(indexed_read_error)?
-            {
-                records.push(record);
-            }
-        }
-    }
-    for id in ids {
-        if id == anchor.common.id {
-            continue;
-        }
-        if let Some(record) = cache.element_by_id(&id).map_err(indexed_read_error)? {
-            records.push(record);
-        }
-    }
+    let Some(records) = indexed_node_records(cache, &anchor)? else {
+        return Ok(None);
+    };
     let model = elements_core::ArchitectureModel::from_records(records).map_err(|error| {
         MachineError::new(
             ErrorKind::Internal,
@@ -1106,6 +1011,54 @@ pub fn indexed_node(
         identity_registry: ctx.identity_registry.clone(),
     };
     node(&bounded, &anchor.common.id, f).map(Some)
+}
+
+fn indexed_node_records(
+    cache: &crate::structural_cache::StructuralCache,
+    anchor: &Element,
+) -> Result<Option<Vec<Record>>, MachineError> {
+    let mut records = vec![Record::Element(Box::new(anchor.clone()))];
+    let mut ids = BTreeSet::from([anchor.common.id.clone()]);
+    let mut relationship_ids = BTreeSet::new();
+    let mut adjacency_rows = 0_u64;
+    for direction in [AdjacencyDirection::Forward, AdjacencyDirection::Reverse] {
+        let mut offset = 0_u64;
+        loop {
+            let page = cache
+                .adjacency_page(&anchor.common.id, direction, offset, 256)
+                .map_err(indexed_read_error)?;
+            if offset == 0 {
+                adjacency_rows = adjacency_rows.saturating_add(page.total_matches);
+                if adjacency_rows > MAX_INDEXED_NODE_ADJACENCY_ROWS {
+                    return Ok(None);
+                }
+            }
+            let next_offset = page.next_offset;
+            for row in page.items {
+                if !relationship_ids.insert(row.relationship_id.clone()) {
+                    continue;
+                }
+                ids.insert(row.target_id);
+                if let Some(record) = cache
+                    .relationship_by_id(&row.relationship_id)
+                    .map_err(indexed_read_error)?
+                {
+                    records.push(record);
+                }
+            }
+            let Some(next) = next_offset else { break };
+            offset = next;
+        }
+    }
+    for id in ids {
+        if id == anchor.common.id {
+            continue;
+        }
+        if let Some(record) = cache.element_by_id(&id).map_err(indexed_read_error)? {
+            records.push(record);
+        }
+    }
+    Ok(Some(records))
 }
 
 #[allow(clippy::needless_pass_by_value)]

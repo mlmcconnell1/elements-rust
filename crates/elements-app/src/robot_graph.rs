@@ -504,48 +504,11 @@ pub fn indexed_cycles_response(
     cache: &StructuralCache,
     filter: &GraphFilter,
 ) -> Result<Option<CyclesResponse>, String> {
-    let Some(summary) = cache
-        .summary_counts()
-        .map_err(|error| format!("read indexed cycle summary: {error}"))?
-    else {
-        return Ok(None);
-    };
-    let total = summary
-        .total_nodes
-        .saturating_add(summary.total_relationships);
-    if total > MAX_INDEXED_GLOBAL_RECORDS {
-        return Err(format!(
-            "indexed cycle analysis requires {total} rows, exceeding {MAX_INDEXED_GLOBAL_RECORDS}"
-        ));
-    }
-    let mut records = Vec::with_capacity(usize::try_from(total).unwrap_or(usize::MAX));
-    append_indexed_pages(cache, true, &mut records)?;
-    append_indexed_pages(cache, false, &mut records)?;
-    let model = ArchitectureModel::from_records(records)
-        .map_err(|error| format!("build indexed cycle model: {error}"))?;
-    Ok(Some(cycles_response(&model, filter)))
-}
-
-fn append_indexed_pages(
-    cache: &StructuralCache,
-    elements: bool,
-    records: &mut Vec<Record>,
-) -> Result<(), String> {
-    let mut offset = 0_u64;
-    loop {
-        let page = if elements {
-            cache.elements_page(offset, 256)
-        } else {
-            cache.relationships_page(offset, 256)
-        }
-        .map_err(|error| format!("read indexed global analysis page: {error}"))?;
-        records.extend(page.items);
-        let Some(next) = page.next_offset else {
-            break;
-        };
-        offset = next;
-    }
-    Ok(())
+    let _ = (cache, filter);
+    // SCC analysis is global. Until SCC identities are persisted in the index,
+    // materializing every indexed row into a replacement ArchitectureModel is
+    // not an indexed query and must be handled by the canonical route.
+    Ok(None)
 }
 
 /// Return a deterministic bounded graph neighborhood for long-lived viewers.

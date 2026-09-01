@@ -967,6 +967,16 @@ impl StructuralCache {
         &self.path
     }
 
+    /// Whether this schema persists every global decoration required by the
+    /// canonical impact response (top-hotspot membership and SCC identities).
+    ///
+    /// Schema 4 stores adjacency but not those precomputed global projections,
+    /// so a cache-first impact route must conservatively fall back.
+    #[must_use]
+    pub const fn supports_complete_impact_projection(&self) -> bool {
+        false
+    }
+
     /// Read the atomically selected snapshot, if this cache has been populated.
     ///
     /// # Errors
@@ -1020,7 +1030,9 @@ impl StructuralCache {
         let Some(snapshot) = self.selected_snapshot()? else {
             return Ok(false);
         };
-        Ok(!snapshot.scaffold_file_signature.is_empty()
+        Ok(snapshot
+            .scaffold_file_signature
+            .starts_with("metadata-v2:size:")
             && snapshot.scaffold_file_signature == file_signature(scaffold_path.as_ref())?)
     }
 
@@ -3906,8 +3918,24 @@ fn file_signature(path: &Path) -> Result<String, CacheError> {
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        Ok(format!(
+            "metadata-v2:size:{};mtime:{}:{};ctime:{}:{};dev:{};ino:{}",
+            metadata.len(),
+            modified.as_secs(),
+            modified.subsec_nanos(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+            metadata.dev(),
+            metadata.ino(),
+        ))
+    }
+    #[cfg(not(unix))]
     Ok(format!(
-        "size:{};mtime:{}:{}",
+        "metadata-v2-weak:size:{};mtime:{}:{}",
         metadata.len(),
         modified.as_secs(),
         modified.subsec_nanos()

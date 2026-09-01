@@ -325,9 +325,7 @@ fn indexed_adjacency_preserves_parallel_edges_and_reverse_cycles() {
         anchor_id: Some("element:package".into()),
         ..GraphFilter::default()
     };
-    let cycles = indexed_cycles_response(&cache, &filter).unwrap().unwrap();
-    assert_eq!(cycles.cycle_count, 1);
-    assert_eq!(cycles.cycles[0].len(), 2);
+    assert!(indexed_cycles_response(&cache, &filter).unwrap().is_none());
 
     let graph = indexed_graph_response(&cache, &filter).unwrap().unwrap();
     assert_eq!(graph.nodes.len(), 2);

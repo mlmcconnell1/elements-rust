@@ -509,6 +509,9 @@ pub fn indexed_analyze_lazy(
     mut changes: Vec<ChangedFile>,
     max_depth: usize,
 ) -> Result<Option<ImpactResponse>, MachineError> {
+    if !cache.supports_complete_impact_projection() {
+        return Ok(None);
+    }
     let mut roots = BTreeSet::new();
     for change in &mut changes {
         let mut candidates = cache
