@@ -4309,8 +4309,17 @@ mod tests {
         );
     }
 
+    fn params_with_encoded_size(encoded_bytes: usize) -> Value {
+        let empty = json!({"padding": ""});
+        let empty_bytes = serde_json::to_vec(&empty).unwrap().len();
+        assert!(encoded_bytes >= empty_bytes);
+        let params = json!({"padding": "x".repeat(encoded_bytes - empty_bytes)});
+        assert_eq!(serde_json::to_vec(&params).unwrap().len(), encoded_bytes);
+        params
+    }
+
     fn oversized_params(maximum_bytes: usize) -> Value {
-        json!({"padding": "x".repeat(maximum_bytes)})
+        params_with_encoded_size(maximum_bytes + 1)
     }
 
     fn initialize_request(id: i64) -> Message {
@@ -6506,6 +6515,7 @@ mod tests {
     fn operation_specific_exception_and_compatibility_alias_share_registry_bounds() {
         let default_params = oversized_params(operation_registry::MAX_OPERATION_INPUT_BYTES);
         let exception_params = default_params.clone();
+        let intent_set_maximum = operation_registry::MAX_INTENT_SET_PLAN_INPUT_BYTES;
         let output = replies(&[
             initialize_request(1),
             request(2, canonical_method::STRUCTURAL_SUMMARY, default_params),
@@ -6513,9 +6523,14 @@ mod tests {
             request(
                 4,
                 "architecture.intent_set.transaction.plan",
-                oversized_params(operation_registry::MAX_OPERATION_INPUT_BYTES),
+                params_with_encoded_size(intent_set_maximum),
             ),
-            request(5, method::SHUTDOWN, json!({})),
+            request(
+                5,
+                "architecture.intent_set.transaction.plan",
+                oversized_params(intent_set_maximum),
+            ),
+            request(6, method::SHUTDOWN, json!({})),
         ]);
 
         for id in [2, 3] {
@@ -6549,10 +6564,31 @@ mod tests {
                 .and_then(Value::as_str),
             Some("input_too_large")
         );
+
+        let oversized_intent_set = output
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(5)))
+            .unwrap();
+        let details = oversized_intent_set
+            .error
+            .as_ref()
+            .unwrap()
+            .data
+            .as_ref()
+            .unwrap()
+            .details
+            .as_ref()
+            .unwrap();
+        assert_eq!(details["error_code"], "input_too_large");
+        assert_eq!(details["maximum_bytes"], intent_set_maximum.to_string());
+        assert_eq!(
+            details["observed_bytes"],
+            (intent_set_maximum + 1).to_string()
+        );
         assert!(
             output
                 .iter()
-                .find(|message| message.id == Some(RequestId::Number(5)))
+                .find(|message| message.id == Some(RequestId::Number(6)))
                 .unwrap()
                 .error
                 .is_none()
