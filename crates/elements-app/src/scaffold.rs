@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -257,12 +257,17 @@ impl ScaffoldOutput {
     /// # Errors
     /// Returns an error if serialization or writing fails.
     pub fn write_jsonl(&self, mut writer: impl Write) -> Result<(), ScaffoldError> {
+        self.write_jsonl_at(&mut writer, Path::new("<output>"))
+    }
+
+    fn write_jsonl_at(&self, writer: &mut impl Write, path: &Path) -> Result<(), ScaffoldError> {
         for record in &self.records {
-            serde_json::to_writer(&mut writer, record)?;
+            serde_json::to_writer(&mut *writer, record)
+                .map_err(|error| scaffold_write_error(error, path))?;
             writer
                 .write_all(b"\n")
                 .map_err(|source| ScaffoldError::Io {
-                    path: PathBuf::from("<output>"),
+                    path: path.to_path_buf(),
                     source,
                 })?;
         }
@@ -287,12 +292,21 @@ impl ScaffoldOutput {
     /// # Errors
     /// Returns an error if serialization or writing fails.
     pub fn write_semantic_jsonl(&self, mut writer: impl Write) -> Result<(), ScaffoldError> {
+        self.write_semantic_jsonl_at(&mut writer, Path::new("<output>"))
+    }
+
+    fn write_semantic_jsonl_at(
+        &self,
+        writer: &mut impl Write,
+        path: &Path,
+    ) -> Result<(), ScaffoldError> {
         for record in &self.semantic_records {
-            serde_json::to_writer(&mut writer, record)?;
+            serde_json::to_writer(&mut *writer, record)
+                .map_err(|error| scaffold_write_error(error, path))?;
             writer
                 .write_all(b"\n")
                 .map_err(|source| ScaffoldError::Io {
-                    path: PathBuf::from("<output>"),
+                    path: path.to_path_buf(),
                     source,
                 })?;
         }
@@ -356,6 +370,16 @@ impl ScaffoldOutput {
             &self.warnings,
         )
     }
+}
+
+fn scaffold_write_error(error: serde_json::Error, path: &Path) -> ScaffoldError {
+    error.io_error_kind().map_or_else(
+        || ScaffoldError::Json(error),
+        |kind| ScaffoldError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(kind, "writing scaffold JSON"),
+        },
+    )
 }
 
 #[must_use]
@@ -3701,7 +3725,9 @@ pub fn write_artifact(output: &ScaffoldOutput, path: &Path) -> Result<(), Scaffo
             source,
         })?;
     }
-    atomic_write_streaming(path, |file| output.write_jsonl(file))
+    atomic_write_streaming(path, |file, temporary| {
+        output.write_jsonl_at(file, temporary)
+    })
 }
 
 /// Persist the typed specification 6 semantic scaffold artifact atomically.
@@ -3715,11 +3741,13 @@ pub fn write_semantic_artifact(output: &ScaffoldOutput, path: &Path) -> Result<(
             source,
         })?;
     }
-    atomic_write_streaming(path, |file| output.write_semantic_jsonl(file))
+    atomic_write_streaming(path, |file, temporary| {
+        output.write_semantic_jsonl_at(file, temporary)
+    })
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {
-    atomic_write_streaming(path, |file| {
+    atomic_write_streaming(path, |file, _temporary| {
         file.write_all(bytes).map_err(|source| ScaffoldError::Io {
             path: path.to_path_buf(),
             source,
@@ -3729,7 +3757,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {
 
 fn atomic_write_streaming(
     path: &Path,
-    write_contents: impl FnOnce(&mut fs::File) -> Result<(), ScaffoldError>,
+    write_contents: impl FnOnce(&mut BufWriter<fs::File>, &Path) -> Result<(), ScaffoldError>,
 ) -> Result<(), ScaffoldError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| ScaffoldError::Io {
@@ -3748,7 +3776,7 @@ fn atomic_write_streaming(
             });
         }
     };
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
@@ -3766,11 +3794,18 @@ fn atomic_write_streaming(
             source,
         });
     }
-    let result = write_contents(&mut file).and_then(|()| {
-        file.sync_all().map_err(|source| ScaffoldError::Io {
+    let mut file = BufWriter::new(file);
+    let result = write_contents(&mut file, &temporary).and_then(|()| {
+        file.flush().map_err(|source| ScaffoldError::Io {
             path: temporary.clone(),
             source,
-        })
+        })?;
+        file.get_ref()
+            .sync_all()
+            .map_err(|source| ScaffoldError::Io {
+                path: temporary.clone(),
+                source,
+            })
     });
     drop(file);
     if let Err(error) = result {
@@ -4727,7 +4762,7 @@ mod tests {
         let temporary = root
             .path()
             .join(format!(".scaffold.jsonl.{}.tmp", std::process::id()));
-        let error = atomic_write_streaming(&artifact, |_| {
+        let error = atomic_write_streaming(&artifact, |_, _| {
             Err(ScaffoldError::Io {
                 path: PathBuf::from("<injected-write>"),
                 source: io::Error::other("injected write failure"),
@@ -4756,9 +4791,10 @@ mod tests {
             .path()
             .join(format!(".observations.jsonl.{}.tmp", std::process::id()));
         let serialization_error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
-        let error =
-            atomic_write_streaming(&artifact, |_| Err(ScaffoldError::Json(serialization_error)))
-                .expect_err("injected serialization must fail");
+        let error = atomic_write_streaming(&artifact, |_, _| {
+            Err(ScaffoldError::Json(serialization_error))
+        })
+        .expect_err("injected serialization must fail");
 
         assert!(matches!(error, ScaffoldError::Json(_)));
         assert_eq!(
