@@ -41,7 +41,7 @@ pub const CHUNKED_INTENT_VALIDATION_SCHEMA_VERSION: &str = "elements.chunked-int
 /// Maximum number of concrete examples retained for one invariant.
 pub const CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT: usize = 8;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentValidationSeverity {
     Error,
@@ -49,7 +49,7 @@ pub enum IntentValidationSeverity {
 }
 
 /// One bounded example of a cross-chunk invariant violation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IntentValidationExample {
     pub identity: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,7 +61,7 @@ pub struct IntentValidationExample {
 }
 
 /// A stable, grouped finding from indexed intent validation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IntentValidationFinding {
     pub code: String,
     pub severity: IntentValidationSeverity,
@@ -75,9 +75,9 @@ pub struct IntentValidationFinding {
 }
 
 /// Bounded validation output for one immutable intent snapshot.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IntentValidationReport {
-    pub schema_version: &'static str,
+    pub schema_version: String,
     pub snapshot_id: String,
     pub root_witness: String,
     pub scanned_chunks: u64,
@@ -191,7 +191,7 @@ impl ValidationAccumulator {
         findings.sort_by(|left, right| left.code.cmp(&right.code));
         let total_findings = findings.iter().map(|finding| finding.count).sum::<u64>();
         IntentValidationReport {
-            schema_version: CHUNKED_INTENT_VALIDATION_SCHEMA_VERSION,
+            schema_version: CHUNKED_INTENT_VALIDATION_SCHEMA_VERSION.into(),
             snapshot_id: self.snapshot_id,
             root_witness: root_witness.to_string(),
             scanned_chunks,
@@ -346,6 +346,44 @@ impl ChunkedIntentStore {
     #[must_use]
     pub fn root(&self) -> &Path {
         self.chunks.root()
+    }
+
+    /// Reads the currently selected intent manifest without materializing its
+    /// indexed values.
+    pub fn selected_manifest(&self) -> Result<Option<SnapshotManifest>, MachineError> {
+        self.chunks.selected_manifest(SnapshotDatasetKind::Intent)
+    }
+
+    /// Reads one chunk addressed by an exact intent manifest reference.
+    pub fn read_manifest_chunk(
+        &self,
+        manifest: &SnapshotManifest,
+        reference: &ChunkReference,
+    ) -> Result<ContentChunk, MachineError> {
+        self.chunks.read_snapshot_chunk(manifest, reference)
+    }
+
+    /// Publishes a prepared intent manifest and only the changed/new chunks.
+    /// Unchanged references are checked by the generic store and reused by
+    /// content address. The selected root is changed with one manifest CAS.
+    pub fn publish_manifest_with_chunks(
+        &self,
+        manifest: &SnapshotManifest,
+        chunks: &[ContentChunk],
+        expected_root: Option<&elements_schema::ContentWitness>,
+    ) -> Result<crate::chunked_snapshot_store::PublishedSnapshot, MachineError> {
+        self.chunks
+            .publish_snapshot_with_chunks(manifest, chunks, expected_root)
+    }
+
+    /// Returns the persistent metadata index for an exact immutable intent
+    /// manifest. Values are not loaded; this is the bounded validation/query
+    /// surface used by delta planners.
+    pub fn indexed_entries(
+        &self,
+        manifest: &SnapshotManifest,
+    ) -> Result<Vec<IntentIndexEntry>, MachineError> {
+        self.all_entries(manifest)
     }
 
     /// Publishes a source, splitting its values at the configured chunk item
@@ -1419,7 +1457,7 @@ fn validation_error_for_publish(report: &IntentValidationReport) -> MachineError
         .iter()
         .find(|finding| finding.severity == IntentValidationSeverity::Error);
     let mut error = invalid("intent snapshot cross-chunk validation failed")
-        .with_detail("validation_schema", report.schema_version)
+        .with_detail("validation_schema", report.schema_version.clone())
         .with_detail("finding_count", report.total_findings.to_string());
     if let Some(finding) = first {
         error = error
@@ -1430,7 +1468,7 @@ fn validation_error_for_publish(report: &IntentValidationReport) -> MachineError
     error
 }
 
-fn make_chunks(
+pub(crate) fn make_chunks(
     manifest_id: &V6Identity,
     items: &[(String, ChunkItem)],
     quotas: &SnapshotQuotas,
@@ -1466,7 +1504,7 @@ fn make_chunks(
     Ok(chunks)
 }
 
-fn build_chunk(
+pub(crate) fn build_chunk(
     manifest_id: &V6Identity,
     ordinal: u64,
     items: Vec<ChunkItem>,
@@ -1522,7 +1560,10 @@ fn chunk_reference(chunk: &ContentChunk) -> ChunkReference {
     }
 }
 
-fn intent_order_key(element: &V8IntentElement, value: &Value) -> Result<String, MachineError> {
+pub(crate) fn intent_order_key(
+    element: &V8IntentElement,
+    value: &Value,
+) -> Result<String, MachineError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| internal(format!("encode intent order key: {error}")))?;
     let mut digest = Sha256::new();

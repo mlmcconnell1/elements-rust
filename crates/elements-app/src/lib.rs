@@ -30,6 +30,7 @@ pub mod bulk_artifact;
 pub mod change_ledger;
 pub mod change_provider;
 pub mod chunked_intent_store;
+pub mod chunked_intent_transaction;
 pub mod chunked_snapshot_migration;
 pub mod chunked_snapshot_retention;
 pub mod chunked_snapshot_store;
