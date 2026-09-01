@@ -11,9 +11,9 @@ use elements_schema::{Element, ElementKind, Record};
 use serde::Serialize;
 
 use crate::{
-    DatasetContext, ErrorKind, MachineError,
+    DatasetContext, ErrorKind, LazyDatasetContext, MachineError,
     freshness::{StructuralFreshnessCode, StructuralFreshnessState},
-    structural_cache::StructuralCache,
+    structural_cache::{AdjacencyDirection, StructuralCache},
 };
 
 pub const DEFAULT_IMPACT_DEPTH: usize = 3;
@@ -490,6 +490,230 @@ pub fn indexed_analyze(
         identity_registry: None,
     };
     Ok(Some(analyze(&indexed_context, range, changes, max_depth)))
+}
+
+/// Cache-first impact propagation. Reverse reachability is walked directly
+/// through paged adjacency and only the impacted element records are decoded.
+/// Global hotspot/SCC decoration is omitted here because it cannot be answered
+/// from a bounded frontier; callers requiring those enrichment sections use
+/// the canonical fallback path.
+///
+/// # Errors
+/// Returns an internal error when indexed adjacency or element records cannot
+/// be read or decoded.
+#[allow(clippy::too_many_lines)]
+pub fn indexed_analyze_lazy(
+    context: &LazyDatasetContext,
+    cache: &StructuralCache,
+    range: ChangeRange,
+    mut changes: Vec<ChangedFile>,
+    max_depth: usize,
+) -> Result<Option<ImpactResponse>, MachineError> {
+    let mut roots = BTreeSet::new();
+    for change in &mut changes {
+        let mut candidates = cache
+            .elements_by_path(&change.path)
+            .map_err(indexed_impact_error)?
+            .into_iter()
+            .chain(
+                change
+                    .old_path
+                    .as_deref()
+                    .filter(|_| true)
+                    .map(|old_path| cache.elements_by_path(old_path))
+                    .transpose()
+                    .map_err(indexed_impact_error)?
+                    .into_iter()
+                    .flatten(),
+            )
+            .filter_map(|record| match record {
+                Record::Element(element) if element.kind == ElementKind::File => Some(element),
+                _ => None,
+            });
+        if let Some(element) = candidates.next() {
+            change.node_id = Some(element.common.id.clone());
+            change.resolved = true;
+            roots.insert(element.common.id);
+        }
+    }
+    changes.sort_by(|left, right| left.path.cmp(&right.path));
+    let completeness = indexed_completeness(&context.structural_freshness, &changes);
+    let propagation = indexed_propagation_status(&context.structural_freshness);
+    let changed_code = ChangedCodeProjection {
+        change_detection: ChangeDetectionStatus {
+            freshness: ChangeDetectionFreshness::Current,
+            source: "git".into(),
+        },
+        propagation,
+        file_coverage: file_coverage(&changes),
+        completeness,
+    };
+    let propagation_basis = changed_code.propagation.basis.clone();
+    let mut state: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    for source in &roots {
+        let mut queue = std::collections::VecDeque::from([(source.clone(), 0_usize)]);
+        while let Some((id, distance)) = queue.pop_front() {
+            let entry = state
+                .entry(id.clone())
+                .or_insert_with(|| (distance, BTreeSet::new()));
+            entry.0 = entry.0.min(distance);
+            entry.1.insert(source.clone());
+            if distance >= max_depth || state.len() as u64 >= MAX_INDEXED_IMPACT_RECORDS {
+                continue;
+            }
+            let page = cache
+                .adjacency_page(&id, AdjacencyDirection::Reverse, 0, 256)
+                .map_err(indexed_impact_error)?;
+            for row in page.items {
+                queue.push_back((row.target_id, distance + 1));
+            }
+        }
+    }
+    let mut impacted = Vec::new();
+    let mut elements = BTreeMap::new();
+    for (id, (distance, sources)) in state {
+        let Some(Record::Element(element)) =
+            cache.element_by_id(&id).map_err(indexed_impact_error)?
+        else {
+            continue;
+        };
+        let node = ImpactNodeBuilder::build(
+            &element,
+            distance,
+            sources.into_iter().collect(),
+            propagation_basis.clone(),
+            completeness,
+        );
+        elements.insert(id, element);
+        impacted.push(node);
+    }
+    impacted.sort_by(|left, right| {
+        left.distance
+            .cmp(&right.distance)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let affected_tests = impacted
+        .iter()
+        .filter(|node| {
+            elements
+                .get(&node.id)
+                .is_some_and(|element| is_test(element))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut packages: BTreeMap<String, ImpactedNode> = BTreeMap::new();
+    for node in &impacted {
+        let mut current = node.id.clone();
+        let mut seen = BTreeSet::new();
+        while seen.insert(current.clone()) {
+            let Some(parent_id) = cache
+                .primary_parent_id(&current)
+                .map_err(indexed_impact_error)?
+            else {
+                break;
+            };
+            current = parent_id;
+            let Some(Record::Element(parent)) = cache
+                .element_by_id(&current)
+                .map_err(indexed_impact_error)?
+            else {
+                break;
+            };
+            if parent.kind == ElementKind::Package {
+                let candidate = ImpactNodeBuilder::build(
+                    &parent,
+                    node.distance,
+                    node.source_ids.clone(),
+                    propagation_basis.clone(),
+                    completeness,
+                );
+                packages
+                    .entry(current.clone())
+                    .and_modify(|old| {
+                        if candidate.distance < old.distance {
+                            *old = candidate.clone();
+                        } else if candidate.distance == old.distance {
+                            old.source_ids.extend(candidate.source_ids.clone());
+                            old.source_ids.sort();
+                            old.source_ids.dedup();
+                        }
+                    })
+                    .or_insert(candidate);
+                break;
+            }
+        }
+    }
+    let mut impacted_packages = packages.into_values().collect::<Vec<_>>();
+    impacted_packages.sort_by(|left, right| {
+        left.distance
+            .cmp(&right.distance)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let summary = ImpactSummary {
+        files_changed: changes.len(),
+        files_unresolved: changes.iter().filter(|change| !change.resolved).count(),
+        nodes_changed: roots.len(),
+        blast_radius: impacted.len(),
+        packages_affected: impacted_packages.len(),
+        tests_affected: affected_tests.len(),
+    };
+    Ok(Some(ImpactResponse {
+        range,
+        max_depth,
+        changed_code,
+        changed_files: changes,
+        impacted_nodes: impacted,
+        impacted_packages,
+        affected_tests,
+        hotspots_touched: Vec::new(),
+        cycles_touched: Vec::new(),
+        cycle_member_totals: Vec::new(),
+        cycles_truncated: false,
+        summary,
+        truncated: false,
+    }))
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn indexed_impact_error(error: crate::structural_cache::CacheError) -> MachineError {
+    MachineError::new(
+        ErrorKind::Internal,
+        format!("query structural index: {error}"),
+        true,
+    )
+}
+
+fn indexed_propagation_status(
+    freshness: &crate::freshness::StructuralFreshness,
+) -> PropagationStatus {
+    PropagationStatus {
+        basis: if freshness.recorded_witness.is_some() {
+            "scaffold_source_snapshot".into()
+        } else {
+            "scaffold_without_source_snapshot".into()
+        },
+        propagation_snapshot: freshness.recorded_witness.clone(),
+        freshness: freshness.state,
+        freshness_code: freshness.code,
+    }
+}
+
+fn indexed_completeness(
+    freshness: &crate::freshness::StructuralFreshness,
+    changes: &[ChangedFile],
+) -> ImpactCompleteness {
+    if matches!(
+        freshness.state,
+        StructuralFreshnessState::Unknown | StructuralFreshnessState::Invalid
+    ) {
+        ImpactCompleteness::Unavailable
+    } else if freshness.state != StructuralFreshnessState::Current
+        || changes.iter().any(|change| !change.resolved)
+    {
+        ImpactCompleteness::Partial
+    } else {
+        ImpactCompleteness::Complete
+    }
 }
 
 fn append_impact_pages(

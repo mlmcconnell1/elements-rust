@@ -156,6 +156,80 @@ pub fn structural_freshness(
     }
 }
 
+/// Compute structural freshness from the selected persistent index.
+///
+/// The cache already retains the source snapshot witness and the source
+/// language set. Reading those metadata rows avoids parsing the canonical
+/// scaffold merely to populate the response envelope.
+pub fn indexed_structural_freshness(
+    repository_root: Option<&Path>,
+    cache: &crate::structural_cache::StructuralCache,
+) -> StructuralFreshness {
+    let Ok(Some(snapshot)) = cache.selected_snapshot() else {
+        return structural_result(
+            StructuralFreshnessState::Unknown,
+            StructuralFreshnessCode::ScaffoldMissing,
+            None,
+            None,
+        );
+    };
+    let recorded_witness = Some(snapshot.source_content_witness.clone());
+    let Some(repository_root) = repository_root else {
+        return structural_result(
+            StructuralFreshnessState::Unknown,
+            StructuralFreshnessCode::RepositoryUnavailable,
+            recorded_witness,
+            None,
+        );
+    };
+    let Ok(languages) = cache.source_languages() else {
+        return structural_result(
+            StructuralFreshnessState::Unknown,
+            StructuralFreshnessCode::SourceInspectionFailed,
+            recorded_witness,
+            None,
+        );
+    };
+    let current = match crate::scaffold::source_snapshot_for_repository(repository_root, &languages)
+    {
+        Ok(current) => current,
+        Err(ScaffoldError::UnsupportedLanguages(_)) => {
+            return structural_result(
+                StructuralFreshnessState::Invalid,
+                StructuralFreshnessCode::SourceSnapshotInvalid,
+                recorded_witness,
+                None,
+            );
+        }
+        Err(_) => {
+            return structural_result(
+                StructuralFreshnessState::Unknown,
+                StructuralFreshnessCode::SourceInspectionFailed,
+                recorded_witness,
+                None,
+            );
+        }
+    };
+    let current_witness = Some(current.content_witness.to_string());
+    if current.content_witness.as_str() == snapshot.source_content_witness
+        && u64::try_from(current.input_count).ok() == Some(snapshot.source_input_count)
+    {
+        structural_result(
+            StructuralFreshnessState::Current,
+            StructuralFreshnessCode::SourceSnapshotCurrent,
+            recorded_witness,
+            current_witness,
+        )
+    } else {
+        structural_result(
+            StructuralFreshnessState::Stale,
+            StructuralFreshnessCode::SourceSnapshotChanged,
+            recorded_witness,
+            current_witness,
+        )
+    }
+}
+
 fn structural_result(
     state: StructuralFreshnessState,
     code: StructuralFreshnessCode,

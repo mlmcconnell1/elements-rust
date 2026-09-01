@@ -1,10 +1,13 @@
 //! Stable summary, node, and search services shared by CLI and session clients.
 
-use crate::{DatasetContext, ErrorKind, MachineError, robot_graph::dependency_kind};
-use elements_core::{ArchitectureGraph, LookupError, cycles, degree_metrics};
+use crate::{
+    DatasetContext, ErrorKind, LazyDatasetContext, MachineError, robot_graph::dependency_kind,
+    structural_cache::AdjacencyDirection,
+};
+use elements_core::{ArchitectureGraph, LookupError, OrphanMode, cycles, degree_metrics};
 use elements_schema::{
     Containment, ContainmentType, Dependency, DependencyEvidence, Element, ElementKind, Origin,
-    Provenance, RelationshipReference,
+    Provenance, Record, RelationshipReference,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -521,6 +524,98 @@ pub fn summary(ctx: &DatasetContext, f: &RobotFilter) -> SummaryResponse {
     }
 }
 
+/// Return the cache-safe summary projection without constructing a model.
+///
+/// The persistent index can answer the authoritative cardinalities directly;
+/// richer enrichment-dependent sections deliberately fall back to the
+/// canonical implementation.
+///
+/// # Errors
+/// Returns an internal error when the selected index is unavailable or
+/// inconsistent.
+pub fn indexed_summary(
+    ctx: &LazyDatasetContext,
+    f: &RobotFilter,
+) -> Result<Option<SummaryResponse>, MachineError> {
+    if f.scope != "all"
+        || !f.kinds.is_empty()
+        || !f.path_prefix.is_empty()
+        || !f.language.is_empty()
+        || f.is_test.is_some()
+        || f.is_generated.is_some()
+        || !f.layer.is_empty()
+        || f.in_cycle.is_some()
+        || !f.package.is_empty()
+        || !f.tags.is_empty()
+        || ctx.annotation_path.is_file()
+    {
+        return Ok(None);
+    }
+    let Some(cache) = ctx.selected_cache() else {
+        return Ok(None);
+    };
+    let counts = cache
+        .summary_counts()
+        .map_err(indexed_read_error)?
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::Internal,
+                "selected structural index is empty",
+                true,
+            )
+        })?;
+    let total_nodes = usize::try_from(counts.total_nodes).map_err(|_| {
+        MachineError::new(
+            ErrorKind::Internal,
+            "indexed node count exceeds platform limits",
+            false,
+        )
+    })?;
+    let total_edges = usize::try_from(counts.total_relationships).map_err(|_| {
+        MachineError::new(
+            ErrorKind::Internal,
+            "indexed relationship count exceeds platform limits",
+            false,
+        )
+    })?;
+    let node_kinds = counts
+        .node_kinds
+        .into_iter()
+        .map(|(kind, count)| (kind, usize::try_from(count).unwrap_or(usize::MAX)))
+        .collect();
+    let languages = counts
+        .languages
+        .into_iter()
+        .map(|(language, count)| (language, usize::try_from(count).unwrap_or(usize::MAX)))
+        .collect();
+    Ok(Some(SummaryResponse {
+        total_nodes,
+        total_edges,
+        boundary_edges: 0,
+        components: 0,
+        weakly_connected_components: 0,
+        node_kinds,
+        languages,
+        production_files: 0,
+        test_files: 0,
+        generated_files: 0,
+        top_level_dirs: Vec::new(),
+        cycle_count: 0,
+        cycle_highlights: Vec::new(),
+        hotspots: Vec::new(),
+        packages: Vec::new(),
+        hierarchy: Vec::new(),
+        packaging_entrypoints_status: "unsupported",
+        packaging_entrypoints: Vec::new(),
+        packaging_entrypoint_diagnostics: Vec::new(),
+        scope: f.scope.clone(),
+        kinds: vec!["all".into()],
+        coverage_mode: "effective_architecture",
+        scaffold_status: ctx.structural_freshness.legacy_status(),
+        follow_ups: Vec::new(),
+    }))
+}
+
 struct PackagingEntrypointAnalysis {
     status: &'static str,
     items: Vec<PackagingEntrypoint>,
@@ -904,6 +999,123 @@ pub fn node(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> Result<NodeRespon
         truncated,
     })
 }
+
+/// Serve a node projection from only the selected record and its immediate
+/// indexed neighborhood. The canonical model is loaded only when annotations,
+/// unsupported filters, ambiguity, or a cache miss require semantic fallback.
+///
+/// # Errors
+/// Returns an internal or lookup error when indexed records are malformed or
+/// the selected query is ambiguous.
+pub fn indexed_node(
+    ctx: &LazyDatasetContext,
+    q: &str,
+    f: &RobotFilter,
+) -> Result<Option<NodeResponse>, MachineError> {
+    if f.scope != "all"
+        || !f.language.is_empty()
+        || f.is_test.is_some()
+        || f.is_generated.is_some()
+        || !f.layer.is_empty()
+        || f.in_cycle.is_some()
+        || !f.package.is_empty()
+        || !f.tags.is_empty()
+        || ctx.annotation_path.is_file()
+    {
+        return Ok(None);
+    }
+    let Some(cache) = ctx.selected_cache() else {
+        return Ok(None);
+    };
+    let id = if let Some(registry) = &ctx.identity_registry {
+        match registry.resolve_abbreviation(q) {
+            Ok(Some(id)) => id,
+            Ok(None) => q.to_owned(),
+            Err(error) => {
+                return Err(
+                    MachineError::new(ErrorKind::Conflict, error.to_string(), true)
+                        .with_detail("query", q),
+                );
+            }
+        }
+    } else {
+        q.to_owned()
+    };
+    let anchor = match cache.element_by_id(&id).map_err(indexed_read_error)? {
+        Some(Record::Element(element)) => element,
+        Some(_) => return Ok(None),
+        None => {
+            let matches = cache.elements_by_path(q).map_err(indexed_read_error)?;
+            let [Record::Element(element)] = matches.as_slice() else {
+                return Ok(None);
+            };
+            element.clone()
+        }
+    };
+    let mut records = vec![Record::Element(anchor.clone())];
+    let mut ids = BTreeSet::from([anchor.common.id.clone()]);
+    let mut relationship_ids = BTreeSet::new();
+    for direction in [AdjacencyDirection::Forward, AdjacencyDirection::Reverse] {
+        let page = cache
+            .adjacency_page(&anchor.common.id, direction, 0, 256)
+            .map_err(indexed_read_error)?;
+        for row in page.items {
+            if !relationship_ids.insert(row.relationship_id.clone()) {
+                continue;
+            }
+            ids.insert(row.target_id);
+            if let Some(record) = cache
+                .relationship_by_id(&row.relationship_id)
+                .map_err(indexed_read_error)?
+            {
+                records.push(record);
+            }
+        }
+    }
+    for id in ids {
+        if id == anchor.common.id {
+            continue;
+        }
+        if let Some(record) = cache.element_by_id(&id).map_err(indexed_read_error)? {
+            records.push(record);
+        }
+    }
+    let model = elements_core::ArchitectureModel::from_records(records).map_err(|error| {
+        MachineError::new(
+            ErrorKind::Internal,
+            format!("build bounded indexed node model: {error}"),
+            false,
+        )
+    })?;
+    let overlay =
+        elements_core::Overlay::build(&model, Vec::new(), OrphanMode::Warn).map_err(|error| {
+            MachineError::new(
+                ErrorKind::Internal,
+                format!("build bounded indexed node overlay: {error}"),
+                false,
+            )
+        })?;
+    let bounded = DatasetContext {
+        artifact_root: ctx.artifact_root.clone(),
+        repository_root: ctx.repository_root.clone(),
+        dataset_path: ctx.dataset_path.clone(),
+        annotation_path: ctx.annotation_path.clone(),
+        structural_freshness: ctx.structural_freshness.clone(),
+        model,
+        overlay,
+        identity_registry: ctx.identity_registry.clone(),
+    };
+    node(&bounded, &anchor.common.id, f).map(Some)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn indexed_read_error(error: crate::structural_cache::CacheError) -> MachineError {
+    MachineError::new(
+        ErrorKind::Internal,
+        format!("query structural index: {error}"),
+        true,
+    )
+}
 #[allow(clippy::many_single_char_names, clippy::missing_panics_doc)] // Legacy compact names; callback is statically non-cancelling.
 pub fn search(ctx: &DatasetContext, q: &str, f: &RobotFilter) -> SearchResponse {
     search_cancellable(ctx, q, f, || false).expect("non-cancelling search cannot be cancelled")
@@ -925,6 +1137,40 @@ pub fn indexed_search(
     q: &str,
     f: &RobotFilter,
 ) -> Result<Option<SearchResponse>, MachineError> {
+    indexed_search_parts(
+        ctx.selected_structural_cache().unwrap_or_default().as_ref(),
+        &ctx.annotation_path,
+        ctx.identity_registry.as_ref(),
+        q,
+        f,
+    )
+}
+
+/// Cache-first counterpart used before a canonical model exists.
+///
+/// # Errors
+/// Returns an internal error when an indexed page cannot be read or decoded.
+pub fn indexed_search_lazy(
+    ctx: &LazyDatasetContext,
+    q: &str,
+    f: &RobotFilter,
+) -> Result<Option<SearchResponse>, MachineError> {
+    indexed_search_parts(
+        ctx.selected_cache(),
+        &ctx.annotation_path,
+        ctx.identity_registry.as_ref(),
+        q,
+        f,
+    )
+}
+
+fn indexed_search_parts(
+    cache: Option<&crate::structural_cache::StructuralCache>,
+    annotation_path: &std::path::Path,
+    identity_registry: Option<&elements_core::registry::Registry>,
+    q: &str,
+    f: &RobotFilter,
+) -> Result<Option<SearchResponse>, MachineError> {
     if f.scope != "all"
         || !f.language.is_empty()
         || f.is_test.is_some()
@@ -933,11 +1179,11 @@ pub fn indexed_search(
         || f.in_cycle.is_some()
         || !f.package.is_empty()
         || !f.tags.is_empty()
-        || ctx.annotation_path.is_file()
+        || annotation_path.is_file()
     {
         return Ok(None);
     }
-    let Some(cache) = ctx.selected_structural_cache().unwrap_or_default() else {
+    let Some(cache) = cache else {
         return Ok(None);
     };
     let limit = f.limit.unwrap_or(256) as u64;
@@ -993,9 +1239,7 @@ pub fn indexed_search(
             .unwrap_or_default();
         results.push(SearchResult {
             id: element.common.id.clone(),
-            id_abbreviation: ctx
-                .identity_registry
-                .as_ref()
+            id_abbreviation: identity_registry
                 .and_then(|registry| registry.abbreviation_for(&element.common.id)),
             kind: kind(element.kind),
             path: p,

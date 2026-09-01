@@ -3529,6 +3529,7 @@ fn generate_with_registry_generated(
             )
             .to_string(),
             scaffold_content_witness: zero_witness().to_string(),
+            scaffold_file_signature: String::new(),
             observation_content_witness: zero_witness().to_string(),
             extractor_registry_witness: extractor_registry_witness(&extractors).to_string(),
             extractor_config_witness: extractor_config_witness(options).to_string(),

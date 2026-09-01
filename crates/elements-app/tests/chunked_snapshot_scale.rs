@@ -584,6 +584,7 @@ fn structural_snapshot_uses_multiple_chunks_and_retains_graph_authority() {
         source_content_witness: format!("sha256:{:064x}", 1),
         registry_content_witness: format!("sha256:{:064x}", 2),
         scaffold_content_witness: format!("sha256:{:064x}", 3),
+        scaffold_file_signature: String::new(),
         observation_content_witness: format!("sha256:{:064x}", 4),
         extractor_config_witness: format!("sha256:{:064x}", 5),
         content_witness: format!("sha256:{:064x}", 6),

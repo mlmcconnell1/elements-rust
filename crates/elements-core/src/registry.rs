@@ -272,7 +272,7 @@ impl fmt::Display for Ambiguity {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Registry {
     entries: BTreeMap<String, Entry>,
     dirty: bool,

@@ -7,9 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use elements_core::registry::Registry;
 use elements_core::{
     ArchitectureModel, DomainError, DomainErrorKind, OrphanMode, Overlay, adjacent_annotation_path,
-    jsonl, registry::Registry,
+    jsonl,
 };
 use elements_schema::Annotation;
 use serde_json::Value;
@@ -263,6 +264,90 @@ impl DatasetContext {
             overlay,
             identity_registry,
         })
+    }
+}
+
+/// Lightweight read context used by the primary structural CLI.
+///
+/// Construction resolves authority paths and opens the selected derived index,
+/// but does not read or decode the canonical scaffold. Callers should try an
+/// indexed projection first and invoke [`Self::load_canonical`] only when the
+/// request needs semantics that are not represented by the index.
+#[derive(Debug)]
+pub struct LazyDatasetContext {
+    pub artifact_root: PathBuf,
+    pub repository_root: Option<PathBuf>,
+    pub dataset_path: PathBuf,
+    pub annotation_path: PathBuf,
+    pub structural_freshness: freshness::StructuralFreshness,
+    pub identity_registry: Option<Registry>,
+    cache: Option<structural_cache::StructuralCache>,
+}
+
+impl LazyDatasetContext {
+    /// Resolve a dataset and select a fresh cache without loading scaffold rows.
+    ///
+    /// # Errors
+    /// Returns a typed error when dataset or repository discovery, identity
+    /// metadata, or cache selection cannot be completed.
+    pub fn load_with_repository(
+        dataset: Option<&Path>,
+        working_directory: &Path,
+        repository: Option<&Path>,
+    ) -> Result<Self, MachineError> {
+        let (artifact_root, dataset_path) = discover_dataset(dataset, working_directory)?;
+        let repository_root = crate::robot_impact::resolve_repository_root(
+            repository,
+            working_directory,
+            &artifact_root,
+        )?;
+        let annotation_path = adjacent_annotation_path(&dataset_path);
+        let identity_registry = load_identity_registry(&artifact_root)?;
+        let cache_path = artifact_root.join(structural_cache::DEFAULT_CACHE_PATH);
+        let cache = if cache_path.is_file() {
+            structural_cache::StructuralCache::open(&cache_path)
+                .ok()
+                .filter(|cache| {
+                    cache
+                        .selected_snapshot_matches_scaffold(&dataset_path)
+                        .unwrap_or(false)
+                })
+        } else {
+            None
+        };
+        let structural_freshness = cache.as_ref().map_or_else(
+            || freshness::structural_freshness(repository_root.as_deref(), None),
+            |cache| freshness::indexed_structural_freshness(repository_root.as_deref(), cache),
+        );
+        Ok(Self {
+            artifact_root,
+            repository_root,
+            dataset_path,
+            annotation_path,
+            structural_freshness,
+            identity_registry,
+            cache,
+        })
+    }
+
+    /// Return the selected fresh cache, if one was available at open time.
+    #[must_use]
+    pub fn selected_cache(&self) -> Option<&structural_cache::StructuralCache> {
+        self.cache.as_ref()
+    }
+
+    /// Load the canonical model as an explicit fallback for non-indexed reads.
+    ///
+    /// # Errors
+    /// Returns a typed error when canonical scaffold or annotation loading
+    /// fails.
+    pub fn load_canonical(&self) -> Result<DatasetContext, MachineError> {
+        DatasetContext::load_with_annotation_path(
+            Some(&self.dataset_path),
+            &self.artifact_root,
+            self.repository_root.as_deref(),
+            Some(&self.annotation_path),
+        )
     }
 }
 

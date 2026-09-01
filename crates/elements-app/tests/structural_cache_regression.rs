@@ -107,6 +107,7 @@ fn synthetic_input(node_count: usize, edge_count: usize) -> SnapshotInput {
         source_content_witness: witness(1),
         registry_content_witness: witness(2),
         scaffold_content_witness: witness(3),
+        scaffold_file_signature: String::new(),
         observation_content_witness: witness(4),
         extractor_registry_witness: witness(5),
         extractor_config_witness: witness(6),

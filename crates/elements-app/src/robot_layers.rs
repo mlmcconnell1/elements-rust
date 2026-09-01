@@ -6,7 +6,7 @@ use elements_core::ArchitectureGraph;
 use elements_schema::{Element, ElementKind};
 use serde::Serialize;
 
-use crate::{DatasetContext, structural_cache::StructuralCache};
+use crate::{DatasetContext, LazyDatasetContext, structural_cache::StructuralCache};
 
 /// Maximum indexed rows materialized for global layer analysis.
 pub const MAX_INDEXED_LAYER_RECORDS: u64 = 2_000_000;
@@ -311,56 +311,136 @@ pub fn indexed_layers(
     cache: &StructuralCache,
     options: &LayersOptions,
 ) -> Result<Option<LayersResponse>, String> {
-    let Some(summary) = cache
-        .summary_counts()
-        .map_err(|error| format!("read indexed layer summary: {error}"))?
-    else {
+    let _ = (context, cache, options);
+    Ok(None)
+}
+
+/// Cache-first layer projection used by the lazy CLI context. It intentionally
+/// streams indexed element pages and retains only capped examples per layer;
+/// no canonical model or graph is reconstructed.
+///
+/// # Errors
+/// Returns an error when an indexed element page cannot be read or decoded.
+#[allow(clippy::too_many_lines)]
+pub fn indexed_layers_lazy(
+    context: &LazyDatasetContext,
+    cache: &StructuralCache,
+    options: &LayersOptions,
+) -> Result<Option<LayersResponse>, String> {
+    if context.annotation_path.is_file() {
         return Ok(None);
-    };
-    let total = summary
-        .total_nodes
-        .saturating_add(summary.total_relationships);
-    if total > MAX_INDEXED_LAYER_RECORDS {
-        return Err(format!(
-            "indexed layer analysis requires {total} rows, exceeding {MAX_INDEXED_LAYER_RECORDS}"
-        ));
     }
-    let mut records = Vec::with_capacity(usize::try_from(total).unwrap_or(usize::MAX));
+    let cap = options.limit.unwrap_or(usize::MAX);
+    let mut total_nodes = 0_usize;
+    let mut architectural_node_total = 0_usize;
+    let mut architectural_node_covered = 0_usize;
+    let mut grouped: BTreeMap<String, (String, usize, Vec<LayerNode>, BTreeSet<String>)> =
+        BTreeMap::new();
+    let mut unlabeled_total = 0_usize;
+    let mut unlabeled = Vec::new();
     let mut offset = 0_u64;
     loop {
         let page = cache
             .elements_page(offset, 256)
             .map_err(|error| format!("read indexed layer elements: {error}"))?;
-        records.extend(page.items);
-        let Some(next) = page.next_offset else {
-            break;
-        };
+        for record in page.items {
+            let elements_schema::Record::Element(element) = record else {
+                continue;
+            };
+            if !permits(&element, &options.kinds)
+                || !in_scope(&element, &options.scope)
+                || !allowed(&element, options.allowed_ids.as_ref())
+            {
+                continue;
+            }
+            total_nodes += 1;
+            let architectural = architectural(&element);
+            architectural_node_total += usize::from(architectural);
+            let layer = element
+                .extensions
+                .get("policy_layer")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_default()
+                .to_owned();
+            if architectural && !layer.is_empty() {
+                architectural_node_covered += 1;
+            }
+            if layer.is_empty() {
+                unlabeled_total += 1;
+                if unlabeled.len() < cap {
+                    unlabeled.push(element.common.id.clone());
+                }
+                continue;
+            }
+            let entry = grouped
+                .entry(layer.clone())
+                .or_insert_with(|| ("policy".into(), 0, Vec::new(), BTreeSet::new()));
+            entry.1 += 1;
+            if entry.2.len() < cap {
+                entry.2.push(LayerNode {
+                    id: element.common.id.clone(),
+                    kind: element.kind,
+                    path: path(&element).into(),
+                    display_name: element.name.clone(),
+                });
+            }
+            if let Some(directory) = path(&element).split('/').next().filter(|v| !v.is_empty()) {
+                entry.3.insert(directory.to_owned());
+            }
+        }
+        let Some(next) = page.next_offset else { break };
         offset = next;
     }
-    offset = 0;
-    loop {
-        let page = cache
-            .relationships_page(offset, 256)
-            .map_err(|error| format!("read indexed layer relationships: {error}"))?;
-        records.extend(page.items);
-        let Some(next) = page.next_offset else {
-            break;
-        };
-        offset = next;
+    let total_layers = grouped.len();
+    let layers = grouped
+        .into_iter()
+        .map(|(layer, (source, count, nodes, dirs))| {
+            let returned = nodes.len();
+            LayerGroup {
+                layer,
+                source,
+                node_ids: nodes.iter().map(|node| node.id.clone()).collect(),
+                nodes,
+                count,
+                returned,
+                truncated: returned < count,
+                top_dirs: dirs.into_iter().take(cap).collect(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let layers_returned = layers.len();
+    let unlabeled_returned = unlabeled.len();
+    let layers_truncated = false;
+    let unlabeled_truncated = unlabeled_returned < unlabeled_total;
+    let mut truncated_sections = Vec::new();
+    if unlabeled_truncated {
+        truncated_sections.push("unlabeled_examples".into());
     }
-    let model = elements_core::ArchitectureModel::from_records(records)
-        .map_err(|error| format!("build indexed layer model: {error}"))?;
-    let indexed_context = DatasetContext {
-        artifact_root: context.artifact_root.clone(),
-        repository_root: context.repository_root.clone(),
-        dataset_path: context.dataset_path.clone(),
-        annotation_path: context.annotation_path.clone(),
-        structural_freshness: context.structural_freshness.clone(),
-        model,
-        overlay: context.overlay.clone(),
-        identity_registry: None,
-    };
-    Ok(Some(layers(&indexed_context, options)))
+    Ok(Some(LayersResponse {
+        scope: normalized_scope(&options.scope),
+        kinds: if options.kind_names.is_empty() {
+            vec!["all".into()]
+        } else {
+            options.kind_names.clone()
+        },
+        coverage_mode: "effective_architecture",
+        direct_annotated: 0,
+        inherited_covered: 0,
+        architectural_node_total,
+        architectural_node_covered,
+        layers,
+        unlabeled,
+        unlabeled_total,
+        unlabeled_returned,
+        unlabeled_truncated,
+        total_nodes,
+        total_layers,
+        layers_returned,
+        layers_truncated,
+        truncated_sections,
+        truncated: unlabeled_truncated,
+    }))
 }
 
 fn architectural(node: &Element) -> bool {

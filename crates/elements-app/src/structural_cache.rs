@@ -38,14 +38,14 @@ use crate::{
 /// The cache artifact location relative to a project root.
 pub const DEFAULT_CACHE_PATH: &str = ".elements/elements.structural.sqlite3";
 /// Version of the disposable `SQLite` schema.
-pub const CACHE_SCHEMA_VERSION: i64 = 2;
+pub const CACHE_SCHEMA_VERSION: i64 = 3;
 /// Application ID written into every cache database (`ELRS`).
 pub const CACHE_APPLICATION_ID: i64 = 0x454C_5253;
 /// Minimum `SQLite` release required by the cache contract.
 pub const MINIMUM_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
 /// Maximum rows returned by one indexed page.
 pub const MAX_QUERY_PAGE_ROWS: u64 = 256;
-const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/2.0";
+const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/3.0";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTION_FACTS_BYTES: usize = 8 * 1024 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -344,6 +344,10 @@ pub struct SnapshotInput {
     pub source_content_witness: String,
     pub registry_content_witness: String,
     pub scaffold_content_witness: String,
+    /// Cheap authority fingerprint used for read-time cache selection. The
+    /// content witness remains the canonical snapshot identity; this marker
+    /// prevents every query from rereading the complete scaffold.
+    pub scaffold_file_signature: String,
     pub observation_content_witness: String,
     pub extractor_registry_witness: String,
     pub extractor_config_witness: String,
@@ -407,6 +411,7 @@ impl SnapshotInput {
                 b"elements.structural-cache/scaffold/1\0",
                 &[&scaffold_bytes],
             ),
+            scaffold_file_signature: file_signature(&paths.scaffold)?,
             observation_content_witness: digest(
                 b"elements.structural-cache/observations/1\0",
                 &[&observation_bytes],
@@ -429,6 +434,7 @@ pub struct SnapshotSummary {
     pub source_content_witness: String,
     pub registry_content_witness: String,
     pub scaffold_content_witness: String,
+    pub scaffold_file_signature: String,
     pub observation_content_witness: String,
     pub extractor_config_witness: String,
     pub content_witness: String,
@@ -990,11 +996,8 @@ impl StructuralCache {
         let Some(snapshot) = self.selected_snapshot()? else {
             return Ok(false);
         };
-        Ok(snapshot.scaffold_content_witness
-            == digest_file(
-                b"elements.structural-cache/scaffold/1\0",
-                scaffold_path.as_ref(),
-            )?)
+        Ok(!snapshot.scaffold_file_signature.is_empty()
+            && snapshot.scaffold_file_signature == file_signature(scaffold_path.as_ref())?)
     }
 
     /// Find one element by its exact canonical ID in the selected snapshot.
@@ -1518,6 +1521,29 @@ impl StructuralCache {
             node_kinds,
             languages,
         }))
+    }
+
+    /// Return the distinct source languages recorded by the selected snapshot.
+    /// This is a small metadata query used to compute indexed freshness without
+    /// decoding the scaffold model.
+    ///
+    /// # Errors
+    /// Returns a cache error when the metadata row cannot be read.
+    pub fn source_languages(&self) -> Result<BTreeSet<String>, CacheError> {
+        let encoded: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'source_languages' AND value_kind = 'text'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(encoded
+            .unwrap_or_default()
+            .split(',')
+            .filter(|language| !language.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
 
     fn exact_element_column(&self, column: &str, value: &str) -> Result<Vec<Record>, CacheError> {
@@ -2385,6 +2411,7 @@ impl PreparedSnapshot {
             source_content_witness: input.source_content_witness.clone(),
             registry_content_witness: input.registry_content_witness.clone(),
             scaffold_content_witness: input.scaffold_content_witness.clone(),
+            scaffold_file_signature: input.scaffold_file_signature.clone(),
             observation_content_witness: input.observation_content_witness.clone(),
             extractor_config_witness: input.extractor_config_witness.clone(),
             content_witness,
@@ -2420,13 +2447,14 @@ fn insert_snapshot(
         params![snapshot.snapshot_id],
     )?;
     transaction.execute(
-        "INSERT INTO snapshots (snapshot_id, project_id, source_content_witness, registry_content_witness, scaffold_content_witness, observation_content_witness, extractor_config_witness, content_witness, element_count, relationship_count, source_input_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO snapshots (snapshot_id, project_id, source_content_witness, registry_content_witness, scaffold_content_witness, scaffold_file_signature, observation_content_witness, extractor_config_witness, content_witness, element_count, relationship_count, source_input_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             snapshot.snapshot_id,
             snapshot.project_id,
             snapshot.source_content_witness,
             snapshot.registry_content_witness,
             snapshot.scaffold_content_witness,
+            snapshot.scaffold_file_signature,
             snapshot.observation_content_witness,
             snapshot.extractor_config_witness,
             snapshot.content_witness,
@@ -2548,6 +2576,18 @@ fn insert_snapshot(
             "selected_snapshot_id",
             "snapshot_id",
             snapshot.snapshot_id.as_str(),
+        ),
+        (
+            "source_languages",
+            "text",
+            &prepared
+                .source_rows
+                .iter()
+                .map(|row| row.input.language.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(","),
         ),
     ];
     for (key, value_kind, value) in metadata {
@@ -2789,7 +2829,7 @@ fn load_snapshot(
 ) -> Result<SnapshotSummary, CacheError> {
     connection
         .query_row(
-            "SELECT snapshot_id, project_id, source_content_witness, registry_content_witness, scaffold_content_witness, observation_content_witness, extractor_config_witness, content_witness, element_count, relationship_count, source_input_count FROM snapshots WHERE snapshot_id = ?1",
+            "SELECT snapshot_id, project_id, source_content_witness, registry_content_witness, scaffold_content_witness, scaffold_file_signature, observation_content_witness, extractor_config_witness, content_witness, element_count, relationship_count, source_input_count FROM snapshots WHERE snapshot_id = ?1",
             params![snapshot_id],
             |row| {
                 Ok(SnapshotSummary {
@@ -2798,12 +2838,13 @@ fn load_snapshot(
                     source_content_witness: row.get(2)?,
                     registry_content_witness: row.get(3)?,
                     scaffold_content_witness: row.get(4)?,
-                    observation_content_witness: row.get(5)?,
-                    extractor_config_witness: row.get(6)?,
-                    content_witness: row.get(7)?,
-                    element_count: nonnegative_count(row.get::<_, i64>(8)?, 8)?,
-                    relationship_count: nonnegative_count(row.get::<_, i64>(9)?, 9)?,
-                    source_input_count: nonnegative_count(row.get::<_, i64>(10)?, 10)?,
+                    scaffold_file_signature: row.get(5)?,
+                    observation_content_witness: row.get(6)?,
+                    extractor_config_witness: row.get(7)?,
+                    content_witness: row.get(8)?,
+                    element_count: nonnegative_count(row.get::<_, i64>(9)?, 9)?,
+                    relationship_count: nonnegative_count(row.get::<_, i64>(10)?, 10)?,
+                    source_input_count: nonnegative_count(row.get::<_, i64>(11)?, 11)?,
                 })
             },
         )
@@ -2857,7 +2898,8 @@ fn validate_metadata(connection: &Connection) -> Result<(), CacheError> {
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     for (key, (value_kind, _)) in &values {
         let expected = match key.as_str() {
-            "schema_version" | "producer_version" | "sqlite_version" | "project_id" => "text",
+            "schema_version" | "producer_version" | "sqlite_version" | "project_id"
+            | "source_languages" => "text",
             "application_id" => "integer",
             "extractor_registry_witness" | "selected_content_witness" => "witness",
             "selected_snapshot_id" => "snapshot_id",
@@ -2953,6 +2995,7 @@ fn create_schema(connection: &Connection) -> Result<(), CacheError> {
            source_content_witness TEXT NOT NULL,
            registry_content_witness TEXT NOT NULL,
            scaffold_content_witness TEXT NOT NULL,
+           scaffold_file_signature TEXT NOT NULL,
            observation_content_witness TEXT NOT NULL,
            extractor_config_witness TEXT NOT NULL,
            content_witness TEXT NOT NULL,
@@ -3159,21 +3202,23 @@ fn digest(domain: &[u8], parts: &[&[u8]]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
-fn digest_file(domain: &[u8], path: &Path) -> Result<String, CacheError> {
-    let mut file = fs::File::open(path)?;
-    let length = file.metadata()?.len();
-    let mut hasher = Sha256::new();
-    hasher.update(domain);
-    hasher.update(length.to_be_bytes());
-    let mut buffer = [0_u8; 16 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+/// Return a metadata-only fingerprint for read-time cache selection.
+///
+/// The canonical content witness is still computed during refresh and remains
+/// part of snapshot identity. This deliberately cheap marker is only used to
+/// decide whether opening the scaffold for a canonical fallback is necessary.
+fn file_signature(path: &Path) -> Result<String, CacheError> {
+    let metadata = fs::metadata(path)?;
+    let modified = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(format!(
+        "size:{};mtime:{}:{}",
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos()
+    ))
 }
 
 fn version_at_least(value: &str, minimum: (u32, u32, u32)) -> bool {
@@ -3269,6 +3314,7 @@ mod tests {
             source_content_witness: witness('1'),
             registry_content_witness: witness('2'),
             scaffold_content_witness: witness('3'),
+            scaffold_file_signature: String::new(),
             observation_content_witness: witness('4'),
             extractor_registry_witness: witness('5'),
             extractor_config_witness: witness('6'),

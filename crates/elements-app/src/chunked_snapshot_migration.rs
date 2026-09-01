@@ -798,6 +798,7 @@ fn structural_summary(plan: &MigrationPlan) -> SnapshotSummary {
         source_content_witness: plan.source_content_witness.to_string(),
         registry_content_witness: empty.to_string(),
         scaffold_content_witness: scaffold.to_string(),
+        scaffold_file_signature: String::new(),
         observation_content_witness: observations.to_string(),
         extractor_config_witness: empty.to_string(),
         content_witness: plan.source_content_witness.to_string(),

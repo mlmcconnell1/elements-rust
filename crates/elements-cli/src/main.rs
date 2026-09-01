@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fmt::Write as _,
@@ -16,10 +17,12 @@ use arch_app::robot_graph::{
     indexed_graph_response,
 };
 use arch_app::robot_impact::{ChangeMode, ChangeSource, GitChangeSource, ImpactService};
-use arch_app::robot_layers::{LayersOptions, indexed_layers, layers as layers_response};
-use arch_app::robot_read::{RobotFilter, filtered_ids, indexed_search, node, search, summary};
+use arch_app::robot_layers::{LayersOptions, indexed_layers_lazy, layers as layers_response};
+use arch_app::robot_read::{
+    RobotFilter, filtered_ids, indexed_search, indexed_summary, node, search, summary,
+};
 use arch_app::robot_reconcile::IntentEvaluationOptions;
-use arch_app::{DatasetContext, ExitStatus, MachineError};
+use arch_app::{DatasetContext, ExitStatus, LazyDatasetContext, MachineError};
 use arch_schema::ElementKind;
 use chrono::{SecondsFormat, Utc};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
@@ -2750,45 +2753,106 @@ struct StructuralOptions {
 struct StructuralInvocation {
     command: StructuralCommand,
     options: StructuralOptions,
-    dataset: DatasetContext,
+    dataset: LazyDatasetContext,
+    output_freshness: RefCell<Option<arch_app::freshness::StructuralFreshness>>,
 }
 
 fn invalid(message: &str) -> MachineError {
     MachineError::new(arch_app::ErrorKind::InvalidInput, message, true)
 }
 
-#[allow(clippy::too_many_lines)] // One exhaustive dispatch keeps structural fallback behavior visible.
+fn canonical_context(invocation: &StructuralInvocation) -> Result<DatasetContext, MachineError> {
+    let context = invocation.dataset.load_canonical()?;
+    *invocation.output_freshness.borrow_mut() = Some(context.structural_freshness.clone());
+    Ok(context)
+}
+
+#[allow(clippy::too_many_lines, clippy::single_match_else)] // One exhaustive dispatch keeps structural fallback behavior visible.
 fn execute_structural(
     invocation: &StructuralInvocation,
 ) -> Result<serde_json::Value, MachineError> {
-    let context = &invocation.dataset;
-    let filter = graph_filter(&invocation.options, context);
     let value = match &invocation.command {
         StructuralCommand::Summary => {
-            serde_json::to_value(summary(context, &read_filter(&invocation.options)))
+            let filter = read_filter(&invocation.options);
+            match indexed_summary(&invocation.dataset, &filter)? {
+                Some(response) => serde_json::to_value(response),
+                None => {
+                    let context = canonical_context(invocation)?;
+                    serde_json::to_value(summary(&context, &filter))
+                }
+            }
         }
         StructuralCommand::Node(query) => {
-            serde_json::to_value(node(context, query, &read_filter(&invocation.options))?)
+            let filter = read_filter(&invocation.options);
+            match arch_app::robot_read::indexed_node(&invocation.dataset, query, &filter)? {
+                Some(response) => serde_json::to_value(response),
+                None => {
+                    let context = canonical_context(invocation)?;
+                    serde_json::to_value(node(&context, query, &filter)?)
+                }
+            }
         }
         StructuralCommand::Search(query) => {
             let read_filter = read_filter(&invocation.options);
-            match indexed_search(context, query, &read_filter)? {
+            match arch_app::robot_read::indexed_search_lazy(
+                &invocation.dataset,
+                query,
+                &read_filter,
+            )? {
                 Some(response) => serde_json::to_value(response),
-                None => serde_json::to_value(search(context, query, &read_filter)),
+                None => {
+                    let context = canonical_context(invocation)?;
+                    match indexed_search(&context, query, &read_filter)? {
+                        Some(response) => serde_json::to_value(response),
+                        None => serde_json::to_value(search(&context, query, &read_filter)),
+                    }
+                }
             }
         }
         StructuralCommand::Graph(query) => {
-            let mut anchored_filter = graph_anchor_filter(context, query, &filter)?;
+            let mut base = graph_filter_without_context(&invocation.options);
+            if invocation.options.kinds.0.is_empty() {
+                base.kinds.clear();
+            }
+            let (mut anchored_filter, mut graph) =
+                if let Some(cache) = invocation.dataset.selected_cache() {
+                    if let Some(filter) = indexed_graph_anchor_filter(
+                        &invocation.dataset,
+                        cache,
+                        query,
+                        &base,
+                        &invocation.options,
+                    )? {
+                        let graph = indexed_graph_response(cache, &filter)
+                            .map_err(|error| invalid(&format!("query structural index: {error}")))?
+                            .ok_or_else(|| invalid("indexed graph query was not applicable"))?;
+                        (filter, graph)
+                    } else {
+                        let context = canonical_context(invocation)?;
+                        let filter = graph_filter(&invocation.options, &context);
+                        let mut anchored = graph_anchor_filter(&context, query, &filter)?;
+                        if invocation.options.kinds.0.is_empty() {
+                            anchored.kinds.clear();
+                        }
+                        let graph = graph_response(&context.model, &anchored);
+                        (anchored, graph)
+                    }
+                } else {
+                    let context = canonical_context(invocation)?;
+                    let filter = graph_filter(&invocation.options, &context);
+                    let mut anchored = graph_anchor_filter(&context, query, &filter)?;
+                    if invocation.options.kinds.0.is_empty() {
+                        anchored.kinds.clear();
+                    }
+                    let graph = graph_response(&context.model, &anchored);
+                    (anchored, graph)
+                };
             if invocation.options.kinds.0.is_empty() {
                 anchored_filter.kinds.clear();
             }
-            let mut graph = match context.selected_structural_cache().ok().flatten() {
-                Some(cache) => indexed_graph_response(&cache, &anchored_filter)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| graph_response(&context.model, &anchored_filter)),
-                None => graph_response(&context.model, &anchored_filter),
-            };
+            // The indexed graph was filtered before the bounded model was
+            // constructed. Preserve the historical default-kind behavior for
+            // canonical fallback above.
             if let Some(limit) = invocation
                 .options
                 .limit
@@ -2796,16 +2860,26 @@ fn execute_structural(
             {
                 bound_graph_units(&mut graph, limit);
             }
-            annotate_graph_abbreviations(context, &mut graph);
+            annotate_graph_abbreviations_with_registry(
+                invocation.dataset.identity_registry.as_ref(),
+                &mut graph,
+            );
             serde_json::to_value(graph)
         }
         StructuralCommand::Cycles => {
-            let cycles = match context.selected_structural_cache().ok().flatten() {
-                Some(cache) => indexed_cycles_response(&cache, &filter)
+            let filter = graph_filter_without_context(&invocation.options);
+            let cycles = match invocation.dataset.selected_cache() {
+                Some(cache) => indexed_cycles_response(cache, &filter)
                     .ok()
                     .flatten()
-                    .unwrap_or_else(|| cycles_response(&context.model, &filter)),
-                None => cycles_response(&context.model, &filter),
+                    .unwrap_or_else(|| {
+                        let context = canonical_context(invocation).expect("canonical fallback");
+                        cycles_response(&context.model, &filter)
+                    }),
+                None => {
+                    let context = canonical_context(invocation)?;
+                    cycles_response(&context.model, &filter)
+                }
             };
             serde_json::to_value(cycles)
         }
@@ -2813,17 +2887,43 @@ fn execute_structural(
             let options = LayersOptions {
                 scope: scope_name(invocation.options.scope).into(),
                 kind_names: invocation.options.kinds.0.clone(),
-                kinds: filter.kinds.clone(),
+                kinds: explicit_kinds(&invocation.options.kinds),
                 limit: invocation.options.limit,
                 compact: invocation.options.compact,
-                allowed_ids: Some(filtered_ids(context, &read_filter(&invocation.options))),
+                allowed_ids: None,
             };
-            let layers = match context.selected_structural_cache().ok().flatten() {
-                Some(cache) => indexed_layers(context, &cache, &options)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| layers_response(context, &options)),
-                None => layers_response(context, &options),
+            let layers = match invocation.dataset.selected_cache() {
+                Some(cache) => match indexed_layers_lazy(&invocation.dataset, cache, &options)
+                    .map_err(|error| invalid(&error))?
+                {
+                    Some(response) => response,
+                    None => {
+                        let context = canonical_context(invocation)?;
+                        let filter = graph_filter(&invocation.options, &context);
+                        let options = LayersOptions {
+                            kinds: filter.kinds.clone(),
+                            allowed_ids: Some(filtered_ids(
+                                &context,
+                                &read_filter(&invocation.options),
+                            )),
+                            ..options
+                        };
+                        layers_response(&context, &options)
+                    }
+                },
+                None => {
+                    let context = canonical_context(invocation)?;
+                    let filter = graph_filter(&invocation.options, &context);
+                    let options = LayersOptions {
+                        kinds: filter.kinds.clone(),
+                        allowed_ids: Some(filtered_ids(
+                            &context,
+                            &read_filter(&invocation.options),
+                        )),
+                        ..options
+                    };
+                    layers_response(&context, &options)
+                }
             };
             serde_json::to_value(layers)
         }
@@ -2831,13 +2931,61 @@ fn execute_structural(
             mode,
             max_depth,
             require_current,
-        } => serde_json::to_value(ImpactService::default().analyze_with_options(
-            context,
-            mode,
-            *max_depth,
-            *require_current,
-        )?),
+        } => {
+            let response = if let Some(cache) = invocation.dataset.selected_cache() {
+                let root = invocation.dataset.repository_root.as_deref().ok_or_else(|| {
+                    invalid("impact analysis requires a Git repository; pass --repo <path> or run from a worktree")
+                })?;
+                let changes = GitChangeSource.changes(root, mode)?;
+                let range = match mode {
+                    ChangeMode::Worktree => arch_app::robot_impact::ChangeRange {
+                        mode: "worktree".into(),
+                        base_ref: None,
+                        head_ref: None,
+                    },
+                    ChangeMode::Staged => arch_app::robot_impact::ChangeRange {
+                        mode: "staged".into(),
+                        base_ref: None,
+                        head_ref: None,
+                    },
+                    ChangeMode::RefPair { base, head } => arch_app::robot_impact::ChangeRange {
+                        mode: "ref-pair".into(),
+                        base_ref: Some(base.clone()),
+                        head_ref: Some(head.clone()),
+                    },
+                };
+                arch_app::robot_impact::indexed_analyze_lazy(
+                    &invocation.dataset,
+                    cache,
+                    range,
+                    changes,
+                    max_depth.unwrap_or(arch_app::robot_impact::DEFAULT_IMPACT_DEPTH),
+                )?
+            } else {
+                let context = canonical_context(invocation)?;
+                Some(ImpactService::default().analyze_with_options(
+                    &context,
+                    mode,
+                    *max_depth,
+                    *require_current,
+                )?)
+            };
+            let mut response =
+                response.ok_or_else(|| invalid("indexed impact query was not applicable"))?;
+            if *require_current
+                && response.changed_code.completeness
+                    != arch_app::robot_impact::ImpactCompleteness::Complete
+            {
+                return Err(MachineError::new(
+                    arch_app::ErrorKind::StaleState,
+                    "changed-code impact is not current and complete",
+                    true,
+                ));
+            }
+            serde_json::to_value(&mut response)
+        }
         StructuralCommand::Current { languages } => {
+            let context = canonical_context(invocation)?;
             let root = context
                 .repository_root
                 .as_deref()
@@ -2852,7 +3000,7 @@ fn execute_structural(
                 })
                 .collect::<BTreeSet<_>>();
             let overlay = arch_app::current_overlay::build_for_context(
-                context,
+                &context,
                 &arch_app::scaffold::ScaffoldOptions {
                     languages: languages.clone(),
                 },
@@ -2871,10 +3019,11 @@ fn execute_structural(
     })
 }
 
-fn annotate_graph_abbreviations(context: &DatasetContext, graph: &mut GraphResponse) {
-    let Some(registry) = &context.identity_registry else {
-        return;
-    };
+fn annotate_graph_abbreviations_with_registry(
+    registry: Option<&arch_app::Registry>,
+    graph: &mut GraphResponse,
+) {
+    let Some(registry) = registry else { return };
     for node in &mut graph.nodes {
         node.id_abbreviation = registry.abbreviation_for(&node.id);
     }
@@ -2960,6 +3109,75 @@ fn graph_anchor_filter(
         allowed_ids: Some(neighborhood),
         anchor_id: Some(anchor_id),
     })
+}
+
+fn indexed_graph_anchor_filter(
+    context: &LazyDatasetContext,
+    cache: &arch_app::structural_cache::StructuralCache,
+    query: &str,
+    base: &GraphFilter,
+    options: &StructuralOptions,
+) -> Result<Option<GraphFilter>, MachineError> {
+    if context.annotation_path.is_file()
+        || !options.path_prefix.is_empty()
+        || !options.language.is_empty()
+        || options.is_test.is_some()
+        || options.is_generated.is_some()
+        || !options.layer.is_empty()
+        || options.in_cycle.is_some()
+        || !options.package.is_empty()
+        || !options.tags.is_empty()
+    {
+        return Ok(None);
+    }
+    let id = if let Some(registry) = &context.identity_registry {
+        match registry.resolve_abbreviation(query) {
+            Ok(Some(id)) => id,
+            Ok(None) => query.to_owned(),
+            Err(error) => {
+                return Err(MachineError::new(
+                    arch_app::ErrorKind::Conflict,
+                    error.to_string(),
+                    true,
+                )
+                .with_detail("query", query));
+            }
+        }
+    } else {
+        query.to_owned()
+    };
+    let anchor = match cache
+        .element_by_id(&id)
+        .map_err(|error| invalid(&format!("query structural index: {error}")))?
+    {
+        Some(arch_schema::Record::Element(element)) => element,
+        Some(_) => return Ok(None),
+        None => {
+            let matches = cache
+                .elements_by_path(query)
+                .map_err(|error| invalid(&format!("query structural index: {error}")))?;
+            let [arch_schema::Record::Element(element)] = matches.as_slice() else {
+                return Ok(None);
+            };
+            element.clone()
+        }
+    };
+    let allowed_ids = cache
+        .bounded_neighborhood(
+            &anchor.common.id,
+            1,
+            arch_app::robot_graph::MAX_INDEXED_FRONTIER_ENTRIES,
+            || false,
+        )
+        .map_err(|error| invalid(&format!("query structural index: {error}")))?;
+    Ok(Some(GraphFilter {
+        production_only: base.production_only,
+        tests_only: base.tests_only,
+        kinds: base.kinds.clone(),
+        limit: base.limit,
+        allowed_ids: Some(allowed_ids),
+        anchor_id: Some(anchor.common.id),
+    }))
 }
 
 fn resolve_cli_path(path: &Path, cwd: &Path) -> PathBuf {
@@ -3079,6 +3297,21 @@ fn graph_filter(options: &StructuralOptions, context: &DatasetContext) -> GraphF
     }
 }
 
+fn graph_filter_without_context(options: &StructuralOptions) -> GraphFilter {
+    let mut kinds = explicit_kinds(&options.kinds);
+    if kinds.is_empty() {
+        kinds.extend([ElementKind::File, ElementKind::Package]);
+    }
+    GraphFilter {
+        production_only: options.scope == Scope::Production,
+        tests_only: options.scope == Scope::Tests,
+        kinds,
+        limit: options.limit,
+        allowed_ids: None,
+        anchor_id: None,
+    }
+}
+
 const fn scope_name(scope: Scope) -> &'static str {
     match scope {
         Scope::All => "all",
@@ -3163,7 +3396,7 @@ fn primary_invocation(
     read: &PrimaryReadCli,
     working_directory: &Path,
 ) -> Result<(StructuralInvocation, PrimaryProjection), MachineError> {
-    let dataset = DatasetContext::load_with_repository(
+    let dataset = LazyDatasetContext::load_with_repository(
         read.dataset.as_deref(),
         working_directory,
         read.repo.as_deref(),
@@ -3173,23 +3406,27 @@ fn primary_invocation(
             command,
             options: primary_common(read),
             dataset,
+            output_freshness: RefCell::new(None),
         },
         primary_projection(operation_id, read),
     ))
 }
 
 fn primary_dispatch(
-    invocation: &StructuralInvocation,
+    invocation: &mut StructuralInvocation,
     projection: &PrimaryProjection,
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> Result<(), MachineError> {
     let value = execute_structural(invocation)?;
-    let context = &invocation.dataset;
+    let output_freshness = invocation.output_freshness.borrow();
+    let freshness = output_freshness
+        .as_ref()
+        .unwrap_or(&invocation.dataset.structural_freshness);
     let response = arch_app::structural_output::project_structural_result(
         projection.operation_id,
         &value,
-        &context.structural_freshness,
+        freshness,
         &arch_app::structural_output::StructuralProjectionRequest {
             detail: if projection.evidence {
                 arch_app::structural_output::StructuralDetail::Evidence
@@ -7384,8 +7621,8 @@ fn run_primary(
         }
         PrimaryCommand::Scaffold(_) => unreachable!("scaffold handled before structural dispatch"),
     };
-    match initialized.and_then(|(invocation, projection)| {
-        primary_dispatch(&invocation, &projection, stdout, stderr)
+    match initialized.and_then(|(mut invocation, projection)| {
+        primary_dispatch(&mut invocation, &projection, stdout, stderr)
     }) {
         Ok(()) => ExitStatus::Success,
         Err(error) => machine_failure(stderr, error),
