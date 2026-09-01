@@ -1653,7 +1653,7 @@ fn validate_index_entries(
     }
 
     let cycle_cte = format!(
-        "WITH RECURSIVE ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key ASC) AS row_number FROM intent_entries WHERE root_witness = ?1), latest AS (SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1), walk(start_id, current_id, walk_path) AS (SELECT stable_id, stable_id, '|' || stable_id || '|' FROM latest UNION ALL SELECT walk.start_id, latest.parent_id, walk.walk_path || latest.parent_id || '|' FROM walk JOIN latest ON latest.stable_id = walk.current_id WHERE latest.parent_id IS NOT NULL AND latest.parent_id >= walk.start_id AND instr(walk.walk_path, '|' || latest.parent_id || '|') = 0), cycles AS (SELECT walk.start_id, walk.walk_path AS cycle_path FROM walk JOIN latest ON latest.stable_id = walk.current_id WHERE latest.parent_id = walk.start_id)"
+        "WITH RECURSIVE ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key ASC) AS row_number FROM intent_entries WHERE root_witness = ?1), latest AS (SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1), walk(start_id, current_id, walk_path) AS (SELECT stable_id, stable_id, char(31) || stable_id || char(31) FROM latest UNION ALL SELECT walk.start_id, latest.parent_id, walk.walk_path || latest.parent_id || char(31) FROM walk JOIN latest ON latest.stable_id = walk.current_id WHERE latest.parent_id IS NOT NULL AND latest.parent_id >= walk.start_id AND instr(walk.walk_path, char(31) || latest.parent_id || char(31)) = 0), cycles AS (SELECT walk.start_id, walk.walk_path AS cycle_path FROM walk JOIN latest ON latest.stable_id = walk.current_id WHERE latest.parent_id = walk.start_id)"
     );
     let cycle_count = scalar_u64(
         connection,
@@ -1664,7 +1664,7 @@ fn validate_index_entries(
         let affected_chunks = scalar_u64(
             connection,
             &format!(
-                "{cycle_cte} SELECT COUNT(DISTINCT entry.chunk_ordinal) FROM cycles JOIN latest AS entry ON instr(cycles.cycle_path, '|' || entry.stable_id || '|') > 0"
+                "{cycle_cte} SELECT COUNT(DISTINCT entry.chunk_ordinal) FROM cycles JOIN latest AS entry ON instr(cycles.cycle_path, char(31) || entry.stable_id || char(31)) > 0"
             ),
             root,
         )?;
@@ -1678,8 +1678,8 @@ fn validate_index_entries(
             let path: String = row.get(1).map_err(sql_error)?;
             let chunk_ordinals = cycle_chunk_ordinals(connection, root, &path)?;
             let identity = path
-                .trim_matches('|')
-                .split('|')
+                .trim_matches('\u{001f}')
+                .split('\u{001f}')
                 .filter(|value| !value.is_empty())
                 .collect::<Vec<_>>()
                 .join(" -> ");
@@ -1774,7 +1774,7 @@ fn cycle_chunk_ordinals(
 ) -> Result<Vec<u64>, MachineError> {
     let mut statement = connection
         .prepare(&format!(
-            "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key ASC) AS row_number FROM intent_entries WHERE root_witness = ?1), latest AS (SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1) SELECT chunk_ordinal FROM latest WHERE instr(?2, '|' || stable_id || '|') > 0 ORDER BY chunk_ordinal LIMIT {CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT}"
+            "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key ASC) AS row_number FROM intent_entries WHERE root_witness = ?1), latest AS (SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1) SELECT chunk_ordinal FROM latest WHERE instr(?2, char(31) || stable_id || char(31)) > 0 ORDER BY chunk_ordinal LIMIT {CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT}"
         ))
         .map_err(sql_error)?;
     statement
@@ -2760,12 +2760,9 @@ mod tests {
             .publish_source(
                 &draft(
                     vec![
-                        element("intent:left", "revision:a", WorkingIntentLifecycle::Working),
-                        element(
-                            "intent:right",
-                            "revision:b",
-                            WorkingIntentLifecycle::Working,
-                        ),
+                        element("a", "revision:a", WorkingIntentLifecycle::Working),
+                        element("a|b", "revision:b", WorkingIntentLifecycle::Working),
+                        element("b|c", "revision:c", WorkingIntentLifecycle::Working),
                     ],
                     SnapshotQuotas {
                         max_chunk_items: 1,
@@ -2779,7 +2776,7 @@ mod tests {
         let connection = Connection::open(&store.index_path).unwrap();
         connection
             .execute(
-                "UPDATE intent_entries SET parent_id = CASE stable_id WHEN 'intent:left' THEN 'intent:right' WHEN 'intent:right' THEN 'intent:left' END WHERE root_witness = ?1",
+                "UPDATE intent_entries SET parent_id = CASE stable_id WHEN 'a' THEN 'b|c' WHEN 'b|c' THEN 'a' END WHERE root_witness = ?1",
                 params![manifest.root_witness.as_str()],
             )
             .unwrap();
@@ -2792,7 +2789,8 @@ mod tests {
             .expect("cycle finding");
         assert_eq!(finding.count, 1);
         assert_eq!(finding.affected_chunks_total, 2);
-        assert_eq!(finding.examples[0].identity, "intent:left -> intent:right");
+        assert_eq!(finding.examples[0].identity, "a -> b|c");
+        assert_eq!(finding.examples[0].chunk_ordinals, vec![0, 2]);
     }
 
     #[test]
