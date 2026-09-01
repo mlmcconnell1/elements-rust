@@ -25,22 +25,32 @@ and cannot be inferred from a manifest or chunk.
 
 The manifest schema is `elements.snapshot-manifest/1.0`; the immutable payload
 schema is `elements.content-chunk/1.0`. A content chunk uses
-`json-array-utf8/1`: its witnessed bytes are a compact UTF-8 JSON array of
-`ChunkItem` objects. Object keys are recursively sorted lexicographically by
-UTF-8 bytes; array order is preserved. Each item has an explicit, non-empty `order_key` and
-an opaque JSON `value`, allowing intent and structure records to keep their own
-language-neutral schemas.
+`json-array-utf8/1`: its witnessed bytes are produced by recursively sorting
+each JSON object's keys into a Rust `BTreeMap`, then calling the locked
+`serde_json::to_vec` compact serializer on the resulting value. Array order is
+preserved. Each item has an explicit, non-empty `order_key` and an opaque JSON
+`value`, allowing intent and structure records to keep their own schemas.
+
+This is a serializer-defined wire encoding, not a semantic JSON
+canonicalization. The current lockfile pins `serde_json` 1.0.150 and its
+`zmij` 1.0.21 number formatter; implementations in other languages must
+reproduce those exact emitted bytes. In particular, strings use the escaping
+selected by that serializer, non-ASCII Unicode is emitted as UTF-8, decimal
+and exponent spellings are retained as emitted, and negative zero remains
+`-0.0`. A change to serializer behavior requires a separately versioned
+encoding/domain and an explicit migration; readers must not silently
+reinterpret old witnesses.
 
 The chunk witness is:
 
 ```text
-sha256(elements.content-chunk/content/1\0 || canonical chunk item bytes)
+sha256(elements.content-chunk/content/1\0 || `serde_json::to_vec` bytes)
 ```
 
 The manifest `root_witness` is:
 
 ```text
-sha256(elements.snapshot-manifest/root/1\0 || canonical root material)
+sha256(elements.snapshot-manifest/root/1\0 || `serde_json::to_vec` bytes)
 ```
 
 Root material contains the manifest schema version, snapshot ID, project ID,
@@ -50,6 +60,21 @@ root field itself. This makes the root a witness of logical content selection,
 not of operational annotations. `ChunkReference` repeats the chunk witness,
 range, counts, and byte count so a reader can validate a manifest before
 opening payloads.
+
+Conformance vector (the input is parsed JSON; the second line is the exact
+byte sequence emitted under the current lockfile):
+
+```text
+{"z":-0.0,"é":"\u0000\n\"\\","a":[1.0,1e-6,1e-7,1e20,1e21]}
+{"a":[1.0,1e-6,1e-7,1e+20,1e+21],"z":-0.0,"é":"\u0000\n\"\\"}
+```
+
+For the one-item chunk bytes
+`[{"order_key":"a","value":{"a":2,"b":1}}]`, the content witness is
+`sha256:0a241a89d7ed7d7f1e179c42b609583dae3b0fc61a38e809026f47b2193cc66c`.
+The schema unit tests also pin a complete root-material projection and its
+`sha256:e93babb1677000e4775d77bbeca924ac85de6df4372eec8b2303a028b6876e85`
+witness.
 
 Structural publications use one `structure` manifest for both canonical
 streams. Each `ChunkItem.value` is an envelope with `stream` (`scaffold` or
@@ -146,6 +171,8 @@ The schema-layer tests cover:
 * a valid intent chunk and manifest round trip with computed witnesses;
 * object-member reordering (same chunk witness) versus item reordering
   (different witness);
+* locked-`serde_json` conformance bytes for nested key ordering, Unicode,
+  escaping, decimal numbers, exponent spelling, and negative zero;
 * duplicate/non-increasing order keys, bad chunk boundaries, count and byte
   mismatches, and wrong content/root witnesses;
 * non-consecutive or duplicate manifest chunks and mismatched intent versus

@@ -4,7 +4,7 @@ const SCHEMA: &str = include_str!("../../../docs/architecture/chunked-snapshot.s
 const DESIGN: &str = include_str!("../../../docs/architecture/chunked-snapshot-contract.md");
 
 #[test]
-fn language_neutral_contract_publishes_both_versioned_schemas_and_rules() {
+fn serializer_contract_publishes_both_versioned_schemas_and_rules() {
     let document: Value = serde_json::from_str(SCHEMA).expect("chunked schema must be JSON");
     assert_eq!(document["schema_version"], "elements.chunked-snapshot/1.0");
     assert_eq!(
@@ -16,6 +16,15 @@ fn language_neutral_contract_publishes_both_versioned_schemas_and_rules() {
         "content_chunk"
     );
     assert_eq!(document["canonical_encoding"]["name"], "json-array-utf8/1");
+    assert_eq!(
+        document["canonical_encoding"]["serializer"],
+        "serde_json::to_vec after recursive Rust BTreeMap key sorting"
+    );
+    assert!(
+        document["canonical_encoding"]["numbers"]
+            .as_str()
+            .is_some_and(|rules| rules.contains("-0.0"))
+    );
     assert_eq!(
         document["schemas"]["snapshot_retention_policy"]["properties"]["schema_version"]["const"],
         "elements.snapshot-retention/1.0"

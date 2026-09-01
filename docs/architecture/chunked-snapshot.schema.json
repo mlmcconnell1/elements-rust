@@ -5,7 +5,11 @@
   "schema_version": "elements.chunked-snapshot/1.0",
   "canonical_encoding": {
     "name": "json-array-utf8/1",
-    "bytes": "compact UTF-8 JSON array of ChunkItem values; object keys are recursively sorted lexicographically by UTF-8 bytes",
+    "bytes": "compact UTF-8 JSON array of ChunkItem values after recursively sorting object keys by UTF-8 bytes",
+    "serializer": "serde_json::to_vec after recursive Rust BTreeMap key sorting",
+    "serializer_versions": "Cargo.lock serde_json 1.0.150 with zmij 1.0.21 number formatting; emitted string escapes and number spellings are normative",
+    "numbers": "preserve the locked serde_json number spelling, including decimal/exponent notation and negative zero (-0.0); no semantic numeric normalization",
+    "unicode_and_escaping": "preserve the locked serde_json UTF-8 output and escaping behavior; non-ASCII Unicode is UTF-8",
     "ordering": "ChunkItem.order_key is strictly increasing within a chunk and chunk ranges are strictly increasing in manifest order",
     "content_witness": "sha256(elements.content-chunk/content/1\\0 || canonical content bytes)",
     "root_witness": "sha256(elements.snapshot-manifest/root/1\\0 || canonical root material)"

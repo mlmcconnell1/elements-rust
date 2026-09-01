@@ -1177,6 +1177,38 @@ mod tests {
     }
 
     #[test]
+    fn canonical_serde_json_profile_conformance_vectors() {
+        assert_eq!(CANONICAL_CHUNK_ENCODING, "json-array-utf8/1");
+        assert_eq!(
+            CONTENT_CHUNK_WITNESS_DOMAIN,
+            b"elements.content-chunk/content/1\0"
+        );
+        assert_eq!(
+            SNAPSHOT_MANIFEST_ROOT_DOMAIN,
+            b"elements.snapshot-manifest/root/1\0"
+        );
+        let value: Value =
+            serde_json::from_str(r#"{"z":-0.0,"é":"\u0000\n\"\\","a":[1.0,1e-6,1e-7,1e20,1e21]}"#)
+                .unwrap();
+        let mut canonical = value.clone();
+        canonicalize_json(&mut canonical);
+        assert_eq!(
+            serde_json::to_vec(&canonical).unwrap(),
+            r#"{"a":[1.0,1e-6,1e-7,1e+20,1e+21],"z":-0.0,"é":"\u0000\n\"\\"}"#.as_bytes(),
+        );
+        let first = vec![item("a", serde_json::json!({"b":1,"a":2}))];
+        assert_eq!(
+            compute_content_chunk_witness(&first).unwrap().as_str(),
+            "sha256:0a241a89d7ed7d7f1e179c42b609583dae3b0fc61a38e809026f47b2193cc66c"
+        );
+        let root = manifest(reference(&chunk()));
+        assert_eq!(
+            compute_snapshot_root_witness(&root).unwrap().as_str(),
+            "sha256:e93babb1677000e4775d77bbeca924ac85de6df4372eec8b2303a028b6876e85"
+        );
+    }
+
+    #[test]
     fn malformed_and_boundary_cases_are_reported_without_persistence() {
         let mut value = chunk();
         value.items[1].order_key = value.items[0].order_key.clone();
