@@ -175,6 +175,66 @@ impl ValidationAccumulator {
         }
     }
 
+    /// Adds a finding whose aggregate count and affected-chunk cardinality
+    /// were computed by the persistent index.  Keeping only the bounded
+    /// examples here is important: an indexed audit must not rebuild a
+    /// second in-memory representation of the snapshot merely to report
+    /// exact counts.
+    #[allow(clippy::too_many_arguments)]
+    fn add_indexed(
+        &mut self,
+        code: &str,
+        severity: IntentValidationSeverity,
+        message: &str,
+        remediation: &str,
+        count: u64,
+        affected_chunks_total: u64,
+        examples: Vec<IntentValidationExample>,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let finding = self
+            .findings
+            .entry(code.into())
+            .or_insert_with(|| IntentValidationFinding {
+                code: code.into(),
+                severity,
+                message: message.into(),
+                count: 0,
+                examples: Vec::new(),
+                affected_snapshot_id: self.snapshot_id.clone(),
+                affected_chunks: Vec::new(),
+                affected_chunks_total: 0,
+                remediation: remediation.into(),
+            });
+        finding.count = finding.count.saturating_add(count);
+        finding.affected_chunks_total = affected_chunks_total;
+        for example in examples {
+            if finding.examples.len() >= CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT
+                || finding.examples.contains(&example)
+            {
+                continue;
+            }
+            finding.examples.push(example);
+        }
+        finding.examples.sort_by(|left, right| {
+            (&left.identity, &left.revision_id, &left.parent_id).cmp(&(
+                &right.identity,
+                &right.revision_id,
+                &right.parent_id,
+            ))
+        });
+        finding.affected_chunks = finding
+            .examples
+            .iter()
+            .flat_map(|example| example.chunk_ordinals.iter().copied())
+            .take(CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
+
     fn finish(
         self,
         root_witness: &elements_schema::ContentWitness,
@@ -1216,19 +1276,14 @@ impl ChunkedIntentStore {
         scanned_chunks: u64,
         scanned_items: u64,
     ) -> Result<IntentValidationReport, MachineError> {
-        let entries = self.all_entries(manifest)?;
-        let mut records = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            records.push((entry.clone(), entry.chunk_ordinal));
-        }
-        let report = validate_index_entries(
+        let connection = self.open_index()?;
+        validate_index_entries(
+            &connection,
             &manifest.snapshot_id,
             &manifest.root_witness,
-            &records,
             scanned_chunks,
             scanned_items,
-        );
-        Ok(report)
+        )
     }
 }
 
@@ -1491,135 +1546,246 @@ fn validate_records(
     accumulator.finish(root_witness, scanned_chunks, scanned_items)
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_index_entries(
+    connection: &Connection,
     snapshot_id: &V6Identity,
     root_witness: &elements_schema::ContentWitness,
-    entries: &[(IntentIndexEntry, u64)],
     scanned_chunks: u64,
     scanned_items: u64,
-) -> IntentValidationReport {
-    let mut stable_ids = BTreeSet::new();
-    let mut revisions = BTreeSet::new();
-    let mut latest = BTreeMap::<String, (&IntentIndexEntry, u64)>::new();
+) -> Result<IntentValidationReport, MachineError> {
     let mut accumulator = ValidationAccumulator::new(snapshot_id);
-    for (entry, chunk_ordinal) in entries {
-        let identity = entry.stable_id.to_string();
-        stable_ids.insert(identity.clone());
-        if !revisions.insert(entry.revision_id.to_string()) {
-            accumulator.add(
-                "identity.duplicate_revision",
-                IntentValidationSeverity::Error,
-                "a revision identity occurs more than once in the snapshot index",
-                "rebuild the snapshot with one record for each revision identity",
-                example_for_entry(entry, *chunk_ordinal),
-            );
-        }
-        if entry.explicit_root && entry.parent_id.is_some() {
-            accumulator.add(
-                "root.parent_conflict",
-                IntentValidationSeverity::Error,
-                "an explicit root must not declare a parent",
-                "remove parent_id from the root or clear explicit_root",
-                example_for_entry(entry, *chunk_ordinal),
-            );
-        }
-        let replace = latest.get(identity.as_str()).is_none_or(|(current, _)| {
-            (entry.recorded_at.as_str(), entry.revision_id.as_str())
-                > (current.recorded_at.as_str(), current.revision_id.as_str())
-        });
-        if replace {
-            latest.insert(identity, (entry, *chunk_ordinal));
-        }
-    }
-    for (entry, chunk_ordinal) in entries {
-        if let Some(parent_id) = &entry.parent_id
-            && !stable_ids.contains(parent_id.as_str())
-        {
-            accumulator.add(
-                "parent.dangling",
-                IntentValidationSeverity::Error,
-                "an intent element references a parent identity absent from the snapshot index",
-                "publish the parent identity in the snapshot or remove the parent reference",
-                example_for_entry(entry, *chunk_ordinal),
-            );
-        }
-    }
-    let explicit_root_count = latest
-        .values()
-        .filter(|(entry, _)| entry.explicit_root)
-        .count();
-    if explicit_root_count > 1 {
-        accumulator.add(
+    let root = root_witness.as_str();
+
+    // The index has a unique revision constraint in healthy stores, but keep
+    // this audit query so it still diagnoses manually-corrupted or migrated
+    // indexes instead of silently trusting that constraint.
+    let duplicate_cte = format!(
+        "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY revision_id ORDER BY order_key) AS duplicate_number FROM intent_entries WHERE root_witness = ?1)"
+    );
+    add_index_query_finding(
+        &mut accumulator,
+        connection,
+        root,
+        &format!("{duplicate_cte} SELECT COUNT(*) FROM ranked WHERE duplicate_number > 1"),
+        &format!(
+            "{duplicate_cte} SELECT COUNT(DISTINCT chunk_ordinal) FROM ranked WHERE duplicate_number > 1"
+        ),
+        &format!(
+            "{duplicate_cte} SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE duplicate_number > 1 ORDER BY order_key LIMIT {CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT}"
+        ),
+        "identity.duplicate_revision",
+        IntentValidationSeverity::Error,
+        "a revision identity occurs more than once in the snapshot index",
+        "rebuild the snapshot with one record for each revision identity",
+        |entry| example_for_entry(&entry, entry.chunk_ordinal),
+    )?;
+
+    add_index_query_finding(
+        &mut accumulator,
+        connection,
+        root,
+        "SELECT COUNT(*) FROM intent_entries WHERE root_witness = ?1 AND explicit_root = 1 AND parent_id IS NOT NULL",
+        "SELECT COUNT(DISTINCT chunk_ordinal) FROM intent_entries WHERE root_witness = ?1 AND explicit_root = 1 AND parent_id IS NOT NULL",
+        &format!(
+            "SELECT {INDEX_ENTRY_COLUMNS} FROM intent_entries WHERE root_witness = ?1 AND explicit_root = 1 AND parent_id IS NOT NULL ORDER BY order_key LIMIT {CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT}"
+        ),
+        "root.parent_conflict",
+        IntentValidationSeverity::Error,
+        "an explicit root must not declare a parent",
+        "remove parent_id from the root or clear explicit_root",
+        |entry| example_for_entry(&entry, entry.chunk_ordinal),
+    )?;
+
+    add_index_query_finding(
+        &mut accumulator,
+        connection,
+        root,
+        "SELECT COUNT(*) FROM intent_entries AS e WHERE e.root_witness = ?1 AND e.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM intent_entries AS p WHERE p.root_witness = e.root_witness AND p.stable_id = e.parent_id)",
+        "SELECT COUNT(DISTINCT e.chunk_ordinal) FROM intent_entries AS e WHERE e.root_witness = ?1 AND e.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM intent_entries AS p WHERE p.root_witness = e.root_witness AND p.stable_id = e.parent_id)",
+        &format!(
+            "SELECT {INDEX_ENTRY_COLUMNS} FROM intent_entries AS e WHERE e.root_witness = ?1 AND e.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM intent_entries AS p WHERE p.root_witness = e.root_witness AND p.stable_id = e.parent_id) ORDER BY e.order_key LIMIT {CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT}"
+        ),
+        "parent.dangling",
+        IntentValidationSeverity::Error,
+        "an intent element references a parent identity absent from the snapshot index",
+        "publish the parent identity in the snapshot or remove the parent reference",
+        |entry| example_for_entry(&entry, entry.chunk_ordinal),
+    )?;
+
+    let latest_cte = format!(
+        "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key ASC) AS row_number FROM intent_entries WHERE root_witness = ?1), latest AS (SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1)"
+    );
+    let root_count = scalar_u64(
+        connection,
+        &format!("{latest_cte} SELECT COUNT(*) FROM latest WHERE explicit_root = 1"),
+        root,
+    )?;
+    if root_count > 1 {
+        let affected_chunks = scalar_u64(
+            connection,
+            &format!(
+                "{latest_cte} SELECT COUNT(DISTINCT chunk_ordinal) FROM latest WHERE explicit_root = 1"
+            ),
+            root,
+        )?;
+        let entries = query_validation_entries(
+            connection,
+            &format!(
+                "{latest_cte} SELECT {INDEX_ENTRY_COLUMNS} FROM latest WHERE explicit_root = 1 ORDER BY stable_id LIMIT {CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT}"
+            ),
+            root,
+        )?;
+        accumulator.add_indexed(
             "root.multiple_explicit",
             IntentValidationSeverity::Warning,
             "the current snapshot contains multiple explicit roots",
             "review root binding or retain the roots intentionally; this is valid but may make inferred containment ambiguous",
-            IntentValidationExample {
+            1,
+            affected_chunks,
+            vec![IntentValidationExample {
                 identity: "<multiple>".into(),
                 revision_id: None,
                 parent_id: None,
-                chunk_ordinals: latest
-                    .values()
-                    .filter(|(entry, _)| entry.explicit_root)
-                    .map(|(_, ordinal)| *ordinal)
-                    .collect(),
-            },
+                chunk_ordinals: entries.iter().map(|entry| entry.chunk_ordinal).collect(),
+            }],
         );
     }
-    detect_index_cycles(&latest, &mut accumulator);
-    accumulator.finish(root_witness, scanned_chunks, scanned_items)
+
+    let cycle_cte = format!(
+        "WITH RECURSIVE ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key ASC) AS row_number FROM intent_entries WHERE root_witness = ?1), latest AS (SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1), walk(start_id, current_id, walk_path) AS (SELECT stable_id, stable_id, '|' || stable_id || '|' FROM latest UNION ALL SELECT walk.start_id, latest.parent_id, walk.walk_path || latest.parent_id || '|' FROM walk JOIN latest ON latest.stable_id = walk.current_id WHERE latest.parent_id IS NOT NULL AND latest.parent_id >= walk.start_id AND instr(walk.walk_path, '|' || latest.parent_id || '|') = 0), cycles AS (SELECT walk.start_id, walk.walk_path AS cycle_path FROM walk JOIN latest ON latest.stable_id = walk.current_id WHERE latest.parent_id = walk.start_id)"
+    );
+    let cycle_count = scalar_u64(
+        connection,
+        &format!("{cycle_cte} SELECT COUNT(*) FROM cycles"),
+        root,
+    )?;
+    if cycle_count > 0 {
+        let affected_chunks = scalar_u64(
+            connection,
+            &format!(
+                "{cycle_cte} SELECT COUNT(DISTINCT entry.chunk_ordinal) FROM cycles JOIN latest AS entry ON instr(cycles.cycle_path, '|' || entry.stable_id || '|') > 0"
+            ),
+            root,
+        )?;
+        let mut statement = connection
+            .prepare(&format!("{cycle_cte} SELECT start_id, cycle_path FROM cycles ORDER BY start_id LIMIT {CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT}"))
+            .map_err(sql_error)?;
+        let mut rows = statement.query(params![root]).map_err(sql_error)?;
+        let mut examples = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let start_id: String = row.get(0).map_err(sql_error)?;
+            let path: String = row.get(1).map_err(sql_error)?;
+            let chunk_ordinals = cycle_chunk_ordinals(connection, root, &path)?;
+            let identity = path
+                .trim_matches('|')
+                .split('|')
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            examples.push(IntentValidationExample {
+                identity: if identity.is_empty() {
+                    start_id
+                } else {
+                    identity
+                },
+                revision_id: None,
+                parent_id: None,
+                chunk_ordinals,
+            });
+        }
+        accumulator.add_indexed(
+            "containment.cycle",
+            IntentValidationSeverity::Error,
+            "the current parent graph contains a containment cycle",
+            "break the parent cycle and publish a snapshot with an acyclic current containment graph",
+            cycle_count,
+            affected_chunks,
+            examples,
+        );
+    }
+
+    Ok(accumulator.finish(root_witness, scanned_chunks, scanned_items))
 }
 
-fn detect_index_cycles(
-    latest: &BTreeMap<String, (&IntentIndexEntry, u64)>,
-    accumulator: &mut ValidationAccumulator,
-) {
-    let mut visited = BTreeSet::new();
-    for identity in latest.keys() {
-        if visited.contains(identity) {
-            continue;
-        }
-        let mut path = Vec::<String>::new();
-        let mut positions = BTreeMap::<String, usize>::new();
-        let mut current = identity.as_str();
-        loop {
-            if let Some(position) = positions.get(current) {
-                let cycle = path[*position..].to_vec();
-                let mut chunks = cycle
-                    .iter()
-                    .filter_map(|id| latest.get(id).map(|(_, ordinal)| *ordinal))
-                    .collect::<Vec<_>>();
-                chunks.sort_unstable();
-                chunks.dedup();
-                accumulator.add(
-                    "containment.cycle",
-                    IntentValidationSeverity::Error,
-                    "the current parent graph contains a containment cycle",
-                    "break the parent cycle and publish a snapshot with an acyclic current containment graph",
-                    IntentValidationExample {
-                        identity: cycle.join(" -> "),
-                        revision_id: None,
-                        parent_id: None,
-                        chunk_ordinals: chunks,
-                    },
-                );
-                break;
-            }
-            if !visited.insert(current.to_owned()) {
-                break;
-            }
-            positions.insert(current.to_owned(), path.len());
-            path.push(current.to_owned());
-            let Some((entry, _)) = latest.get(current) else {
-                break;
-            };
-            let Some(parent) = entry.parent_id.as_ref() else {
-                break;
-            };
-            current = parent.as_str();
-        }
-        visited.extend(path);
+fn scalar_u64(connection: &Connection, sql: &str, root: &str) -> Result<u64, MachineError> {
+    let value = connection
+        .query_row(sql, params![root], |row| row.get::<_, i64>(0))
+        .map_err(sql_error)?;
+    u64::try_from(value).map_err(|_| invalid("indexed validation count is negative"))
+}
+
+fn query_validation_entries(
+    connection: &Connection,
+    sql: &str,
+    root: &str,
+) -> Result<Vec<IntentIndexEntry>, MachineError> {
+    let mut statement = connection.prepare(sql).map_err(sql_error)?;
+    let mut rows = statement.query(params![root]).map_err(sql_error)?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        entries.push(entry_from_row(row)?);
     }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_index_query_finding<F>(
+    accumulator: &mut ValidationAccumulator,
+    connection: &Connection,
+    root: &str,
+    count_sql: &str,
+    chunks_sql: &str,
+    examples_sql: &str,
+    code: &str,
+    severity: IntentValidationSeverity,
+    message: &str,
+    remediation: &str,
+    example: F,
+) -> Result<(), MachineError>
+where
+    F: Fn(IntentIndexEntry) -> IntentValidationExample,
+{
+    let count = scalar_u64(connection, count_sql, root)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let affected_chunks = scalar_u64(connection, chunks_sql, root)?;
+    let examples = query_validation_entries(connection, examples_sql, root)?
+        .into_iter()
+        .map(example)
+        .collect();
+    accumulator.add_indexed(
+        code,
+        severity,
+        message,
+        remediation,
+        count,
+        affected_chunks,
+        examples,
+    );
+    Ok(())
+}
+
+fn cycle_chunk_ordinals(
+    connection: &Connection,
+    root: &str,
+    path: &str,
+) -> Result<Vec<u64>, MachineError> {
+    let mut statement = connection
+        .prepare(&format!(
+            "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key ASC) AS row_number FROM intent_entries WHERE root_witness = ?1), latest AS (SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1) SELECT chunk_ordinal FROM latest WHERE instr(?2, '|' || stable_id || '|') > 0 ORDER BY chunk_ordinal LIMIT {CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT}"
+        ))
+        .map_err(sql_error)?;
+    statement
+        .query_map(params![root, path], |row| row.get::<_, i64>(0))
+        .map_err(sql_error)?
+        .map(|value| {
+            value.map_err(sql_error).and_then(|ordinal| {
+                u64::try_from(ordinal).map_err(|_| invalid("cycle chunk ordinal is negative"))
+            })
+        })
+        .collect()
 }
 
 fn example_for(element: &V8IntentElement, chunk_ordinal: u64) -> IntentValidationExample {
@@ -2584,6 +2750,49 @@ mod tests {
         assert_eq!(report.findings[0].code, "root.multiple_explicit");
         assert_eq!(report.findings[0].affected_chunks_total, 2);
         assert!(report.findings[0].examples.len() <= CHUNKED_INTENT_VALIDATION_EXAMPLE_LIMIT);
+    }
+
+    #[test]
+    fn indexed_audit_detects_a_cycle_without_loading_the_index_into_rust() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let published = store
+            .publish_source(
+                &draft(
+                    vec![
+                        element("intent:left", "revision:a", WorkingIntentLifecycle::Working),
+                        element(
+                            "intent:right",
+                            "revision:b",
+                            WorkingIntentLifecycle::Working,
+                        ),
+                    ],
+                    SnapshotQuotas {
+                        max_chunk_items: 1,
+                        ..SnapshotQuotas::default()
+                    },
+                ),
+                None,
+            )
+            .unwrap();
+        let manifest = store.source(&published.manifest_id).unwrap().manifest;
+        let connection = Connection::open(&store.index_path).unwrap();
+        connection
+            .execute(
+                "UPDATE intent_entries SET parent_id = CASE stable_id WHEN 'intent:left' THEN 'intent:right' WHEN 'intent:right' THEN 'intent:left' END WHERE root_witness = ?1",
+                params![manifest.root_witness.as_str()],
+            )
+            .unwrap();
+
+        let report = store.validate_snapshot(&manifest).unwrap();
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.code == "containment.cycle")
+            .expect("cycle finding");
+        assert_eq!(finding.count, 1);
+        assert_eq!(finding.affected_chunks_total, 2);
+        assert_eq!(finding.examples[0].identity, "intent:left -> intent:right");
     }
 
     #[test]
