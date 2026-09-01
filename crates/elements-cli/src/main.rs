@@ -1014,8 +1014,21 @@ impl From<SnapshotMigrationFormatCli> for arch_schema::SnapshotMigrationSourceFo
 
 #[derive(Clone, Debug, Args)]
 struct PrimarySnapshotMigrateCli {
-    #[arg(long, value_name = "PATH")]
-    source: PathBuf,
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present = "bulk_handle",
+        conflicts_with = "bulk_handle"
+    )]
+    source: Option<PathBuf>,
+    /// Path to a serialized repository-authorized bulk artifact handle.
+    #[arg(
+        long = "bulk-handle",
+        value_name = "PATH",
+        required_unless_present = "source",
+        conflicts_with = "source"
+    )]
+    bulk_handle: Option<PathBuf>,
     #[arg(long, value_enum)]
     format: SnapshotMigrationFormatCli,
     #[arg(long = "project-id")]
@@ -7562,32 +7575,37 @@ fn run_primary_snapshot(
             stdout,
         ),
         PrimarySnapshotCommand::Migrate(options) => {
-            let source = resolve_cli_path(&options.source, cwd);
             let store = resolve_cli_path(&options.store, cwd);
-            let source_bytes = fs::read(&source).map_err(|error| {
-                MachineError::new(
-                    arch_app::ErrorKind::NotFound,
-                    format!("read migration source {}: {error}", source.display()),
-                    false,
-                )
-                .with_detail("path", source.display().to_string())
-            })?;
             let project_id = arch_schema::ProjectId::new(options.project_id.clone())
                 .map_err(|error| invalid(&format!("invalid migration project ID: {error}")))?;
-            let request = arch_app::chunked_snapshot_migration::MigrationRequest {
-                source_format: options.format.into(),
-                source_name: source.display().to_string(),
-                source_bytes: source_bytes.clone(),
-                project_id,
-            };
-            let plan = arch_app::chunked_snapshot_migration::plan(&request)?;
-            if options.apply {
-                write_primary_json(
-                    &arch_app::chunked_snapshot_migration::apply(&store, plan, &source_bytes)?,
-                    stdout,
-                )
+            if let Some(source_option) = &options.source {
+                let source = resolve_cli_path(source_option, cwd);
+                let source_bytes = fs::read(&source).map_err(|error| {
+                    MachineError::new(
+                        arch_app::ErrorKind::NotFound,
+                        format!("read migration source {}: {error}", source.display()),
+                        false,
+                    )
+                    .with_detail("path", source.display().to_string())
+                })?;
+                let request = arch_app::chunked_snapshot_migration::MigrationRequest {
+                    source_format: options.format.into(),
+                    source_name: source.display().to_string(),
+                    source_bytes: source_bytes.clone(),
+                    project_id,
+                };
+                let plan = arch_app::chunked_snapshot_migration::plan(&request)?;
+                if options.apply {
+                    write_primary_json(
+                        &arch_app::chunked_snapshot_migration::apply(&store, plan, &source_bytes)?,
+                        stdout,
+                    )
+                } else {
+                    write_primary_json(&plan, stdout)
+                }
             } else {
-                write_primary_json(&plan, stdout)
+                run_primary_snapshot_bulk(options, cwd, stdout, &store, project_id)?;
+                Ok(())
             }
         }
         PrimarySnapshotCommand::Export(options) => {
@@ -7626,6 +7644,65 @@ fn run_primary_snapshot(
                 })
             }
         }
+    }
+}
+
+fn run_primary_snapshot_bulk(
+    options: &PrimarySnapshotMigrateCli,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+    store: &Path,
+    project_id: arch_schema::ProjectId,
+) -> Result<(), MachineError> {
+    let handle_path = resolve_cli_path(
+        options
+            .bulk_handle
+            .as_ref()
+            .expect("bulk_handle is required when source is absent"),
+        cwd,
+    );
+    let metadata = fs::metadata(&handle_path).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::NotFound,
+            format!(
+                "read bulk artifact handle {}: {error}",
+                handle_path.display()
+            ),
+            false,
+        )
+    })?;
+    if metadata.len() > arch_app::bulk_artifact::MAX_UPLOAD_STATE_BYTES as u64 {
+        return Err(invalid("bulk artifact handle exceeds the metadata bound"));
+    }
+    let handle_bytes = fs::read(&handle_path).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::NotFound,
+            format!(
+                "read bulk artifact handle {}: {error}",
+                handle_path.display()
+            ),
+            false,
+        )
+    })?;
+    let handle: arch_schema::BulkArtifactHandle = serde_json::from_slice(&handle_bytes)
+        .map_err(|error| invalid(&format!("decode bulk artifact handle: {error}")))?;
+    let bulk_store =
+        arch_app::bulk_artifact::BulkArtifactStore::open(store.join("bulk-artifacts"))?;
+    let request = arch_app::chunked_snapshot_migration::BulkMigrationRequest {
+        source_format: options.format.into(),
+        source_name: handle_path.display().to_string(),
+        artifact_store: &bulk_store,
+        artifact_handle: &handle,
+        project_id,
+    };
+    let plan = arch_app::chunked_snapshot_migration::plan_bulk(&request)?;
+    if options.apply {
+        write_primary_json(
+            &arch_app::chunked_snapshot_migration::apply_bulk(store, plan, &bulk_store, &handle)?,
+            stdout,
+        )
+    } else {
+        write_primary_json(&plan, stdout)
     }
 }
 

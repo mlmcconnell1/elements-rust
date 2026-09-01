@@ -19,8 +19,19 @@ The CLI equivalents are:
 elr snapshot capabilities
 elr snapshot migrate --source PATH --format v8-intent --project-id ID
 elr snapshot migrate --source PATH --format v8-intent --project-id ID --apply
+elr snapshot migrate --bulk-handle HANDLE.json --format v8-intent --project-id ID
+elr snapshot migrate --bulk-handle HANDLE.json --format v8-intent --project-id ID --apply
 elr snapshot export --format v8-intent
 ```
+
+For sources larger than the CLI/session inline bound, a finalized bulk artifact
+handle is the bounded ingress. `plan_bulk` and `apply_bulk` open the handle only
+through the repository-authorized `BulkArtifactStore`, validate its immutable
+manifest, and hash/parse the artifact through a fixed-size reader. The handle
+JSON is small request metadata; the source bytes remain in the artifact store
+and are never embedded in the migration request or session frame. Applying a
+bulk plan rehashes the exact handle before publication, preserving stale-source
+detection and the same manifest CAS/evidence guarantees as inline migration.
 
 Supported sources are legacy intent JSONL (supported `elements.intent` schema
 versions), v8 intent-element JSONL, scaffold JSONL, and semantic observation

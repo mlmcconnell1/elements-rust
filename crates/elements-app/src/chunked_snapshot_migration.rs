@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Cursor, Write},
+    io::{self, BufRead, BufReader, Cursor, Read, Write},
     path::Path,
 };
 
@@ -28,10 +28,12 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ErrorKind, MachineError,
+    bulk_artifact::BulkArtifactStore,
     chunked_intent_store::{ChunkedIntentStore, IntentSnapshotDraft},
     chunked_snapshot_store::{ChunkedSnapshotStore, PublishedSnapshot},
     structural_cache::{SnapshotSummary, publish_structural_snapshot},
 };
+use elements_schema::BulkArtifactHandle;
 
 pub const DEFAULT_MIGRATION_EVIDENCE: &str = "migration/evidence.jsonl";
 pub const MIGRATION_SOURCE_WITNESS_DOMAIN: &[u8] = b"elements.snapshot-migration/source/1\0";
@@ -44,6 +46,18 @@ pub struct MigrationRequest {
     pub source_format: SnapshotMigrationSourceFormat,
     pub source_name: String,
     pub source_bytes: Vec<u8>,
+    pub project_id: ProjectId,
+}
+
+/// A migration request backed by a repository-authorized, content-addressed
+/// bulk artifact. The handle is deliberately path-free; the caller supplies
+/// the already authorized artifact store separately.
+#[derive(Clone, Debug)]
+pub struct BulkMigrationRequest<'a> {
+    pub source_format: SnapshotMigrationSourceFormat,
+    pub source_name: String,
+    pub artifact_store: &'a BulkArtifactStore,
+    pub artifact_handle: &'a BulkArtifactHandle,
     pub project_id: ProjectId,
 }
 
@@ -126,25 +140,79 @@ pub fn plan(request: &MigrationRequest) -> Result<MigrationPlan, MachineError> {
     }
     let source_content_witness = source_witness(&request.source_bytes);
     let parsed = parse_source(request.source_format, &request.source_bytes)?;
-    let source_schema_versions = parsed.schema_versions;
-    let digest = migration_digest(
-        &source_content_witness,
-        &request.project_id,
+    build_plan(
         request.source_format,
-    );
-    let dataset = request.source_format.dataset();
+        &request.source_name,
+        request.project_id.clone(),
+        source_content_witness,
+        request.source_bytes.len() as u64,
+        parsed,
+    )
+}
+
+/// Create a migration plan by reading a finalized bulk artifact a bounded
+/// stream at a time. The complete source is never copied into one request
+/// buffer or session frame.
+pub fn plan_bulk(request: &BulkMigrationRequest<'_>) -> Result<MigrationPlan, MachineError> {
+    if request.source_format.dataset() == SnapshotDatasetKind::Intent
+        && request.artifact_handle.line_count == 0
+    {
+        return Err(invalid("bulk migration artifact contains no records"));
+    }
+    let manifest = request
+        .artifact_store
+        .read_manifest(request.artifact_handle)?;
+    if manifest.encoding != elements_schema::BULK_ARTIFACT_NDJSON_ENCODING {
+        return Err(unsupported(
+            "bulk migration artifact encoding",
+            &manifest.encoding,
+        ));
+    }
+    let mut source = request
+        .artifact_store
+        .open_artifact(request.artifact_handle)?;
+    let mut hashing = MigrationHashingReader::new(&mut source);
+    let parsed = parse_source_reader(request.source_format, &mut hashing)?;
+    if hashing.byte_count != manifest.byte_count {
+        return Err(conflict(
+            "bulk artifact byte count changed during migration",
+        ));
+    }
+    let source_byte_count = hashing.byte_count;
+    let source_content_witness = hashing.finish();
+    build_plan(
+        request.source_format,
+        &request.source_name,
+        request.project_id.clone(),
+        source_content_witness,
+        source_byte_count,
+        parsed,
+    )
+}
+
+fn build_plan(
+    source_format: SnapshotMigrationSourceFormat,
+    source_name: &str,
+    project_id: ProjectId,
+    source_content_witness: ContentWitness,
+    source_byte_count: u64,
+    parsed: ParsedSource,
+) -> Result<MigrationPlan, MachineError> {
+    let source_schema_versions = parsed.schema_versions;
+    let digest = migration_digest(&source_content_witness, &project_id, source_format);
+    let dataset = source_format.dataset();
     let target_snapshot_id = identity(format!("snapshot:{}:{digest}", dataset_name(dataset)))?;
     let target_manifest_id = identity(format!("manifest:{}:{digest}", dataset_name(dataset)))?;
     let migration_id = identity(format!("migration:{}:{digest}", dataset_name(dataset)))?;
     Ok(MigrationPlan {
         schema_version: elements_schema::SNAPSHOT_MIGRATION_SCHEMA_VERSION.into(),
         migration_id,
-        source_format: request.source_format,
-        source_name: request.source_name.clone(),
+        source_format,
+        source_name: source_name.into(),
         source_schema_versions,
         source_content_witness,
-        source_byte_count: request.source_bytes.len() as u64,
-        project_id: request.project_id.clone(),
+        source_byte_count,
+        project_id,
         dataset,
         target_manifest_id,
         target_snapshot_id,
@@ -179,6 +247,63 @@ pub fn apply(
                 "actual_source_witness",
                 source_witness(current_source_bytes).to_string(),
             ));
+    }
+    apply_verified(store_root, plan)
+}
+
+/// Apply a migration plan after revalidating the exact immutable bulk
+/// artifact selected by its handle. Revalidation hashes the artifact through
+/// a fixed-size reader and retains no source-sized byte buffer.
+pub fn apply_bulk(
+    store_root: impl AsRef<Path>,
+    plan: MigrationPlan,
+    artifact_store: &BulkArtifactStore,
+    artifact_handle: &BulkArtifactHandle,
+) -> Result<MigrationResult, MachineError> {
+    let manifest = artifact_store.read_manifest(artifact_handle)?;
+    if manifest.encoding != elements_schema::BULK_ARTIFACT_NDJSON_ENCODING {
+        return Err(unsupported(
+            "bulk migration artifact encoding",
+            &manifest.encoding,
+        ));
+    }
+    let mut source = artifact_store.open_artifact(artifact_handle)?;
+    let mut hashing = MigrationHashingReader::new(&mut source);
+    io::copy(&mut hashing, &mut io::sink()).map_err(|error| {
+        io_error(
+            "read bulk migration source",
+            Path::new("<bulk-artifact>"),
+            &error,
+        )
+    })?;
+    if hashing.byte_count != manifest.byte_count {
+        return Err(conflict(
+            "bulk artifact byte count changed during migration",
+        ));
+    }
+    let actual_witness = hashing.finish();
+    if actual_witness != plan.source_content_witness
+        || manifest.byte_count != plan.source_byte_count
+    {
+        return Err(stale("bulk migration artifact changed after planning")
+            .with_detail(
+                "expected_source_witness",
+                plan.source_content_witness.to_string(),
+            )
+            .with_detail("actual_source_witness", actual_witness.to_string()));
+    }
+    apply_verified(store_root, plan)
+}
+
+fn apply_verified(
+    store_root: impl AsRef<Path>,
+    plan: MigrationPlan,
+) -> Result<MigrationResult, MachineError> {
+    if plan.schema_version != elements_schema::SNAPSHOT_MIGRATION_SCHEMA_VERSION {
+        return Err(unsupported(
+            "migration plan schema version",
+            &plan.schema_version,
+        ));
     }
     let root = store_root.as_ref();
     fs::create_dir_all(root).map_err(|error| io_error("create migration store", root, &error))?;
@@ -335,11 +460,18 @@ fn parse_source(
     format: SnapshotMigrationSourceFormat,
     bytes: &[u8],
 ) -> Result<ParsedSource, MachineError> {
+    parse_source_reader(format, Cursor::new(bytes))
+}
+
+fn parse_source_reader(
+    format: SnapshotMigrationSourceFormat,
+    reader: impl Read,
+) -> Result<ParsedSource, MachineError> {
     match format {
         SnapshotMigrationSourceFormat::IntentJsonl
-        | SnapshotMigrationSourceFormat::V8IntentJsonl => parse_intent(format, bytes),
-        SnapshotMigrationSourceFormat::ScaffoldJsonl => parse_scaffold(bytes),
-        SnapshotMigrationSourceFormat::ObservationJsonl => parse_observations(bytes),
+        | SnapshotMigrationSourceFormat::V8IntentJsonl => parse_intent(format, reader),
+        SnapshotMigrationSourceFormat::ScaffoldJsonl => parse_scaffold(reader),
+        SnapshotMigrationSourceFormat::ObservationJsonl => parse_observations(reader),
     }
 }
 
@@ -353,11 +485,11 @@ struct ParsedSource {
 
 fn parse_intent(
     format: SnapshotMigrationSourceFormat,
-    bytes: &[u8],
+    reader: impl Read,
 ) -> Result<ParsedSource, MachineError> {
     let mut elements = Vec::new();
     let mut versions = BTreeSet::new();
-    for (line_number, line) in BufReader::new(Cursor::new(bytes)).split(b'\n').enumerate() {
+    for (line_number, line) in BufReader::new(reader).split(b'\n').enumerate() {
         let line = line.map_err(|error| {
             io_error(
                 "read intent migration source",
@@ -552,8 +684,8 @@ fn legacy_selector(
     }
 }
 
-fn parse_scaffold(bytes: &[u8]) -> Result<ParsedSource, MachineError> {
-    let report = elements_core::jsonl::read(Cursor::new(bytes)).map_err(|error| {
+fn parse_scaffold(reader: impl Read) -> Result<ParsedSource, MachineError> {
+    let report = elements_core::jsonl::read(reader).map_err(|error| {
         io_error(
             "read scaffold migration source",
             Path::new("<source>"),
@@ -575,9 +707,9 @@ fn parse_scaffold(bytes: &[u8]) -> Result<ParsedSource, MachineError> {
     })
 }
 
-fn parse_observations(bytes: &[u8]) -> Result<ParsedSource, MachineError> {
+fn parse_observations(reader: impl Read) -> Result<ParsedSource, MachineError> {
     let mut records = Vec::new();
-    for (line_number, line) in BufReader::new(Cursor::new(bytes)).split(b'\n').enumerate() {
+    for (line_number, line) in BufReader::new(reader).split(b'\n').enumerate() {
         let line = line.map_err(|error| {
             io_error(
                 "read observation migration source",
@@ -708,6 +840,41 @@ fn parent_root(
 
 fn source_witness(bytes: &[u8]) -> ContentWitness {
     witness(MIGRATION_SOURCE_WITNESS_DOMAIN, bytes)
+}
+
+/// Adds the migration witness domain and byte accounting while forwarding a
+/// bounded stream to the parser. The parser's `BufReader` controls the read
+/// size; this wrapper never allocates based on total source size.
+struct MigrationHashingReader<R> {
+    reader: R,
+    digest: Sha256,
+    byte_count: u64,
+}
+
+impl<R> MigrationHashingReader<R> {
+    fn new(reader: R) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(MIGRATION_SOURCE_WITNESS_DOMAIN);
+        Self {
+            reader,
+            digest,
+            byte_count: 0,
+        }
+    }
+
+    fn finish(self) -> ContentWitness {
+        ContentWitness::new(format!("sha256:{:x}", self.digest.finalize()))
+            .expect("SHA-256 witness has the required shape")
+    }
+}
+
+impl<R: Read> Read for MigrationHashingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.byte_count = self.byte_count.saturating_add(count as u64);
+        self.digest.update(&buffer[..count]);
+        Ok(count)
+    }
 }
 
 fn export_witness(bytes: &[u8]) -> ContentWitness {
@@ -894,5 +1061,100 @@ mod tests {
             project_id: project(),
         };
         assert_eq!(plan(&request).unwrap_err().kind, ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn bulk_artifact_migration_streams_source_and_round_trips() {
+        let root = tempdir().unwrap();
+        let bulk_store = BulkArtifactStore::open(root.path().join("bulk-artifacts")).unwrap();
+        let mut source = Vec::new();
+        for index in 0..512 {
+            serde_json::to_writer(&mut source, &v8(&format!("intent:{index}"))).unwrap();
+            source.push(b'\n');
+        }
+        let limits = elements_schema::BulkArtifactLimits {
+            max_artifact_bytes: source.len() as u64 + 1,
+            max_chunk_bytes: 4096,
+            max_line_bytes: 1024,
+            max_chunks: 256,
+        };
+        let mut upload = bulk_store
+            .begin_upload(crate::bulk_artifact::BulkUploadRequest {
+                upload_id: identity("upload:migration-stream").unwrap(),
+                artifact_id: identity("artifact:migration-stream").unwrap(),
+                scope_id: identity("scope:migration-stream").unwrap(),
+                expected_content_witness: None,
+                limits,
+            })
+            .unwrap();
+        upload.ingest(Cursor::new(&source)).unwrap();
+        assert!(upload.chunks().len() > 1);
+        let artifact_manifest = upload
+            .manifest(identity("manifest:bulk:migration-stream").unwrap())
+            .unwrap();
+        let handle = upload.finalize(&artifact_manifest).unwrap();
+        let request = BulkMigrationRequest {
+            source_format: SnapshotMigrationSourceFormat::V8IntentJsonl,
+            source_name: "bulk:intent.jsonl".into(),
+            artifact_store: &bulk_store,
+            artifact_handle: &handle,
+            project_id: project(),
+        };
+        let plan = plan_bulk(&request).unwrap();
+        assert_eq!(plan.source_byte_count, source.len() as u64);
+        assert_eq!(plan.migrated_item_count, 512);
+        let applied = apply_bulk(root.path(), plan, &bulk_store, &handle).unwrap();
+        let exported = export_selected(
+            root.path(),
+            SnapshotDatasetKind::Intent,
+            SnapshotMigrationSourceFormat::V8IntentJsonl,
+        )
+        .unwrap();
+        assert_eq!(exported.lines().count(), 512);
+        assert_eq!(applied.evidence.source_byte_count, source.len() as u64);
+    }
+
+    #[test]
+    fn bulk_artifact_plan_accepts_source_over_inline_bound() {
+        let root = tempdir().unwrap();
+        let bulk_store = BulkArtifactStore::open(root.path().join("bulk-artifacts")).unwrap();
+        let mut source = Vec::new();
+        for index in 0..600 {
+            let mut value = v8(&format!("intent:large:{index}"));
+            value["content"] = Value::String("x".repeat(15 * 1024));
+            serde_json::to_writer(&mut source, &value).unwrap();
+            source.push(b'\n');
+        }
+        assert!(source.len() > 8 * 1024 * 1024);
+        let limits = elements_schema::BulkArtifactLimits {
+            max_artifact_bytes: source.len() as u64 + 1,
+            max_chunk_bytes: 256 * 1024,
+            max_line_bytes: 32 * 1024,
+            max_chunks: 256,
+        };
+        let mut upload = bulk_store
+            .begin_upload(crate::bulk_artifact::BulkUploadRequest {
+                upload_id: identity("upload:large-migration-stream").unwrap(),
+                artifact_id: identity("artifact:large-migration-stream").unwrap(),
+                scope_id: identity("scope:large-migration-stream").unwrap(),
+                expected_content_witness: None,
+                limits,
+            })
+            .unwrap();
+        upload.ingest(Cursor::new(&source)).unwrap();
+        let manifest = upload
+            .manifest(identity("manifest:bulk:large-migration-stream").unwrap())
+            .unwrap();
+        let handle = upload.finalize(&manifest).unwrap();
+        let plan = plan_bulk(&BulkMigrationRequest {
+            source_format: SnapshotMigrationSourceFormat::V8IntentJsonl,
+            source_name: "bulk:large-intent.jsonl".into(),
+            artifact_store: &bulk_store,
+            artifact_handle: &handle,
+            project_id: project(),
+        })
+        .unwrap();
+        assert_eq!(plan.source_byte_count, source.len() as u64);
+        assert_eq!(plan.migrated_item_count, 600);
     }
 }
