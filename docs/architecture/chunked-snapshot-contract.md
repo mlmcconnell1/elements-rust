@@ -244,3 +244,20 @@ Run the bounded matrix with:
 ```bash
 cargo test -p elements-app --test chunked_snapshot_scale -- --test-threads=1
 ```
+
+The opt-in monorepo-magnitude witness uses 100,001 intent elements, 256-item
+chunks, 4,096-item pages, and eight concurrent readers performing two full
+pagination rounds each. It is ignored during normal test runs so CI remains
+fast. Run the exact release-mode case with:
+
+```bash
+cargo test --release -p elements-app --test chunked_snapshot_scale \
+  monorepo_magnitude_snapshot_pages_survive_sustained_concurrent_reads \
+  -- --ignored --exact --test-threads=1 --nocapture
+```
+
+Its acceptance budgets are 256 MiB for the repository-local retained artifact
+directory and 2 GiB for peak process RSS. The test asserts pagination
+conservation, strict page ordering, complete immutable reads under sustained
+concurrency, multiple chunks, and those resource ceilings; elapsed time is
+reported as host evidence and is intentionally not a pass/fail condition.

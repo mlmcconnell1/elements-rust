@@ -41,6 +41,19 @@ const PAGE_ITEMS_USIZE: usize = 1_024;
 const BULK_LINES: usize = 12_000;
 const MAX_SCALE_STORE_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_SCALE_PEAK_RSS_BYTES: u64 = 1024 * 1024 * 1024;
+// The monorepo case is deliberately ignored by default. These limits are
+// acceptance budgets for a release-mode run on a developer workstation, not
+// timing thresholds: the test must retain no more than 256 MiB of artifacts
+// and no more than 2 GiB of process peak RSS while exercising 100k+ items.
+const MONOREPO_INTENT_COUNT: usize = 100_001;
+const MONOREPO_CHUNK_ITEMS: u64 = 256;
+const MONOREPO_CHUNK_ITEMS_USIZE: usize = 256;
+const MONOREPO_PAGE_ITEMS: u64 = 4_096;
+const MONOREPO_PAGE_ITEMS_USIZE: usize = 4_096;
+const MONOREPO_READER_COUNT: usize = 8;
+const MONOREPO_READ_ROUNDS: usize = 2;
+const MAX_MONOREPO_STORE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_MONOREPO_PEAK_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 fn scratch() -> TempDir {
     let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/chunked-snapshot-scale");
@@ -95,7 +108,22 @@ fn quotas() -> SnapshotQuotas {
     }
 }
 
-fn draft(manifest: &str, snapshot: &str, elements: Vec<V8IntentElement>) -> IntentSnapshotDraft {
+fn monorepo_quotas() -> SnapshotQuotas {
+    SnapshotQuotas {
+        max_chunk_items: MONOREPO_CHUNK_ITEMS,
+        max_chunk_bytes: 256 * 1024,
+        max_page_items: MONOREPO_PAGE_ITEMS,
+        max_page_bytes: 8 * 1024 * 1024,
+        ..SnapshotQuotas::default()
+    }
+}
+
+fn draft_with_quotas(
+    manifest: &str,
+    snapshot: &str,
+    elements: Vec<V8IntentElement>,
+    snapshot_quotas: SnapshotQuotas,
+) -> IntentSnapshotDraft {
     IntentSnapshotDraft {
         manifest_id: id(manifest),
         snapshot_id: id(snapshot),
@@ -119,8 +147,12 @@ fn draft(manifest: &str, snapshot: &str, elements: Vec<V8IntentElement>) -> Inte
             export_formats: vec!["elements.intent-element/8.0-jsonl".into()],
             features: vec!["scale-conformance".into()],
         },
-        quotas: quotas(),
+        quotas: snapshot_quotas,
     }
+}
+
+fn draft(manifest: &str, snapshot: &str, elements: Vec<V8IntentElement>) -> IntentSnapshotDraft {
+    draft_with_quotas(manifest, snapshot, elements, quotas())
 }
 
 fn scale_elements(count: usize) -> Vec<V8IntentElement> {
@@ -575,4 +607,155 @@ fn structural_snapshot_uses_multiple_chunks_and_retains_graph_authority() {
         assert_eq!(chunk.encoding, CANONICAL_CHUNK_ENCODING);
         assert_eq!(chunk.item_count, chunk.items.len() as u64);
     }
+}
+
+/// Monorepo-magnitude witness. Run explicitly with:
+///
+/// ```text
+/// cargo test --release -p elements-app --test chunked_snapshot_scale \
+///     monorepo_magnitude_snapshot_pages_survive_sustained_concurrent_reads \
+///     -- --ignored --exact --test-threads=1 --nocapture
+/// ```
+///
+/// The test is ignored by default because it intentionally creates 100,001
+/// intent elements and performs hundreds of complete paged reads. It keeps
+/// the artifact store below 256 MiB and peak process RSS below 2 GiB; those
+/// resource ceilings are asserted, while elapsed time is only reported.
+#[test]
+#[ignore = "monorepo magnitude: opt-in release-mode resource/concurrency witness"]
+#[allow(clippy::too_many_lines)]
+fn monorepo_magnitude_snapshot_pages_survive_sustained_concurrent_reads() {
+    let root = scratch();
+    let store_root = root.path().join(".elements/snapshots");
+    let store = ChunkedIntentStore::open(&store_root).expect("open monorepo intent store");
+    let draft = draft_with_quotas(
+        "manifest:monorepo:magnitude",
+        "snapshot:monorepo:magnitude",
+        scale_elements(MONOREPO_INTENT_COUNT),
+        monorepo_quotas(),
+    );
+    let publish_started = Instant::now();
+    let published = store
+        .publish_source(&draft, None)
+        .expect("publish monorepo intent snapshot");
+    let publish_elapsed = publish_started.elapsed();
+    // The immutable store and index are the subject under test; release the
+    // authoring vector before starting concurrent readers so the measured
+    // steady-state footprint reflects the chunked representation.
+    drop(draft);
+
+    let manifest = store
+        .selected_manifest()
+        .expect("selected monorepo manifest")
+        .expect("monorepo manifest");
+    assert_eq!(manifest.manifest_id, published.manifest_id);
+    assert_eq!(manifest.counts.item_count, MONOREPO_INTENT_COUNT as u64);
+    assert_eq!(
+        manifest.counts.chunk_count,
+        u64::try_from(manifest.chunks.len()).expect("chunk count fits u64")
+    );
+    assert_eq!(
+        manifest.chunks.len(),
+        MONOREPO_INTENT_COUNT.div_ceil(MONOREPO_CHUNK_ITEMS_USIZE)
+    );
+    assert!(manifest.chunks.len() > 1);
+    assert!(
+        manifest
+            .chunks
+            .iter()
+            .all(|chunk| chunk.item_count <= MONOREPO_CHUNK_ITEMS)
+    );
+    let source = store
+        .source(&manifest.manifest_id)
+        .expect("indexed monorepo source");
+    let validation = store
+        .validate_snapshot(&manifest)
+        .expect("validate monorepo snapshot");
+    assert_eq!(validation.scanned_items, MONOREPO_INTENT_COUNT as u64);
+    assert!(validation.is_valid());
+
+    let barrier = Arc::new(Barrier::new(MONOREPO_READER_COUNT));
+    let reader_store = Arc::new(store.clone());
+    let reader_source = Arc::new(source);
+    let mut readers = Vec::with_capacity(MONOREPO_READER_COUNT);
+    for reader_index in 0..MONOREPO_READER_COUNT {
+        let barrier = Arc::clone(&barrier);
+        let store = Arc::clone(&reader_store);
+        let source = Arc::clone(&reader_source);
+        readers.push(thread::spawn(move || {
+            barrier.wait();
+            for round in 0..MONOREPO_READ_ROUNDS {
+                let mut offset = 0_u64;
+                let mut page_total = 0_u64;
+                let mut previous = None;
+                loop {
+                    let page = store
+                        .compose_page(
+                            std::slice::from_ref(source.as_ref()),
+                            &elements_core::intent_view::IntentViewRequest::default(),
+                            IntentPageRequest {
+                                offset,
+                                limit: MONOREPO_PAGE_ITEMS,
+                            },
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "reader {reader_index} round {round} page at {offset}: {error:?}"
+                            )
+                        });
+                    assert_eq!(page.snapshot_ids, vec![source.manifest.snapshot_id.clone()]);
+                    assert_eq!(page.total_elements, MONOREPO_INTENT_COUNT as u64);
+                    assert_eq!(page.elements.len(), page.assembly.len());
+                    assert!(page.elements.len() <= MONOREPO_PAGE_ITEMS_USIZE);
+                    for current in &page.elements {
+                        if let Some(previous) = &previous {
+                            assert!(previous < &current.intent_element_id);
+                        }
+                        previous = Some(current.intent_element_id.clone());
+                    }
+                    page_total += page.elements.len() as u64;
+                    if let Some(next) = page.next_offset {
+                        assert_eq!(next, page_total);
+                        offset = next;
+                    } else {
+                        assert_eq!(page_total, MONOREPO_INTENT_COUNT as u64);
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    for reader in readers {
+        reader
+            .join()
+            .expect("monorepo reader must observe complete pages");
+    }
+
+    let bytes = directory_bytes(root.path());
+    assert!(
+        bytes <= MAX_MONOREPO_STORE_BYTES,
+        "monorepo store grew to {bytes} bytes (budget {MAX_MONOREPO_STORE_BYTES})"
+    );
+    let rss = peak_rss_bytes();
+    if let Some(rss) = rss {
+        assert!(
+            rss <= MAX_MONOREPO_PEAK_RSS_BYTES,
+            "monorepo test peak RSS was {rss} bytes (budget {MAX_MONOREPO_PEAK_RSS_BYTES})"
+        );
+    }
+    eprintln!(
+        "elements.chunked-snapshot-scale/monorepo-1.0 {}",
+        serde_json::json!({
+            "intent_items": MONOREPO_INTENT_COUNT,
+            "chunk_items": MONOREPO_CHUNK_ITEMS,
+            "chunks": manifest.chunks.len(),
+            "page_items": MONOREPO_PAGE_ITEMS,
+            "reader_count": MONOREPO_READER_COUNT,
+            "read_rounds": MONOREPO_READ_ROUNDS,
+            "store_bytes": bytes,
+            "peak_rss_bytes": rss,
+            "publish_ms": publish_elapsed.as_secs_f64() * 1000.0,
+            "root_witness": manifest.root_witness
+        })
+    );
 }
