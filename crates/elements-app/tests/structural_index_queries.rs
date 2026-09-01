@@ -10,7 +10,7 @@ use elements_app::robot_graph::{
 use elements_app::structural_cache::{
     AdjacencyDirection, CacheErrorKind, SnapshotInput, SourceInput, StructuralCache,
 };
-use elements_schema::{Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
+use elements_schema::{ElementKind, Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
 use rusqlite::Connection;
 use tempfile::tempdir;
 
@@ -257,6 +257,18 @@ fn refresh_persists_witness_bound_global_projections() {
         .unwrap()
         .unwrap();
     assert_eq!(cycles.cycle_count, 0);
+    let cli_cycles = indexed_cycles_response(
+        &cache,
+        &GraphFilter {
+            kinds: [ElementKind::File, ElementKind::Package]
+                .into_iter()
+                .collect(),
+            ..GraphFilter::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cli_cycles.cycle_count, 0);
 }
 
 #[test]

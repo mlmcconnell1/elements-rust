@@ -314,15 +314,24 @@ pub fn indexed_layers(
     if context.annotation_path.is_file()
         || (!options.scope.is_empty() && options.scope != "all")
         || !options.kind_names.is_empty()
-        || !options.kinds.is_empty()
         || options.limit.is_some()
         || options.compact
         || options.allowed_ids.is_some()
     {
         return Ok(None);
     }
+    let projection_kind = if options.kinds.is_empty() {
+        "layers"
+    } else if options.kinds.len() == 2
+        && options.kinds.contains(&ElementKind::File)
+        && options.kinds.contains(&ElementKind::Package)
+    {
+        "layers_cli"
+    } else {
+        return Ok(None);
+    };
     let Some(projection) = cache
-        .global_projection("layers")
+        .global_projection(projection_kind)
         .map_err(|error| error.to_string())?
     else {
         return Ok(None);
@@ -347,15 +356,24 @@ pub fn indexed_layers_lazy(
     if context.annotation_path.is_file()
         || (!options.scope.is_empty() && options.scope != "all")
         || !options.kind_names.is_empty()
-        || !options.kinds.is_empty()
         || options.limit.is_some()
         || options.compact
         || options.allowed_ids.is_some()
     {
         return Ok(None);
     }
+    let projection_kind = if options.kinds.is_empty() {
+        "layers"
+    } else if options.kinds.len() == 2
+        && options.kinds.contains(&ElementKind::File)
+        && options.kinds.contains(&ElementKind::Package)
+    {
+        "layers_cli"
+    } else {
+        return Ok(None);
+    };
     let Some(projection) = cache
-        .global_projection("layers_cli")
+        .global_projection(projection_kind)
         .map_err(|error| error.to_string())?
     else {
         return Ok(None);

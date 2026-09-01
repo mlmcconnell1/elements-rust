@@ -518,7 +518,6 @@ pub fn indexed_cycles_response(
 ) -> Result<Option<CyclesResponse>, String> {
     if filter.production_only
         || filter.tests_only
-        || !filter.kinds.is_empty()
         || filter.allowed_ids.is_some()
         || filter.anchor_id.is_some()
     {
