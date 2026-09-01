@@ -11,6 +11,7 @@ use elements_app::structural_cache::{
 };
 use elements_core::ArchitectureModel;
 use elements_schema::{Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
+use rusqlite::Connection;
 use tempfile::tempdir;
 
 const LARGE_NODE_COUNT: usize = 2_000;
@@ -664,6 +665,43 @@ fn corrupt_cache_is_quarantined_before_a_deterministic_rebuild() {
             .selected_snapshot()
             .unwrap(),
         Some(expected)
+    );
+}
+
+#[test]
+fn pre_projection_schema_v4_cache_is_migrated_and_repaired_on_refresh() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("cache.sqlite3");
+    let input = synthetic_input(8, 4);
+    let mut cache = StructuralCache::open(&path).unwrap();
+    cache.refresh(&input).unwrap();
+    drop(cache);
+
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .pragma_update(None, "user_version", 4_i64)
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE cache_meta SET value = 'elements.structural_cache/4.0' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute("DROP TABLE global_projections", [])
+        .unwrap();
+    drop(connection);
+
+    let mut migrated = StructuralCache::open(&path).unwrap();
+    assert!(migrated.global_projection("summary").unwrap().is_none());
+    migrated.refresh(&input).unwrap();
+    assert!(migrated.global_projection("summary").unwrap().is_some());
+    assert!(
+        StructuralCache::open(&path)
+            .unwrap()
+            .global_projection("summary")
+            .unwrap()
+            .is_some()
     );
 }
 

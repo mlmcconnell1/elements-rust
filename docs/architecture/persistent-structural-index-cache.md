@@ -135,7 +135,7 @@ be bounded so it cannot starve checkpoints indefinitely.
 
 ## Schema and indexes
 
-The schema version is `elements.structural_cache/4.0`; `PRAGMA user_version`
+The schema version is `elements.structural_cache/5.0`; `PRAGMA user_version`
 and `cache_meta.schema_version` must agree. The complete column/index inventory
 is machine-readable in the companion schema file. The tables have these roles:
 

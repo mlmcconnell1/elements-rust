@@ -539,6 +539,21 @@ pub fn indexed_summary(
     ctx: &LazyDatasetContext,
     f: &RobotFilter,
 ) -> Result<Option<SummaryResponse>, MachineError> {
+    let freshness = ctx.exact_structural_freshness();
+    indexed_summary_with_freshness(ctx, f, &freshness)
+}
+
+/// Read the persisted summary only after the caller has established the exact
+/// freshness envelope that will accompany the response.
+///
+/// # Errors
+///
+/// Returns a typed machine error when the persisted projection cannot be read.
+pub fn indexed_summary_with_freshness(
+    ctx: &LazyDatasetContext,
+    f: &RobotFilter,
+    freshness: &crate::freshness::StructuralFreshness,
+) -> Result<Option<SummaryResponse>, MachineError> {
     // Filters and annotation overlays alter the global projection. The
     // persisted default projection is exact only for the unfiltered view;
     // callers retain the canonical fallback for all other semantics.
@@ -561,6 +576,12 @@ pub fn indexed_summary(
     let Some(cache) = ctx.selected_cache() else {
         return Ok(None);
     };
+    // The indexed freshness probe is deliberately conservative: unless the
+    // repository has been compared to the recorded source snapshot, the
+    // persisted global answer must not replace the canonical freshness state.
+    if freshness.state != crate::freshness::StructuralFreshnessState::Current {
+        return Ok(None);
+    }
     // Packaging entry points require the repository manifest, which is not an
     // authority input available to the cache refresh API. Keep those answers
     // on the canonical path whenever Python extraction is present.
@@ -591,7 +612,7 @@ pub fn indexed_summary(
         })?;
     response.scope.clone_from(&f.scope);
     response.kinds = vec!["all".into()];
-    response.scaffold_status = ctx.structural_freshness.legacy_status().into();
+    response.scaffold_status = freshness.legacy_status().into();
     Ok(Some(response))
 }
 

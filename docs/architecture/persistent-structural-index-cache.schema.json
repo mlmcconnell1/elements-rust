@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://elements-rust.dev/schema/persistent-structural-cache/1.0",
   "title": "Elements persistent structural cache contract",
-  "schema_version": "elements.structural_cache/4.0",
+  "schema_version": "elements.structural_cache/5.0",
   "artifact": {
     "relative_path": ".elements/elements.structural.sqlite3",
     "sidecars": ["-wal", "-shm"],
@@ -41,7 +41,7 @@
   },
   "sqlite": {
     "application_id": "0x454C5253",
-    "user_version": 4,
+    "user_version": 5,
     "journal_mode": "WAL",
     "synchronous": "FULL",
     "busy_timeout_ms": 5000,

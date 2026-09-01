@@ -7,9 +7,12 @@ use elements_app::robot_graph::{
     GraphFilter, indexed_cycles_response, indexed_graph_response,
     indexed_graph_response_cancellable,
 };
+use elements_app::robot_layers::{LayersOptions, layers};
 use elements_app::structural_cache::{
     AdjacencyDirection, CacheErrorKind, SnapshotInput, SourceInput, StructuralCache,
 };
+use elements_app::{DatasetContext, freshness};
+use elements_core::{ArchitectureModel, OrphanMode, Overlay};
 use elements_schema::{ElementKind, Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
 use rusqlite::Connection;
 use tempfile::tempdir;
@@ -269,6 +272,61 @@ fn refresh_persists_witness_bound_global_projections() {
     .unwrap()
     .unwrap();
     assert_eq!(cli_cycles.cycle_count, 0);
+}
+
+#[test]
+fn persisted_cli_projections_match_canonical_file_package_semantics() {
+    let root = tempdir().unwrap();
+    let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+    let snapshot_input = input();
+    cache.refresh(&snapshot_input).unwrap();
+
+    let model = ArchitectureModel::from_records(snapshot_input.scaffold_records.clone()).unwrap();
+    let overlay = Overlay::build(&model, Vec::new(), OrphanMode::Warn).unwrap();
+    let context = DatasetContext {
+        artifact_root: std::path::PathBuf::from("/.elements-cache-projection"),
+        repository_root: None,
+        dataset_path: std::path::PathBuf::new(),
+        annotation_path: std::path::PathBuf::new(),
+        structural_freshness: freshness::structural_freshness(None, Some(&model)),
+        model,
+        overlay,
+        identity_registry: None,
+    };
+    let canonical_layers = layers(
+        &context,
+        &LayersOptions {
+            kinds: [ElementKind::File, ElementKind::Package]
+                .into_iter()
+                .collect(),
+            scope: "all".into(),
+            ..LayersOptions::default()
+        },
+    );
+    let indexed_layers: serde_json::Value =
+        serde_json::from_slice(&cache.global_projection("layers_cli").unwrap().unwrap().json)
+            .unwrap();
+    assert_eq!(
+        indexed_layers,
+        serde_json::to_value(canonical_layers).unwrap()
+    );
+
+    let canonical_cycles = elements_app::robot_graph::cycles_response(
+        &context.model,
+        &GraphFilter {
+            kinds: [ElementKind::File, ElementKind::Package]
+                .into_iter()
+                .collect(),
+            ..GraphFilter::default()
+        },
+    );
+    let indexed_cycles: serde_json::Value =
+        serde_json::from_slice(&cache.global_projection("cycles_cli").unwrap().unwrap().json)
+            .unwrap();
+    assert_eq!(
+        indexed_cycles,
+        serde_json::to_value(canonical_cycles).unwrap()
+    );
 }
 
 #[test]

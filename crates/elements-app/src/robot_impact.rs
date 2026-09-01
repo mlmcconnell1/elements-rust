@@ -18,6 +18,8 @@ use crate::{
 
 pub const DEFAULT_IMPACT_DEPTH: usize = 3;
 const MAX_INDEXED_IMPACT_RECORDS: u64 = 2_000_000;
+const MAX_INDEXED_IMPACT_ROOTS: usize = 8_192;
+const MAX_INDEXED_IMPACT_FRONTIER_ROWS: usize = 1_000_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ChangeMode {
@@ -511,9 +513,32 @@ pub fn indexed_analyze_lazy(
     context: &LazyDatasetContext,
     cache: &StructuralCache,
     range: ChangeRange,
-    mut changes: Vec<ChangedFile>,
+    changes: Vec<ChangedFile>,
     max_depth: usize,
 ) -> Result<Option<ImpactResponse>, MachineError> {
+    let freshness = context.exact_structural_freshness();
+    indexed_analyze_lazy_with_freshness(context, cache, range, changes, max_depth, &freshness)
+}
+
+/// Cache-first impact propagation with a caller-provided exact freshness
+/// envelope. Keeping the envelope separate lets CLI responses reuse the same
+/// freshness evidence without performing the source walk twice.
+///
+/// # Errors
+///
+/// Returns a typed machine error when indexed storage cannot be read.
+#[allow(clippy::too_many_lines)]
+pub fn indexed_analyze_lazy_with_freshness(
+    _context: &LazyDatasetContext,
+    cache: &StructuralCache,
+    range: ChangeRange,
+    mut changes: Vec<ChangedFile>,
+    max_depth: usize,
+    freshness: &crate::freshness::StructuralFreshness,
+) -> Result<Option<ImpactResponse>, MachineError> {
+    if freshness.state != StructuralFreshnessState::Current {
+        return Ok(None);
+    }
     if !cache.supports_complete_impact_projection() {
         return Ok(None);
     }
@@ -542,11 +567,14 @@ pub fn indexed_analyze_lazy(
             change.node_id = Some(element.common.id.clone());
             change.resolved = true;
             roots.insert(element.common.id);
+            if roots.len() > MAX_INDEXED_IMPACT_ROOTS {
+                return Ok(None);
+            }
         }
     }
     changes.sort_by(|left, right| left.path.cmp(&right.path));
-    let completeness = indexed_completeness(&context.structural_freshness, &changes);
-    let propagation = indexed_propagation_status(&context.structural_freshness);
+    let completeness = indexed_completeness(freshness, &changes);
+    let propagation = indexed_propagation_status(freshness);
     let changed_code = ChangedCodeProjection {
         change_detection: ChangeDetectionStatus {
             freshness: ChangeDetectionFreshness::Current,
@@ -558,6 +586,7 @@ pub fn indexed_analyze_lazy(
     };
     let propagation_basis = changed_code.propagation.basis.clone();
     let mut state: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    let mut frontier_rows = 0_usize;
     for source in &roots {
         let mut queue = std::collections::VecDeque::from([(source.clone(), 0_usize)]);
         while let Some((id, distance)) = queue.pop_front() {
@@ -575,6 +604,12 @@ pub fn indexed_analyze_lazy(
                     .adjacency_page(&id, AdjacencyDirection::Reverse, offset, 256)
                     .map_err(indexed_impact_error)?;
                 for row in page.items {
+                    frontier_rows = frontier_rows.saturating_add(1);
+                    if frontier_rows > MAX_INDEXED_IMPACT_FRONTIER_ROWS
+                        || queue.len() >= MAX_INDEXED_IMPACT_FRONTIER_ROWS
+                    {
+                        return Ok(None);
+                    }
                     queue.push_back((row.target_id, distance + 1));
                 }
                 let Some(next) = page.next_offset else {

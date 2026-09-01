@@ -10,7 +10,7 @@ const DESIGN: &str =
 #[test]
 fn cache_contract_schema_is_valid_and_complete() {
     let document: Value = serde_json::from_str(SCHEMA).expect("cache contract must be JSON");
-    assert_eq!(document["schema_version"], "elements.structural_cache/4.0");
+    assert_eq!(document["schema_version"], "elements.structural_cache/5.0");
     assert_eq!(document["artifact"]["authority"], "derived_disposable");
     assert_eq!(document["artifact"]["canonical_interchange"], false);
     assert_eq!(document["sqlite"]["application_id"], "0x454C5253");

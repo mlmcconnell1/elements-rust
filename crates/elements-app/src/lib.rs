@@ -336,6 +336,21 @@ impl LazyDatasetContext {
         self.cache.as_ref()
     }
 
+    /// Perform the source walk required to establish exact freshness for a
+    /// global cache-first projection.
+    #[must_use]
+    pub fn exact_structural_freshness(&self) -> freshness::StructuralFreshness {
+        self.cache.as_ref().map_or_else(
+            || freshness::structural_freshness(self.repository_root.as_deref(), None),
+            |cache| {
+                freshness::exact_indexed_structural_freshness(
+                    self.repository_root.as_deref(),
+                    cache,
+                )
+            },
+        )
+    }
+
     /// Load the canonical model as an explicit fallback for non-indexed reads.
     ///
     /// # Errors

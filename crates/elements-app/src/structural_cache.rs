@@ -38,19 +38,27 @@ use crate::{
 /// The cache artifact location relative to a project root.
 pub const DEFAULT_CACHE_PATH: &str = ".elements/elements.structural.sqlite3";
 /// Version of the disposable `SQLite` schema.
-pub const CACHE_SCHEMA_VERSION: i64 = 4;
+pub const CACHE_SCHEMA_VERSION: i64 = 5;
 /// Application ID written into every cache database (`ELRS`).
 pub const CACHE_APPLICATION_ID: i64 = 0x454C_5253;
 /// Minimum `SQLite` release required by the cache contract.
 pub const MINIMUM_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
 /// Maximum rows returned by one indexed page.
 pub const MAX_QUERY_PAGE_ROWS: u64 = 256;
-const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/4.0";
+const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/5.0";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTION_FACTS_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of delta snapshots retained in one visible lineage.
 pub const MAX_SNAPSHOT_LINEAGE_DEPTH: u64 = 32;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const GLOBAL_PROJECTION_KINDS: [&str; 6] = [
+    "summary",
+    "cycles",
+    "cycles_cli",
+    "layers",
+    "layers_cli",
+    "impact",
+];
 
 /// Stable error categories for cache callers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -903,7 +911,7 @@ impl StructuralCache {
                 ));
             }
         }
-        let connection = Connection::open(&path).map_err(|error| {
+        let mut connection = Connection::open(&path).map_err(|error| {
             if was_existing {
                 CacheError::Corrupt(format!("open SQLite database: {error}"))
             } else {
@@ -960,6 +968,11 @@ impl StructuralCache {
                 "application_id is 0x{application_id:08X}, expected 0x{CACHE_APPLICATION_ID:08X}"
             )));
         }
+        if was_existing && user_version == CACHE_SCHEMA_VERSION - 1 {
+            migrate_v4_to_v5(&mut connection)?;
+        }
+        let user_version: i64 =
+            connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if was_existing && user_version != CACHE_SCHEMA_VERSION {
             return Err(CacheError::Incompatible(format!(
                 "user_version is {user_version}, expected {CACHE_SCHEMA_VERSION}"
@@ -1909,20 +1922,27 @@ impl StructuralCache {
     pub fn refresh(&mut self, input: &SnapshotInput) -> Result<RefreshResult, CacheError> {
         validate_input_header(input)?;
         if let Some(mut snapshot) = self.unchanged_snapshot(input)? {
-            if snapshot.scaffold_file_signature != input.scaffold_file_signature {
-                self.connection.execute(
-                    "UPDATE snapshots SET scaffold_file_signature = ?1 WHERE snapshot_id = ?2",
-                    params![input.scaffold_file_signature, snapshot.snapshot_id],
-                )?;
-                snapshot
-                    .scaffold_file_signature
-                    .clone_from(&input.scaffold_file_signature);
+            let projections_complete = self.has_global_projections(&snapshot.snapshot_id)?;
+            if projections_complete {
+                if snapshot.scaffold_file_signature != input.scaffold_file_signature {
+                    self.connection.execute(
+                        "UPDATE snapshots SET scaffold_file_signature = ?1 WHERE snapshot_id = ?2",
+                        params![input.scaffold_file_signature, snapshot.snapshot_id],
+                    )?;
+                    snapshot
+                        .scaffold_file_signature
+                        .clone_from(&input.scaffold_file_signature);
+                }
+                return Ok(RefreshResult {
+                    snapshot,
+                    checkpointed: true,
+                    work: RefreshWork::default(),
+                });
             }
-            return Ok(RefreshResult {
-                snapshot,
-                checkpointed: true,
-                work: RefreshWork::default(),
-            });
+            // A schema migration can preserve the rows of an old snapshot
+            // while leaving new global projections empty. Continue through
+            // the normal refresh path so an unchanged authority snapshot is
+            // repaired without requiring a manual rebuild.
         }
         let previous_snapshot = self.selected_snapshot()?;
         let previous_snapshot_id = previous_snapshot
@@ -2175,6 +2195,16 @@ impl StructuralCache {
         .then_some(snapshot))
     }
 
+    fn has_global_projections(&self, snapshot_id: &str) -> Result<bool, CacheError> {
+        let count: i64 = self.connection.query_row(
+            "SELECT COUNT(DISTINCT projection_kind) FROM global_projections WHERE snapshot_id = ?1",
+            params![snapshot_id],
+            |row| row.get(0),
+        )?;
+        let expected = i64::try_from(GLOBAL_PROJECTION_KINDS.len()).unwrap_or(i64::MAX);
+        Ok(count == expected)
+    }
+
     fn extraction_miss_count(
         &self,
         input: &SnapshotInput,
@@ -2407,6 +2437,26 @@ impl StructuralCache {
             Err(error) => Err(error),
         }
     }
+}
+
+fn migrate_v4_to_v5(connection: &mut Connection) -> Result<(), CacheError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS global_projections (
+            snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+            projection_kind TEXT NOT NULL,
+            content_witness TEXT NOT NULL,
+            projection_json BLOB NOT NULL,
+            PRIMARY KEY(snapshot_id, projection_kind)
+        )",
+    )?;
+    transaction.execute(
+        "UPDATE cache_meta SET value = ?1 WHERE key = 'schema_version'",
+        params![CACHE_SCHEMA_NAME],
+    )?;
+    transaction.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 fn decode_indexed_record(bytes: &[u8]) -> Result<Record, CacheError> {

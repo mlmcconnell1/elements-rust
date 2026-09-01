@@ -2771,8 +2771,16 @@ fn execute_structural(
     let value = match &invocation.command {
         StructuralCommand::Summary => {
             let filter = read_filter(&invocation.options);
-            match arch_app::robot_read::indexed_summary(&invocation.dataset, &filter)? {
-                Some(response) => serde_json::to_value(response),
+            let freshness = invocation.dataset.exact_structural_freshness();
+            match arch_app::robot_read::indexed_summary_with_freshness(
+                &invocation.dataset,
+                &filter,
+                &freshness,
+            )? {
+                Some(response) => {
+                    *invocation.output_freshness.borrow_mut() = Some(freshness);
+                    serde_json::to_value(response)
+                }
                 None => {
                     let context = canonical_context(invocation)?;
                     serde_json::to_value(summary(&context, &filter))
@@ -2891,10 +2899,14 @@ fn execute_structural(
             }
         }
         StructuralCommand::Layers => {
+            let mut kinds = explicit_kinds(&invocation.options.kinds);
+            if kinds.is_empty() {
+                kinds.extend([ElementKind::File, ElementKind::Package]);
+            }
             let options = LayersOptions {
                 scope: scope_name(invocation.options.scope).into(),
                 kind_names: invocation.options.kinds.0.clone(),
-                kinds: explicit_kinds(&invocation.options.kinds),
+                kinds,
                 limit: invocation.options.limit,
                 compact: invocation.options.compact,
                 allowed_ids: None,
@@ -2929,36 +2941,42 @@ fn execute_structural(
             max_depth,
             require_current,
         } => {
-            let indexed = invocation.dataset.selected_cache().and_then(|cache| {
-                let root = invocation.dataset.repository_root.as_deref()?;
-                let changes = GitChangeSource.changes(root, mode).ok()?;
-                let range = arch_app::robot_impact::ChangeRange {
-                    mode: match mode {
-                        ChangeMode::Worktree => "worktree",
-                        ChangeMode::Staged => "staged",
-                        ChangeMode::RefPair { .. } => "ref-pair",
-                    }
-                    .into(),
-                    base_ref: match mode {
-                        ChangeMode::RefPair { base, .. } => Some(base.clone()),
-                        _ => None,
-                    },
-                    head_ref: match mode {
-                        ChangeMode::RefPair { head, .. } => Some(head.clone()),
-                        _ => None,
-                    },
-                };
-                arch_app::robot_impact::indexed_analyze_lazy(
-                    &invocation.dataset,
-                    cache,
-                    range,
-                    changes,
-                    max_depth.unwrap_or(arch_app::robot_impact::DEFAULT_IMPACT_DEPTH),
-                )
-                .ok()
-                .flatten()
+            let indexed_freshness =
+                (!*require_current).then(|| invocation.dataset.exact_structural_freshness());
+            let indexed = indexed_freshness.as_ref().and_then(|freshness| {
+                invocation.dataset.selected_cache().and_then(|cache| {
+                    let root = invocation.dataset.repository_root.as_deref()?;
+                    let changes = GitChangeSource.changes(root, mode).ok()?;
+                    let range = arch_app::robot_impact::ChangeRange {
+                        mode: match mode {
+                            ChangeMode::Worktree => "worktree",
+                            ChangeMode::Staged => "staged",
+                            ChangeMode::RefPair { .. } => "ref-pair",
+                        }
+                        .into(),
+                        base_ref: match mode {
+                            ChangeMode::RefPair { base, .. } => Some(base.clone()),
+                            _ => None,
+                        },
+                        head_ref: match mode {
+                            ChangeMode::RefPair { head, .. } => Some(head.clone()),
+                            _ => None,
+                        },
+                    };
+                    arch_app::robot_impact::indexed_analyze_lazy_with_freshness(
+                        &invocation.dataset,
+                        cache,
+                        range,
+                        changes,
+                        max_depth.unwrap_or(arch_app::robot_impact::DEFAULT_IMPACT_DEPTH),
+                        freshness,
+                    )
+                    .ok()
+                    .flatten()
+                })
             });
             let mut response = if let Some(response) = indexed {
+                *invocation.output_freshness.borrow_mut() = indexed_freshness;
                 response
             } else {
                 let context = canonical_context(invocation)?;
