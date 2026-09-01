@@ -987,10 +987,42 @@ struct PrimarySnapshotCli {
 enum PrimarySnapshotCommand {
     /// Show supported migration input/output versions and authority formats.
     Capabilities,
+    /// Stream a JSONL source into a repository-authorized bulk artifact.
+    BulkUpload(PrimarySnapshotBulkUploadCli),
     /// Preview a migration, or apply it with --apply after the source is checked again.
     Migrate(PrimarySnapshotMigrateCli),
     /// Export the currently selected snapshot as canonical JSONL.
     Export(PrimarySnapshotExportCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimarySnapshotBulkUploadCli {
+    /// Source JSONL path. The file is streamed and never read into one buffer.
+    #[arg(long, value_name = "PATH")]
+    source: PathBuf,
+    #[arg(long, value_name = "ID")]
+    upload_id: String,
+    #[arg(long, value_name = "ID")]
+    artifact_id: String,
+    #[arg(long, value_name = "ID")]
+    scope_id: String,
+    #[arg(long, value_name = "ID")]
+    manifest_id: String,
+    #[arg(long, value_name = "WITNESS")]
+    expected_content_witness: Option<String>,
+    #[arg(
+        long,
+        default_value = arch_app::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE
+    )]
+    store: PathBuf,
+    #[arg(long, default_value_t = 268435456u64)]
+    max_artifact_bytes: u64,
+    #[arg(long, default_value_t = 8388608u64)]
+    max_chunk_bytes: u64,
+    #[arg(long, default_value_t = 1048576u64)]
+    max_line_bytes: u64,
+    #[arg(long, default_value_t = 4096u64)]
+    max_chunks: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -7574,6 +7606,9 @@ fn run_primary_snapshot(
             &arch_app::chunked_snapshot_migration::capabilities(),
             stdout,
         ),
+        PrimarySnapshotCommand::BulkUpload(options) => {
+            run_primary_snapshot_bulk_upload(options, cwd, stdout)
+        }
         PrimarySnapshotCommand::Migrate(options) => {
             let store = resolve_cli_path(&options.store, cwd);
             let project_id = arch_schema::ProjectId::new(options.project_id.clone())
@@ -7645,6 +7680,65 @@ fn run_primary_snapshot(
             }
         }
     }
+}
+
+fn run_primary_snapshot_bulk_upload(
+    options: &PrimarySnapshotBulkUploadCli,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<(), MachineError> {
+    let source = resolve_cli_path(&options.source, cwd);
+    let metadata = fs::symlink_metadata(&source).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::NotFound,
+            format!("read bulk upload source {}: {error}", source.display()),
+            false,
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(invalid("bulk upload source must be a regular file"));
+    }
+    let input = fs::File::open(&source).map_err(|error| {
+        MachineError::new(
+            arch_app::ErrorKind::NotFound,
+            format!("read bulk upload source {}: {error}", source.display()),
+            false,
+        )
+    })?;
+    let store = resolve_cli_path(&options.store, cwd);
+    let bulk_store =
+        arch_app::bulk_artifact::BulkArtifactStore::open(store.join("bulk-artifacts"))?;
+    let upload_id = arch_schema::V6Identity::new(options.upload_id.clone())
+        .map_err(|error| invalid(&format!("invalid bulk upload ID: {error}")))?;
+    let artifact_id = arch_schema::V6Identity::new(options.artifact_id.clone())
+        .map_err(|error| invalid(&format!("invalid bulk artifact ID: {error}")))?;
+    let scope_id = arch_schema::V6Identity::new(options.scope_id.clone())
+        .map_err(|error| invalid(&format!("invalid bulk artifact scope ID: {error}")))?;
+    let manifest_id = arch_schema::V6Identity::new(options.manifest_id.clone())
+        .map_err(|error| invalid(&format!("invalid bulk manifest ID: {error}")))?;
+    let expected_content_witness = options
+        .expected_content_witness
+        .as_deref()
+        .map(arch_schema::ContentWitness::new)
+        .transpose()
+        .map_err(|error| invalid(&format!("invalid expected content witness: {error}")))?;
+    let limits = arch_schema::BulkArtifactLimits {
+        max_artifact_bytes: options.max_artifact_bytes,
+        max_chunk_bytes: options.max_chunk_bytes,
+        max_line_bytes: options.max_line_bytes,
+        max_chunks: options.max_chunks,
+    };
+    let mut upload = bulk_store.begin_upload(arch_app::bulk_artifact::BulkUploadRequest {
+        upload_id,
+        artifact_id,
+        scope_id,
+        expected_content_witness,
+        limits,
+    })?;
+    upload.ingest(input)?;
+    let manifest = upload.manifest(manifest_id)?;
+    let handle = upload.finalize(&manifest)?;
+    write_primary_json(&handle, stdout)
 }
 
 fn run_primary_snapshot_bulk(

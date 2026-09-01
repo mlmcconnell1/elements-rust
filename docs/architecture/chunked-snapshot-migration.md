@@ -17,6 +17,7 @@ The CLI equivalents are:
 
 ```text
 elr snapshot capabilities
+elr snapshot bulk-upload --source PATH --upload-id ID --artifact-id ID --scope-id ID --manifest-id ID
 elr snapshot migrate --source PATH --format v8-intent --project-id ID
 elr snapshot migrate --source PATH --format v8-intent --project-id ID --apply
 elr snapshot migrate --bulk-handle HANDLE.json --format v8-intent --project-id ID
@@ -32,6 +33,16 @@ JSON is small request metadata; the source bytes remain in the artifact store
 and are never embedded in the migration request or session frame. Applying a
 bulk plan rehashes the exact handle before publication, preserving stale-source
 detection and the same manifest CAS/evidence guarantees as inline migration.
+`snapshot bulk-upload` is the explicit CLI producer for these handles: it
+streams a regular source file through the upload chunker, applies the supplied
+artifact/chunk/line quotas, and emits only the small handle metadata. A failed
+upload leaves an inspectable staged upload; no cleanup or selection is implicit.
+
+After parsing, the current migration publisher still retains decoded records and
+the candidate publication chunk set in memory. Those are bounded by the
+snapshot's configured chunk quotas but are a residual whole-dataset working set;
+future work can add iterator-based publication without changing the handle or
+stale-witness contract.
 
 Supported sources are legacy intent JSONL (supported `elements.intent` schema
 versions), v8 intent-element JSONL, scaffold JSONL, and semantic observation
