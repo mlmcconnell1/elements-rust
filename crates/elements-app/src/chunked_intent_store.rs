@@ -428,7 +428,11 @@ impl ChunkedIntentStore {
         if validation.has_errors() {
             return Err(validation_error_for_publish(&validation));
         }
-        let references = chunks.iter().map(chunk_reference).collect::<Vec<_>>();
+        let references = chunks
+            .iter()
+            .enumerate()
+            .map(|(ordinal, chunk)| chunk_reference(ordinal as u64, chunk))
+            .collect::<Vec<_>>();
         let counts = SnapshotCounts {
             item_count: references.iter().map(|value| value.item_count).sum(),
             relationship_count: references
@@ -881,6 +885,36 @@ impl ChunkedIntentStore {
         if page.limit == 0 {
             return Err(invalid("intent page limit must be positive"));
         }
+        let can_use_single_source_page = sources.len() == 1
+            && request.scope.is_none()
+            && !request.include_history
+            && request
+                .version
+                .as_ref()
+                .is_none_or(|version| matches!(version, IntentVersionSelection::Current))
+            && sources[0].source.scope.element_ids.is_empty()
+            && sources[0].source.scope.path_patterns.is_empty()
+            && sources[0].source.scope.repository.is_none()
+            && sources[0].source.scope.project_id.is_none()
+            && sources[0]
+                .source
+                .version
+                .as_ref()
+                .is_none_or(|version| matches!(version, IntentVersionSelection::Current));
+        if can_use_single_source_page {
+            self.ensure_index(&sources[0].manifest)?;
+            let connection = self.open_index()?;
+            let authored_scope = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM intent_entries WHERE root_witness = ?1 AND (scope_element_ids <> '[]' OR scope_paths <> '[]'))",
+                    params![sources[0].manifest.root_witness.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error)?;
+            if !authored_scope {
+                return self.compose_single_source_page(&sources[0], request, page);
+            }
+        }
         let mut indexed = Vec::with_capacity(sources.len());
         for source in sources {
             self.ensure_index(&source.manifest)?;
@@ -985,6 +1019,93 @@ impl ChunkedIntentStore {
             next_offset,
             continuation: None,
             view_witness,
+        })
+    }
+
+    fn compose_single_source_page(
+        &self,
+        source: &IndexedIntentSource,
+        request: &IntentViewRequest,
+        page: IntentPageRequest,
+    ) -> Result<IntentCompositionPage, MachineError> {
+        self.ensure_index(&source.manifest)?;
+        let requested_limit = page.limit.min(source.manifest.quotas.max_page_items);
+        let offset = i64::try_from(page.offset)
+            .map_err(|_| invalid("intent page offset exceeds SQLite range"))?;
+        let limit = i64::try_from(requested_limit)
+            .map_err(|_| invalid("intent page limit exceeds SQLite range"))?;
+        let connection = self.open_index()?;
+        let current_entries = current_entry_query(&connection, &source.manifest, limit, offset)?;
+        let total_elements = current_entry_count(&connection, &source.manifest)?;
+        let total_history = connection
+            .query_row(
+                "SELECT COUNT(*) FROM intent_entries WHERE root_witness = ?1",
+                params![source.manifest.root_witness.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(sql_error)?;
+        let total_history = u64::try_from(total_history)
+            .map_err(|_| invalid("intent history count is negative"))?;
+        let total_roots = current_root_count(&connection, &source.manifest)?;
+        let roots = current_roots(&connection, &source.manifest, limit)?;
+        let elements = self.load_entries(&source.manifest, &current_entries)?;
+        let assembly = current_entries
+            .iter()
+            .map(|entry| {
+                SelectedEntry {
+                    entry: entry.clone(),
+                    source: source.clone(),
+                    pinned: false,
+                }
+                .assembly(Vec::new())
+            })
+            .collect::<Vec<_>>();
+        let roots = if total_roots == 0 {
+            let mut digest = Sha256::new();
+            digest.update(b"elements.chunked-intent-virtual-root/1\0");
+            digest.update(view_witness_seed(std::slice::from_ref(source), request));
+            vec![elements_core::intent_view::IntentViewRoot {
+                root_id: format!("virtual-root:{:x}", digest.finalize()),
+                origin: RootOrigin::Virtual,
+                element_id: None,
+            }]
+        } else {
+            roots
+                .into_iter()
+                .map(|root_id| elements_core::intent_view::IntentViewRoot {
+                    root_id: root_id.clone(),
+                    origin: RootOrigin::Explicit,
+                    element_id: Some(root_id),
+                })
+                .collect()
+        };
+        let total_roots = if total_roots == 0 { 1 } else { total_roots };
+        let root_limit = usize::try_from(requested_limit).unwrap_or(usize::MAX);
+        let roots_truncated = total_roots > roots.len() as u64;
+        let mut roots = roots;
+        roots.truncate(root_limit);
+        let returned = elements.len() as u64;
+        let next_offset = (page.offset.saturating_add(returned) < total_elements)
+            .then_some(page.offset.saturating_add(returned));
+        let snapshot_ids = vec![source.manifest.snapshot_id.clone()];
+        let snapshot_roots = vec![(
+            source.manifest.snapshot_id.clone(),
+            source.manifest.root_witness.clone(),
+        )];
+        Ok(IntentCompositionPage {
+            snapshot_ids,
+            elements,
+            assembly,
+            conflicts: Vec::new(),
+            roots,
+            scope: request.scope.clone(),
+            total_elements,
+            total_roots,
+            total_history,
+            roots_truncated,
+            next_offset,
+            continuation: None,
+            view_witness: bounded_composition_witness(&snapshot_roots, request, total_elements),
         })
     }
 
@@ -1109,6 +1230,74 @@ impl ChunkedIntentStore {
         );
         Ok(report)
     }
+}
+
+const INDEX_ENTRY_COLUMNS: &str = "snapshot_id, manifest_id, source_id, stable_id, revision_id, order_key, chunk_ordinal, item_offset, lifecycle, parent_id, explicit_root, tombstone, project_id, repository, path, scope_element_ids, scope_paths, recorded_at, content_witness";
+
+fn current_entry_query(
+    connection: &Connection,
+    manifest: &SnapshotManifest,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<IntentIndexEntry>, MachineError> {
+    let sql = format!(
+        "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1 AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')) SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1 AND tombstone = 0 ORDER BY stable_id LIMIT ?2 OFFSET ?3"
+    );
+    let mut statement = connection.prepare(&sql).map_err(sql_error)?;
+    let mut rows = statement
+        .query(params![manifest.root_witness.as_str(), limit, offset])
+        .map_err(sql_error)?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        entries.push(entry_from_row(row)?);
+    }
+    Ok(entries)
+}
+
+fn current_entry_count(
+    connection: &Connection,
+    manifest: &SnapshotManifest,
+) -> Result<u64, MachineError> {
+    let count = connection
+        .query_row(
+            "WITH ranked AS (SELECT tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1 AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')) SELECT COUNT(*) FROM ranked WHERE row_number = 1 AND tombstone = 0",
+            params![manifest.root_witness.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(sql_error)?;
+    u64::try_from(count).map_err(|_| invalid("intent element count is negative"))
+}
+
+fn current_root_count(
+    connection: &Connection,
+    manifest: &SnapshotManifest,
+) -> Result<u64, MachineError> {
+    let count = connection
+        .query_row(
+            "WITH ranked AS (SELECT explicit_root, tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1 AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')) SELECT COUNT(*) FROM ranked WHERE row_number = 1 AND tombstone = 0 AND explicit_root = 1",
+            params![manifest.root_witness.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(sql_error)?;
+    u64::try_from(count).map_err(|_| invalid("intent root count is negative"))
+}
+
+fn current_roots(
+    connection: &Connection,
+    manifest: &SnapshotManifest,
+    limit: i64,
+) -> Result<Vec<String>, MachineError> {
+    connection
+        .prepare(
+            "WITH ranked AS (SELECT stable_id, explicit_root, tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1 AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')) SELECT stable_id FROM ranked WHERE row_number = 1 AND tombstone = 0 AND explicit_root = 1 ORDER BY stable_id LIMIT ?2",
+        )
+        .map_err(sql_error)?
+        .query_map(params![manifest.root_witness.as_str(), limit], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(sql_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_error)
 }
 
 const INDEX_SCHEMA_SQL: &str = "\
@@ -1505,8 +1694,8 @@ pub(crate) fn make_chunks(
 }
 
 pub(crate) fn build_chunk(
-    manifest_id: &V6Identity,
-    ordinal: u64,
+    _manifest_id: &V6Identity,
+    _ordinal: u64,
     items: Vec<ChunkItem>,
 ) -> Result<ContentChunk, MachineError> {
     let bytes = elements_schema::canonical_chunk_bytes(&items)
@@ -1518,11 +1707,15 @@ pub(crate) fn build_chunk(
         .count() as u64;
     let witness = compute_content_chunk_witness(&items)
         .map_err(|error| internal(format!("compute intent chunk witness: {error}")))?;
+    let chunk_id = V6Identity::new(format!(
+        "chunk:intent:{}",
+        witness.as_str().trim_start_matches("sha256:")
+    ))
+    .map_err(|error| invalid(format!("intent chunk identity: {error}")))?;
     Ok(ContentChunk {
         schema_version: elements_schema::CONTENT_CHUNK_SCHEMA_VERSION.into(),
         record_type: elements_schema::CONTENT_CHUNK_RECORD_TYPE.into(),
-        chunk_id: V6Identity::new(format!("{}:chunk:{ordinal}", manifest_id.as_str()))
-            .map_err(|error| invalid(format!("intent chunk identity: {error}")))?,
+        chunk_id,
         dataset: SnapshotDatasetKind::Intent,
         encoding: elements_schema::CANONICAL_CHUNK_ENCODING.into(),
         item_count: items.len() as u64,
@@ -1541,13 +1734,9 @@ pub(crate) fn build_chunk(
     })
 }
 
-fn chunk_reference(chunk: &ContentChunk) -> ChunkReference {
+fn chunk_reference(ordinal: u64, chunk: &ContentChunk) -> ChunkReference {
     ChunkReference {
-        ordinal: chunk
-            .chunk_id
-            .as_str()
-            .rsplit_once(':')
-            .map_or(0, |(_, value)| value.parse().unwrap_or(0)),
+        ordinal,
         chunk_id: chunk.chunk_id.clone(),
         content_witness: chunk.content_witness.clone(),
         first_order_key: chunk.first_order_key.clone(),
@@ -1928,6 +2117,25 @@ fn composition_witness(
         &request.scope,
         request.include_history,
         selected.values.keys().collect::<Vec<_>>(),
+        total,
+    ))
+    .unwrap_or_default();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.chunked-intent-view/1\0");
+    digest.update(bytes);
+    format!("sha256:{:x}", digest.finalize())
+}
+
+fn bounded_composition_witness(
+    snapshots: &[(V6Identity, elements_schema::ContentWitness)],
+    request: &IntentViewRequest,
+    total: u64,
+) -> String {
+    let bytes = serde_json::to_vec(&(
+        snapshots,
+        &request.version,
+        &request.scope,
+        request.include_history,
         total,
     ))
     .unwrap_or_default();

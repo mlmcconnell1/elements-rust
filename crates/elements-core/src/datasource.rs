@@ -93,7 +93,25 @@ pub fn detect_repo_root(start: impl AsRef<Path>) -> Result<PathBuf, DatasourceEr
     loop {
         let marker = directory.join(".git");
         match fs::symlink_metadata(&marker) {
-            Ok(_) => return Ok(directory),
+            Ok(metadata) if !metadata.is_dir() => return Ok(directory),
+            Ok(_) => {
+                let mut entries =
+                    fs::read_dir(&marker).map_err(|source| DatasourceError::Filesystem {
+                        path: marker.clone(),
+                        source,
+                    })?;
+                if entries
+                    .next()
+                    .transpose()
+                    .map_err(|source| DatasourceError::Filesystem {
+                        path: marker.clone(),
+                        source,
+                    })?
+                    .is_some()
+                {
+                    return Ok(directory);
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(DatasourceError::Filesystem {
@@ -253,6 +271,7 @@ mod tests {
     fn detects_root_from_directory_file_and_missing_dataset() {
         let temp = TempDir::new().expect("temp dir");
         fs::create_dir(temp.path().join(".git")).expect("git marker");
+        fs::write(temp.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("git metadata");
         let source = temp.path().join("src/lib.rs");
         write(&source, "pub fn example() {}\n");
 

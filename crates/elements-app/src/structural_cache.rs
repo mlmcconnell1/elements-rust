@@ -652,23 +652,20 @@ fn structural_chunks(
     let quotas = SnapshotQuotas::default();
     let mut chunks = Vec::new();
     let mut current = Vec::new();
+    let mut current_byte_count = 2_usize;
     for entry in entries {
-        let mut candidate = current
-            .iter()
-            .map(|entry: &StructuralChunkEntry| entry.item.clone())
-            .collect::<Vec<_>>();
-        candidate.push(entry.item.clone());
-        let bytes = canonical_chunk_bytes(&candidate)
-            .map_err(|error| snapshot_internal(format!("encode structural chunk: {error}")))?;
-        let exceeds = candidate.len() as u64 > quotas.max_chunk_items
-            || bytes.len() as u64 > quotas.max_chunk_bytes;
+        let item_bytes = canonical_chunk_bytes(std::slice::from_ref(&entry.item))
+            .map_err(|error| snapshot_internal(format!("encode structural item: {error}")))?;
+        let candidate_byte_count = current_byte_count
+            .saturating_add(usize::from(!current.is_empty()))
+            .saturating_add(item_bytes.len().saturating_sub(2));
+        let exceeds = current.len() as u64 + 1 > quotas.max_chunk_items
+            || candidate_byte_count as u64 > quotas.max_chunk_bytes;
         if exceeds && !current.is_empty() {
             chunks.push(structural_chunk(&current)?);
             current.clear();
-            candidate = vec![entry.item.clone()];
-            let bytes = canonical_chunk_bytes(&candidate)
-                .map_err(|error| snapshot_internal(format!("encode structural chunk: {error}")))?;
-            if bytes.len() as u64 > quotas.max_chunk_bytes {
+            current_byte_count = 2;
+            if item_bytes.len() as u64 > quotas.max_chunk_bytes {
                 return Err(snapshot_invalid(
                     "one structural record exceeds the chunk byte quota",
                 ));
@@ -678,6 +675,9 @@ fn structural_chunks(
                 "one structural record exceeds the chunk quota",
             ));
         }
+        current_byte_count = current_byte_count
+            .saturating_add(usize::from(!current.is_empty()))
+            .saturating_add(item_bytes.len().saturating_sub(2));
         current.push(entry);
     }
     if !current.is_empty() {

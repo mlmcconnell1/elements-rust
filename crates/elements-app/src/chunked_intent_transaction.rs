@@ -668,7 +668,7 @@ fn materialize_parts(
                 for chunk in built {
                     let ordinal = references.len() as u64;
                     let chunk = build_chunk(manifest_id, ordinal, chunk.items)?;
-                    references.push(reference_for(&chunk));
+                    references.push(reference_for(ordinal, &chunk));
                     chunks.push(chunk);
                 }
             }
@@ -686,7 +686,7 @@ fn rekey_chunks(
     for chunk in chunks {
         let ordinal = output.len() as u64;
         let chunk = build_chunk(manifest_id, ordinal, chunk.items)?;
-        references.push(reference_for(&chunk));
+        references.push(reference_for(ordinal, &chunk));
         output.push(chunk);
     }
     Ok((output, references))
@@ -818,14 +818,9 @@ fn item_for(delta: &ChunkedIntentElementDelta) -> Result<(String, ChunkItem), Ma
     Ok((order_key.clone(), ChunkItem { order_key, value }))
 }
 
-fn reference_for(chunk: &ContentChunk) -> ChunkReference {
+fn reference_for(ordinal: u64, chunk: &ContentChunk) -> ChunkReference {
     ChunkReference {
-        ordinal: chunk
-            .chunk_id
-            .as_str()
-            .rsplit_once(':')
-            .and_then(|(_, value)| value.parse().ok())
-            .unwrap_or(0),
+        ordinal,
         chunk_id: chunk.chunk_id.clone(),
         content_witness: chunk.content_witness.clone(),
         first_order_key: chunk.first_order_key.clone(),

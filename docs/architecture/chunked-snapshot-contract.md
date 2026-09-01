@@ -191,3 +191,29 @@ reports age-qualified cleanup candidates for a separately explicit policy.
 Existing inline request paths retain their operation-specific bounded-input
 and session-frame limits; an artifact handle is the opt-in escape hatch for
 bulk records, not a way to bypass those envelope limits.
+
+## Scale and resource conformance
+
+`crates/elements-app/tests/chunked_snapshot_scale.rs` is the reproducible
+large-data witness for this contract. It creates all scratch data below the
+repository `target/` directory and removes each case with `TempDir` cleanup;
+it never uses the host temporary filesystem. The primary matrix uses 4,097
+intent elements, 65 content chunks of at most 64 items, 1,024-item pages, and
+a one-item delta that rewrites at most one chunk. The unpaged compositor must
+reject this logical set because the 4,096 v8 view ceiling is an operation
+bound, not a snapshot-total bound.
+
+The same test matrix exercises concurrent complete-snapshot reads during
+publication, stale manifest writers, a 257-line migration round trip,
+multi-chunk NDJSON ingestion, and a 5,000-record structural snapshot. Its
+budgets are 96 MiB for retained scale-case storage and 1 GiB peak process RSS;
+the test emits the observed store size, peak RSS, chunk counts, affected
+chunks, publication time, and initial/final root witnesses on stderr as
+`elements.chunked-snapshot-scale/1.0`. Timing is evidence for the host rather
+than a portable pass/fail threshold.
+
+Run the bounded matrix with:
+
+```bash
+cargo test -p elements-app --test chunked_snapshot_scale -- --test-threads=1
+```
