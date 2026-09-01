@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
 
 use elements_app::robot_graph::{
     GraphFilter, indexed_cycles_response, indexed_graph_response,
@@ -10,6 +13,28 @@ use elements_app::structural_cache::{
 use elements_schema::{Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
 use rusqlite::Connection;
 use tempfile::tempdir;
+
+#[cfg(unix)]
+fn scaffold_signature(path: &std::path::Path) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = fs::metadata(path).unwrap();
+    let modified = metadata
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    format!(
+        "metadata-v2:size:{};mtime:{}:{};ctime:{}:{};dev:{};ino:{}",
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.dev(),
+        metadata.ino(),
+    )
+}
 
 fn witness(fill: char) -> String {
     format!("sha256:{}", fill.to_string().repeat(64))
@@ -346,6 +371,48 @@ fn indexed_graph_checks_cancellation_before_materializing_a_frontier() {
     };
     let error = indexed_graph_response_cancellable(&cache, &filter, || true).unwrap_err();
     assert_eq!(error, "indexed graph query cancelled");
+}
+
+#[test]
+#[cfg(unix)]
+fn unchanged_refresh_repairs_identical_replacement_signature() {
+    let root = tempdir().unwrap();
+    let scaffold = root.path().join("elements.scaffold.jsonl");
+    fs::write(&scaffold, b"identical authority bytes\n").unwrap();
+    let mut input = input();
+    input.scaffold_file_signature = scaffold_signature(&scaffold);
+    let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+    cache.refresh(&input).unwrap();
+
+    let replacement = root.path().join("replacement.scaffold.jsonl");
+    fs::write(&replacement, b"identical authority bytes\n").unwrap();
+    fs::rename(&replacement, &scaffold).unwrap();
+    input.scaffold_file_signature = scaffold_signature(&scaffold);
+    let refreshed = cache.refresh(&input).unwrap();
+
+    assert_eq!(
+        refreshed.work,
+        elements_app::structural_cache::RefreshWork::default()
+    );
+    assert_eq!(
+        refreshed.snapshot.scaffold_file_signature,
+        input.scaffold_file_signature
+    );
+    assert!(cache.selected_snapshot_matches_scaffold(&scaffold).unwrap());
+
+    let original = input.clone();
+    fs::write(&scaffold, b"different authority bytes\n").unwrap();
+    let mut changed = input.clone();
+    changed.scaffold_content_witness = witness('f');
+    changed.scaffold_file_signature = scaffold_signature(&scaffold);
+    cache.refresh(&changed).unwrap();
+    let replacement = root.path().join("restored.scaffold.jsonl");
+    fs::write(&replacement, b"identical authority bytes\n").unwrap();
+    fs::rename(&replacement, &scaffold).unwrap();
+    let mut restored = original;
+    restored.scaffold_file_signature = scaffold_signature(&scaffold);
+    cache.refresh(&restored).unwrap();
+    assert!(cache.selected_snapshot_matches_scaffold(&scaffold).unwrap());
 }
 
 #[test]

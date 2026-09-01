@@ -6,8 +6,8 @@ use std::{
 };
 
 use elements_app::structural_cache::{
-    ExtractionInvalidation, InvalidationReason, InvalidationScope, RefreshWork, SnapshotInput,
-    SourceInput, StructuralCache,
+    AdjacencyDirection, ExtractionInvalidation, InvalidationReason, InvalidationScope, RefreshWork,
+    SnapshotInput, SourceInput, StructuralCache,
 };
 use elements_core::ArchitectureModel;
 use elements_schema::{Record, V6_SEMANTIC_GRAPH_SCHEMA_VERSION};
@@ -154,6 +154,27 @@ fn collect_relationships(cache: &StructuralCache) -> Vec<Record> {
         offset = next;
     }
     all
+}
+
+fn relationship_ids(records: impl IntoIterator<Item = Record>) -> Vec<String> {
+    records
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Containment(value) => Some(value.common.id),
+            Record::Dependency(value) => Some(value.common.id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn adjacency_projection(cache: &StructuralCache, element_id: &str) -> Vec<(String, u64)> {
+    cache
+        .adjacency_page(element_id, AdjacencyDirection::Forward, 0, u64::MAX)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|row| (row.relationship_id, row.ordinal))
+        .collect()
 }
 
 fn canonical_record_set(records: impl IntoIterator<Item = Record>) -> BTreeSet<String> {
@@ -449,6 +470,65 @@ fn package_boundary_changes_invalidate_the_complete_package_only() {
 }
 
 #[test]
+fn relationship_membership_changes_rebuild_global_ordinals() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("cache.sqlite3");
+    let input = synthetic_input(32, 300);
+    let mut cache = StructuralCache::open(&path).unwrap();
+    cache.refresh(&input).unwrap();
+
+    let mut added = input.clone();
+    added.scaffold_records.push(record(serde_json::json!({
+        "record_type": "dependency",
+        "id": "dependency:00000-early",
+        "source": "element:node-00000",
+        "target": "element:node-00001",
+        "kind": "call"
+    })));
+    added.source_inputs[0].content_witness = witness(800_000);
+    added.source_content_witness = witness(800_001);
+    added.scaffold_content_witness = witness(800_002);
+    let refreshed = cache.refresh(&added).unwrap();
+    assert!(refreshed.work.global_relationship_resolution);
+    assert_eq!(
+        refreshed.work.invalidation_scope,
+        InvalidationScope::Snapshot
+    );
+    let clean_path = root.path().join("clean-added.sqlite3");
+    StructuralCache::rebuild(&clean_path, &added).unwrap();
+    let clean = StructuralCache::open(&clean_path).unwrap();
+    assert_eq!(
+        relationship_ids(collect_relationships(&cache)),
+        relationship_ids(collect_relationships(&clean))
+    );
+    assert_eq!(
+        adjacency_projection(&cache, "element:node-00000"),
+        adjacency_projection(&clean, "element:node-00000")
+    );
+
+    let mut removed = added.clone();
+    removed.scaffold_records.retain(|record| {
+        !matches!(record, Record::Dependency(value) if value.common.id == "dependency:00000")
+    });
+    removed.source_inputs[0].content_witness = witness(800_003);
+    removed.source_content_witness = witness(800_004);
+    removed.scaffold_content_witness = witness(800_005);
+    let refreshed = cache.refresh(&removed).unwrap();
+    assert!(refreshed.work.global_relationship_resolution);
+    let clean_path = root.path().join("clean-removed.sqlite3");
+    StructuralCache::rebuild(&clean_path, &removed).unwrap();
+    let clean = StructuralCache::open(&clean_path).unwrap();
+    assert_eq!(
+        relationship_ids(collect_relationships(&cache)),
+        relationship_ids(collect_relationships(&clean))
+    );
+    assert_eq!(
+        adjacency_projection(&cache, "element:node-00000"),
+        adjacency_projection(&clean, "element:node-00000")
+    );
+}
+
+#[test]
 fn long_delta_history_is_flattened_at_the_lineage_bound() {
     let root = tempdir().unwrap();
     let path = root.path().join("cache.sqlite3");
@@ -459,6 +539,15 @@ fn long_delta_history_is_flattened_at_the_lineage_bound() {
     let mut changed = input.clone();
     for revision in 1..=elements_app::structural_cache::MAX_SNAPSHOT_LINEAGE_DEPTH + 1 {
         let revision = usize::try_from(revision).unwrap();
+        if revision == 1 {
+            changed.scaffold_records.push(record(serde_json::json!({
+                "record_type": "dependency",
+                "id": "dependency:00000-early",
+                "source": "element:node-00000",
+                "target": "element:node-00001",
+                "kind": "call"
+            })));
+        }
         changed.source_inputs[0].content_witness = witness(700_000 + revision);
         changed.source_inputs[0].facts_json = serde_json::to_vec(&serde_json::json!({
             "revision": revision
@@ -482,7 +571,14 @@ fn long_delta_history_is_flattened_at_the_lineage_bound() {
         0
     );
     assert_eq!(selected.element_count, 9);
-    assert_eq!(selected.relationship_count, 12);
+    assert_eq!(selected.relationship_count, 13);
+    let clean_path = root.path().join("clean-compacted.sqlite3");
+    StructuralCache::rebuild(&clean_path, &changed).unwrap();
+    let clean = StructuralCache::open(&clean_path).unwrap();
+    assert_eq!(
+        relationship_ids(collect_relationships(&cache)),
+        relationship_ids(collect_relationships(&clean))
+    );
 }
 
 #[test]

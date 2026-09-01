@@ -2815,10 +2815,21 @@ fn execute_structural(
                         &base,
                         &invocation.options,
                     )? {
-                        let graph = indexed_graph_response(cache, &filter)
+                        match indexed_graph_response(cache, &filter)
                             .map_err(|error| invalid(&format!("query structural index: {error}")))?
-                            .ok_or_else(|| invalid("indexed graph query was not applicable"))?;
-                        (filter, graph)
+                        {
+                            Some(graph) => (filter, graph),
+                            None => {
+                                let context = canonical_context(invocation)?;
+                                let filter = graph_filter(&invocation.options, &context);
+                                let mut anchored = graph_anchor_filter(&context, query, &filter)?;
+                                if invocation.options.kinds.0.is_empty() {
+                                    anchored.kinds.clear();
+                                }
+                                let graph = graph_response(&context.model, &anchored);
+                                (anchored, graph)
+                            }
+                        }
                     } else {
                         let context = canonical_context(invocation)?;
                         let filter = graph_filter(&invocation.options, &context);
@@ -3085,14 +3096,20 @@ fn indexed_graph_anchor_filter(
             element.clone()
         }
     };
-    let allowed_ids = cache
-        .bounded_neighborhood(
-            &anchor.common.id,
-            1,
-            arch_app::robot_graph::MAX_INDEXED_FRONTIER_ENTRIES,
-            || false,
-        )
-        .map_err(|error| invalid(&format!("query structural index: {error}")))?;
+    let allowed_ids = match cache.bounded_neighborhood(
+        &anchor.common.id,
+        1,
+        arch_app::robot_graph::MAX_INDEXED_FRONTIER_ENTRIES,
+        || false,
+    ) {
+        Ok(allowed_ids) => allowed_ids,
+        Err(arch_app::structural_cache::CacheError::Unavailable(message))
+            if message.starts_with("indexed neighborhood exceeds ") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(invalid(&format!("query structural index: {error}"))),
+    };
     Ok(Some(GraphFilter {
         production_only: base.production_only,
         tests_only: base.tests_only,

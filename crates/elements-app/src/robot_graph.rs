@@ -411,7 +411,21 @@ pub fn indexed_graph_response(
 pub fn indexed_graph_response_cancellable(
     cache: &StructuralCache,
     filter: &GraphFilter,
+    cancelled: impl FnMut() -> bool,
+) -> Result<Option<GraphResponse>, String> {
+    indexed_graph_response_cancellable_with_limit(
+        cache,
+        filter,
+        cancelled,
+        MAX_INDEXED_FRONTIER_ENTRIES,
+    )
+}
+
+fn indexed_graph_response_cancellable_with_limit(
+    cache: &StructuralCache,
+    filter: &GraphFilter,
     mut cancelled: impl FnMut() -> bool,
+    frontier_limit: u64,
 ) -> Result<Option<GraphResponse>, String> {
     let Some(allowed) = filter.allowed_ids.as_ref() else {
         return Ok(None);
@@ -449,10 +463,8 @@ pub fn indexed_graph_response_cancellable(
                 .adjacency_page(id, AdjacencyDirection::Forward, offset, 256)
                 .map_err(|error| format!("read indexed graph frontier for {id}: {error}"))?;
             frontier_rows = frontier_rows.saturating_add(page.items.len() as u64);
-            if frontier_rows > MAX_INDEXED_FRONTIER_ENTRIES {
-                return Err(format!(
-                    "indexed graph frontier exceeds {MAX_INDEXED_FRONTIER_ENTRIES} rows"
-                ));
+            if frontier_rows > frontier_limit {
+                return Ok(None);
             }
             for row in page.items {
                 if cancelled() {
@@ -999,6 +1011,7 @@ where
 mod tests {
     use super::*;
     use elements_schema::Record;
+
     fn model(lines: &[&str]) -> ArchitectureModel {
         ArchitectureModel::from_records(
             lines
@@ -1007,6 +1020,52 @@ mod tests {
         )
         .unwrap()
     }
+
+    #[test]
+    fn indexed_frontier_bound_requests_canonical_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let records = [
+            r#"{"record_type":"element","id":"a","kind":"file","name":"a"}"#,
+            r#"{"record_type":"element","id":"b","kind":"file","name":"b"}"#,
+            r#"{"record_type":"dependency","id":"edge-0","source":"a","target":"b","kind":"call"}"#,
+            r#"{"record_type":"dependency","id":"edge-1","source":"a","target":"b","kind":"call"}"#,
+            r#"{"record_type":"dependency","id":"edge-2","source":"a","target":"b","kind":"call"}"#,
+            r#"{"record_type":"dependency","id":"edge-3","source":"a","target":"b","kind":"call"}"#,
+        ]
+        .into_iter()
+        .map(|record| serde_json::from_str(record).unwrap())
+        .collect::<Vec<_>>();
+        let witness = |value: char| format!("sha256:{}", value.to_string().repeat(64));
+        let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+        cache
+            .refresh(&crate::structural_cache::SnapshotInput {
+                project_id: "project:test".into(),
+                source_content_witness: witness('1'),
+                registry_content_witness: witness('2'),
+                scaffold_content_witness: witness('3'),
+                scaffold_file_signature: String::new(),
+                observation_content_witness: witness('4'),
+                extractor_registry_witness: witness('5'),
+                extractor_config_witness: witness('6'),
+                scaffold_schema_version: "elements.scaffold/8.0".into(),
+                observation_schema_version: "elements.graph/1.0".into(),
+                source_inputs: Vec::new(),
+                scaffold_records: records,
+            })
+            .unwrap();
+        let filter = GraphFilter {
+            allowed_ids: Some(BTreeSet::from(["a".into(), "b".into()])),
+            anchor_id: Some("a".into()),
+            ..GraphFilter::default()
+        };
+
+        assert!(
+            indexed_graph_response_cancellable_with_limit(&cache, &filter, || false, 3)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn filters_form_an_induced_graph_and_cycles_have_context() {
         let m = model(&[

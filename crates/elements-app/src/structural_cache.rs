@@ -1853,7 +1853,16 @@ impl StructuralCache {
     /// transactions leave the previous selection unchanged.
     pub fn refresh(&mut self, input: &SnapshotInput) -> Result<RefreshResult, CacheError> {
         validate_input_header(input)?;
-        if let Some(snapshot) = self.unchanged_snapshot(input)? {
+        if let Some(mut snapshot) = self.unchanged_snapshot(input)? {
+            if snapshot.scaffold_file_signature != input.scaffold_file_signature {
+                self.connection.execute(
+                    "UPDATE snapshots SET scaffold_file_signature = ?1 WHERE snapshot_id = ?2",
+                    params![input.scaffold_file_signature, snapshot.snapshot_id],
+                )?;
+                snapshot
+                    .scaffold_file_signature
+                    .clone_from(&input.scaffold_file_signature);
+            }
             return Ok(RefreshResult {
                 snapshot,
                 checkpointed: true,
@@ -2020,7 +2029,19 @@ impl StructuralCache {
                 .optional()?
                 .as_deref()
                 != Some(input.extractor_registry_witness.as_str());
-        if global_invalidator || package_changed {
+        let current_relationship_identity_witness =
+            relationship_identity_witness(&input.scaffold_records);
+        let relationship_identity_changed = self
+            .connection
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'relationship_identity_witness' AND value_kind = 'witness'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            != Some(current_relationship_identity_witness.as_str());
+        if global_invalidator || package_changed || relationship_identity_changed {
             return Ok(RefreshScope {
                 full: true,
                 affected_paths,
@@ -2519,6 +2540,7 @@ struct PreparedSnapshot {
     summary: SnapshotSummary,
     parent_snapshot_id: Option<String>,
     extractor_registry_witness: String,
+    relationship_identity_witness: String,
     source_rows: Vec<SourceRow>,
     element_rows: Vec<ElementRow>,
     relationship_rows: Vec<RelationshipRow>,
@@ -2948,6 +2970,8 @@ impl PreparedSnapshot {
         let global_relationship_resolution = scope.full
             && previous_rows.is_some_and(|previous| {
                 previous.elements.keys().collect::<BTreeSet<_>>() != element_ids.iter().collect()
+                    || previous.relationships.keys().collect::<BTreeSet<_>>()
+                        != relationship_ordinals.keys().collect()
                     || previous_snapshot.is_some_and(|snapshot| {
                         snapshot.project_id != input.project_id
                             || snapshot.registry_content_witness != input.registry_content_witness
@@ -2989,6 +3013,7 @@ impl PreparedSnapshot {
                 .then(|| parent_snapshot_id.map(str::to_owned))
                 .flatten(),
             extractor_registry_witness: input.extractor_registry_witness.clone(),
+            relationship_identity_witness: relationship_identity_witness(&input.scaffold_records),
             source_rows,
             element_rows,
             relationship_rows,
@@ -3238,7 +3263,7 @@ fn delta_rows(
         || !staged_path_rows.is_empty()
         || !staged_adjacency_rows.is_empty()
         || !tombstones.is_empty();
-    let invalidation_scope = if global_invalidator {
+    let invalidation_scope = if global_invalidator || global_relationship_resolution {
         InvalidationScope::Snapshot
     } else if package_changed {
         InvalidationScope::Package
@@ -3285,7 +3310,7 @@ fn insert_snapshot(
 ) -> Result<(), CacheError> {
     let snapshot = &prepared.summary;
     transaction.execute(
-        "INSERT OR IGNORE INTO snapshots (snapshot_id, parent_snapshot_id, project_id, source_content_witness, registry_content_witness, scaffold_content_witness, scaffold_file_signature, observation_content_witness, extractor_config_witness, content_witness, element_count, relationship_count, source_input_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO snapshots (snapshot_id, parent_snapshot_id, project_id, source_content_witness, registry_content_witness, scaffold_content_witness, scaffold_file_signature, observation_content_witness, extractor_config_witness, content_witness, element_count, relationship_count, source_input_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(snapshot_id) DO UPDATE SET scaffold_file_signature = excluded.scaffold_file_signature",
         params![
             snapshot.snapshot_id,
             prepared.parent_snapshot_id,
@@ -3424,6 +3449,11 @@ fn insert_snapshot(
             "extractor_registry_witness",
             "witness",
             prepared.extractor_registry_witness.as_str(),
+        ),
+        (
+            "relationship_identity_witness",
+            "witness",
+            prepared.relationship_identity_witness.as_str(),
         ),
         (
             "selected_snapshot_id",
@@ -3668,6 +3698,22 @@ fn snapshot_content_witness(input: &SnapshotInput) -> String {
     )
 }
 
+fn relationship_identity_witness(records: &[Record]) -> String {
+    let mut ids = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Containment(value) => Some(value.common.id.as_bytes()),
+            Record::Dependency(value) => Some(value.common.id.as_bytes()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    digest(
+        b"elements.structural-cache/relationship-identities/1\0",
+        &ids,
+    )
+}
+
 fn load_snapshot(
     connection: &Connection,
     snapshot_id: &str,
@@ -3746,7 +3792,9 @@ fn validate_metadata(connection: &Connection) -> Result<(), CacheError> {
             "schema_version" | "producer_version" | "sqlite_version" | "project_id"
             | "source_languages" => "text",
             "application_id" => "integer",
-            "extractor_registry_witness" | "selected_content_witness" => "witness",
+            "extractor_registry_witness"
+            | "relationship_identity_witness"
+            | "selected_content_witness" => "witness",
             "selected_snapshot_id" => "snapshot_id",
             _ => {
                 return Err(CacheError::Incompatible(format!(

@@ -143,10 +143,13 @@ is machine-readable in the companion schema file. The tables have these roles:
   project ID, extractor/config witnesses, canonical input witnesses, bounds,
   and the selected snapshot ID. Values are typed by `value_kind`; unknown or
   missing required keys make the cache incompatible.
-* `snapshots` stores one immutable candidate per refresh, including source,
-  registry, scaffold, observation, extractor, and row/content witnesses. A
-  candidate is not visible until selected; delta candidates point at a parent
-  snapshot and are periodically compacted.
+* `snapshots` stores one content-addressed candidate per refresh, including
+  source, registry, scaffold, observation, extractor, and row/content
+  witnesses. Its metadata-only scaffold file signature may be refreshed when
+  identical authority content is observed at a new physical file identity; it
+  is excluded from snapshot identity. A candidate is not visible until
+  selected; delta candidates point at a parent snapshot and are periodically
+  compacted.
 * `selected_snapshot` contains exactly one row and is the atomic manifest
   selection. It references `snapshots(snapshot_id)`.
 * `source_inputs` records every walked input and its content/context witnesses,
@@ -273,6 +276,11 @@ flat snapshot, selects it atomically, and removes only snapshots no longer
 reachable from that selection. A failed refresh therefore leaves both the
 previous selection and its rollback lineage intact.
 
+Relationship ordinals are a complete-snapshot ordering projection. The cache
+stores a witness of the relationship identity set and treats any identity-set
+change as a global relationship invalidator; content-only changes with stable
+relationship identities remain eligible for file-scoped deltas.
+
 ## Resource bounds and observability
 
 Primary one-shot cache-first routing is deliberately limited to projections
@@ -290,16 +298,19 @@ scaffold. Platforms without an equally strong bounded marker conservatively
 use the canonical path. Indexed one-shot responses retain the recorded source
 witness but report source freshness as unknown/uninspected; an exact current
 source witness requires the explicit canonical repository walk used by
-currentness-sensitive commands.
+currentness-sensitive commands. An authority-identical refresh repairs a
+changed metadata marker (for example, after an atomic byte-identical scaffold
+replacement) without rebuilding or restaging snapshot rows.
 
 Initial defaults are intentionally explicit and configurable: 4 GiB maximum
 cache file size, 8 MiB maximum serialized extraction-facts value, 10 million
 elements and 20 million relationships per snapshot, 256 rows and 1 MiB per
 query page, 100,000 frontier entries per graph request, and a 64 MiB SQLite
-page-cache target. A request exceeding a bound returns the existing typed
-limit/truncation shape; it does not allocate an unbounded result. The test
-suite must exercise these limits with synthetic data rather than commit a huge
-fixture.
+page-cache target. An indexed projection exceeding its internal frontier bound
+falls back to the canonical implementation; user-request bounds retain the
+existing typed limit/truncation shape. Neither path allocates an unbounded
+result. The test suite must exercise these limits with synthetic data rather
+than commit a huge fixture.
 
 Record cache hit/miss counts by invalidation reason, rows staged, affected
 source paths/elements, lineage depth, compaction, bytes read, refresh duration,

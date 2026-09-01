@@ -62,7 +62,7 @@
     },
     {
       "name": "snapshots",
-      "purpose": "immutable staged and published snapshot witnesses",
+      "purpose": "content-addressed staged and published snapshot witnesses with a refreshable physical-file signature",
       "primary_key": ["snapshot_id"],
       "columns": [
         ["snapshot_id", "TEXT", "NOT NULL"],
@@ -249,5 +249,5 @@
     "visible_adjacency"
   ],
   "recovery_states": ["missing_rebuild", "cache_incompatible", "cache_corrupt", "rolled_back_candidate", "cache_unavailable"],
-  "global_invalidators": ["project_identity", "source_walk_policy", "extractor_registry", "extractor_configuration", "package_or_workspace_manifest", "registry_witness", "schema_version"]
+  "global_invalidators": ["project_identity", "source_walk_policy", "extractor_registry", "extractor_configuration", "package_or_workspace_manifest", "registry_witness", "relationship_identity_set", "schema_version"]
 }
