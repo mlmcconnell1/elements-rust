@@ -182,3 +182,42 @@ fn bulk_upload_rejects_malformed_and_oversized_lines_before_finalizing() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("line quota exceeded"));
 }
+
+#[test]
+fn bulk_upload_exact_finalized_retry_is_idempotent_but_divergent_retry_conflicts() {
+    let root = tempdir().expect("temporary repository");
+    fs::create_dir_all(root.path().join(".elements")).expect("elements directory");
+    fs::write(root.path().join("source.jsonl"), source()).expect("source");
+    let args = [
+        "snapshot",
+        "bulk-upload",
+        "--source",
+        "source.jsonl",
+        "--store",
+        ".elements/snapshots",
+        "--upload-id",
+        "upload:cli-retry",
+        "--artifact-id",
+        "artifact:cli-retry",
+        "--scope-id",
+        "scope:cli-retry",
+        "--manifest-id",
+        "manifest:cli-retry",
+    ];
+    let first = run(root.path(), &args);
+    assert!(first.status.success(), "first stderr: {:?}", first.stderr);
+    let second = run(root.path(), &args);
+    assert!(second.status.success(), "retry stderr: {:?}", second.stderr);
+    assert_eq!(second.stdout, first.stdout);
+
+    let mut divergent = source();
+    let position = divergent
+        .windows(b"bulk-1".len())
+        .position(|window| window == b"bulk-1")
+        .expect("source identity");
+    divergent[position + b"bulk-".len()] = b'9';
+    fs::write(root.path().join("source.jsonl"), divergent).expect("divergent source");
+    let third = run(root.path(), &args);
+    assert!(!third.status.success());
+    assert!(String::from_utf8_lossy(&third.stderr).contains("replay"));
+}

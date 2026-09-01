@@ -386,59 +386,55 @@ impl BulkUpload {
     /// A retry must replay the input from its beginning. Any chunks already
     /// staged by an interrupted attempt are matched by ordinal and bytes via
     /// [`Self::append_chunk`], making an exact replay idempotent while making
-    /// divergent replay a conflict.
-    pub fn ingest<R: Read>(&mut self, mut reader: R) -> Result<(), MachineError> {
-        let mut read_buffer = [0_u8; 16 * 1024];
-        let mut line = Vec::new();
-        let mut chunk = Vec::new();
-        // Ordinals belong to the input stream, not to the number of chunks
-        // currently persisted. This is what lets an exact retry replay the
-        // persisted prefix without appending a duplicate copy after it.
+    /// divergent replay a conflict. Once finalized, an exact replay is still
+    /// accepted, but it is compared without modifying any immutable state.
+    pub fn ingest<R: Read>(&mut self, reader: R) -> Result<(), MachineError> {
         let staged_prefix_len = self.state.chunks.len() as u64;
-        let mut ordinal = 0_u64;
-        loop {
-            let count = reader
-                .read(&mut read_buffer)
-                .map_err(|error| io_error("read bulk NDJSON", Path::new("<stream>"), &error))?;
-            if count == 0 {
-                break;
+        let finalized = self.state.finalized.is_some();
+        let limits = self.state.request.limits;
+        let ordinal = stream_chunks(reader, &limits, |ordinal, chunk| {
+            if finalized {
+                self.verify_replayed_chunk(ordinal, chunk)
+            } else {
+                self.append_chunk(ordinal, chunk)
             }
-            for byte in &read_buffer[..count] {
-                line.push(*byte);
-                if line.len() as u64 > self.state.request.limits.max_line_bytes {
-                    return Err(quota("bulk NDJSON line quota exceeded"));
-                }
-                if *byte == b'\n' {
-                    if !chunk.is_empty()
-                        && chunk.len() as u64 + line.len() as u64
-                            > self.state.request.limits.max_chunk_bytes
-                    {
-                        self.append_chunk(ordinal, &chunk)?;
-                        ordinal = ordinal
-                            .checked_add(1)
-                            .ok_or_else(|| quota("bulk ingest chunk ordinal overflow"))?;
-                        chunk.clear();
-                    }
-                    chunk.extend_from_slice(&line);
-                    line.clear();
-                }
-            }
+        })?;
+        if finalized && ordinal != staged_prefix_len {
+            return Err(conflict(
+                "bulk ingest replay ended before all staged chunks were matched",
+            ));
         }
-        if !line.is_empty() {
-            return Err(invalid("bulk NDJSON must end each record with LF"));
-        }
-        if !chunk.is_empty() {
-            self.append_chunk(ordinal, &chunk)?;
-            ordinal = ordinal
-                .checked_add(1)
-                .ok_or_else(|| quota("bulk ingest chunk ordinal overflow"))?;
-        }
-        if ordinal < staged_prefix_len {
+        if !finalized && ordinal < staged_prefix_len {
             return Err(conflict(
                 "bulk ingest replay ended before all staged chunks were matched",
             ));
         }
         Ok(())
+    }
+
+    fn verify_replayed_chunk(&self, ordinal: u64, bytes: &[u8]) -> Result<(), MachineError> {
+        let Some(index) = usize::try_from(ordinal).ok() else {
+            return Err(conflict("bulk ingest replay contains additional chunks"));
+        };
+        let Some(_) = self.state.chunks.get(index) else {
+            return Err(conflict("bulk ingest replay contains additional chunks"));
+        };
+        let path = self
+            .store
+            .staged_chunk_path(&self.state.request.upload_id, ordinal);
+        let current = read_bounded(
+            &path,
+            usize_limit(
+                self.state.request.limits.max_chunk_bytes,
+                "staged bulk chunk",
+            )?,
+            "staged bulk chunk",
+        )?;
+        if current == bytes {
+            Ok(())
+        } else {
+            Err(conflict("bulk chunk replay has different bytes"))
+        }
     }
 
     /// Builds the exact manifest for the currently staged chunks.
@@ -570,6 +566,54 @@ impl BulkUpload {
                 .expect("SHA-256 digest is valid"),
         ))
     }
+}
+
+fn stream_chunks<R: Read>(
+    mut reader: R,
+    limits: &BulkArtifactLimits,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), MachineError>,
+) -> Result<u64, MachineError> {
+    let mut read_buffer = [0_u8; 16 * 1024];
+    let mut line = Vec::new();
+    let mut chunk = Vec::new();
+    let mut ordinal = 0_u64;
+    loop {
+        let count = reader
+            .read(&mut read_buffer)
+            .map_err(|error| io_error("read bulk NDJSON", Path::new("<stream>"), &error))?;
+        if count == 0 {
+            break;
+        }
+        for byte in &read_buffer[..count] {
+            line.push(*byte);
+            if line.len() as u64 > limits.max_line_bytes {
+                return Err(quota("bulk NDJSON line quota exceeded"));
+            }
+            if *byte == b'\n' {
+                if !chunk.is_empty()
+                    && chunk.len() as u64 + line.len() as u64 > limits.max_chunk_bytes
+                {
+                    visit(ordinal, &chunk)?;
+                    ordinal = ordinal
+                        .checked_add(1)
+                        .ok_or_else(|| quota("bulk ingest chunk ordinal overflow"))?;
+                    chunk.clear();
+                }
+                chunk.extend_from_slice(&line);
+                line.clear();
+            }
+        }
+    }
+    if !line.is_empty() {
+        return Err(invalid("bulk NDJSON must end each record with LF"));
+    }
+    if !chunk.is_empty() {
+        visit(ordinal, &chunk)?;
+        ordinal = ordinal
+            .checked_add(1)
+            .ok_or_else(|| quota("bulk ingest chunk ordinal overflow"))?;
+    }
+    Ok(ordinal)
 }
 
 fn validate_ndjson_chunk(
@@ -1021,6 +1065,39 @@ mod tests {
                 .len(),
             manifest.byte_count
         );
+    }
+
+    #[test]
+    fn finalized_ingestion_accepts_exact_replay_but_rejects_divergence() {
+        let directory = tempdir().unwrap();
+        let store = BulkArtifactStore::open(directory.path()).unwrap();
+        let input = br#"{"id":1}
+{"id":2}
+{"id":3}
+{"id":4}
+"#;
+        let mut upload = store.begin_upload(request()).unwrap();
+        upload.ingest(Cursor::new(input)).unwrap();
+        let manifest = upload.manifest(id("manifest:finalized-retry")).unwrap();
+        let handle = upload.finalize(&manifest).unwrap();
+
+        let mut retry = store.begin_upload(request()).unwrap();
+        retry.ingest(Cursor::new(input)).unwrap();
+        assert_eq!(retry.finalize(&manifest).unwrap(), handle);
+        assert_eq!(retry.chunks(), upload.chunks());
+
+        let mut divergent = store.begin_upload(request()).unwrap();
+        let error = divergent
+            .ingest(Cursor::new(
+                br#"{"id":1}
+{"id":2}
+{"id":99}
+{"id":4}
+"#,
+            ))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(divergent.chunks(), upload.chunks());
     }
 
     #[test]
