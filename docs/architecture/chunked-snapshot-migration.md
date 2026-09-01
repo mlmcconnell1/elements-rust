@@ -39,9 +39,10 @@ artifact/chunk/line quotas, and emits only the small handle metadata. A failed
 upload leaves an inspectable staged upload; no cleanup or selection is implicit.
 
 After parsing, the current migration publisher still retains decoded records and
-the candidate publication chunk set in memory. Those are bounded by the
-snapshot's configured chunk quotas but are a residual whole-dataset working set;
-future work can add iterator-based publication without changing the handle or
+the candidate publication chunk set in memory. Their aggregate working set
+therefore still scales with the logical dataset size; per-chunk quotas do not
+bound that total. Iterator-based parsing and publication remain unfinished
+scope for `j4a1.13` and can be added later without changing the handle or
 stale-witness contract.
 
 Supported sources are legacy intent JSONL (supported `elements.intent` schema
