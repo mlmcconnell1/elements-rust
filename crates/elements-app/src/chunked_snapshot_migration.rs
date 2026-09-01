@@ -13,6 +13,8 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Cursor, Read, Write},
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use elements_schema::{
@@ -160,15 +162,20 @@ impl Write for ExportHasher {
 }
 
 const BULK_STAGE_SCHEMA: &str = "elements.bulk-migration-stage/1.0";
+const BULK_STAGE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+static NEXT_BULK_STAGE_ID: AtomicU64 = AtomicU64::new(0);
 
 impl BulkMigrationStage {
-    fn open(root: &Path, stage_id: &V6Identity) -> Result<Self, MachineError> {
+    fn open(root: &Path, migration_id: &V6Identity) -> Result<Self, MachineError> {
         fs::create_dir_all(root)
             .map_err(|error| io_error("create bulk migration stage", root, &error))?;
         let path = root.join(".bulk-migration.sqlite3");
         let connection = Connection::open(&path).map_err(|error| {
             io_error("open bulk migration stage", &path, &io::Error::other(error))
         })?;
+        connection
+            .busy_timeout(BULK_STAGE_BUSY_TIMEOUT)
+            .map_err(sql_error)?;
         connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS bulk_migration_rows(
@@ -185,7 +192,7 @@ impl BulkMigrationStage {
             .map_err(|error| internal(format!("initialize {BULK_STAGE_SCHEMA}: {error}")))?;
         Ok(Self {
             connection,
-            stage_id: stage_id.to_string(),
+            stage_id: ephemeral_stage_id(migration_id),
         })
     }
 
@@ -353,7 +360,7 @@ impl BulkMigrationStage {
             .map_err(sql_error)?;
         let mut rows = statement.query(params![self.stage_id]).map_err(sql_error)?;
         let export = self.export_summary(plan.source_format)?;
-        let published = store.publish_source_stream(
+        let published = match store.publish_source_stream(
             &draft,
             || {
                 let Some(row) = rows.next().map_err(sql_error)? else {
@@ -365,7 +372,23 @@ impl BulkMigrationStage {
                 Ok(Some(value))
             },
             parent_root(root, SnapshotDatasetKind::Intent)?.as_ref(),
-        )?;
+        ) {
+            Ok(published) => published,
+            Err(error) if error.kind == ErrorKind::StaleState => {
+                let Some(manifest) = store
+                    .selected_manifest()?
+                    .filter(|manifest| manifest.manifest_id == plan.target_manifest_id)
+                else {
+                    return Err(error);
+                };
+                PublishedSnapshot {
+                    dataset: SnapshotDatasetKind::Intent,
+                    manifest_id: manifest.manifest_id,
+                    root_witness: manifest.root_witness,
+                }
+            }
+            Err(error) => return Err(error),
+        };
         drop(rows);
         drop(statement);
         self.clear()?;
@@ -400,7 +423,7 @@ impl BulkMigrationStage {
             )
             .map_err(sql_error)?;
         let mut rows = statement.query(params![self.stage_id]).map_err(sql_error)?;
-        let published = publish_structural_snapshot_stream(&store, &summary, || {
+        let published = match publish_structural_snapshot_stream(&store, &summary, || {
             let Some(row) = rows.next().map_err(sql_error)? else {
                 return Ok(None);
             };
@@ -445,10 +468,47 @@ impl BulkMigrationStage {
                 root_count,
                 revision_count,
             }))
-        })?;
+        }) {
+            Ok(published) => published,
+            Err(error) if error.kind == ErrorKind::StaleState => {
+                let Some(manifest) = store
+                    .selected_manifest(SnapshotDatasetKind::Structure)?
+                    .filter(|manifest| manifest.manifest_id == plan.target_manifest_id)
+                else {
+                    return Err(error);
+                };
+                PublishedSnapshot {
+                    dataset: SnapshotDatasetKind::Structure,
+                    manifest_id: manifest.manifest_id,
+                    root_witness: manifest.root_witness,
+                }
+            }
+            Err(error) => return Err(error),
+        };
         self.clear()?;
         Ok((published, export))
     }
+}
+
+impl Drop for BulkMigrationStage {
+    fn drop(&mut self) {
+        let _ = self.connection.execute(
+            "DELETE FROM bulk_migration_rows WHERE stage_id = ?1",
+            params![self.stage_id],
+        );
+    }
+}
+
+fn ephemeral_stage_id(migration_id: &V6Identity) -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = NEXT_BULK_STAGE_ID.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{migration_id}:stage:{}:{timestamp}:{sequence}",
+        std::process::id()
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -1417,6 +1477,7 @@ fn io_error(action: &str, path: &Path, error: &std::io::Error) -> MachineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
     use tempfile::tempdir;
 
     fn project() -> ProjectId {
@@ -1679,7 +1740,6 @@ mod tests {
         assert_eq!(plan.source_byte_count, source.len() as u64);
         assert_eq!(plan.migrated_item_count, 600);
         assert!(plan.intent_elements.is_empty());
-        let migration_id = plan.migration_id.clone();
         let applied = apply_bulk(root.path(), plan, &bulk_store, &handle).unwrap();
         let store = ChunkedSnapshotStore::open(root.path()).unwrap();
         let manifest = store
@@ -1689,11 +1749,9 @@ mod tests {
         assert_eq!(manifest.counts.item_count, 600);
         let staged_rows: i64 = Connection::open(root.path().join(".bulk-migration.sqlite3"))
             .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM bulk_migration_rows WHERE stage_id = ?1",
-                params![migration_id.to_string()],
-                |row| row.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM bulk_migration_rows", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(staged_rows, 0);
     }
@@ -1703,11 +1761,13 @@ mod tests {
         let root = tempdir().unwrap();
         let bulk_store = BulkArtifactStore::open(root.path().join("bulk-artifacts")).unwrap();
         let mut source = Vec::new();
+        let mut records = Vec::new();
         for index in 0..600 {
             let mut record = scaffold_element(&format!("element:bulk:{index:04}"));
             record["summary"] = Value::String("x".repeat(15 * 1024));
             serde_json::to_writer(&mut source, &record).unwrap();
             source.push(b'\n');
+            records.push(record);
         }
         let limits = elements_schema::BulkArtifactLimits {
             max_artifact_bytes: source.len() as u64 + 1,
@@ -1762,6 +1822,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exported.lines().count(), 600);
+        let exported_records = exported
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(exported_records, records);
         assert_eq!(
             applied.evidence.source_content_witness,
             source_witness(&source)
@@ -1773,6 +1838,89 @@ mod tests {
         assert_eq!(
             applied.evidence.target_export_byte_count,
             exported.len() as u64
+        );
+    }
+
+    #[test]
+    fn concurrent_bulk_applies_are_isolated_and_idempotent() {
+        let root = tempdir().unwrap();
+        let bulk_store = BulkArtifactStore::open(root.path().join("bulk-artifacts")).unwrap();
+        let mut source = Vec::new();
+        for index in 0..512 {
+            serde_json::to_writer(&mut source, &v8(&format!("intent:concurrent:{index:04}")))
+                .unwrap();
+            source.push(b'\n');
+        }
+        let limits = elements_schema::BulkArtifactLimits {
+            max_artifact_bytes: source.len() as u64 + 1,
+            max_chunk_bytes: 4096,
+            max_line_bytes: 1024,
+            max_chunks: 256,
+        };
+        let mut upload = bulk_store
+            .begin_upload(crate::bulk_artifact::BulkUploadRequest {
+                upload_id: identity("upload:concurrent-migration").unwrap(),
+                artifact_id: identity("artifact:concurrent-migration").unwrap(),
+                scope_id: identity("scope:concurrent-migration").unwrap(),
+                expected_content_witness: None,
+                limits,
+            })
+            .unwrap();
+        upload.ingest(Cursor::new(&source)).unwrap();
+        let artifact_manifest = upload
+            .manifest(identity("manifest:bulk:concurrent-migration").unwrap())
+            .unwrap();
+        let handle = upload.finalize(&artifact_manifest).unwrap();
+        let plan = plan_bulk(&BulkMigrationRequest {
+            source_format: SnapshotMigrationSourceFormat::V8IntentJsonl,
+            source_name: "bulk:concurrent-intent.jsonl".into(),
+            artifact_store: &bulk_store,
+            artifact_handle: &handle,
+            project_id: project(),
+        })
+        .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let root_a = root.path().to_path_buf();
+        let root_b = root.path().to_path_buf();
+        let plan_a = plan.clone();
+        let plan_b = plan.clone();
+        let store_a = bulk_store.clone();
+        let store_b = bulk_store.clone();
+        let handle_a = handle.clone();
+        let handle_b = handle.clone();
+        let barrier_a = Arc::clone(&barrier);
+        let barrier_b = Arc::clone(&barrier);
+        let thread_a = std::thread::spawn(move || {
+            barrier_a.wait();
+            apply_bulk(root_a, plan_a, &store_a, &handle_a)
+        });
+        let thread_b = std::thread::spawn(move || {
+            barrier_b.wait();
+            apply_bulk(root_b, plan_b, &store_b, &handle_b)
+        });
+        let result_a = thread_a.join().unwrap().unwrap();
+        let result_b = thread_b.join().unwrap().unwrap();
+        assert_eq!(result_a.published, result_b.published);
+        assert_eq!(result_a.evidence, result_b.evidence);
+
+        let store = ChunkedSnapshotStore::open(root.path()).unwrap();
+        let manifest = store
+            .read_manifest(SnapshotDatasetKind::Intent, &result_a.published.manifest_id)
+            .unwrap();
+        assert_eq!(manifest.counts.item_count, 512);
+        let staged_rows: i64 = Connection::open(root.path().join(".bulk-migration.sqlite3"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM bulk_migration_rows", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(staged_rows, 0);
+        assert_eq!(
+            fs::read_to_string(root.path().join(DEFAULT_MIGRATION_EVIDENCE))
+                .unwrap()
+                .lines()
+                .count(),
+            1
         );
     }
 }

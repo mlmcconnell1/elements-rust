@@ -949,45 +949,59 @@ impl ChunkedIntentStore {
                         .collect::<Vec<_>>(),
                 )
                 .map_err(|error| internal(format!("encode intent scope: {error}")))?;
-                transaction
-                    .execute(
-                        "INSERT INTO intent_entries(
+                let insert = transaction.execute(
+                    "INSERT INTO intent_entries(
                          root_witness, snapshot_id, manifest_id, source_id, stable_id,
                          revision_id, order_key, chunk_ordinal, item_offset, lifecycle,
                          parent_id, explicit_root, tombstone, project_id, repository, path,
                          scope_element_ids, scope_paths, recorded_at, content_witness
                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                                    ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-                        params![
-                            source.root_witness.as_str(),
-                            source.snapshot_id.as_str(),
-                            source.manifest_id.as_str(),
-                            metadata.source_id.as_str(),
-                            element.intent_element_id.as_str(),
-                            element.revision_id.as_str(),
-                            item.order_key,
-                            i64::try_from(reference.ordinal).map_err(|_| invalid(
-                                "intent chunk ordinal exceeds SQLite range"
-                            ))?,
-                            i64::try_from(item_offset)
-                                .map_err(|_| invalid("intent item offset exceeds SQLite range"))?,
-                            lifecycle,
-                            element.parent_id.as_ref().map(V6Identity::as_str),
-                            element.explicit_root,
-                            element.tombstone,
-                            element.project_id.as_ref().map(ProjectId::as_str),
-                            element.scope.repository.as_ref().map(V6Identity::as_str),
-                            element.repo_relative_path.as_ref().map(V6Identity::as_str),
-                            scope_element_ids,
-                            scope_paths,
-                            element.recorded_at,
-                            element
-                                .content_witness
-                                .as_ref()
-                                .map(elements_schema::ContentWitness::as_str),
-                        ],
-                    )
-                    .map_err(sql_error)?;
+                    params![
+                        source.root_witness.as_str(),
+                        source.snapshot_id.as_str(),
+                        source.manifest_id.as_str(),
+                        metadata.source_id.as_str(),
+                        element.intent_element_id.as_str(),
+                        element.revision_id.as_str(),
+                        item.order_key,
+                        i64::try_from(reference.ordinal)
+                            .map_err(|_| invalid("intent chunk ordinal exceeds SQLite range"))?,
+                        i64::try_from(item_offset)
+                            .map_err(|_| invalid("intent item offset exceeds SQLite range"))?,
+                        lifecycle,
+                        element.parent_id.as_ref().map(V6Identity::as_str),
+                        element.explicit_root,
+                        element.tombstone,
+                        element.project_id.as_ref().map(ProjectId::as_str),
+                        element.scope.repository.as_ref().map(V6Identity::as_str),
+                        element.repo_relative_path.as_ref().map(V6Identity::as_str),
+                        scope_element_ids,
+                        scope_paths,
+                        element.recorded_at,
+                        element
+                            .content_witness
+                            .as_ref()
+                            .map(elements_schema::ContentWitness::as_str),
+                    ],
+                );
+                if let Err(error) = insert {
+                    if is_unique_constraint(&error) {
+                        drop(transaction);
+                        let indexed = connection
+                            .query_row(
+                                "SELECT 1 FROM indexed_intent_manifests WHERE root_witness = ?1",
+                                params![source.root_witness.as_str()],
+                                |_| Ok(()),
+                            )
+                            .optional()
+                            .map_err(sql_error)?;
+                        if indexed.is_some() {
+                            return Ok(source.counts.item_count);
+                        }
+                    }
+                    return Err(sql_error(error));
+                }
                 count += 1;
             }
         }
@@ -1511,6 +1525,10 @@ CREATE INDEX IF NOT EXISTS intent_entries_parent ON intent_entries(root_witness,
 CREATE INDEX IF NOT EXISTS intent_entries_lifecycle ON intent_entries(root_witness, lifecycle, stable_id);\
 CREATE INDEX IF NOT EXISTS intent_entries_scope ON intent_entries(root_witness, project_id, repository, path);\
 ";
+
+fn is_unique_constraint(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+}
 
 fn validate_source(source: &IntentViewSource) -> Result<(), MachineError> {
     if source.source_id.as_str().trim().is_empty() {
@@ -2633,18 +2651,38 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn streamed_publication_enforces_exact_canonical_chunk_byte_quota() {
-        let element = element(
-            "intent:boundary",
+        let first = element(
+            "intent:boundary-a",
             "revision:bounda",
             WorkingIntentLifecycle::Working,
         );
-        let value = serde_json::to_value(&element).unwrap();
-        let item = ChunkItem {
-            order_key: intent_order_key(&element, &value).unwrap(),
-            value,
-        };
-        let exact_bytes = elements_schema::canonical_chunk_bytes(std::slice::from_ref(&item))
+        let second = element(
+            "intent:boundary-b",
+            "revision:boundb",
+            WorkingIntentLifecycle::Working,
+        );
+        let items = [&first, &second]
+            .into_iter()
+            .map(|element| {
+                let value = serde_json::to_value(element).unwrap();
+                Ok(ChunkItem {
+                    order_key: intent_order_key(element, &value)?,
+                    value,
+                })
+            })
+            .collect::<Result<Vec<_>, MachineError>>()
+            .unwrap();
+        let single_byte_counts = items
+            .iter()
+            .map(|item| {
+                elements_schema::canonical_chunk_bytes(std::slice::from_ref(item))
+                    .unwrap()
+                    .len() as u64
+            })
+            .collect::<Vec<_>>();
+        let exact_bytes = elements_schema::canonical_chunk_bytes(&items)
             .unwrap()
             .len() as u64;
 
@@ -2653,11 +2691,11 @@ mod tests {
         let too_small = draft(
             Vec::new(),
             SnapshotQuotas {
-                max_chunk_bytes: exact_bytes - 1,
+                max_chunk_bytes: single_byte_counts[0] - 1,
                 ..SnapshotQuotas::default()
             },
         );
-        let mut next = Some(element.clone());
+        let mut next = Some(first.clone());
         let error = too_small_store
             .publish_source_stream(&too_small, || Ok(next.take()), None)
             .unwrap_err();
@@ -2668,15 +2706,64 @@ mod tests {
         let exact = draft(
             Vec::new(),
             SnapshotQuotas {
+                max_chunk_items: 2,
                 max_chunk_bytes: exact_bytes,
                 ..SnapshotQuotas::default()
             },
         );
-        let mut next = Some(element);
+        let mut next = [first.clone(), second.clone()].into_iter();
         let published = exact_store
-            .publish_source_stream(&exact, || Ok(next.take()), None)
+            .publish_source_stream(&exact, || Ok(next.next()), None)
             .unwrap();
         assert_eq!(published.dataset, SnapshotDatasetKind::Intent);
+        let exact_manifest = exact_store.source(&published.manifest_id).unwrap().manifest;
+        assert_eq!(exact_manifest.chunks.len(), 1);
+        assert_eq!(exact_manifest.counts.byte_count, exact_bytes);
+        let exact_chunk = exact_store
+            .read_manifest_chunk(&exact_manifest, &exact_manifest.chunks[0])
+            .unwrap();
+        assert_eq!(exact_chunk.byte_count, exact_bytes);
+        assert_eq!(
+            exact_chunk.byte_count,
+            elements_schema::canonical_chunk_bytes(&exact_chunk.items)
+                .unwrap()
+                .len() as u64
+        );
+
+        let flushed_root = tempdir().unwrap();
+        let flushed_store = ChunkedIntentStore::open(flushed_root.path()).unwrap();
+        let flushed = draft(
+            Vec::new(),
+            SnapshotQuotas {
+                max_chunk_items: 2,
+                max_chunk_bytes: single_byte_counts.iter().copied().max().unwrap(),
+                ..SnapshotQuotas::default()
+            },
+        );
+        let mut next = [first, second].into_iter();
+        let published = flushed_store
+            .publish_source_stream(&flushed, || Ok(next.next()), None)
+            .unwrap();
+        let flushed_manifest = flushed_store
+            .source(&published.manifest_id)
+            .unwrap()
+            .manifest;
+        assert_eq!(flushed_manifest.chunks.len(), 2);
+        let mut summed_bytes = 0_u64;
+        for reference in &flushed_manifest.chunks {
+            let chunk = flushed_store
+                .read_manifest_chunk(&flushed_manifest, reference)
+                .unwrap();
+            assert_eq!(
+                chunk.byte_count,
+                elements_schema::canonical_chunk_bytes(&chunk.items)
+                    .unwrap()
+                    .len() as u64
+            );
+            assert_eq!(reference.byte_count, chunk.byte_count);
+            summed_bytes += chunk.byte_count;
+        }
+        assert_eq!(flushed_manifest.counts.byte_count, summed_bytes);
     }
 
     #[test]
