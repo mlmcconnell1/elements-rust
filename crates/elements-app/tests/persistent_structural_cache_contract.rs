@@ -10,7 +10,7 @@ const DESIGN: &str =
 #[test]
 fn cache_contract_schema_is_valid_and_complete() {
     let document: Value = serde_json::from_str(SCHEMA).expect("cache contract must be JSON");
-    assert_eq!(document["schema_version"], "elements.structural_cache/2.0");
+    assert_eq!(document["schema_version"], "elements.structural_cache/4.0");
     assert_eq!(document["artifact"]["authority"], "derived_disposable");
     assert_eq!(document["artifact"]["canonical_interchange"], false);
     assert_eq!(document["sqlite"]["application_id"], "0x454C5253");
@@ -29,6 +29,7 @@ fn cache_contract_schema_is_valid_and_complete() {
         "locators",
         "paths",
         "relationships",
+        "snapshot_tombstones",
         "selected_snapshot",
         "snapshots",
         "source_inputs",
@@ -38,6 +39,11 @@ fn cache_contract_schema_is_valid_and_complete() {
     .collect::<BTreeSet<_>>();
     assert_eq!(names, expected);
     assert_eq!(tables.len(), names.len(), "table names must be unique");
+    assert_eq!(
+        document["derived_views"].as_array().unwrap().len(),
+        7,
+        "lineage and visible projection views are part of the contract"
+    );
 
     for table in tables {
         assert!(table["purpose"].as_str().is_some());

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://elements-rust.dev/schema/persistent-structural-cache/1.0",
   "title": "Elements persistent structural cache contract",
-  "schema_version": "elements.structural_cache/2.0",
+  "schema_version": "elements.structural_cache/4.0",
   "artifact": {
     "relative_path": ".elements/elements.structural.sqlite3",
     "sidecars": ["-wal", "-shm"],
@@ -41,7 +41,7 @@
   },
   "sqlite": {
     "application_id": "0x454C5253",
-    "user_version": 2,
+    "user_version": 4,
     "journal_mode": "WAL",
     "synchronous": "FULL",
     "busy_timeout_ms": 5000,
@@ -66,10 +66,12 @@
       "primary_key": ["snapshot_id"],
       "columns": [
         ["snapshot_id", "TEXT", "NOT NULL"],
+        ["parent_snapshot_id", "TEXT", "NULL"],
         ["project_id", "TEXT", "NOT NULL"],
         ["source_content_witness", "TEXT", "NOT NULL"],
         ["registry_content_witness", "TEXT", "NOT NULL"],
         ["scaffold_content_witness", "TEXT", "NOT NULL"],
+        ["scaffold_file_signature", "TEXT", "NOT NULL"],
         ["observation_content_witness", "TEXT", "NOT NULL"],
         ["extractor_config_witness", "TEXT", "NOT NULL"],
         ["content_witness", "TEXT", "NOT NULL"],
@@ -78,6 +80,21 @@
         ["source_input_count", "INTEGER", "NOT NULL"]
       ],
       "checks": ["element_count >= 0", "relationship_count >= 0", "source_input_count >= 0"]
+    },
+    {
+      "name": "snapshot_tombstones",
+      "purpose": "delta removals that mask rows inherited from a parent snapshot",
+      "primary_key": ["snapshot_id", "table_name", "key1", "key2", "key3", "key4", "key5"],
+      "columns": [
+        ["snapshot_id", "TEXT", "NOT NULL"],
+        ["table_name", "TEXT", "NOT NULL"],
+        ["key1", "TEXT", "NOT NULL"],
+        ["key2", "TEXT", "NOT NULL"],
+        ["key3", "TEXT", "NOT NULL"],
+        ["key4", "TEXT", "NOT NULL"],
+        ["key5", "TEXT", "NOT NULL"]
+      ],
+      "indexes": ["idx_snapshot_tombstones_lookup(snapshot_id, table_name, key1, key2, key3, key4, key5)"]
     },
     {
       "name": "selected_snapshot",
@@ -218,8 +235,19 @@
     "max_query_page_rows": 256,
     "max_query_page_bytes": 1048576,
     "max_graph_frontier": 100000,
-    "sqlite_page_cache_bytes": 67108864
+    "sqlite_page_cache_bytes": 67108864,
+    "max_lineage_depth": 32,
+    "lineage_compaction_interval": 32
   },
+  "derived_views": [
+    "snapshot_lineage",
+    "visible_source_inputs",
+    "visible_elements",
+    "visible_relationships",
+    "visible_locators",
+    "visible_paths",
+    "visible_adjacency"
+  ],
   "recovery_states": ["missing_rebuild", "cache_incompatible", "cache_corrupt", "rolled_back_candidate", "cache_unavailable"],
   "global_invalidators": ["project_identity", "source_walk_policy", "extractor_registry", "extractor_configuration", "package_or_workspace_manifest", "registry_witness", "schema_version"]
 }

@@ -41,8 +41,9 @@ There are three distinct witnesses:
   from the project ID, source witness, registry witness, extractor/config
   witnesses, and all relevant schema versions; timestamps and absolute paths
   are excluded.
-* `content_witness` is the canonical witness of the selected snapshot rows and
-  is checked after rebuild/import.
+* `content_witness` binds the complete canonical authority witness set used to
+  produce the selected snapshot. Indexed rows remain independently witnessed;
+  refresh does not serialize unchanged rows merely to recompute this aggregate.
 
 The source snapshot must include the selected relative path, file content
 witness, language, extractor version, extractor/config witness, and applicable
@@ -134,7 +135,7 @@ be bounded so it cannot starve checkpoints indefinitely.
 
 ## Schema and indexes
 
-The schema version is `elements.structural_cache/2.0`; `PRAGMA user_version`
+The schema version is `elements.structural_cache/4.0`; `PRAGMA user_version`
 and `cache_meta.schema_version` must agree. The complete column/index inventory
 is machine-readable in the companion schema file. The tables have these roles:
 
@@ -144,7 +145,8 @@ is machine-readable in the companion schema file. The tables have these roles:
   missing required keys make the cache incompatible.
 * `snapshots` stores one immutable candidate per refresh, including source,
   registry, scaffold, observation, extractor, and row/content witnesses. A
-  candidate is not visible until selected.
+  candidate is not visible until selected; delta candidates point at a parent
+  snapshot and are periodically compacted.
 * `selected_snapshot` contains exactly one row and is the atomic manifest
   selection. It references `snapshots(snapshot_id)`.
 * `source_inputs` records every walked input and its content/context witnesses,
@@ -264,6 +266,13 @@ Recovery is typed and lossless with respect to authority:
 No recovery path deletes or mutates an authoritative artifact. Cache cleanup is
 an explicit later operation, not an implicit side effect of opening or reading.
 
+Delta snapshots inherit unchanged rows through `snapshot_lineage` and mask
+removed rows with `snapshot_tombstones`. A selected lineage is bounded to 32
+delta levels. When the bound is reached, the next successful refresh writes a
+flat snapshot, selects it atomically, and removes only snapshots no longer
+reachable from that selection. A failed refresh therefore leaves both the
+previous selection and its rollback lineage intact.
+
 ## Resource bounds and observability
 
 Primary one-shot cache-first routing is deliberately limited to projections
@@ -292,9 +301,12 @@ limit/truncation shape; it does not allocate an unbounded result. The test
 suite must exercise these limits with synthetic data rather than commit a huge
 fixture.
 
-Record cache hit/miss counts by invalidation reason, rows staged, bytes read,
-refresh duration, selected snapshot witness, WAL/checkpoint outcome, and
-fallback reason. Timings are diagnostics, not identity. Scale evidence must
+Record cache hit/miss counts by invalidation reason, rows staged, affected
+source paths/elements, lineage depth, compaction, bytes read, refresh duration,
+selected snapshot witness, WAL/checkpoint outcome, and fallback reason. A
+file-scoped refresh compares source manifests and queries only affected element,
+relationship, locator, path, and adjacency keys; global/package invalidators
+intentionally use the complete projection. Timings are diagnostics, not identity. Scale evidence must
 report cold rebuild, warm open, unchanged refresh, one-file delta, package
 invalidation, corruption recovery, and peak memory without making
 machine-independent timing claims.

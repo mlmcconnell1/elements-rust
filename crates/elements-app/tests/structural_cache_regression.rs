@@ -449,6 +449,43 @@ fn package_boundary_changes_invalidate_the_complete_package_only() {
 }
 
 #[test]
+fn long_delta_history_is_flattened_at_the_lineage_bound() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("cache.sqlite3");
+    let input = synthetic_input(8, 4);
+    let mut cache = StructuralCache::open(&path).unwrap();
+    cache.refresh(&input).unwrap();
+
+    let mut changed = input.clone();
+    for revision in 1..=elements_app::structural_cache::MAX_SNAPSHOT_LINEAGE_DEPTH + 1 {
+        let revision = usize::try_from(revision).unwrap();
+        changed.source_inputs[0].content_witness = witness(700_000 + revision);
+        changed.source_inputs[0].facts_json = serde_json::to_vec(&serde_json::json!({
+            "revision": revision
+        }))
+        .unwrap();
+        changed.source_content_witness = witness(710_000 + revision);
+        changed.scaffold_content_witness = witness(720_000 + revision);
+        let refreshed = cache.refresh(&changed).unwrap();
+        assert_eq!(
+            refreshed.work.compacted_lineage,
+            revision
+                == usize::try_from(elements_app::structural_cache::MAX_SNAPSHOT_LINEAGE_DEPTH + 1,)
+                    .unwrap(),
+            "only the bound-crossing refresh should compact"
+        );
+    }
+
+    let selected = cache.selected_snapshot().unwrap().unwrap();
+    assert_eq!(
+        cache.snapshot_lineage_depth(&selected.snapshot_id).unwrap(),
+        0
+    );
+    assert_eq!(selected.element_count, 9);
+    assert_eq!(selected.relationship_count, 12);
+}
+
+#[test]
 fn global_invalidators_rerun_relationship_resolution_and_stage_global_rows() {
     let root = tempdir().unwrap();
     let path = root.path().join("cache.sqlite3");

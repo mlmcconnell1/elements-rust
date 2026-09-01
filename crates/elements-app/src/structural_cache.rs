@@ -48,6 +48,8 @@ pub const MAX_QUERY_PAGE_ROWS: u64 = 256;
 const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/4.0";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTION_FACTS_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of delta snapshots retained in one visible lineage.
+pub const MAX_SNAPSHOT_LINEAGE_DEPTH: u64 = 32;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Stable error categories for cache callers.
@@ -467,6 +469,8 @@ pub struct RefreshWork {
     pub deleted_snapshot_rows: u64,
     pub invalidation_scope: InvalidationScope,
     pub global_relationship_resolution: bool,
+    /// True when this refresh flattened the selected lineage at its bound.
+    pub compacted_lineage: bool,
 }
 
 impl Default for RefreshWork {
@@ -482,6 +486,7 @@ impl Default for RefreshWork {
             deleted_snapshot_rows: 0,
             invalidation_scope: InvalidationScope::None,
             global_relationship_resolution: false,
+            compacted_lineage: false,
         }
     }
 }
@@ -1859,18 +1864,25 @@ impl StructuralCache {
         let previous_snapshot_id = previous_snapshot
             .as_ref()
             .map(|snapshot| snapshot.snapshot_id.clone());
+        let compacted_lineage = previous_snapshot_id
+            .as_deref()
+            .map(|snapshot_id| self.snapshot_lineage_depth(snapshot_id))
+            .transpose()?
+            .is_some_and(|depth| depth >= MAX_SNAPSHOT_LINEAGE_DEPTH);
+        let scope = self.refresh_scope(input, previous_snapshot.as_ref(), compacted_lineage)?;
         let previous_rows = previous_snapshot_id
             .as_deref()
-            .map(|snapshot_id| self.snapshot_rows(snapshot_id))
+            .map(|snapshot_id| self.snapshot_rows(snapshot_id, &scope))
             .transpose()?;
         let prepared = PreparedSnapshot::prepare(
             input,
             previous_snapshot.as_ref(),
             previous_snapshot_id.as_deref(),
             previous_rows.as_ref(),
+            &scope,
         )?;
         let work = RefreshWork {
-            extracted_files: self.extraction_miss_count(input)?,
+            extracted_files: self.extraction_miss_count(input, &scope)?,
             staged_source_rows: prepared.source_rows.len() as u64,
             staged_element_rows: prepared.element_rows.len() as u64,
             staged_relationship_rows: prepared.relationship_rows.len() as u64,
@@ -1880,6 +1892,7 @@ impl StructuralCache {
             deleted_snapshot_rows: prepared.tombstones.len() as u64,
             invalidation_scope: prepared.invalidation_scope,
             global_relationship_resolution: prepared.global_relationship_resolution,
+            compacted_lineage: prepared.compacted_lineage,
         };
         let tx = self
             .connection
@@ -1903,6 +1916,161 @@ impl StructuralCache {
             snapshot: prepared.summary,
             checkpointed,
             work,
+        })
+    }
+
+    /// Return the selected snapshot's current lineage depth.
+    ///
+    /// This is intentionally exposed for scale evidence and operational
+    /// diagnostics; it does not read or materialize any indexed records.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error when the lineage query cannot be executed or
+    /// contains an invalid negative depth.
+    pub fn snapshot_lineage_depth(&self, snapshot_id: &str) -> Result<u64, CacheError> {
+        let depth: i64 = self.connection.query_row(
+            "SELECT COALESCE(MAX(depth), 0) FROM snapshot_lineage WHERE root_snapshot_id = ?1",
+            params![snapshot_id],
+            |row| row.get(0),
+        )?;
+        nonnegative_count(depth, 0).map_err(CacheError::from)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn refresh_scope(
+        &self,
+        input: &SnapshotInput,
+        previous_snapshot: Option<&SnapshotSummary>,
+        compacted_lineage: bool,
+    ) -> Result<RefreshScope, CacheError> {
+        let Some(previous_snapshot) = previous_snapshot else {
+            return Ok(RefreshScope {
+                full: true,
+                compacted_lineage,
+                ..RefreshScope::default()
+            });
+        };
+        let mut previous_sources = BTreeMap::new();
+        let mut statement = self.connection.prepare(
+            "SELECT relative_path, identity_id, language, content_witness, context_witness, extractor_version, config_witness, package_boundary_witness, extraction_key, byte_count FROM visible_source_inputs WHERE snapshot_id = ?1",
+        )?;
+        for row in statement.query_map(params![previous_snapshot.snapshot_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ExistingSourceRow {
+                    identity_id: row.get(1)?,
+                    language: row.get(2)?,
+                    content_witness: row.get(3)?,
+                    context_witness: row.get(4)?,
+                    extractor_version: row.get(5)?,
+                    config_witness: row.get(6)?,
+                    package_boundary_witness: row.get(7)?,
+                    extraction_key: row.get(8)?,
+                    byte_count: row.get(9)?,
+                },
+            ))
+        })? {
+            let (path, source) = row?;
+            previous_sources.insert(path, source);
+        }
+        let mut current_paths = BTreeSet::new();
+        let mut affected_paths = BTreeSet::new();
+        let mut package_changed = false;
+        for source in &input.source_inputs {
+            let key = ExtractionKey::from_snapshot_input(input, source)?;
+            let path = key.relative_path.clone();
+            current_paths.insert(path.clone());
+            let changed = previous_sources.get(&path).is_none_or(|old| {
+                old.identity_id != source.identity_id
+                    || old.language != source.language
+                    || old.content_witness != source.content_witness
+                    || old.context_witness != source.context_witness
+                    || old.extractor_version != source.extractor_version
+                    || old.config_witness != source.config_witness
+                    || old.package_boundary_witness != source.package_boundary_witness
+                    || old.extraction_key != key.digest()
+                    || old.byte_count != i64::try_from(source.facts_json.len()).unwrap_or(i64::MAX)
+            });
+            if changed {
+                affected_paths.insert(path);
+            }
+            if let Some(old) = previous_sources.get(&key.relative_path) {
+                package_changed |= old.context_witness != source.context_witness
+                    || old.package_boundary_witness != source.package_boundary_witness;
+            }
+        }
+        affected_paths.extend(
+            previous_sources
+                .keys()
+                .filter(|path| !current_paths.contains(*path))
+                .cloned(),
+        );
+        let global_invalidator = previous_snapshot.project_id != input.project_id
+            || previous_snapshot.registry_content_witness != input.registry_content_witness
+            || previous_snapshot.observation_content_witness != input.observation_content_witness
+            || previous_snapshot.extractor_config_witness != input.extractor_config_witness
+            || self
+                .connection
+                .query_row(
+                    "SELECT value FROM cache_meta WHERE key = 'extractor_registry_witness' AND value_kind = 'witness'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .as_deref()
+                != Some(input.extractor_registry_witness.as_str());
+        if global_invalidator || package_changed {
+            return Ok(RefreshScope {
+                full: true,
+                affected_paths,
+                compacted_lineage,
+                ..RefreshScope::default()
+            });
+        }
+        if affected_paths.is_empty()
+            && previous_snapshot.scaffold_content_witness != input.scaffold_content_witness
+        {
+            return Ok(RefreshScope {
+                full: true,
+                compacted_lineage,
+                ..RefreshScope::default()
+            });
+        }
+        let current_element_ids = input
+            .scaffold_records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Element(element) => {
+                    let path = element.semantic_locator.as_ref().and_then(|locator| {
+                        (!locator.repo_relative_path.is_empty())
+                            .then_some(locator.repo_relative_path.as_str())
+                    });
+                    path.filter(|path| affected_paths.contains(*path))
+                        .map(|_| element.common.id.clone())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let mut prior_element_ids = BTreeSet::new();
+        for path in &affected_paths {
+            let mut statement = self.connection.prepare(
+                "SELECT element_id FROM visible_elements WHERE snapshot_id = ?1 AND path = ?2",
+            )?;
+            for row in statement.query_map(params![previous_snapshot.snapshot_id, path], |row| {
+                row.get::<_, String>(0)
+            })? {
+                prior_element_ids.insert(row?);
+            }
+        }
+        let mut affected_element_ids = current_element_ids.clone();
+        affected_element_ids.extend(prior_element_ids.iter().cloned());
+        let element_set_changed = current_element_ids != prior_element_ids;
+        Ok(RefreshScope {
+            full: element_set_changed,
+            affected_paths,
+            affected_element_ids,
+            compacted_lineage,
         })
     }
 
@@ -1931,9 +2099,20 @@ impl StructuralCache {
         .then_some(snapshot))
     }
 
-    fn extraction_miss_count(&self, input: &SnapshotInput) -> Result<u64, CacheError> {
+    fn extraction_miss_count(
+        &self,
+        input: &SnapshotInput,
+        scope: &RefreshScope,
+    ) -> Result<u64, CacheError> {
         let mut misses = 0_u64;
         for source in &input.source_inputs {
+            if !scope.full
+                && !scope.compacted_lineage
+                && let Ok(path) = normalize_relative_path(&source.relative_path)
+                && !scope.affected_paths.contains(&path)
+            {
+                continue;
+            }
             let key = ExtractionKey::from_snapshot_input(input, source)?;
             if self.lookup_extraction(&key)?.is_none() {
                 misses += 1;
@@ -1943,7 +2122,11 @@ impl StructuralCache {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn snapshot_rows(&self, snapshot_id: &str) -> Result<ExistingSnapshotRows, CacheError> {
+    fn snapshot_rows(
+        &self,
+        snapshot_id: &str,
+        scope: &RefreshScope,
+    ) -> Result<ExistingSnapshotRows, CacheError> {
         let extractor_registry_witness = self
             .connection
             .query_row(
@@ -2000,61 +2183,118 @@ impl StructuralCache {
                 },
             );
         }
-        let mut statement = self.connection.prepare(
-            "SELECT element_id, record_content_witness FROM visible_elements WHERE snapshot_id = ?1",
-        )?;
-        for row in statement.query_map(params![snapshot_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (id, witness) = row?;
-            rows.elements.insert(id, witness);
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT relationship_id, record_content_witness FROM visible_relationships WHERE snapshot_id = ?1",
-        )?;
-        for row in statement.query_map(params![snapshot_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (id, witness) = row?;
-            rows.relationships.insert(id, witness);
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT locator, locator_kind, element_id FROM visible_locators WHERE snapshot_id = ?1",
-        )?;
-        for row in statement.query_map(params![snapshot_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
-            rows.locators.insert(row?);
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT path, path_kind, element_id FROM visible_paths WHERE snapshot_id = ?1",
-        )?;
-        for row in statement.query_map(params![snapshot_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
-            rows.paths.insert(row?);
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT direction, source_id, target_id, relationship_id, ordinal FROM visible_adjacency WHERE snapshot_id = ?1",
-        )?;
-        for row in statement.query_map(params![snapshot_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })? {
-            rows.adjacency.insert(row?);
+        let element_filter = if scope.full {
+            None
+        } else {
+            Some(scope.affected_element_ids.iter().collect::<Vec<_>>())
+        };
+        if scope.full {
+            let mut statement = self.connection.prepare(
+                "SELECT element_id, record_content_witness FROM visible_elements WHERE snapshot_id = ?1",
+            )?;
+            for row in statement.query_map(params![snapshot_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (id, witness) = row?;
+                rows.elements.insert(id, witness);
+            }
+            let mut statement = self.connection.prepare(
+                "SELECT relationship_id, record_content_witness FROM visible_relationships WHERE snapshot_id = ?1",
+            )?;
+            for row in statement.query_map(params![snapshot_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (id, witness) = row?;
+                rows.relationships.insert(id, witness);
+            }
+            let mut statement = self.connection.prepare(
+                "SELECT locator, locator_kind, element_id FROM visible_locators WHERE snapshot_id = ?1",
+            )?;
+            for row in statement.query_map(params![snapshot_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })? {
+                rows.locators.insert(row?);
+            }
+            let mut statement = self.connection.prepare(
+                "SELECT path, path_kind, element_id FROM visible_paths WHERE snapshot_id = ?1",
+            )?;
+            for row in statement.query_map(params![snapshot_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })? {
+                rows.paths.insert(row?);
+            }
+            let mut statement = self.connection.prepare(
+                "SELECT direction, source_id, target_id, relationship_id, ordinal FROM visible_adjacency WHERE snapshot_id = ?1",
+            )?;
+            for row in statement.query_map(params![snapshot_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })? {
+                rows.adjacency.insert(row?);
+            }
+        } else {
+            for element_id in element_filter.unwrap_or_default() {
+                let witness: Option<String> = self.connection.query_row(
+                    "SELECT record_content_witness FROM visible_elements WHERE snapshot_id = ?1 AND element_id = ?2",
+                    params![snapshot_id, element_id], |row| row.get(0)).optional()?;
+                if let Some(witness) = witness {
+                    rows.elements.insert(element_id.clone(), witness);
+                }
+                let mut statement = self.connection.prepare(
+                    "SELECT locator, locator_kind, element_id FROM visible_locators WHERE snapshot_id = ?1 AND element_id = ?2",
+                )?;
+                for row in statement.query_map(params![snapshot_id, element_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })? {
+                    rows.locators.insert(row?);
+                }
+                let mut statement = self.connection.prepare(
+                    "SELECT path, path_kind, element_id FROM visible_paths WHERE snapshot_id = ?1 AND element_id = ?2",
+                )?;
+                for row in statement.query_map(params![snapshot_id, element_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })? {
+                    rows.paths.insert(row?);
+                }
+            }
+            for element_id in &scope.affected_element_ids {
+                let mut statement = self.connection.prepare(
+                    "SELECT relationship_id, record_content_witness FROM visible_relationships WHERE snapshot_id = ?1 AND (source_id = ?2 OR target_id = ?2)",
+                )?;
+                for row in statement.query_map(params![snapshot_id, element_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })? {
+                    let (id, witness) = row?;
+                    rows.relationships.insert(id, witness);
+                }
+                let mut statement = self.connection.prepare(
+                    "SELECT direction, source_id, target_id, relationship_id, ordinal FROM visible_adjacency WHERE snapshot_id = ?1 AND (source_id = ?2 OR target_id = ?2)",
+                )?;
+                for row in statement.query_map(params![snapshot_id, element_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })? {
+                    rows.adjacency.insert(row?);
+                }
+            }
         }
         Ok(rows)
     }
@@ -2289,6 +2529,18 @@ struct PreparedSnapshot {
     source_languages: BTreeSet<String>,
     invalidation_scope: InvalidationScope,
     global_relationship_resolution: bool,
+    compacted_lineage: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RefreshScope {
+    /// A full scope is required when an input can change resolution globally.
+    full: bool,
+    /// Source paths whose extraction output may have changed.
+    affected_paths: BTreeSet<String>,
+    /// Element IDs whose indexed rows and incident relationships may change.
+    affected_element_ids: BTreeSet<String>,
+    compacted_lineage: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2387,8 +2639,10 @@ impl PreparedSnapshot {
         previous_snapshot: Option<&SnapshotSummary>,
         parent_snapshot_id: Option<&str>,
         previous_rows: Option<&ExistingSnapshotRows>,
+        scope: &RefreshScope,
     ) -> Result<Self, CacheError> {
         validate_input(input)?;
+        let full_rows = scope.full || scope.compacted_lineage || previous_rows.is_none();
         let parent_ids = input
             .scaffold_records
             .iter()
@@ -2407,6 +2661,7 @@ impl PreparedSnapshot {
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
+        let element_count = element_ids.len();
 
         let mut element_rows = Vec::new();
         let mut locator_rows = Vec::new();
@@ -2416,8 +2671,12 @@ impl PreparedSnapshot {
             let Record::Element(element) = record else {
                 continue;
             };
-            let record_json =
-                serde_json::to_vec(record).map_err(|error| invalid(error.to_string()))?;
+            let include_row = full_rows || scope.affected_element_ids.contains(&element.common.id);
+            let record_json = include_row
+                .then(|| serde_json::to_vec(record))
+                .transpose()
+                .map_err(|error| invalid(error.to_string()))?
+                .unwrap_or_default();
             let kind = enum_string(&element.kind)?;
             let locator = element
                 .semantic_locator
@@ -2439,32 +2698,34 @@ impl PreparedSnapshot {
                     element.common.id
                 )));
             }
-            element_rows.push(ElementRow {
-                id: element.common.id.clone(),
-                kind: kind.clone(),
-                name: element.name.clone(),
-                parent_id: parent_ids.get(&element.common.id).cloned(),
-                locator: locator.clone(),
-                path: path.clone(),
-                record_witness: element_row_witness(
-                    &element.common.id,
-                    &kind,
-                    &element.name,
-                    parent_ids.get(&element.common.id).map(String::as_str),
-                    &locator,
-                    path.as_deref(),
-                    &record_json,
-                ),
-                record_json,
-            });
-            if !locator.is_empty() {
+            if include_row {
+                element_rows.push(ElementRow {
+                    id: element.common.id.clone(),
+                    kind: kind.clone(),
+                    name: element.name.clone(),
+                    parent_id: parent_ids.get(&element.common.id).cloned(),
+                    locator: locator.clone(),
+                    path: path.clone(),
+                    record_witness: element_row_witness(
+                        &element.common.id,
+                        &kind,
+                        &element.name,
+                        parent_ids.get(&element.common.id).map(String::as_str),
+                        &locator,
+                        path.as_deref(),
+                        &record_json,
+                    ),
+                    record_json,
+                });
+            }
+            if include_row && !locator.is_empty() {
                 locator_rows.push(LocatorRow {
                     locator,
                     locator_kind: kind,
                     element_id: element.common.id.clone(),
                 });
             }
-            if let Some(path) = path {
+            if include_row && let Some(path) = path {
                 let path_kind = if element
                     .semantic_locator
                     .as_ref()
@@ -2522,13 +2783,35 @@ impl PreparedSnapshot {
                 )),
                 _ => None,
             })
+            .filter(|(_, _, source_id, target_id, _, _)| {
+                full_rows
+                    || scope.affected_element_ids.contains(source_id)
+                    || scope.affected_element_ids.contains(target_id)
+            })
             .collect::<Vec<_>>();
+        let mut all_relationship_ids = input
+            .scaffold_records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Containment(value) => Some(value.common.id.clone()),
+                Record::Dependency(value) => Some(value.common.id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        all_relationship_ids.sort();
+        let relationship_ordinals = all_relationship_ids
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, id)| {
+                i64::try_from(ordinal)
+                    .map(|ordinal| (id, ordinal))
+                    .map_err(|_| invalid("relationship ordinal overflow"))
+            })
+            .collect::<Result<BTreeMap<_, _>, CacheError>>()?;
         relationship_records.sort_by(|left, right| left.0.cmp(&right.0));
         let mut relationship_rows = Vec::new();
         let mut adjacency_rows = Vec::new();
-        for (ordinal, (id, record_type, source_id, target_id, type_name, record)) in
-            relationship_records.into_iter().enumerate()
-        {
+        for (id, record_type, source_id, target_id, type_name, record) in relationship_records {
             let relationship_type = match (record_type, type_name?) {
                 (RecordType::Containment | RecordType::Dependency, Some(type_name)) => type_name,
                 (RecordType::Containment, None) => "containment".into(),
@@ -2541,8 +2824,9 @@ impl PreparedSnapshot {
                 serde_json::to_vec(record).map_err(|error| invalid(error.to_string()))?;
             let source_resolved = element_ids.contains(&source_id);
             let target_resolved = element_ids.contains(&target_id);
-            let ordinal =
-                i64::try_from(ordinal).map_err(|_| invalid("relationship ordinal overflow"))?;
+            let ordinal = *relationship_ordinals
+                .get(&id)
+                .ok_or_else(|| invalid("relationship ordinal is missing"))?;
             let record_witness = relationship_row_witness(
                 &id,
                 &relationship_type,
@@ -2582,9 +2866,27 @@ impl PreparedSnapshot {
             }
         }
 
+        let source_paths = input
+            .source_inputs
+            .iter()
+            .map(|source| normalize_relative_path(&source.relative_path))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let current_source_keys = input
+            .source_inputs
+            .iter()
+            .map(|source| {
+                ExtractionKey::from_snapshot_input(input, source)
+                    .map(|key| (key.relative_path.clone(), key.digest()))
+            })
+            .collect::<Result<BTreeMap<_, _>, CacheError>>()?;
         let mut source_rows = input
             .source_inputs
             .iter()
+            .filter(|source| {
+                full_rows
+                    || normalize_relative_path(&source.relative_path)
+                        .is_ok_and(|path| scope.affected_paths.contains(&path))
+            })
             .cloned()
             .map(|source| -> Result<SourceRow, CacheError> {
                 let key = ExtractionKey::from_snapshot_input(input, &source)?;
@@ -2605,8 +2907,7 @@ impl PreparedSnapshot {
             .collect::<Result<Vec<_>, CacheError>>()?;
         source_rows.sort_by(|left, right| left.input.relative_path.cmp(&right.input.relative_path));
 
-        let content_witness =
-            content_witness(input, &source_rows, &element_rows, &relationship_rows);
+        let content_witness = snapshot_content_witness(input);
         let snapshot_id = format!(
             "snapshot:{}",
             digest(
@@ -2635,25 +2936,28 @@ impl PreparedSnapshot {
             observation_content_witness: input.observation_content_witness.clone(),
             extractor_config_witness: input.extractor_config_witness.clone(),
             content_witness,
-            element_count: element_rows.len() as u64,
-            relationship_count: relationship_rows.len() as u64,
-            source_input_count: source_rows.len() as u64,
+            element_count: element_count as u64,
+            relationship_count: relationship_ordinals.len() as u64,
+            source_input_count: source_paths.len() as u64,
         };
-        let source_languages = source_rows
+        let source_languages = input
+            .source_inputs
             .iter()
-            .map(|row| row.input.language.clone())
+            .map(|source| source.language.clone())
             .collect::<BTreeSet<_>>();
-        let global_relationship_resolution = previous_rows.is_some_and(|previous| {
-            previous.elements.keys().collect::<BTreeSet<_>>() != element_ids.iter().collect()
-                || previous_snapshot.is_some_and(|snapshot| {
-                    snapshot.project_id != input.project_id
-                        || snapshot.registry_content_witness != input.registry_content_witness
-                        || snapshot.observation_content_witness != input.observation_content_witness
-                        || snapshot.extractor_config_witness != input.extractor_config_witness
-                        || previous.extractor_registry_witness.as_deref()
-                            != Some(input.extractor_registry_witness.as_str())
-                })
-        });
+        let global_relationship_resolution = scope.full
+            && previous_rows.is_some_and(|previous| {
+                previous.elements.keys().collect::<BTreeSet<_>>() != element_ids.iter().collect()
+                    || previous_snapshot.is_some_and(|snapshot| {
+                        snapshot.project_id != input.project_id
+                            || snapshot.registry_content_witness != input.registry_content_witness
+                            || snapshot.observation_content_witness
+                                != input.observation_content_witness
+                            || snapshot.extractor_config_witness != input.extractor_config_witness
+                            || previous.extractor_registry_witness.as_deref()
+                                != Some(input.extractor_registry_witness.as_str())
+                    })
+            });
         let (
             source_rows,
             element_rows,
@@ -2674,10 +2978,16 @@ impl PreparedSnapshot {
             path_rows,
             adjacency_rows,
             global_relationship_resolution,
+            current_source_keys,
+            element_ids.clone(),
+            relationship_ordinals.keys().cloned().collect(),
+            scope.compacted_lineage,
         );
         Ok(Self {
             summary,
-            parent_snapshot_id: parent_snapshot_id.map(str::to_owned),
+            parent_snapshot_id: (!scope.compacted_lineage)
+                .then(|| parent_snapshot_id.map(str::to_owned))
+                .flatten(),
             extractor_registry_witness: input.extractor_registry_witness.clone(),
             source_rows,
             element_rows,
@@ -2689,6 +2999,7 @@ impl PreparedSnapshot {
             source_languages,
             invalidation_scope,
             global_relationship_resolution,
+            compacted_lineage: scope.compacted_lineage,
         })
     }
 }
@@ -2709,6 +3020,10 @@ fn delta_rows(
     path_rows: Vec<PathRow>,
     adjacency_rows: Vec<AdjacencyRow>,
     global_relationship_resolution: bool,
+    current_source_keys: BTreeMap<String, String>,
+    current_element_keys: BTreeSet<String>,
+    current_relationship_keys: BTreeSet<String>,
+    compacted_lineage: bool,
 ) -> (
     Vec<SourceRow>,
     Vec<ElementRow>,
@@ -2732,10 +3047,24 @@ fn delta_rows(
         );
     };
 
-    let new_source_keys = source_rows
-        .iter()
-        .map(|row| (row.input.relative_path.clone(), row.extraction_key.clone()))
-        .collect::<BTreeMap<_, _>>();
+    if compacted_lineage {
+        return (
+            source_rows,
+            element_rows,
+            relationship_rows,
+            locator_rows,
+            path_rows,
+            adjacency_rows,
+            Vec::new(),
+            if global_relationship_resolution {
+                InvalidationScope::Snapshot
+            } else {
+                InvalidationScope::File
+            },
+        );
+    }
+
+    let new_source_keys = current_source_keys;
     let changed_source_rows = source_rows
         .into_iter()
         .filter(|row| {
@@ -2750,19 +3079,13 @@ fn delta_rows(
         })
         .collect::<Vec<_>>();
 
-    let new_element_keys = element_rows
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<BTreeSet<_>>();
+    let new_element_keys = current_element_keys;
     let changed_element_rows = element_rows
         .into_iter()
         .filter(|row| previous.elements.get(&row.id) != Some(&row.record_witness))
         .collect::<Vec<_>>();
 
-    let new_relationship_keys = relationship_rows
-        .iter()
-        .map(|row| row.id.clone())
-        .collect::<BTreeSet<_>>();
+    let new_relationship_keys = current_relationship_keys;
     let staged_relationship_rows = relationship_rows
         .into_iter()
         .filter(|row| {
@@ -3133,6 +3456,12 @@ fn insert_snapshot(
         "INSERT INTO selected_snapshot (slot, snapshot_id, content_witness) VALUES (1, ?1, ?2)",
         params![snapshot.snapshot_id, snapshot.content_witness],
     )?;
+    if prepared.compacted_lineage {
+        transaction.execute(
+            "DELETE FROM snapshots WHERE snapshot_id NOT IN (WITH RECURSIVE retained(snapshot_id) AS (SELECT snapshot_id FROM selected_snapshot WHERE slot = 1 UNION ALL SELECT parent.parent_snapshot_id FROM snapshots AS parent JOIN retained ON parent.snapshot_id = retained.snapshot_id WHERE parent.parent_snapshot_id IS NOT NULL) SELECT snapshot_id FROM retained)",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -3322,33 +3651,21 @@ fn validate_cached_facts(
     Ok(())
 }
 
-fn content_witness(
-    input: &SnapshotInput,
-    source_rows: &[SourceRow],
-    element_rows: &[ElementRow],
-    relationship_rows: &[RelationshipRow],
-) -> String {
-    let mut parts = vec![
-        input.project_id.as_bytes(),
-        input.source_content_witness.as_bytes(),
-        input.registry_content_witness.as_bytes(),
-        input.scaffold_content_witness.as_bytes(),
-        input.observation_content_witness.as_bytes(),
-    ];
-    for row in source_rows {
-        parts.extend([
-            row.input.relative_path.as_bytes(),
-            row.extraction_key.as_bytes(),
-            row.facts_witness.as_bytes(),
-        ]);
-    }
-    for row in element_rows {
-        parts.extend([row.id.as_bytes(), row.record_json.as_slice()]);
-    }
-    for row in relationship_rows {
-        parts.extend([row.id.as_bytes(), row.record_json.as_slice()]);
-    }
-    digest(b"elements.structural-cache/content/1\0", &parts)
+fn snapshot_content_witness(input: &SnapshotInput) -> String {
+    digest(
+        b"elements.structural-cache/content/2\0",
+        &[
+            input.project_id.as_bytes(),
+            input.source_content_witness.as_bytes(),
+            input.registry_content_witness.as_bytes(),
+            input.scaffold_content_witness.as_bytes(),
+            input.observation_content_witness.as_bytes(),
+            input.extractor_registry_witness.as_bytes(),
+            input.extractor_config_witness.as_bytes(),
+            input.scaffold_schema_version.as_bytes(),
+            input.observation_schema_version.as_bytes(),
+        ],
+    )
 }
 
 fn load_snapshot(
