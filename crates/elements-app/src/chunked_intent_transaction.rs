@@ -359,6 +359,7 @@ pub fn validate_plan(plan: &ChunkedIntentDeltaPlan) -> Result<(), MachineError> 
             return Err(invalid(format!("invalid intent delta element: {issue}")));
         }
     }
+    validate_operation_tombstones(plan.operation, &plan.deltas)?;
     if !plan.proposed_manifest.validate().is_valid() {
         return Err(invalid("chunked intent delta proposed manifest is invalid"));
     }
@@ -422,6 +423,26 @@ fn validate_request(request: &ChunkedIntentDeltaRequest) -> Result<(), MachineEr
                 "chunked intent delta contains an invalid intent element",
             ));
         }
+    }
+    validate_operation_tombstones(request.operation, &request.deltas)?;
+    Ok(())
+}
+
+fn validate_operation_tombstones(
+    operation: ChunkedIntentMutationOperation,
+    deltas: &[ChunkedIntentElementDelta],
+) -> Result<(), MachineError> {
+    let must_be_tombstone = operation == ChunkedIntentMutationOperation::Withdraw;
+    if deltas
+        .iter()
+        .any(|delta| delta.element.tombstone != must_be_tombstone)
+    {
+        let expectation = if must_be_tombstone {
+            "withdraw deltas must be tombstones"
+        } else {
+            "bootstrap, add, and replace deltas must not be tombstones"
+        };
+        return Err(invalid(expectation));
     }
     Ok(())
 }
@@ -946,15 +967,22 @@ fn validate_candidate(
             remediation: "review root binding or retain the roots intentionally".into(),
         });
     }
-    let delta_versions = deltas
-        .iter()
-        .map(|delta| {
-            (
+    let mut versions_by_identity = BTreeMap::<String, BTreeSet<_>>::new();
+    for entry in base {
+        versions_by_identity
+            .entry(entry.stable_id.to_string())
+            .or_default()
+            .insert((entry.revision_id.clone(), entry.content_witness.clone()));
+    }
+    for delta in deltas {
+        versions_by_identity
+            .entry(delta.element.intent_element_id.to_string())
+            .or_default()
+            .insert((
                 delta.element.revision_id.clone(),
                 delta.element.content_witness.clone(),
-            )
-        })
-        .collect::<BTreeSet<_>>();
+            ));
+    }
     for correspondence in correspondences {
         if let Some(issue) = elements_schema::validate_v8_planned_correspondence(correspondence)
             .issues
@@ -979,11 +1007,12 @@ fn validate_candidate(
             ..
         } = &correspondence.intent_version
         {
-            let retained = base.iter().any(|entry| {
-                entry.revision_id == *revision_id && entry.content_witness.as_ref() == Some(witness)
-            });
-            let added = delta_versions.contains(&(revision_id.clone(), Some(witness.clone())));
-            if !retained && !added {
+            let matches_identity = versions_by_identity
+                .get(correspondence.intent_element_id.as_str())
+                .is_some_and(|versions| {
+                    versions.contains(&(revision_id.clone(), Some(witness.clone())))
+                });
+            if !matches_identity {
                 findings.push(finding("correspondence.pinned_revision_mismatch", "pinned correspondence revision or witness is absent from the proposed snapshot", &correspondence.intent_element_id.to_string(), manifest));
             }
         }
@@ -1219,6 +1248,119 @@ mod tests {
             metadata: None,
             deltas,
             correspondences: Vec::new(),
+        }
+    }
+
+    fn pinned_correspondence(
+        intent_element_id: &str,
+        revision_id: &V6Identity,
+        witness: &ContentWitness,
+    ) -> V8PlannedCorrespondence {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "elements.planned-correspondence/2.0",
+            "record_type": "planned_correspondence",
+            "planned_correspondence_id": "planned:transaction-test",
+            "intent_element_id": intent_element_id,
+            "intent_version": {
+                "mode": "pinned",
+                "revision_id": revision_id,
+                "witness": witness,
+            },
+            "applicability": {"project_id": "project:test"},
+            "match": {
+                "element_kind": "kind:service",
+                "cardinality": "any"
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pinned_correspondence_binds_revision_and_witness_to_its_identity() {
+        let cases = [
+            ("same_batch_matching", false, "intent:other", true),
+            ("same_batch_foreign", false, "intent:a", false),
+            ("retained_matching", true, "intent:other", true),
+            ("retained_foreign", true, "intent:a", false),
+        ];
+        for (case, retain_foreign, correspondence_identity, expected_valid) in cases {
+            let (_root, store) = initial_store();
+            let foreign = element("intent:other", "revision:other", "2026-08-31T00:01:00Z");
+            if retain_foreign {
+                let seed = request(
+                    ChunkedIntentMutationOperation::Add,
+                    "manifest:seed-other",
+                    "snapshot:seed-other",
+                    vec![ChunkedIntentElementDelta {
+                        element: foreign.clone(),
+                        expected_revision_id: None,
+                        expected_content_witness: None,
+                    }],
+                );
+                let seed_plan = plan_delta(&store, &seed).unwrap();
+                apply_delta(&store, &seed_plan, id("actor:test"), id("time:seed-other")).unwrap();
+            }
+            let delta_element = if retain_foreign {
+                element("intent:new", "revision:new", "2026-08-31T00:02:00Z")
+            } else {
+                foreign.clone()
+            };
+            let mut request = request(
+                ChunkedIntentMutationOperation::Add,
+                &format!("manifest:{case}"),
+                &format!("snapshot:{case}"),
+                vec![ChunkedIntentElementDelta {
+                    element: delta_element,
+                    expected_revision_id: None,
+                    expected_content_witness: None,
+                }],
+            );
+            request.correspondences.push(pinned_correspondence(
+                correspondence_identity,
+                &foreign.revision_id,
+                foreign.content_witness.as_ref().unwrap(),
+            ));
+            let result = plan_delta(&store, &request);
+            assert_eq!(result.is_ok(), expected_valid, "case {case}");
+            if !expected_valid {
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    ErrorKind::InvalidInput,
+                    "case {case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mutation_operations_enforce_tombstone_semantics() {
+        let cases = [
+            (ChunkedIntentMutationOperation::Bootstrap, true),
+            (ChunkedIntentMutationOperation::Add, true),
+            (ChunkedIntentMutationOperation::Replace, true),
+            (ChunkedIntentMutationOperation::Withdraw, false),
+        ];
+        for (operation, tombstone) in cases {
+            let mut value = element("intent:test", "revision:test", "2026-08-31T00:01:00Z");
+            value.tombstone = tombstone;
+            if tombstone {
+                value.content = serde_json::Value::Null;
+            }
+            let request = request(
+                operation,
+                "manifest:operation-test",
+                "snapshot:operation-test",
+                vec![ChunkedIntentElementDelta {
+                    element: value,
+                    expected_revision_id: None,
+                    expected_content_witness: None,
+                }],
+            );
+            assert_eq!(
+                validate_request(&request).unwrap_err().kind,
+                ErrorKind::InvalidInput,
+                "operation {operation:?}"
+            );
         }
     }
 
