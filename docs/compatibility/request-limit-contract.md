@@ -23,6 +23,14 @@ profile and the frame. A direct CLI file and stdin have no outer frame, so the
 operation limit is their first body bound. Flag-only commands have no JSON body;
 their numeric flags retain their operation-specific item/output bounds.
 
+For session operation requests, `observed_bytes` is the byte length of the
+canonical `serde_json` re-encoding of the decoded `params` value. The server
+counts serializer output directly without retaining a second complete buffer.
+Consequently, source whitespace and object-member order do not affect the
+measurement, and the count does not include the surrounding JSON-RPC envelope
+or `Content-Length` headers. The outer frame limit still measures the complete
+wire payload.
+
 File and stdin inputs are mutually exclusive where the command accepts both.
 Relative file paths are resolved from the command working directory. A file
 reader must reject an oversized regular file before allocation when metadata

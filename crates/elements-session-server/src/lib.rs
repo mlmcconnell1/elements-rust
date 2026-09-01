@@ -306,6 +306,37 @@ pub fn write_frame<W: Write>(writer: &mut W, message: &Message) -> io::Result<()
     writer.flush()
 }
 
+/// A sink that counts serialized bytes without retaining the serialized data.
+struct CountingSink {
+    bytes: usize,
+}
+
+impl Write for CountingSink {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(buffer.len())
+            .ok_or_else(|| io::Error::other("serialized JSON size overflow"))?;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Count the canonical JSON re-encoding of decoded session parameters.
+///
+/// The count is deliberately taken from `serde_json`'s serializer rather than
+/// from the request's source bytes. Whitespace and object-member spelling in
+/// the incoming frame therefore do not affect the limit; the measured value
+/// is the canonical `Value` representation the handler would consume.
+fn canonical_session_params_size(params: &Value) -> io::Result<usize> {
+    let mut sink = CountingSink { bytes: 0 };
+    serde_json::to_writer(&mut sink, params).map_err(io::Error::other)?;
+    Ok(sink.bytes)
+}
+
 fn enforce_session_operation_input_bound(message: &Message, method_name: &str) -> io::Result<()> {
     let Some(operation) = session_operation(method_name) else {
         return Ok(());
@@ -313,7 +344,7 @@ fn enforce_session_operation_input_bound(message: &Message, method_name: &str) -
     let Some(params) = message.params.as_ref() else {
         return Ok(());
     };
-    let observed_bytes = serde_json::to_vec(params).map_err(io::Error::other)?.len();
+    let observed_bytes = canonical_session_params_size(params)?;
     let maximum_bytes = operation.bounds.maximum_input_bytes;
     if observed_bytes <= maximum_bytes {
         return Ok(());
@@ -6458,6 +6489,17 @@ mod tests {
             .find(|message| message.id == Some(RequestId::Number(3)))
             .unwrap();
         assert!(shutdown.error.is_none());
+    }
+
+    #[test]
+    fn session_params_limit_counts_canonical_reencoding() {
+        let params: Value = serde_json::from_str(r#"{ "z": 1, "a": 2 }"#).unwrap();
+        let canonical = serde_json::to_vec(&params).unwrap();
+        assert_eq!(
+            canonical_session_params_size(&params).unwrap(),
+            canonical.len()
+        );
+        assert_eq!(canonical, br#"{"a":2,"z":1}"#);
     }
 
     #[test]
