@@ -394,6 +394,7 @@ impl BulkUpload {
         // Ordinals belong to the input stream, not to the number of chunks
         // currently persisted. This is what lets an exact retry replay the
         // persisted prefix without appending a duplicate copy after it.
+        let staged_prefix_len = self.state.chunks.len() as u64;
         let mut ordinal = 0_u64;
         loop {
             let count = reader
@@ -413,7 +414,9 @@ impl BulkUpload {
                             > self.state.request.limits.max_chunk_bytes
                     {
                         self.append_chunk(ordinal, &chunk)?;
-                        ordinal += 1;
+                        ordinal = ordinal
+                            .checked_add(1)
+                            .ok_or_else(|| quota("bulk ingest chunk ordinal overflow"))?;
                         chunk.clear();
                     }
                     chunk.extend_from_slice(&line);
@@ -426,6 +429,14 @@ impl BulkUpload {
         }
         if !chunk.is_empty() {
             self.append_chunk(ordinal, &chunk)?;
+            ordinal = ordinal
+                .checked_add(1)
+                .ok_or_else(|| quota("bulk ingest chunk ordinal overflow"))?;
+        }
+        if ordinal < staged_prefix_len {
+            return Err(conflict(
+                "bulk ingest replay ended before all staged chunks were matched",
+            ));
         }
         Ok(())
     }
@@ -1143,6 +1154,35 @@ partial"#,
         let error = divergent.ingest(Cursor::new(divergent_input)).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Conflict);
         assert_eq!(divergent.chunks().len(), 1);
+    }
+
+    #[test]
+    fn truncated_or_empty_replay_cannot_leave_an_unmatched_staged_suffix() {
+        let directory = tempdir().unwrap();
+        let store = BulkArtifactStore::open(directory.path()).unwrap();
+        let mut upload = store.begin_upload(request()).unwrap();
+        let input = br#"{"id":1}
+{"id":2}
+{"id":3}
+{"id":4}
+"#;
+        upload.ingest(Cursor::new(input)).unwrap();
+        assert_eq!(upload.chunks().len(), 2);
+
+        let first_chunk = br#"{"id":1}
+{"id":2}
+{"id":3}
+"#;
+        let error = upload.ingest(Cursor::new(first_chunk)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(upload.chunks().len(), 2);
+
+        let error = upload.ingest(Cursor::new([])).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(upload.chunks().len(), 2);
+
+        upload.ingest(Cursor::new(input)).unwrap();
+        assert_eq!(upload.chunks().len(), 2);
     }
 
     #[test]
