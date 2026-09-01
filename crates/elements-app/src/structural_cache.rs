@@ -986,8 +986,8 @@ impl StructuralCache {
     /// Whether this schema persists every global decoration required by the
     /// canonical impact response (top-hotspot membership and SCC identities).
     ///
-    /// Schema 4 stores adjacency but not those precomputed global projections,
-    /// so a cache-first impact route must conservatively fall back.
+    /// A cache-first impact route is available only when the selected snapshot
+    /// has a witness-validated impact projection.
     #[must_use]
     pub fn supports_complete_impact_projection(&self) -> bool {
         self.global_projection("impact").ok().flatten().is_some()
