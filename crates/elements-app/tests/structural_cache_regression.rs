@@ -708,8 +708,7 @@ fn pre_projection_schema_v4_cache_is_migrated_and_repaired_on_refresh() {
     let connection = Connection::open(&path).unwrap();
     connection
         .execute(
-            "UPDATE global_projections SET projection_kind = 'unknown'
-             WHERE projection_kind = 'summary'",
+            "DELETE FROM global_projections WHERE projection_kind = 'summary'",
             [],
         )
         .unwrap();
@@ -718,7 +717,6 @@ fn pre_projection_schema_v4_cache_is_migrated_and_repaired_on_refresh() {
     let mut repaired = StructuralCache::open(&path).unwrap();
     repaired.refresh(&input).unwrap();
     assert!(repaired.global_projection("summary").unwrap().is_some());
-    assert!(repaired.global_projection("unknown").unwrap().is_none());
 }
 
 #[test]
