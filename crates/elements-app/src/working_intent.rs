@@ -635,6 +635,7 @@ mod tests {
             parent_id: None,
             explicit_root: false,
             kind: id("file"),
+            observed_kind: None,
             name: Some("service".into()),
             repo_relative_path: Some(id(path)),
             language: Some(id("python")),

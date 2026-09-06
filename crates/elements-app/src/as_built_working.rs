@@ -284,6 +284,7 @@ pub fn plan_from_observations(
             parent_id,
             explicit_root: observed.element_kind.as_str() == "codebase",
             kind: observed.element_kind.clone(),
+            observed_kind: None,
             name: observed.name.clone(),
             repo_relative_path: path.clone(),
             language: language.clone(),

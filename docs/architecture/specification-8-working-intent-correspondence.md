@@ -102,6 +102,33 @@ and advisory guidance.
 An intent element MAY exist without an accepted revision, an observed source
 counterpart, or a persisted authority record.
 
+The native `kind` field describes the architectural classification. An author
+MAY set the optional `observed_kind` identity to constrain the kind of its
+direct observed counterpart independently. For example:
+
+```json
+{"kind":"semantic/package","observed_kind":"package","repo_relative_path":"internal/apply","language":"go"}
+```
+
+This is a fragment of an intent element, not a complete import record. Native
+correspondence generation MUST use `observed_kind` when supplied and otherwise
+use `kind` unchanged. Neither kind is a namespace alias: implementations MUST
+NOT infer an observed kind by removing `semantic/` or by interpreting prose.
+Path, language, and selector constraints remain conjunctive with the selected
+observed kind; an exact observed ID does not override these constraints.
+
+An architectural subsystem MAY explicitly target a `directory` or a `package`,
+and an application MAY explicitly target a `codebase`, when the author intends
+that counterpart. These are authoring decisions, not universal mappings.
+Generated node correspondences use cardinality `one`; an abstract grouping is
+not automatically a match to all its descendants or evidence of aggregate
+fulfillment. Working intent with no direct source counterpart remains valid.
+
+The observed-kind constraint is part of intent content. Editing it MUST affect
+the working view witness and MUST NOT alter an earlier pin or accepted version.
+The native schema manifest advertises `observed_kind` as an optional intent
+field so consumers can discover support before authoring it.
+
 ### 3.2 Working intent
 
 **Working intent** is the currently selected editable intent content. It MAY be
@@ -511,6 +538,21 @@ result.
 An implementation MAY include a derived Specification 7-compatible state such
 as `satisfied`, `missing`, or `indeterminate`. If provided, it MUST be labeled
 as a legacy projection and MUST NOT replace the Version 8 dimensions.
+
+### 8.8 Unmapped-kind diagnostic
+
+The native result MAY include a `diagnostics` array, bounded to one entry.
+When a generated correspondence uses an implicit `semantic/*` kind and no
+eligible observation has that exact kind, the resolver reports
+`correspondence.unmapped_semantic_kind` with the semantic kind and an authoring
+hint. This does not establish that the intended implementation is absent and
+MUST NOT change the finding, coverage, confidence, or lifecycle dimensions.
+
+Custom observed kinds that exactly equal the semantic kind remain supported.
+A path or language mismatch when the requested kind is present MUST NOT be
+reported as an unmapped-kind problem. Consumers can inspect the optional
+diagnostic while preserving `unknown` under incomplete observation and the
+normal absence finding under complete observation.
 
 ## 9. Structured transitions
 

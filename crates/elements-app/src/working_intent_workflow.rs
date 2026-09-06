@@ -1240,6 +1240,7 @@ mod tests {
             parent_id: None,
             explicit_root: false,
             kind: V6Identity::new("semantic/service").unwrap(),
+            observed_kind: None,
             name: Some("service".into()),
             repo_relative_path: Some(V6Identity::new("src/service.rs").unwrap()),
             language: Some(V6Identity::new("rust").unwrap()),
@@ -1687,6 +1688,165 @@ mod tests {
         assert_eq!(response.response.counts.total, 1);
         assert_eq!(response.response.results[0].finding, V8Finding::Unknown);
         assert_eq!(fs::read(elements).unwrap(), before);
+    }
+
+    fn scaffold_go_packages() -> (tempfile::TempDir, ApplicabilityContext, V6Identity) {
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("internal/apply")).unwrap();
+        fs::create_dir_all(root.path().join("other/apply")).unwrap();
+        fs::write(
+            root.path().join("internal/apply/apply.go"),
+            "package apply\n\nfunc Apply() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("other/apply/apply.go"),
+            "package apply\n\nfunc Apply() {}\n",
+        )
+        .unwrap();
+
+        let mut registry = elements_core::registry::Registry::new();
+        let scaffold = crate::scaffold::generate(
+            root.path(),
+            &crate::scaffold::ScaffoldOptions::default(),
+            &crate::scaffold::default_extractors(),
+            &mut registry,
+        )
+        .unwrap();
+        let elements = root
+            .path()
+            .join(crate::scaffold::DEFAULT_OBSERVATIONS_OUTPUT);
+        fs::create_dir_all(elements.parent().unwrap()).unwrap();
+        crate::scaffold::write_artifact(
+            &scaffold,
+            &root.path().join(crate::scaffold::DEFAULT_OUTPUT),
+        )
+        .unwrap();
+        fs::write(&elements, scaffold.to_semantic_jsonl().unwrap()).unwrap();
+        let project_id = scaffold
+            .semantic_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value) => Some(value.applicability.project_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let package_id = scaffold
+            .semantic_records
+            .iter()
+            .find_map(|record| match record {
+                V6Record::ObservedElement(value)
+                    if value.element_kind.as_str() == "package"
+                        && value
+                            .semantic_locator
+                            .as_ref()
+                            .is_some_and(|locator| locator.package_path == "internal/apply") =>
+                {
+                    Some(value.id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let applicability = ApplicabilityContext {
+            project_id,
+            ..serde_json::from_value(json!({"project_id": "project:test"})).unwrap()
+        };
+        (root, applicability, package_id)
+    }
+
+    #[test]
+    fn native_go_package_intent_resolves_persisted_scaffold_in_all_views() {
+        let (root, applicability, package_id) = scaffold_go_packages();
+        let mut intent = element();
+        intent.kind = V6Identity::new("package").unwrap();
+        intent.observed_kind = None;
+        intent.project_id = Some(applicability.project_id.clone());
+        intent.content_witness = None;
+        intent.repo_relative_path = Some(V6Identity::new("internal/apply").unwrap());
+        intent.language = Some(V6Identity::new("go").unwrap());
+        upsert(root.path(), intent.clone(), false).unwrap();
+        let observation = Some(WorkingIntentObservationSelector {
+            source: WorkingIntentObservationSource::RepositoryCurrent,
+        });
+        let single = resolve(
+            root.path(),
+            &WorkingIntentResolveRequest {
+                intent_element_id: intent.intent_element_id.clone(),
+                applicability: applicability.clone(),
+                observed: None,
+                observation,
+                options: V8ResolutionOptions::default(),
+                view: WorkingIntentViewRequest::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(single.result.finding, V8Finding::Matched);
+        assert_eq!(single.result.candidates[0].element_id, package_id);
+        assert_eq!(
+            single.result.candidates[0].repo_relative_path,
+            Some(V6Identity::new("internal/apply").unwrap())
+        );
+        assert_eq!(
+            single.result.intent_version_status,
+            elements_schema::IntentVersionStatus::WorkingUnpinned
+        );
+
+        let batch = resolve_batch(
+            root.path(),
+            &WorkingIntentBatchRequest {
+                applicability: applicability.clone(),
+                observed: None,
+                observation,
+                options: V8ResolutionOptions::default(),
+                page: V8BatchPageRequest::default(),
+                view: WorkingIntentViewRequest::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.response.results[0].finding, V8Finding::Matched);
+        assert_eq!(
+            batch.response.results[0].candidates[0].element_id,
+            package_id
+        );
+
+        let reconciliation = reconcile(
+            root.path(),
+            &WorkingIntentReconcileRequest {
+                applicability: applicability.clone(),
+                observed: None,
+                observation,
+                options: V8ResolutionOptions::default(),
+                page: V8BatchPageRequest::default(),
+                root_bindings: RootBindingInput::default(),
+                view: WorkingIntentViewRequest::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reconciliation.report.batch.results[0].finding,
+            V8Finding::Matched
+        );
+        assert_eq!(
+            reconciliation.report.batch.results[0].candidates[0].element_id,
+            package_id
+        );
+
+        intent.revision_id = V6Identity::new("revision:service:2").unwrap();
+        intent.repo_relative_path = Some(V6Identity::new("missing/apply").unwrap());
+        upsert(root.path(), intent, false).unwrap();
+        let wrong = resolve(
+            root.path(),
+            &WorkingIntentResolveRequest {
+                intent_element_id: V6Identity::new("intent:service").unwrap(),
+                applicability,
+                observed: None,
+                observation,
+                options: V8ResolutionOptions::default(),
+                view: WorkingIntentViewRequest::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(wrong.result.finding, V8Finding::Unknown);
     }
 
     #[test]

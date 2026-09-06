@@ -17,6 +17,34 @@ struct Scenario {
 }
 
 impl Scenario {
+    fn go(name: &str, files: &[(&str, &str)]) -> Self {
+        let repository = tempfile::tempdir().expect("isolated lifecycle repository");
+        let temporary = tempfile::tempdir().expect("isolated lifecycle temporary authority");
+        write(
+            repository.path(),
+            "go.mod",
+            &format!("module example.com/{name}\n\ngo 1.23\n"),
+        );
+        for (path, contents) in files {
+            write(repository.path(), path, contents);
+        }
+        git(repository.path(), &["init", "-q"]);
+        git(
+            repository.path(),
+            &["config", "user.email", "lifecycle@example.com"],
+        );
+        git(
+            repository.path(),
+            &["config", "user.name", "Lifecycle Conformance"],
+        );
+        git(repository.path(), &["add", "."]);
+        git(repository.path(), &["commit", "-qm", "scenario baseline"]);
+        Self {
+            repository,
+            temporary,
+        }
+    }
+
     fn rust(name: &str, files: &[(&str, &str)]) -> Self {
         let repository = tempfile::tempdir().expect("isolated lifecycle repository");
         let temporary = tempfile::tempdir().expect("isolated lifecycle temporary authority");
@@ -529,6 +557,103 @@ fn native_working_intent_validation_covers_every_input_source_and_view_rules() {
     assert!(help.contains("Usage: elr intent validate"));
     assert!(help.contains("elements.working-intent.jsonl"));
     assert!(help.contains("Specification 8"));
+}
+
+#[test]
+fn authored_semantic_package_resolves_through_native_cli_without_acceptance() {
+    let scenario = Scenario::go(
+        "authored-package",
+        &[(
+            "internal/apply/apply.go",
+            "package apply\n\nfunc Apply() {}\n",
+        )],
+    );
+    scenario.bootstrap();
+    scenario.scaffold();
+
+    let intent = serde_json::json!({
+        "schema_version": "elements.intent-element/8.0",
+        "record_type": "intent_element",
+        "intent_element_id": "intent:apply",
+        "revision_id": "revision:apply:1",
+        "lifecycle": "working",
+        "project_id": PROJECT_ID,
+        "kind": "semantic/package",
+        "observed_kind": "package",
+        "name": "apply",
+        "repo_relative_path": "internal/apply",
+        "language": "go",
+        "scope": {},
+        "tombstone": false,
+        "content": {"purpose": "apply package"},
+        "recorded_at": "2026-09-06T00:00:00Z"
+    });
+    write(scenario.root(), "apply-intent.json", &intent.to_string());
+    let validation =
+        scenario.json(["intent", "validate", "--input", "apply-intent.json"].map(OsStr::new));
+    assert_eq!(validation["valid"], true);
+    scenario.succeeds(
+        [
+            "intent",
+            "upsert",
+            "--repo",
+            ".",
+            "--input",
+            "apply-intent.json",
+        ]
+        .map(OsStr::new),
+    );
+
+    let request = serde_json::json!({
+        "applicability": {"project_id": PROJECT_ID},
+        "observation": {"source": "repository_current"},
+        "page": {"limit": 32}
+    });
+    let output = run_with_stdin(
+        scenario.root(),
+        &["correspondence", "resolve-batch", "--repo", ".", "--stdin"],
+        request.to_string().as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["response"]["counts"]["total"], 1);
+    assert_eq!(response["response"]["results"][0]["finding"], "matched");
+    assert_eq!(
+        response["response"]["results"][0]["intent_lifecycle"],
+        "working"
+    );
+    let candidates = response["response"]["results"][0]["observation"]["candidate_ids"]
+        .as_array()
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    let observed_id = fs::read_to_string(
+        scenario
+            .root()
+            .join(".elements/elements.observations.jsonl"),
+    )
+    .unwrap()
+    .lines()
+    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    .find(|record| {
+        record["element_kind"] == "package"
+            && (record["semantic_locator"]["repo_relative_path"] == "internal/apply"
+                || record["semantic_locator"]["package_path"] == "internal/apply")
+    })
+    .expect("observed Go package")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(candidates[0], observed_id);
+    assert!(
+        !scenario
+            .root()
+            .join(".elements/elements.intent-acceptance.jsonl")
+            .exists()
+    );
 }
 
 #[test]

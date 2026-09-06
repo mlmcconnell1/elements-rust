@@ -417,6 +417,7 @@ fn legacy_v6_element(
         parent_id: parents.get(assertion.assertion_id.as_str()).cloned(),
         explicit_root: element_kind.as_str() == "semantic/codebase",
         kind: element_kind.clone(),
+        observed_kind: None,
         name: Some(name.to_string()),
         repo_relative_path: None,
         language: None,
@@ -741,7 +742,12 @@ pub fn planned_correspondences_for_view(
             intent_version: selected_intent_version(view, element),
             applicability: applicability.clone(),
             match_expectation: elements_schema::V8MatchExpectation {
-                element_kind: element.kind.clone(),
+                // Architectural intent and observed source elements use
+                // different kind vocabularies. A direct package intent may
+                // opt into its source kind explicitly; semantic kinds are
+                // never translated by prefix stripping or other guessing.
+                element_kind: elements_schema::v8_intent_observed_kind(element)
+                    .unwrap_or_else(|| element.kind.clone()),
                 repo_relative_path: element.repo_relative_path.clone(),
                 language: element.language.clone(),
                 selector: element.selector.clone(),
@@ -1401,6 +1407,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn authored_semantic_kind_uses_explicit_observed_kind_for_correspondence() {
+        let mut authored = intent(
+            "intent:package",
+            "intent-revision:package:1",
+            'a',
+            "working",
+            "internal/apply",
+        );
+        authored.kind = V6Identity::new("semantic/package").unwrap();
+        authored.observed_kind = Some(V6Identity::new("package").unwrap());
+        let selected = compose(
+            &[source(
+                "working:package",
+                IntentViewSourceKind::Working,
+                1,
+                vec![authored],
+            )],
+            &IntentViewRequest::default(),
+        );
+        let applicability = serde_json::from_value(json!({"project_id": "project:test"})).unwrap();
+        let planned = planned_correspondences_for_view(&selected, &applicability);
+        assert_eq!(
+            planned[0].match_expectation.element_kind.as_str(),
+            "package"
+        );
+    }
+
     fn planned_for(intent_id: &str, path: &str) -> V8PlannedCorrespondence {
         serde_json::from_value(json!({
             "schema_version": "elements.planned-correspondence/2.0",
@@ -1451,6 +1485,154 @@ mod tests {
 
     fn observed() -> V8ObservedState {
         V8ObservedState::complete(vec![observed_element("observed:a", "src/a.rs", 'b')])
+    }
+
+    #[test]
+    fn authored_observed_kinds_preserve_lifecycle_and_resolution_parity() {
+        let applicability = serde_json::from_value(json!({"project_id": "project:test"})).unwrap();
+        let options = V8ResolutionOptions::default();
+        let page = V8BatchPageRequest::default();
+        for lifecycle in ["working", "proposed", "accepted"] {
+            let mut package = intent(
+                "intent:apply",
+                "revision:apply:1",
+                'a',
+                lifecycle,
+                "internal/apply",
+            );
+            package.kind = V6Identity::new("semantic/package").unwrap();
+            package.observed_kind = Some(V6Identity::new("package").unwrap());
+            package.language = Some(V6Identity::new("go").unwrap());
+            package.parent_id = Some(V6Identity::new("intent:subsystem").unwrap());
+            let mut grouping = intent(
+                "intent:subsystem",
+                "revision:subsystem:1",
+                'b',
+                lifecycle,
+                "internal",
+            );
+            grouping.kind = V6Identity::new("semantic/subsystem").unwrap();
+            grouping.observed_kind = Some(V6Identity::new("directory").unwrap());
+            grouping.language = None;
+            let selected = compose(
+                &[source(
+                    "working:authored",
+                    IntentViewSourceKind::Working,
+                    1,
+                    vec![package, grouping],
+                )],
+                &IntentViewRequest::default(),
+            );
+            let mut package_observation = observed_element("observed:apply", "internal/apply", 'c');
+            package_observation.element_kind = V6Identity::new("package").unwrap();
+            package_observation
+                .semantic_locator
+                .as_mut()
+                .unwrap()
+                .language = "go".into();
+            let mut directory = observed_element("observed:internal", "internal", 'd');
+            directory.element_kind = V6Identity::new("directory").unwrap();
+            let observations = V8ObservedState {
+                elements: vec![package_observation, directory],
+                coverage: ObservationCoverage::Partial,
+                ..V8ObservedState::default()
+            };
+            let plans = planned_correspondences_for_view(&selected, &applicability);
+            let direct = plans
+                .iter()
+                .map(|plan| {
+                    resolve_v8_correspondence(&selected, plan, &observations, &options).unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                direct
+                    .iter()
+                    .all(|result| result.finding == V8Finding::Matched)
+            );
+            assert!(direct.iter().all(|result| result.diagnostics.is_empty()));
+            assert!(
+                direct
+                    .iter()
+                    .all(|result| result.observation.coverage == ObservationCoverage::Partial)
+            );
+            let batch =
+                resolve_v8_correspondence_batch(&selected, &plans, &observations, &options, &page)
+                    .unwrap();
+            let reconciled = reconcile_selected_view(
+                &selected,
+                &applicability,
+                &observations,
+                &options,
+                &page,
+                &RootBindingInput::default(),
+            )
+            .unwrap();
+            assert_eq!(direct, batch.results);
+            assert_eq!(batch, reconciled.batch);
+            assert_eq!(batch.counts.unpinned, 2);
+            assert_eq!(selected.elements[0].kind.as_str(), "semantic/package");
+        }
+    }
+
+    #[test]
+    fn explicit_observed_kind_keeps_other_constraints_conjunctive() {
+        let mut authored = intent("intent:a", "revision:a:1", 'a', "working", "internal/apply");
+        authored.kind = V6Identity::new("semantic/package").unwrap();
+        authored.observed_kind = Some(V6Identity::new("package").unwrap());
+        authored.language = Some(V6Identity::new("go").unwrap());
+        authored.selector =
+            Some(serde_json::from_value(json!({"element_ids": ["observed:apply"]})).unwrap());
+        let selected = compose(
+            &[source(
+                "working:a",
+                IntentViewSourceKind::Working,
+                1,
+                vec![authored],
+            )],
+            &IntentViewRequest::default(),
+        );
+        let applicability = serde_json::from_value(json!({"project_id": "project:test"})).unwrap();
+        let plan = planned_correspondences_for_view(&selected, &applicability).remove(0);
+        let mut counterpart = observed_element("observed:apply", "internal/apply", 'b');
+        counterpart.element_kind = V6Identity::new("package").unwrap();
+        counterpart.semantic_locator.as_mut().unwrap().language = "go".into();
+        for mismatch in ["none", "kind", "path", "language", "identity"] {
+            let mut candidate = counterpart.clone();
+            match mismatch {
+                "kind" => candidate.element_kind = V6Identity::new("directory").unwrap(),
+                "path" => {
+                    candidate
+                        .semantic_locator
+                        .as_mut()
+                        .unwrap()
+                        .repo_relative_path = "other/apply".into();
+                }
+                "language" => candidate.semantic_locator.as_mut().unwrap().language = "rust".into(),
+                "identity" => candidate.id = V6Identity::new("observed:other").unwrap(),
+                _ => {}
+            }
+            let observations = V8ObservedState {
+                elements: vec![candidate],
+                coverage: ObservationCoverage::Partial,
+                ..V8ObservedState::default()
+            };
+            let resolved = resolve_v8_correspondence(
+                &selected,
+                &plan,
+                &observations,
+                &V8ResolutionOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                resolved.finding,
+                if mismatch == "none" {
+                    V8Finding::Matched
+                } else {
+                    V8Finding::Unknown
+                },
+                "{mismatch}"
+            );
+        }
     }
 
     fn explicit_codebase_view_and_observation() -> (EffectiveIntentView, V8ObservedState) {

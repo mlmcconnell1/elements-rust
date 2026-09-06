@@ -830,7 +830,11 @@ enum PrimaryCommand {
     /// List native relationship-type definitions.
     #[command(hide = true)]
     Relationship(PrimaryRelationshipCli),
-    /// Discover and author reviewed planned-to-observed correspondence.
+    /// Resolve native Specification 8 working intent against current observations.
+    ///
+    /// The supported native commands are read-only `resolve` and `resolve-batch`.
+    /// Author intent with `intent validate`, `intent import`, or `intent upsert`;
+    /// retained planned-correspondence authoring routes are compatibility-only.
     Correspondence(PrimaryCorrespondenceCli),
     /// Propose, inspect, decide, and apply retained architecture review packets.
     ReviewPacket(PrimaryReviewPacketCli),
@@ -1292,44 +1296,46 @@ struct PrimaryCorrespondenceCli {
 
 #[derive(Clone, Debug, Subcommand)]
 enum PrimaryCorrespondenceCommand {
-    /// List bounded observed candidates without selecting a counterpart.
+    /// [Compatibility/recovery] List bounded observed candidates for retained assertions.
     #[command(hide = true)]
     Candidates(PrimaryCorrespondenceCandidatesCli),
-    /// Propose read-only intent placement candidates from current reviewed correspondences.
+    /// [Compatibility/recovery] Propose intent placements from retained reviewed correspondences.
     #[command(hide = true)]
     ContainmentPlan(PrimaryContainmentPlanCli),
-    /// Build a validated v7 planned-correspondence revision from exact paths and IDs.
+    /// [Compatibility/recovery] Build a validated v7 planned-correspondence revision.
+    ///
+    /// This route is excluded from native Specification 8 resolution.
     #[command(hide = true)]
     PlannedTemplate(Box<PrimaryPlannedCorrespondenceTemplateCli>),
-    /// Resolve one planned correspondence against current observations without writing.
+    /// [Compatibility/recovery] Resolve one retained v7 planned correspondence without writing.
     #[command(hide = true)]
     ResolvePlanned(PrimaryCorrespondenceResolvePlannedCli),
     /// Resolve one current or pinned working-intent element without requiring acceptance.
     Resolve(PrimaryWorkingIntentRequestCli),
     /// Resolve the selected working-intent view in a bounded batch.
     ResolveBatch(PrimaryWorkingIntentRequestCli),
-    /// Resolve every current retained planned correspondence in one bounded batch.
+    /// [Compatibility/recovery] Resolve current retained v7 planned correspondences in a bounded batch.
     #[command(hide = true)]
     ResolvePlannedBatch(PrimaryCorrespondenceResolvePlannedBatchCli),
-    /// Build and optionally retain an exact append plan for a reviewed v7 revision.
+    /// [Compatibility/recovery] Build and optionally retain an exact append plan for a reviewed v7 revision.
     #[command(hide = true)]
     PlanPlanned(PrimaryPlannedCorrespondencePlanCli),
-    /// Record an attributable decision for a retained reviewed v7 revision plan.
+    /// [Compatibility/recovery] Record an attributable decision for a retained reviewed v7 revision plan.
     #[command(hide = true)]
     ApprovePlanned(PrimaryPlannedCorrespondenceApproveCli),
-    /// Apply an accepted retained reviewed v7 revision plan.
+    /// [Compatibility/recovery] Apply an accepted retained reviewed v7 revision plan.
     #[command(hide = true)]
     ApplyPlanned(PrimaryPlannedCorrespondenceApplyCli),
-    /// Build and optionally retain an exact append plan from a correspondence record.
+    /// [Compatibility/recovery] Build and optionally retain an exact append plan from a correspondence record.
     #[command(hide = true)]
     Plan(PrimaryCorrespondencePlanCli),
-    /// Build and optionally retain a replacement plan anchored to an existing revision.
+    /// [Compatibility/recovery] Build and optionally retain a replacement plan anchored to an existing revision.
     #[command(hide = true)]
     Supersede(PrimaryCorrespondencePlanCli),
-    /// Record an attributable accept, reject, or defer decision for a retained plan.
+    /// [Compatibility/recovery] Record an accept, reject, or defer decision for a retained plan.
     #[command(hide = true)]
     Approve(PrimaryCorrespondenceApproveCli),
-    /// Apply an accepted retained plan with exact compare-and-set validation.
+    /// [Compatibility/recovery] Apply an accepted retained correspondence plan with exact compare-and-set validation.
     #[command(hide = true)]
     Apply(PrimaryCorrespondenceApplyCli),
 }
@@ -12067,8 +12073,20 @@ mod tests {
         let correspondence_help = PrimaryCli::command()
             .find_subcommand_mut("correspondence")
             .expect("correspondence command")
-            .render_help()
+            .render_long_help()
             .to_string();
+        for guidance in [
+            "native Specification 8 working intent",
+            "read-only",
+            "resolve-batch",
+            "intent validate",
+            "compatibility-only",
+        ] {
+            assert!(
+                correspondence_help.contains(guidance),
+                "correspondence help omitted authoring boundary {guidance:?}"
+            );
+        }
         for command in [
             "candidates",
             "containment-plan",
@@ -12094,6 +12112,13 @@ mod tests {
                 "native correspondence route missing from help: {command}"
             );
         }
+        let planned_template_help = PrimaryCli::command()
+            .find_subcommand_mut("correspondence")
+            .and_then(|command| command.find_subcommand_mut("planned-template"))
+            .expect("hidden compatibility authoring command")
+            .render_long_help()
+            .to_string();
+        assert!(planned_template_help.contains("Compatibility/recovery"));
     }
 
     #[test]

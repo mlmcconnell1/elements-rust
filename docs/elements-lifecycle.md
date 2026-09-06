@@ -1,8 +1,9 @@
 # Current Elements lifecycle workflows
 
 Status: current primary-CLI guide for Specification 8 working-intent and
-architecture workflows. The retained v6 assertion lifecycle remains available
-as a governed compatibility workflow below.
+architecture workflows. Native correspondence is read-only resolution of the
+working-intent view; retained v6/v7 assertion and planned-correspondence
+lifecycles below are compatibility and recovery workflows.
 
 This guide assumes `elements-rust`, `jq`, and `rg` are installed. Commands run
 from the repository being managed unless a command supplies `--repo`.
@@ -111,6 +112,62 @@ elr intent import --repo . --input intent-elements.jsonl --dry-run
 elr intent import --repo . --stdin < intent-elements.jsonl
 ```
 
+For authored intent, keep the architectural classification in `kind` and use
+`observed_kind` when the claim has a direct source counterpart. For example,
+this complete native record describes a Go package at `internal/apply`:
+
+```json
+{
+  "schema_version": "elements.intent-element/8.0",
+  "record_type": "intent_element",
+  "intent_element_id": "intent:apply",
+  "revision_id": "revision:apply:1",
+  "lifecycle": "working",
+  "project_id": "project:my-project",
+  "kind": "semantic/package",
+  "observed_kind": "package",
+  "name": "apply",
+  "repo_relative_path": "internal/apply",
+  "language": "go",
+  "scope": {},
+  "tombstone": false,
+  "content": {},
+  "recorded_at": "2026-09-06T00:00:00Z"
+}
+```
+
+Save it as `apply-intent.json` and use the native authoring and resolution
+commands:
+
+```bash
+elr intent validate --input apply-intent.json
+elr intent upsert --repo . --input apply-intent.json --dry-run
+elr intent upsert --repo . --input apply-intent.json
+elr correspondence resolve-batch --repo . --input observation-state.json
+```
+
+For that final command, `observation-state.json` can be a repository-current
+request:
+
+```json
+{
+  "applicability": {"project_id": "project:my-project"},
+  "observation": {"source": "repository_current"},
+  "page": {"limit": 32}
+}
+```
+
+`observed_kind` is an explicit target constraint; `semantic/package` is never
+converted to `package` by removing a prefix. A `semantic/subsystem` or
+`semantic/application` claim may be an abstract grouping with no single
+observed kind. If the architecture decision identifies a direct target, an
+authored subsystem may use `observed_kind: "directory"` and an authored
+application may use `observed_kind: "codebase"`; those are explicit choices,
+not aliases. Otherwise use the intent hierarchy and containment evidence for a
+multi-node concept. A grouping without a direct target remains unresolved and
+does not imply aggregate fulfillment. Acceptance and pinning are optional and
+do not change matching constraints.
+
 The canonical import request is:
 
 ```json
@@ -130,6 +187,43 @@ and write no repository artifact.
 
 Legacy `planned_element` and other pre-v8 records are rejected by these native
 mutation commands; retained legacy authorities remain recovery-only.
+
+Native correspondence has no authoring or approval subcommand. Author the
+working-intent element with `intent upsert` or `intent import`, then inspect its
+read-only result with `correspondence resolve` or `resolve-batch`. The
+`correspondence` help and the capability registry intentionally advertise only
+those native resolution operations. If a result is `unknown`, inspect the
+result's candidate/finding and coverage state: an unmatched path, language,
+kind, or selector can exclude a candidate, and partial observation coverage
+cannot establish that the implementation is absent. Pinning and acceptance
+are optional governance steps; neither changes matching constraints.
+
+### Semantic and observed kinds
+
+The [Specification 8 kind contract](architecture/specification-8-working-intent-correspondence.md#31-intent-element)
+keeps path, language, selector, and observed-kind constraints conjunctive.
+When `observed_kind` is omitted, the resolver uses `kind` unchanged. Generated
+native node correspondences use cardinality `one`; this authoring path does
+not express a one-to-many counterpart. A hierarchy of separately authored
+child intentions can represent the constituent claims without inventing an
+aggregate match for the parent.
+
+When no eligible observation has the requested implicit semantic kind, the
+resolver emits `correspondence.unmapped_semantic_kind` with an authoring hint.
+This bounded diagnostic leaves the finding and coverage unchanged: incomplete
+coverage retains `unknown`, while complete coverage can establish absence.
+A custom semantic kind that equals an observed kind needs no override. A
+different path or language alone does not produce an unmapped-kind hint.
+
+For agentenv's `intent:apply`, retain `kind: "semantic/package"`, the stable
+intent identity, parent, purpose, and constraints; add `observed_kind: "package"`
+in a new working revision and submit the complete record through
+`intent validate` and `intent upsert`. Its `internal/apply` path and `go`
+language then select the implementing package. Apply the same approach to the
+other package intentions only after checking their observed counterparts.
+The application and five subsystem intentions need individual choices of
+observed anchors; changing every `semantic/*` prefix cannot establish those
+architectural decisions. No acceptance or legacy correspondence is needed.
 
 The default derive response is a compact summary with exact source and plan
 witnesses plus selected/omitted counts by kind and reason. `--detail full`
@@ -344,13 +438,14 @@ multi-assertion graph.
 
 To discover candidate direct placements from current reviewed
 planned-to-observed correspondences and current scaffold `source_contains`
-facts, use the read-only advisory planner:
+facts in retained v6/v7 authorities, use the compatibility advisory planner:
 
 ```bash
 elements-rust correspondence containment-plan --repo . --limit 32
 ```
 
-Its candidates are never normative intent and it never writes, synchronizes,
+This recovery-only route does not consume native Specification 8 working-intent
+results. Its candidates are never normative intent and it never writes, synchronizes,
 or applies anything. Each result carries the exact correspondence and observed
 containment witnesses. Stale, ambiguous, unmapped, or already-asserted cases
 are excluded and counted. Review a candidate, then copy its `target` into a
@@ -840,7 +935,16 @@ It does not establish Goal fulfillment.
 It does not establish Bead completion.
 It does not define or authorize release policy.
 
-## Review planned-to-observed correspondence
+## Compatibility: review retained planned-to-observed correspondence
+
+The commands in this section are retained compatibility and recovery routes.
+They are not the native Specification 8 authoring workflow, and their v6/v7
+records are never loaded into native working-intent resolution. The installed
+primary CLI intentionally exposes only `correspondence resolve` and
+`correspondence resolve-batch` for native correspondence. Use
+`elr capabilities --detail expert` to inspect the explicit compatibility
+registry when recovering old authorities; do not enable or author a legacy
+record to repair a native kind or path mismatch.
 
 Accepted native-v6 assertions do not acquire source counterparts from names,
 layer annotations, or structural similarity. When reconciliation reports
@@ -958,7 +1062,11 @@ transaction-ledger, registry, scaffold, and content-witness validation. Any
 failure restores the exact pre-run bytes; a changed or ambiguous source is a
 refusal. Reapplying an already committed plan returns `already_applied`.
 
-### Supersede correspondence after an observation refresh
+### Compatibility: supersede correspondence after an observation refresh
+
+This retained v6/v7 workflow is for legacy recovery. Native Specification 8
+resolution reads the selected current observations directly and does not need
+a legacy supersession record.
 
 When the same stable observed Element has a refreshed snapshot or state
 witness, retain a replacement correspondence revision through the reviewed

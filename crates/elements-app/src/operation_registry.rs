@@ -2191,7 +2191,7 @@ pub fn capability_document_for(
             },
             CapabilityRecipe {
                 recipe_id: "brownfield.correspondence-supersession",
-                description: "Replace reviewed correspondence evidence after a refreshed observation while preserving the predecessor lineage.",
+                description: "Compatibility/recovery only: replace retained correspondence evidence after a refreshed observation while preserving predecessor lineage.",
                 steps: vec![
                     CapabilityRecipeStep {
                         sequence: 1,
@@ -2343,7 +2343,7 @@ pub fn capability_document_for(
             },
             CapabilityRecipe {
                 recipe_id: "brownfield.planned-correspondence-authoring",
-                description: "Build and review one exact, bounded-selector, or brownfield-transition planned-correspondence revision from selected IDs and paths before applying it to the separate v7 store.",
+                description: "Compatibility/recovery only: build and review one exact, bounded-selector, or brownfield-transition planned-correspondence revision for the separate v7 store; this is not native Specification 8 authoring.",
                 steps: vec![
                     CapabilityRecipeStep {
                         sequence: 1,
@@ -2416,7 +2416,7 @@ pub fn capability_document_for(
             },
             CapabilityRecipe {
                 recipe_id: "working-intent.live-correspondence",
-                description: "Inspect, derive, resolve, reconcile, pin, and optionally accept working intent without requiring accepted authority.",
+                description: "Inspect, derive, resolve, reconcile, pin, and optionally accept native working intent without requiring accepted authority; native correspondence is read-only and authored through intent commands.",
                 steps: vec![
                     CapabilityRecipeStep {
                         sequence: 1,
@@ -3167,6 +3167,12 @@ mod tests {
         assert_eq!(
             wire["recipes"][0]["recipe_id"],
             "working-intent.live-correspondence"
+        );
+        assert!(
+            wire["recipes"][0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("authored through intent commands")
         );
         assert!(document.encoded_size().unwrap() <= MAX_CAPABILITY_DISCOVERY_BYTES);
     }

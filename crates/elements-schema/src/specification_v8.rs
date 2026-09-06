@@ -35,6 +35,7 @@ pub const MAX_V8_ROOTS: usize = MAX_V8_ELEMENTS;
 pub const MAX_V8_SOURCE_IDS: usize = MAX_V8_SCOPES;
 pub const MAX_V8_EXTENSIONS: usize = MAX_V8_SCOPES;
 pub const MAX_V8_INPUT_WITNESSES: usize = MAX_V8_SCOPES;
+pub const MAX_V8_DIAGNOSTICS: usize = 1;
 
 /// Lifecycle is a selection/presentation property, never resolver eligibility.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -144,6 +145,11 @@ pub struct V8IntentElement {
     #[serde(default)]
     pub explicit_root: bool,
     pub kind: V6Identity,
+    /// Optional source kind used for correspondence. `kind` remains the
+    /// architectural classification and is never normalized into a source
+    /// kind by stripping a namespace prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_kind: Option<V6Identity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +168,12 @@ pub struct V8IntentElement {
     pub recorded_at: String,
     #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,
+}
+
+/// Return the explicit observed kind requested by an authored intent element.
+#[must_use]
+pub fn v8_intent_observed_kind(element: &V8IntentElement) -> Option<V6Identity> {
+    element.observed_kind.clone()
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -376,6 +388,19 @@ pub struct V8CorrespondenceCandidate {
     pub repo_relative_path: Option<V6Identity>,
 }
 
+/// Actionable resolver diagnostic. Diagnostics explain an unmet native
+/// correspondence constraint without changing the finding or coverage state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct V8CorrespondenceDiagnostic {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_kind: Option<V6Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_kind: Option<V6Identity>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct V8Guardrail {
@@ -429,6 +454,8 @@ pub struct V8CorrespondenceResult {
     pub observation: V8ObservationEvidence,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<V8CorrespondenceCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<V8CorrespondenceDiagnostic>,
     pub guardrail: V8Guardrail,
     #[serde(default)]
     pub candidates_truncated: bool,
@@ -855,6 +882,9 @@ pub fn validate_v8_intent_element(element: &V8IntentElement) -> V8ValidationRepo
         check_text(key, "extensions.key", &mut report);
         check_json(value, "extensions", &mut report);
     }
+    if let Some(kind) = &element.observed_kind {
+        check_identity(kind, "observed_kind", &mut report);
+    }
     if let Some(selector) = &element.selector {
         check_selector(selector, "selector", &mut report);
     }
@@ -1187,6 +1217,23 @@ pub fn validate_v8_correspondence_result(result: &V8CorrespondenceResult) -> V8V
             message: format!("candidate count exceeds {MAX_V8_CANDIDATES}"),
         });
     }
+    if result.diagnostics.len() > MAX_V8_DIAGNOSTICS {
+        report.issues.push(V8ValidationIssue {
+            code: "v8.bound_exceeded",
+            field: "diagnostics",
+            message: format!("diagnostic count exceeds {MAX_V8_DIAGNOSTICS}"),
+        });
+    }
+    for diagnostic in &result.diagnostics {
+        check_text(&diagnostic.code, "diagnostics.code", &mut report);
+        check_text(&diagnostic.message, "diagnostics.message", &mut report);
+        if let Some(kind) = &diagnostic.semantic_kind {
+            check_identity(kind, "diagnostics.semantic_kind", &mut report);
+        }
+        if let Some(kind) = &diagnostic.observed_kind {
+            check_identity(kind, "diagnostics.observed_kind", &mut report);
+        }
+    }
     for candidate in &result.candidates {
         report
             .issues
@@ -1321,6 +1368,9 @@ pub struct V8SchemaManifest {
     pub schema_version: &'static str,
     pub system_spec_version: &'static str,
     pub record_schema_versions: BTreeMap<&'static str, &'static str>,
+    /// Discoverable optional fields whose semantics are part of the native
+    /// contract rather than provider-specific extensions.
+    pub optional_record_fields: BTreeMap<&'static str, Vec<&'static str>>,
 }
 
 #[must_use]
@@ -1340,6 +1390,10 @@ pub fn v8_schema_manifest() -> V8SchemaManifest {
                 V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION,
             ),
             ("legacy_projection", V8_LEGACY_PROJECTION_SCHEMA_VERSION),
+        ]),
+        optional_record_fields: BTreeMap::from([
+            ("intent_element", vec!["observed_kind"]),
+            ("correspondence_result", vec!["diagnostics"]),
         ]),
     }
 }
@@ -1376,6 +1430,7 @@ mod tests {
             parent_id: None,
             explicit_root: false,
             kind: identity("file"),
+            observed_kind: None,
             name: Some("service".into()),
             repo_relative_path: Some(identity("src/service.py")),
             language: Some(identity("python")),
@@ -1475,6 +1530,7 @@ mod tests {
                 content_witness: Some(witness('e')),
                 repo_relative_path: Some(identity("src/service.rs")),
             }],
+            diagnostics: Vec::new(),
             guardrail: V8Guardrail {
                 decision: GuardrailDecision::Allow,
                 policy: GuardrailPolicy::Informational,
@@ -1493,11 +1549,13 @@ mod tests {
 
     #[test]
     fn v8_element_round_trips_and_validates() {
-        let value = element();
+        let mut value = element();
+        value.observed_kind = Some(identity("package"));
         let encoded = serde_json::to_string(&value).unwrap();
         let decoded: V8IntentElement = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, value);
         assert!(validate_v8_intent_element(&decoded).is_valid());
+        assert_eq!(v8_intent_observed_kind(&decoded), Some(identity("package")));
     }
 
     #[test]
@@ -1568,6 +1626,36 @@ mod tests {
         assert_eq!(
             validate_v8_correspondence_result(&invalid_pinned).issues[0].code,
             "v8.missing_pinned_witness"
+        );
+
+        let mut oversized_diagnostics = result(IntentVersionStatus::WorkingUnpinned, None);
+        oversized_diagnostics.diagnostics = (0..=MAX_V8_DIAGNOSTICS)
+            .map(|_| V8CorrespondenceDiagnostic {
+                code: "correspondence.example".into(),
+                message: "kind requires an explicit observed target".into(),
+                semantic_kind: None,
+                observed_kind: None,
+            })
+            .collect();
+        assert!(
+            validate_v8_correspondence_result(&oversized_diagnostics)
+                .issues
+                .iter()
+                .any(|issue| issue.field == "diagnostics")
+        );
+
+        let mut oversized_message = result(IntentVersionStatus::WorkingUnpinned, None);
+        oversized_message.diagnostics = vec![V8CorrespondenceDiagnostic {
+            code: "c".into(),
+            message: "m".repeat(MAX_V8_STRING_BYTES + 1),
+            semantic_kind: None,
+            observed_kind: None,
+        }];
+        assert!(
+            validate_v8_correspondence_result(&oversized_message)
+                .issues
+                .iter()
+                .any(|issue| issue.field == "diagnostics.message")
         );
     }
 

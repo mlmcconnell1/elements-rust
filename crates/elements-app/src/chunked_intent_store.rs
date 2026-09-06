@@ -2561,6 +2561,7 @@ mod tests {
             parent_id: None,
             explicit_root: false,
             kind: id("kind:service"),
+            observed_kind: None,
             name: Some(identity.into()),
             repo_relative_path: None,
             language: None,

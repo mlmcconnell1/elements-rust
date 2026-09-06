@@ -87,6 +87,7 @@ fn element(index: usize, parent: Option<V6Identity>) -> V8IntentElement {
         parent_id: parent,
         explicit_root: index == 0,
         kind: id("kind:service"),
+        observed_kind: None,
         name: Some(stable),
         repo_relative_path: Some(id(format!("src/node-{index:05}.rs"))),
         language: Some(id("language:rust")),

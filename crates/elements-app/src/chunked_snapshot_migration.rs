@@ -1198,6 +1198,7 @@ fn legacy_element(record: IntentRecord, sequence: usize) -> Result<V8IntentEleme
         parent_id: value.parent_id.clone().map(identity).transpose()?,
         explicit_root: value.parent_id.is_none(),
         kind: identity(format!("legacy.intent/{:?}", value.specificity).to_ascii_lowercase())?,
+        observed_kind: None,
         name: Some(value.name.clone()),
         repo_relative_path: None,
         language: None,

@@ -722,6 +722,72 @@ mod tests {
         view_revision("intent-revision:pin:1", 'a')
     }
 
+    #[test]
+    fn observed_kind_edits_change_working_witnesses_without_changing_existing_pins() {
+        use crate::working_intent_workflow::{self, WorkingIntentViewRequest};
+
+        let root = tempdir().unwrap();
+        let mut element: V8IntentElement = serde_json::from_value(json!({
+            "schema_version": "elements.intent-element/8.0",
+            "record_type": "intent_element",
+            "intent_element_id": "intent:subsystem",
+            "revision_id": "revision:subsystem:1",
+            "lifecycle": "working",
+            "project_id": "project:test",
+            "kind": "semantic/subsystem",
+            "observed_kind": "directory",
+            "repo_relative_path": "internal/apply",
+            "content": {"purpose": "Apply desired state"},
+            "recorded_at": "2026-09-06T00:00:00Z"
+        }))
+        .unwrap();
+        let initial = working_intent_workflow::upsert(root.path(), element.clone(), false).unwrap();
+        let selected =
+            working_intent_workflow::view(root.path(), &WorkingIntentViewRequest::default())
+                .unwrap()
+                .view;
+        let receipt = pin_intent_view(
+            root.path(),
+            &selected,
+            provenance("agent:test", "2026-09-06T00:01:00Z"),
+        )
+        .unwrap();
+
+        element.observed_kind = Some(V6Identity::new("package").unwrap());
+        let collision =
+            working_intent_workflow::upsert(root.path(), element.clone(), false).unwrap_err();
+        assert_eq!(collision.kind, ErrorKind::Conflict);
+        element.revision_id = V6Identity::new("revision:subsystem:2").unwrap();
+        let updated = working_intent_workflow::upsert(root.path(), element, false).unwrap();
+        assert_ne!(
+            initial.snapshot.content_witness,
+            updated.snapshot.content_witness
+        );
+        let current =
+            working_intent_workflow::view(root.path(), &WorkingIntentViewRequest::default())
+                .unwrap()
+                .view;
+        assert_ne!(current.view_witness, selected.view_witness);
+        assert_eq!(current.elements[0].kind.as_str(), "semantic/subsystem");
+        assert_eq!(
+            current.elements[0].observed_kind.as_ref().unwrap().as_str(),
+            "package"
+        );
+
+        let reproduced =
+            reproduce_intent_pin(root.path(), &receipt.pin_id, &receipt.view_witness).unwrap();
+        assert_eq!(
+            reproduced.elements[0]
+                .observed_kind
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "directory"
+        );
+        assert_eq!(reproduced.view_witness, selected.view_witness);
+        assert!(!root.path().join(DEFAULT_INTENT_ACCEPTANCE_STORE).exists());
+    }
+
     fn provenance(actor: &str, pinned_at: &str) -> IntentPinProvenance {
         IntentPinProvenance {
             actor: V6Identity::new(actor).unwrap(),

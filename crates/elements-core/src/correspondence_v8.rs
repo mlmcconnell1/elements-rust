@@ -10,9 +10,9 @@ use elements_schema::{
     IntentScope, IntentVersionSelection, IntentVersionStatus, MAX_V8_CANDIDATES,
     ObservationCoverage, ObservedElementRecord, PlannedCorrespondenceTransitionKind,
     SnapshotWitness, V6Identity, V7LegacyFinding, V8_CORRESPONDENCE_RESULT_SCHEMA_VERSION,
-    V8Cardinality, V8Confidence, V8CorrespondenceCandidate, V8CorrespondenceResult, V8Finding,
-    V8IntentElement, V8LegacyProjection, V8MatchExpectation, V8ObservationEvidence,
-    V8PlannedCorrespondence, WorkingIntentLifecycle,
+    V8Cardinality, V8Confidence, V8CorrespondenceCandidate, V8CorrespondenceDiagnostic,
+    V8CorrespondenceResult, V8Finding, V8IntentElement, V8LegacyProjection, V8MatchExpectation,
+    V8ObservationEvidence, V8PlannedCorrespondence, WorkingIntentLifecycle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -151,16 +151,47 @@ fn path_matches(pattern: &str, path: &str) -> bool {
     pattern[pi..].iter().all(|byte| *byte == b'*')
 }
 
+/// Return the repository-relative path represented by an observation.
+///
+/// Package observations emitted by the Go scaffold use `package_path` for
+/// their repository location and omit `repo_relative_path`.
+/// This interpretation is deliberately limited to Go
+/// package locators produced by the repository extractor: for other
+/// languages, other Go element kinds, or foreign providers, a package/import
+/// name is not evidence of a repository path.
+fn locator_path(locator: &elements_schema::SemanticLocator, extractor_owned: bool) -> Option<&str> {
+    (!locator.repo_relative_path.trim().is_empty())
+        .then_some(locator.repo_relative_path.as_str())
+        .or_else(|| {
+            (locator.kind == "package"
+                && locator.language == "go"
+                && extractor_owned
+                && !locator.package_path.trim().is_empty()
+                && !locator.package_path.contains('\\')
+                && locator
+                    .package_path
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | "..")))
+            .then_some(locator.package_path.as_str())
+        })
+}
+
 fn observed_path(element: &ObservedElementRecord) -> Option<&str> {
     element
         .semantic_locator
         .as_ref()
-        .map(|locator| locator.repo_relative_path.as_str())
+        .and_then(|locator| {
+            locator_path(
+                locator,
+                element.provenance.actor.as_str() == "elements.source-extractors",
+            )
+        })
         .or_else(|| {
             element
                 .source_fragments
-                .first()
+                .iter()
                 .map(|fragment| fragment.repo_relative_path.as_str())
+                .find(|path| !path.trim().is_empty())
         })
 }
 
@@ -168,13 +199,19 @@ fn observed_paths(element: &ObservedElementRecord) -> impl Iterator<Item = &str>
     element
         .semantic_locator
         .iter()
-        .map(|locator| locator.repo_relative_path.as_str())
+        .filter_map(|locator| {
+            locator_path(
+                locator,
+                element.provenance.actor.as_str() == "elements.source-extractors",
+            )
+        })
         .chain(
             element
                 .source_fragments
                 .iter()
                 .map(|fragment| fragment.repo_relative_path.as_str()),
         )
+        .filter(|path| !path.trim().is_empty())
 }
 
 fn selector_matches(element: &ObservedElementRecord, expectation: &V8MatchExpectation) -> bool {
@@ -727,7 +764,7 @@ pub fn resolve_v8_correspondence(
         .map(|element| candidate(element))
         .collect::<Vec<_>>();
     let evidence = observation_evidence(observed, &candidates);
-    result(
+    let mut resolved = result(
         intent,
         pinned,
         finding,
@@ -737,7 +774,27 @@ pub fn resolve_v8_correspondence(
         candidates_truncated,
         planned,
         options,
-    )
+    )?;
+    if matching_count == 0
+        && matches!(
+            finding,
+            V8Finding::Unknown | V8Finding::Absent | V8Finding::NotYetRealized
+        )
+        && intent.observed_kind.is_none()
+        && intent.kind.as_str().starts_with("semantic/")
+        && planned.match_expectation.element_kind == intent.kind
+        && !eligible
+            .iter()
+            .any(|element| element.element_kind == intent.kind)
+    {
+        resolved.diagnostics.push(V8CorrespondenceDiagnostic {
+            code: "correspondence.unmapped_semantic_kind".into(),
+            message: "No eligible observation has the requested semantic kind. No namespace aliases are inferred; set observed_kind only if the intended counterpart has a different kind.".into(),
+            semantic_kind: Some(intent.kind.clone()),
+            observed_kind: None,
+        });
+    }
+    Ok(resolved)
 }
 
 fn planned_scope(planned: &V8PlannedCorrespondence) -> IntentScope {
@@ -793,6 +850,7 @@ fn result(
         confidence,
         observation,
         candidates,
+        diagnostics: Vec::new(),
         guardrail,
         candidates_truncated,
         legacy_projection: Some(legacy_projection(finding)),
@@ -843,6 +901,7 @@ mod tests {
             parent_id: None,
             explicit_root: false,
             kind: id("file"),
+            observed_kind: None,
             name: None,
             repo_relative_path: Some(id(path)),
             language: Some(id("rust")),
@@ -1165,6 +1224,200 @@ mod tests {
         .unwrap();
         assert_eq!(result.finding, V8Finding::Matched);
         assert_eq!(result.confidence, V8Confidence::Exact);
+    }
+
+    #[test]
+    fn semantic_kind_diagnostic_distinguishes_missing_kind_from_other_constraints() {
+        let mut view = view();
+        view.elements[0].kind = id("semantic/package");
+        let mut plan = planned(V8Cardinality::One);
+        plan.match_expectation.element_kind = id("semantic/package");
+        let mut candidate = observed_element("observed:package", "src/service.rs");
+        candidate.element_kind = id("package");
+        for (coverage, expected) in [
+            (ObservationCoverage::Partial, V8Finding::Unknown),
+            (ObservationCoverage::Complete, V8Finding::Absent),
+        ] {
+            let observations = V8ObservedState {
+                elements: vec![candidate.clone()],
+                coverage,
+                ..V8ObservedState::default()
+            };
+            let result = resolve_v8_correspondence(
+                &view,
+                &plan,
+                &observations,
+                &V8ResolutionOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(result.finding, expected);
+            assert_eq!(result.observation.coverage, coverage);
+            assert_eq!(result.diagnostics.len(), 1);
+            assert_eq!(
+                result.diagnostics[0].code,
+                "correspondence.unmapped_semantic_kind"
+            );
+        }
+
+        candidate.element_kind = id("semantic/package");
+        let observations = V8ObservedState::complete(vec![candidate]);
+        let result =
+            resolve_v8_correspondence(&view, &plan, &observations, &V8ResolutionOptions::default())
+                .unwrap();
+        assert_eq!(result.finding, V8Finding::Matched);
+        assert!(result.diagnostics.is_empty());
+        plan.match_expectation.repo_relative_path = Some(id("other/service.rs"));
+        let result =
+            resolve_v8_correspondence(&view, &plan, &observations, &V8ResolutionOptions::default())
+                .unwrap();
+        assert_eq!(result.finding, V8Finding::Absent);
+        assert!(
+            result.diagnostics.is_empty(),
+            "path mismatch must not be labeled an unmapped kind"
+        );
+    }
+
+    #[test]
+    fn go_package_path_is_repository_relative_when_locator_path_is_empty() {
+        let mut plan = planned(V8Cardinality::One);
+        plan.match_expectation.element_kind = id("package");
+        plan.match_expectation.repo_relative_path = Some(id("internal/apply"));
+        plan.match_expectation.language = Some(id("go"));
+        let mut view = view();
+        view.elements[0].kind = id("package");
+        view.elements[0].repo_relative_path = Some(id("internal/apply"));
+        view.elements[0].language = Some(id("go"));
+
+        let mut observed = observed_element("observed:apply", "internal/apply/apply.go");
+        observed.element_kind = id("package");
+        observed.semantic_locator = Some(SemanticLocator {
+            kind: "package".into(),
+            language: "go".into(),
+            package_path: "internal/apply".into(),
+            repo_relative_path: String::new(),
+            ..SemanticLocator::default()
+        });
+        observed.provenance.actor = id("elements.source-extractors");
+        let mut state = V8ObservedState {
+            coverage: ObservationCoverage::Partial,
+            ..V8ObservedState::default()
+        };
+        state.elements.push(observed);
+
+        let result =
+            resolve_v8_correspondence(&view, &plan, &state, &V8ResolutionOptions::default())
+                .unwrap();
+        assert_eq!(result.finding, V8Finding::Matched);
+        assert_eq!(
+            result.candidates[0].repo_relative_path,
+            Some(id("internal/apply"))
+        );
+
+        plan.match_expectation.repo_relative_path = None;
+        plan.match_expectation.selector = Some(elements_schema::V8Selector {
+            element_ids: Vec::new(),
+            element_kinds: vec![id("package")],
+            path_patterns: vec![id("internal/**")],
+            languages: vec![id("go")],
+            tags: Vec::new(),
+        });
+        plan.applicability.scope_path_patterns = vec![id("internal/**")];
+        let result =
+            resolve_v8_correspondence(&view, &plan, &state, &V8ResolutionOptions::default())
+                .unwrap();
+        assert_eq!(result.finding, V8Finding::Matched);
+        assert_eq!(result.candidates[0].element_id, id("observed:apply"));
+    }
+
+    #[test]
+    fn empty_locator_path_falls_back_to_nonempty_source_fragment() {
+        let mut observed = observed_element("observed:service", "src/service.rs");
+        observed
+            .semantic_locator
+            .as_mut()
+            .expect("test locator")
+            .repo_relative_path
+            .clear();
+        observed
+            .source_fragments
+            .push(elements_schema::ObservedSourceFragment {
+                repo_relative_path: id("src/service.rs"),
+                language: id("rust"),
+                line_start: None,
+                line_end: None,
+                input_witness: witness('d'),
+            });
+        assert_eq!(observed_path(&observed), Some("src/service.rs"));
+        assert_eq!(
+            observed_paths(&observed).collect::<Vec<_>>(),
+            vec!["src/service.rs"]
+        );
+    }
+
+    #[test]
+    fn go_package_fallback_does_not_emit_unnormalized_candidate_paths() {
+        for path in [
+            ".",
+            "..",
+            "../apply",
+            "/internal/apply",
+            "internal//apply",
+            "internal\\apply",
+        ] {
+            let locator = SemanticLocator {
+                kind: "package".into(),
+                language: "go".into(),
+                package_path: path.into(),
+                ..SemanticLocator::default()
+            };
+            assert_eq!(locator_path(&locator, true), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn root_go_package_can_match_without_an_invalid_dot_candidate_path() {
+        let mut plan = planned(V8Cardinality::One);
+        plan.match_expectation.element_kind = id("package");
+        plan.match_expectation.repo_relative_path = None;
+        plan.match_expectation.language = Some(id("go"));
+        plan.match_expectation.selector = Some(
+            serde_json::from_value(serde_json::json!({
+                "element_ids": ["observed:root-package"]
+            }))
+            .unwrap(),
+        );
+        let mut observed = observed_element("observed:root-package", "");
+        observed.element_kind = id("package");
+        observed.provenance.actor = id("elements.source-extractors");
+        observed.semantic_locator = Some(SemanticLocator {
+            kind: "package".into(),
+            language: "go".into(),
+            package_path: ".".into(),
+            ..SemanticLocator::default()
+        });
+        let state = V8ObservedState::complete(vec![observed]);
+        let result =
+            resolve_v8_correspondence(&view(), &plan, &state, &V8ResolutionOptions::default())
+                .unwrap();
+        assert_eq!(result.finding, V8Finding::Matched);
+        assert_eq!(result.candidates[0].repo_relative_path, None);
+        assert!(elements_schema::validate_v8_correspondence_result(&result).is_valid());
+    }
+
+    #[test]
+    fn foreign_go_package_name_is_not_inferred_as_repository_path() {
+        let mut observed = observed_element("observed:external", "");
+        observed
+            .semantic_locator
+            .as_mut()
+            .expect("test locator")
+            .repo_relative_path
+            .clear();
+        let locator = observed.semantic_locator.as_mut().expect("test locator");
+        locator.kind = "package".into();
+        locator.language = "go".into();
+        locator.package_path = "github.com/example/external".into();
+        assert_eq!(observed_path(&observed), None);
     }
 
     #[test]
