@@ -555,6 +555,16 @@ impl OperationBounds {
         }
     }
 
+    const fn intent_view() -> Self {
+        Self {
+            default_items: elements_schema::MAX_V8_ELEMENTS,
+            maximum_items: elements_schema::MAX_V8_ELEMENTS,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: true,
+        }
+    }
+
     const fn doctor() -> Self {
         Self {
             default_items: crate::doctor::DEFAULT_MAX_FINDINGS,
@@ -1231,7 +1241,9 @@ static OPERATIONS: &[OperationDescriptor] = &[
         crate::working_intent_workflow::WORKING_INTENT_VIEW_REQUEST_SCHEMA,
         crate::working_intent_workflow::WORKING_INTENT_VIEW_RESPONSE_SCHEMA,
         MutabilityClass::ReadOnly,
-        OperationBounds::bounded_collection(elements_schema::MAX_V8_ELEMENTS),
+        // Small requests use bounded chunked pages; the legacy maximum is
+        // retained for compatibility while continuation support is required.
+        OperationBounds::intent_view(),
         FreshnessPolicy::DetectAndReport,
         EvidenceCapability::Intrinsic,
         &[
@@ -2879,7 +2891,7 @@ mod tests {
         );
         let view = operation("architecture.intent.view").unwrap();
         assert_eq!(view.bounds.maximum_items, elements_schema::MAX_V8_ELEMENTS);
-        assert!(!view.bounds.supports_continuation);
+        assert!(view.bounds.supports_continuation);
     }
 
     #[test]
