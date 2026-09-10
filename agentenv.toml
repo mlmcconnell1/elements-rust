@@ -1,0 +1,94 @@
+# Agentenv file for elements-rust
+schema = 1
+
+[repository]
+# Profiles gate `when.profiles` / `unless.profiles` conditions below; they
+# carry no meaning beyond that.
+profiles = ["rust"]
+
+[management]
+state_file = ".agentenv/state.toml"
+lock_file = "agentenv.lock"
+generated_header = true
+# "commit" tracks generated files in version control; "ignore" adds them to
+# .gitignore instead.
+generated_files = "commit"
+
+# Guidance fragments compose into each target's guidance output. Ordering is
+# deterministic: explicit priority (descending), then declaration order.
+[[guidance]]
+root = "personal-guidance"
+source = "preamble.md"
+priority = 100
+
+[[guidance]]
+root = "personal-guidance"
+source = "RUST_BEST_PRACTICES.md"
+priority = 90
+
+[[guidance]]
+root = "personal-guidance"
+source = "elements.md"
+priority = 80
+
+[[guidance]]
+root = "personal-guidance"
+source = "beads_rust.md"
+priority = 70
+
+[[guidance]]
+root = "personal-guidance"
+source = "beads_viewer.md"
+priority = 50
+
+[[guidance]]
+root = "personal-guidance"
+source = "landing_the_plane.md"
+priority = 30
+
+[[skills]]
+root = "personal-skills"
+source = "pty-subagents"
+
+[targets.codex]
+enabled = true
+guidance_output = "AGENTS.md"
+skills_output = ".agents/skills"
+
+# Claude Code is the planned second target (see
+# docs/agentenv-preliminary-spec.md section 10.3). The recipe format already
+# accepts its name so recipes can declare intent early, but no adapter is
+# implemented yet, so it must stay disabled.
+[targets.claude]
+enabled = false
+
+[[tools]]
+name = "br"
+policy = "init-if-missing"
+
+[[tools]]
+name = "elr"
+policy = "init-if-missing"
+
+[git]
+policy = "init-if-missing"
+primary_remote = "origin"
+default_branch = "main"
+
+[forge]
+provider = "github"
+repository = "mlmcconnell1/elements-rust"
+policy = "check-only"
+allow_create = false
+
+[forge.github]
+visibility = "private"
+issues = true
+wiki = false
+delete_branch_on_merge = true
+merge_methods = ["rebase","squash"]
+
+[checks]
+fail_on_drift = true
+reject_absolute_sources = true
+reject_secrets = true

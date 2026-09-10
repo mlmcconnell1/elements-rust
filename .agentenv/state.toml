@@ -1,0 +1,12 @@
+schema = 1
+
+[[managed_files]]
+  path = "AGENTS.md"
+  sha256 = "6cb27249bfa0808057cf8d0316a338f962db5d44a15e553b7197ddbdd53418bf"
+  target = "codex"
+  source_kind = "guidance"
+
+[[managed_directories]]
+  path = ".agents/skills/pty-subagents"
+  tree_sha256 = "300332d103b40234d6a646e40700ca254e36f5c7e8e8e0623683af2141206033"
+  target = "codex"
