@@ -727,6 +727,12 @@ mod tests {
         use crate::working_intent_workflow::{self, WorkingIntentViewRequest};
 
         let root = tempdir().unwrap();
+        crate::project_init::initialize(
+            root.path(),
+            elements_schema::ProjectId::new("project:pin-test").unwrap(),
+            false,
+        )
+        .unwrap();
         let mut element: V8IntentElement = serde_json::from_value(json!({
             "schema_version": "elements.intent-element/8.0",
             "record_type": "intent_element",

@@ -29,8 +29,10 @@ impl Extractor for GoExtractor {
     fn extract(&self, input: ExtractionInput<'_>) -> Result<ExtractionResult, ExtractorError> {
         let path = input.relative_path.to_string_lossy().replace('\\', "/");
         let source = String::from_utf8_lossy(input.content);
-        let lines: Vec<_> = source.lines().collect();
-        let package_name = parse_package(&lines);
+        let lexical = LexicalSource::new(&source);
+        let code_lines: Vec<_> = lexical.code.lines().collect();
+        let import_lines: Vec<_> = lexical.comments_stripped.lines().collect();
+        let package_name = parse_package(&code_lines);
         let mut warnings = Vec::new();
         if package_name.is_none() {
             warnings.push(warning(
@@ -40,7 +42,7 @@ impl Extractor for GoExtractor {
                 None,
             ));
         }
-        if !balanced_delimiters(&source) {
+        if !lexical.balanced_delimiters {
             warnings.push(warning(
                 &path,
                 "go.unbalanced_syntax",
@@ -49,8 +51,12 @@ impl Extractor for GoExtractor {
             ));
         }
 
-        let imports = parse_imports(&lines, module_name(input.repo_root).as_deref());
-        let symbols = parse_symbols(&lines);
+        let imports = parse_imports(
+            &code_lines,
+            &import_lines,
+            module_name(input.repo_root).as_deref(),
+        );
+        let symbols = parse_symbols(&code_lines);
         let has_main = package_name.as_deref() == Some("main")
             && symbols
                 .iter()
@@ -113,22 +119,30 @@ fn parse_package(lines: &[&str]) -> Option<String> {
     })
 }
 
-fn parse_imports(lines: &[&str], module: Option<&str>) -> Vec<ImportFact> {
+fn parse_imports(
+    code_lines: &[&str],
+    source_lines: &[&str],
+    module: Option<&str>,
+) -> Vec<ImportFact> {
     let mut imports = Vec::new();
     let mut block = false;
-    for line in lines {
-        let code = line.split("//").next().unwrap_or_default().trim();
+    for (code, line) in code_lines.iter().zip(source_lines) {
+        let code = code.trim();
+        let line = line.trim();
         if block {
             if code.starts_with(')') {
                 block = false;
-            } else if let Some(raw) = quoted_value(code) {
+            } else if !line.starts_with("import")
+                && let Some(raw) = quoted_value(line)
+            {
                 imports.push(import_fact(raw, module));
             }
         } else if let Some(rest) = code.strip_prefix("import") {
             let rest = rest.trim();
             if rest.starts_with('(') {
                 block = true;
-            } else if let Some(raw) = quoted_value(rest) {
+            } else if let Some(raw) = quoted_value(line.strip_prefix("import").unwrap_or_default())
+            {
                 imports.push(import_fact(raw, module));
             }
         }
@@ -169,58 +183,65 @@ fn import_fact(raw: &str, module: Option<&str>) -> ImportFact {
 
 fn parse_symbols(lines: &[&str]) -> Vec<SymbolFact> {
     let mut symbols = Vec::new();
+    let mut depth = 0usize;
     for (offset, line) in lines.iter().enumerate() {
-        let code = line.split("//").next().unwrap_or_default().trim();
-        if let Some(rest) = code.strip_prefix("func ") {
-            if let Some(symbol) = parse_function(rest, offset + 1) {
-                symbols.push(symbol);
-            }
-        } else if let Some(rest) = code.strip_prefix("type ") {
-            if let Some(name) = identifier(rest) {
-                symbols.push(symbol(
-                    name,
-                    name,
-                    if rest[name.len()..].trim_start().starts_with("interface") {
-                        SymbolKind::Interface
-                    } else {
-                        SymbolKind::Type
-                    },
-                    offset + 1,
-                    None,
-                ));
-            }
-        } else {
-            for (prefix, kind) in [
-                ("const ", SymbolKind::Constant),
-                ("var ", SymbolKind::Variable),
-            ] {
-                if let Some(name) = code.strip_prefix(prefix).and_then(identifier) {
-                    symbols.push(symbol(name, name, kind, offset + 1, None));
+        for statement in line.split(';') {
+            let code = statement.trim();
+            let package_scope = depth == 0;
+            if package_scope && let Some(rest) = code.strip_prefix("func ") {
+                if let Some(symbol) = parse_function(rest, offset + 1) {
+                    symbols.push(symbol);
+                }
+            } else if package_scope && let Some(rest) = code.strip_prefix("type ") {
+                if let Some(name) = identifier(rest) {
+                    symbols.push(symbol(
+                        name,
+                        name,
+                        if rest[name.len()..].trim_start().starts_with("interface") {
+                            SymbolKind::Interface
+                        } else {
+                            SymbolKind::Type
+                        },
+                        offset + 1,
+                        None,
+                    ));
+                }
+            } else if package_scope {
+                for (prefix, kind) in [
+                    ("const ", SymbolKind::Constant),
+                    ("var ", SymbolKind::Variable),
+                ] {
+                    if let Some(name) = code.strip_prefix(prefix).and_then(identifier) {
+                        symbols.push(symbol(name, name, kind, offset + 1, None));
+                    }
                 }
             }
+            depth = advance_brace_depth(depth, statement);
         }
     }
     let mut receiver: Option<String> = None;
+    let mut struct_depth = 0usize;
+    let mut package_depth = 0usize;
     for (offset, line) in lines.iter().enumerate() {
-        let code = line.split("//").next().unwrap_or_default().trim();
+        let code = line.trim();
         if receiver.is_none() {
-            if let Some(rest) = code.strip_prefix("type ")
+            if package_depth == 0
+                && let Some(rest) = code.strip_prefix("type ")
                 && let Some(name) = identifier(rest)
                 && rest[name.len()..].trim_start().starts_with("struct")
                 && code.contains('{')
             {
-                receiver = Some(name.into());
+                struct_depth = advance_brace_depth(0, code);
+                if struct_depth > 0 {
+                    receiver = Some(name.into());
+                }
             }
+            package_depth = advance_brace_depth(package_depth, line);
             continue;
         }
-        if code.starts_with('}') {
-            receiver = None;
-            continue;
-        }
-        if code.is_empty() || code.starts_with("//") {
-            continue;
-        }
-        if let Some(name) = identifier(code)
+        if !code.is_empty()
+            && struct_depth == 1
+            && let Some(name) = identifier(code)
             && !matches!(name, "struct" | "interface")
         {
             let owner = receiver.as_deref().expect("receiver is present");
@@ -231,6 +252,11 @@ fn parse_symbols(lines: &[&str]) -> Vec<SymbolFact> {
                 offset + 1,
                 None,
             ));
+        }
+        struct_depth = advance_brace_depth(struct_depth, line);
+        package_depth = advance_brace_depth(package_depth, line);
+        if struct_depth == 0 {
+            receiver = None;
         }
     }
     symbols
@@ -332,18 +358,139 @@ fn count_lines(content: &[u8]) -> usize {
             .fold(0, |count, byte| count + usize::from(*byte == b'\n'))
 }
 
-fn balanced_delimiters(source: &str) -> bool {
-    let mut stack = Vec::new();
-    for character in source.chars() {
-        match character {
-            '(' | '[' | '{' => stack.push(character),
-            ')' if stack.pop() != Some('(') => return false,
-            ']' if stack.pop() != Some('[') => return false,
-            '}' if stack.pop() != Some('{') => return false,
-            _ => {}
+fn advance_brace_depth(depth: usize, line: &str) -> usize {
+    line.chars()
+        .fold(depth, |depth, character| match character {
+            '{' => depth + 1,
+            '}' => depth.saturating_sub(1),
+            _ => depth,
+        })
+}
+
+struct LexicalSource {
+    code: String,
+    comments_stripped: String,
+    balanced_delimiters: bool,
+}
+
+impl LexicalSource {
+    #[allow(clippy::too_many_lines)]
+    fn new(source: &str) -> Self {
+        let mut code = String::with_capacity(source.len());
+        let mut comments_stripped = String::with_capacity(source.len());
+        let mut chars = source.chars().peekable();
+        let mut stack = Vec::new();
+        let mut balanced = true;
+        while let Some(character) = chars.next() {
+            match character {
+                '/' if chars.peek() == Some(&'/') => {
+                    chars.next();
+                    code.push(' ');
+                    comments_stripped.push(' ');
+                    for comment in chars.by_ref() {
+                        if comment == '\n' {
+                            code.push('\n');
+                            comments_stripped.push('\n');
+                            break;
+                        }
+                        code.push(' ');
+                        comments_stripped.push(' ');
+                    }
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    code.push(' ');
+                    comments_stripped.push(' ');
+                    let mut previous = '\0';
+                    let mut closed = false;
+                    for comment in chars.by_ref() {
+                        if comment == '\n' {
+                            code.push('\n');
+                            comments_stripped.push('\n');
+                        } else {
+                            code.push(' ');
+                            comments_stripped.push(' ');
+                        }
+                        if previous == '*' && comment == '/' {
+                            closed = true;
+                            break;
+                        }
+                        previous = comment;
+                    }
+                    balanced &= closed;
+                }
+                quote @ ('"' | '\'') => {
+                    code.push(' ');
+                    comments_stripped.push(quote);
+                    let mut escaped = false;
+                    let mut closed = false;
+                    for literal in chars.by_ref() {
+                        if literal == '\n' {
+                            code.push('\n');
+                        } else {
+                            code.push(' ');
+                        }
+                        comments_stripped.push(literal);
+                        if escaped {
+                            escaped = false;
+                        } else if literal == '\\' {
+                            escaped = true;
+                        } else if literal == quote {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    balanced &= closed;
+                }
+                '`' => {
+                    code.push(' ');
+                    comments_stripped.push('`');
+                    let mut closed = false;
+                    for literal in chars.by_ref() {
+                        if literal == '\n' {
+                            code.push('\n');
+                        } else {
+                            code.push(' ');
+                        }
+                        comments_stripped.push(literal);
+                        if literal == '`' {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    balanced &= closed;
+                }
+                delimiter @ ('(' | '[' | '{') => {
+                    stack.push(delimiter);
+                    code.push(delimiter);
+                    comments_stripped.push(delimiter);
+                }
+                delimiter @ (')' | ']' | '}') => {
+                    let expected = match delimiter {
+                        ')' => '(',
+                        ']' => '[',
+                        '}' => '{',
+                        _ => unreachable!(),
+                    };
+                    if stack.pop() != Some(expected) {
+                        balanced = false;
+                    }
+                    code.push(delimiter);
+                    comments_stripped.push(delimiter);
+                }
+                _ => {
+                    code.push(character);
+                    comments_stripped.push(character);
+                }
+            }
+        }
+        balanced &= stack.is_empty();
+        Self {
+            code,
+            comments_stripped,
+            balanced_delimiters: balanced,
         }
     }
-    stack.is_empty()
 }
 
 #[cfg(test)]
@@ -398,6 +545,13 @@ func main() { fmt.Println(Version) }
         assert_eq!(result.facts.imports[1].kind, ImportKind::Internal);
         assert_eq!(result.facts.imports[2].kind, ImportKind::External);
         assert!(result.facts.has_main);
+        assert!(
+            !result
+                .facts
+                .symbols
+                .iter()
+                .any(|symbol| symbol.qualified_name == "Service.main")
+        );
         assert_eq!(result.facts.parse_confidence, Confidence::CERTAIN);
         assert!(result.warnings.is_empty());
         let method = result
@@ -466,5 +620,149 @@ func main() { fmt.Println(Version) }
                 "missing {qualified}"
             );
         }
+    }
+
+    #[test]
+    fn ignores_function_locals_and_declaration_like_comments_and_literals() {
+        let root = TempDir::new().expect("temp repo");
+        let result = extract(
+            root.path(),
+            "scope.go",
+            br"package scope
+// var commented int
+var Package int
+var Text = `
+var raw int
+`
+func F() {
+    var local int
+    const nested = 1
+    _ = func() { var closure int; _ = closure }
+}
+type Item struct {
+    Before int
+    Nested struct {
+        Hidden int
+    }
+    After int
+}
+func Local() { type Local struct { Secret int }; _ = Local{} }
+func (i Item) Method() {}
+",
+        );
+        let names: Vec<_> = result
+            .facts
+            .symbols
+            .iter()
+            .map(|symbol| symbol.name.as_str())
+            .collect();
+        assert!(names.contains(&"Package"));
+        assert!(names.contains(&"F"));
+        assert!(names.contains(&"Item"));
+        assert!(names.contains(&"Before"));
+        assert!(names.contains(&"Nested"));
+        assert!(names.contains(&"After"));
+        assert!(names.contains(&"Method"));
+        for local in [
+            "commented",
+            "raw",
+            "local",
+            "nested",
+            "closure",
+            "Hidden",
+            "Secret",
+        ] {
+            assert!(!names.contains(&local), "unexpected local symbol {local}");
+        }
+    }
+
+    #[test]
+    fn ignores_delimiters_in_literals_and_comments_but_detects_real_mismatch() {
+        let root = TempDir::new().expect("temp repo");
+        for source in [
+            br#"package p
+var S = "["
+var R = '['
+// {
+/* } ] ) */
+func F() {}
+"# as &[u8],
+            br#"package p
+var R = `[{("` // delimiters are literal
+"#,
+            b"package p\nvar S = \"escaped \\\" ]\"\n" as &[u8],
+        ] {
+            let result = extract(root.path(), "valid.go", source);
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .all(|warning| warning.code != "go.unbalanced_syntax")
+            );
+        }
+        let result = extract(
+            root.path(),
+            "broken.go",
+            b"package p\nfunc F() {\n// }\nvar S = \"}\"\n",
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "go.unbalanced_syntax")
+        );
+        for source in [
+            b"package p\nvar S = \"unterminated\n" as &[u8],
+            b"package p\n/* unterminated comment\n" as &[u8],
+            b"package p\nvar R = `unterminated\n" as &[u8],
+        ] {
+            let result = extract(root.path(), "malformed.go", source);
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == "go.unbalanced_syntax")
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_import_like_text_in_comments_and_literals() {
+        let root = TempDir::new().expect("temp repo");
+        let result = extract(
+            root.path(),
+            "imports.go",
+            br#"package p
+// import "fake/comment"
+var text = `import "fake/raw"`
+import "real/package"
+"#,
+        );
+        assert_eq!(result.facts.imports.len(), 1);
+        assert_eq!(result.facts.imports[0].raw, "real/package");
+    }
+
+    #[test]
+    fn extracts_multiple_package_declarations_on_one_line() {
+        let root = TempDir::new().expect("temp repo");
+        let result = extract(
+            root.path(),
+            "decls.go",
+            b"package p\nvar First int; const Second = 2\n",
+        );
+        assert!(
+            result
+                .facts
+                .symbols
+                .iter()
+                .any(|symbol| symbol.name == "First")
+        );
+        assert!(
+            result
+                .facts
+                .symbols
+                .iter()
+                .any(|symbol| symbol.name == "Second")
+        );
     }
 }

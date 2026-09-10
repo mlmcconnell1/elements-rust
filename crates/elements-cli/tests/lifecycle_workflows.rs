@@ -560,6 +560,43 @@ fn native_working_intent_validation_covers_every_input_source_and_view_rules() {
 }
 
 #[test]
+fn native_working_intent_upsert_requires_initialized_store_for_both_modes() {
+    let scenario = Scenario::rust("native-intent-upsert-guard", &[("src/lib.rs", "")]);
+    let value = native_intent("intent:guard", "revision:guard:1", "guard");
+    write(scenario.root(), "intent.json", &value.to_string());
+
+    for arguments in [
+        &["intent", "upsert", "--input", "intent.json", "--dry-run"][..],
+        &["intent", "upsert", "--input", "intent.json"][..],
+    ] {
+        let failed = scenario.run(arguments.iter().map(OsStr::new));
+        assert!(!failed.status.success());
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("requires an initialized Elements store"),
+            "{stderr}"
+        );
+        assert!(!scenario.root().join(".elements").exists());
+    }
+
+    scenario.bootstrap();
+    scenario.succeeds(["intent", "upsert", "--input", "intent.json", "--dry-run"].map(OsStr::new));
+    assert!(
+        !scenario
+            .root()
+            .join(".elements/elements.working-intent.jsonl")
+            .exists()
+    );
+    scenario.succeeds(["intent", "upsert", "--input", "intent.json"].map(OsStr::new));
+    assert!(
+        scenario
+            .root()
+            .join(".elements/elements.working-intent.jsonl")
+            .is_file()
+    );
+}
+
+#[test]
 fn authored_semantic_package_resolves_through_native_cli_without_acceptance() {
     let scenario = Scenario::go(
         "authored-package",

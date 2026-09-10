@@ -383,7 +383,33 @@ pub fn upsert(
     element: V8IntentElement,
     dry_run: bool,
 ) -> Result<WorkingIntentMutationResponse, MachineError> {
+    require_initialized_store(repository_root)?;
     mutate(repository_root, vec![element], dry_run, "intent.upsert")
+}
+
+fn require_initialized_store(repository_root: &Path) -> Result<(), MachineError> {
+    let elements = repository_root.join(".elements");
+    let working_intent = repository_root.join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE);
+    if working_intent.is_file() {
+        return Ok(());
+    }
+    let metadata = elements.join("elements.project.json");
+    let initialized = metadata.is_file()
+        && elements.join("elements.v6.jsonl").is_file()
+        && elements.join("elements.changes.jsonl").is_file();
+    if initialized {
+        crate::change_provider::load_project_metadata(&metadata)?;
+        return Ok(());
+    }
+    Err(MachineError::new(
+        ErrorKind::NotFound,
+        format!(
+            "intent upsert requires an initialized Elements store at {}; run `elr init --project-id <ID> --repo {}` first",
+            elements.display(),
+            repository_root.display()
+        ),
+        false,
+    ))
 }
 
 fn mutate(
@@ -1306,11 +1332,39 @@ mod tests {
     #[test]
     fn native_import_upsert_and_dry_run_are_atomic() {
         let preview_root = tempdir().unwrap();
-        let fresh_preview = upsert(preview_root.path(), element(), true).unwrap();
-        assert!(fresh_preview.summary.dry_run);
+        let error = upsert(preview_root.path(), element(), true).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+        assert!(
+            error
+                .message
+                .contains("requires an initialized Elements store")
+        );
         assert!(!preview_root.path().join(".elements").exists());
 
+        let error = upsert(preview_root.path(), element(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+        assert!(!preview_root.path().join(".elements").exists());
+
+        let empty_store = tempdir().unwrap();
+        fs::create_dir(empty_store.path().join(".elements")).unwrap();
+        let error = upsert(empty_store.path(), element(), true).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+        let error = upsert(empty_store.path(), element(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+        assert_eq!(
+            fs::read_dir(empty_store.path().join(".elements"))
+                .unwrap()
+                .count(),
+            0
+        );
+
         let root = tempdir().unwrap();
+        crate::project_init::initialize(
+            root.path(),
+            elements_schema::ProjectId::new("project:upsert-test").unwrap(),
+            false,
+        )
+        .unwrap();
         let first = element();
         let mut second = element();
         second.intent_element_id = V6Identity::new("intent:worker").unwrap();
@@ -1367,6 +1421,12 @@ mod tests {
     #[test]
     fn concurrent_distinct_mutations_are_serialized_without_lost_updates() {
         let root = tempdir().unwrap();
+        crate::project_init::initialize(
+            root.path(),
+            elements_schema::ProjectId::new("project:upsert-concurrent").unwrap(),
+            false,
+        )
+        .unwrap();
         let acquired = std::sync::Arc::new(std::sync::Barrier::new(2));
         let release = std::sync::Arc::new(std::sync::Barrier::new(2));
         *MUTATION_LOCK_HOOK.lock().unwrap() =
@@ -1692,6 +1752,12 @@ mod tests {
 
     fn scaffold_go_packages() -> (tempfile::TempDir, ApplicabilityContext, V6Identity) {
         let root = tempdir().unwrap();
+        crate::project_init::initialize(
+            root.path(),
+            elements_schema::ProjectId::new("project:go-scaffold-test").unwrap(),
+            false,
+        )
+        .unwrap();
         fs::create_dir_all(root.path().join("internal/apply")).unwrap();
         fs::create_dir_all(root.path().join("other/apply")).unwrap();
         fs::write(

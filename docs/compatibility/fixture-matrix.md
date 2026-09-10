@@ -58,6 +58,40 @@ machine output; diagnostics belong on stderr.
 | Directory source tree | scaffold unit/corpus fixtures plus `elements-session-server` temporary-workspace integration | Deterministic directory identity and ordering; codebase → directory → package → directory/file primary containment; node/search/graph/session round trips; package rollups across directory ancestors; and bounded wide/deep hierarchy continuation. |
 | Self-host medium/large | `testdata/selfhost/elements.scaffold.jsonl`, `elements.annotations.jsonl`, and `elements.merged.jsonl` | Realistic scale, overlays, reverse dependencies, search/filter/rollup/hotspot/layer output, enrichment, merge, and deterministic repeated runs. |
 
+Rust fixture source is deliberately extracted with the same parser as production
+source. A malformed fixture therefore keeps its `rust_parse_recovery` warning,
+reduced file confidence, and fixture tag; scaffold does not suppress the evidence.
+Coverage limitations distinguish fixture and production parse gaps. Coverage
+remains `partial` even without warnings because extraction promotes only selected
+declarations and syntactic relationships. Module ownership warnings are separate
+scaffold diagnostics; they do not change file parse confidence or make coverage
+complete. Target identity is part of the Rust module locator, so a source shared
+by distinct Cargo targets does not itself cause an ownership collision.
+
+In `elements-viewer`, `testdata/fixtures/rust_standalone/src/broken.rs` contains
+`pub fn malformed( {`, which fails `syn::parse_file` and produces
+`rust_parse_recovery` with confidence 0.5. The hierarchy fixture declares
+`mod collision;` while containing both `collision.rs` and `collision/mod.rs`,
+which claim `crate::collision` in the same target. Both warnings are intentional
+fixture evidence and remain visible. Equivalent production errors still warn.
+The viewer tests `TestRustVisibilityRecoveryAndMetadata`,
+`TestDiscoverStandaloneTargetsAndModules`, `TestDiscoverAuthoritativeModuleHierarchy`,
+and `TestCCSMEmitsTargetQualifiedRustModules` document those fixture expectations
+in `pkg/plugins/rustextract` and `pkg/scaffold`.
+
+Reproduce the diagnostics with `elr scaffold --repo ../elements-viewer`.
+The Rust scaffold tests `rust_fixture_and_production_parse_warnings_are_distinguished`,
+`rust_module_collisions_warn_in_fixture_and_production_paths`, and
+`rust_shared_source_targets_do_not_report_duplicate_module_ownership` cover
+fixture/production parse gaps, genuine collisions, and valid shared targets.
+
+Verification on 2026-09-10 with version 0.2.2 refreshed the sibling viewer and
+reported exactly those two Rust warnings (the 17 Go delimiter false positives
+were gone). `reconcile --working-intent` with project `project:elements-viewer`
+and observation source `repository_current` matched all 279 working-intent
+elements, with zero structural findings. Observation coverage remained `partial`;
+the lexical limitation identified fixture parse gaps and no production parse gap.
+
 The self-host fixture is the committed medium fixture. A large-repository case is
 captured from the live `elements-viewer` checkout at a pinned Git commit; its manifest
 records the commit and input hashes. Large outputs need not be committed in full

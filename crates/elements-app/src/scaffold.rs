@@ -867,13 +867,7 @@ fn update_digest_chunk(digest: &mut Sha256, chunk: &[u8]) {
 }
 
 fn is_fixture_artifact(path: &Path) -> bool {
-    let in_fixture_directory = path.components().any(|component| {
-        component.as_os_str().to_str().is_some_and(|value| {
-            FIXTURE_DIRECTORIES
-                .iter()
-                .any(|directory| value.eq_ignore_ascii_case(directory))
-        })
-    });
+    let in_fixture_directory = is_fixture_path(path);
     let supported_extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -895,6 +889,17 @@ fn is_fixture_artifact(path: &Path) -> bool {
             name.contains(".generated.") || name.contains("_generated.")
         });
     in_fixture_directory && supported_extension && !generated
+}
+
+/// Identifies conventional fixture paths without suppressing extraction diagnostics.
+fn is_fixture_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        component.as_os_str().to_str().is_some_and(|value| {
+            FIXTURE_DIRECTORIES
+                .iter()
+                .any(|directory| value.eq_ignore_ascii_case(directory))
+        })
+    })
 }
 
 fn fixture_artifact_result(path: &Path, content: &[u8]) -> ExtractionResult {
@@ -1383,7 +1388,7 @@ fn records_from_facts(
             }),
             stability: None,
             structural_level: Some(StructuralLevel::File),
-            tags: if facts.language == "fixture" {
+            tags: if facts.language == "fixture" || is_fixture_path(Path::new(&facts.path)) {
                 vec!["test".into(), "fixture".into()]
             } else if facts.is_test {
                 vec!["test".into()]
@@ -2598,9 +2603,18 @@ fn semantic_records_from_scaffold(
         result.push(finalize_v6(V6Record::ObservedRelationship(observed))?);
     }
 
-    let incomplete_source = extracted.iter().any(|extraction| {
-        !extraction.warnings.is_empty() || extraction.facts.parse_confidence.get() < 1.0
-    });
+    let fixture_incomplete = extracted
+        .iter()
+        .filter(|extraction| is_fixture_path(Path::new(&extraction.facts.path)))
+        .any(|extraction| {
+            !extraction.warnings.is_empty() || extraction.facts.parse_confidence.get() < 1.0
+        });
+    let production_incomplete = extracted
+        .iter()
+        .filter(|extraction| !is_fixture_path(Path::new(&extraction.facts.path)))
+        .any(|extraction| {
+            !extraction.warnings.is_empty() || extraction.facts.parse_confidence.get() < 1.0
+        });
     for relationship_type in elements_schema::CORE_RELATIONSHIP_TYPES {
         let (state, limitation) = match *relationship_type {
             "elements.core/source_contains" => (
@@ -2609,10 +2623,19 @@ fn semantic_records_from_scaffold(
             ),
             "elements.core/lexically_declares" => (
                 CoverageState::Partial,
-                if incomplete_source {
-                    "selected addressable declarations only; at least one input had parse warnings or reduced confidence"
-                } else {
-                    "selected addressable declarations only; lower-level syntax is intentionally not promoted"
+                match (production_incomplete, fixture_incomplete) {
+                    (true, true) => {
+                        "selected addressable declarations only; production inputs and fixture inputs both had parse warnings or reduced confidence"
+                    }
+                    (true, false) => {
+                        "selected addressable declarations only; at least one production input had parse warnings or reduced confidence"
+                    }
+                    (false, true) => {
+                        "selected addressable declarations only; fixture inputs had parse warnings or reduced confidence and are retained as diagnostics; no production-source parse gap was observed"
+                    }
+                    (false, false) => {
+                        "selected addressable declarations only; lower-level syntax is intentionally not promoted"
+                    }
                 },
             ),
             "elements.core/depends_on" => (
@@ -4438,6 +4461,149 @@ mod tests {
                 "classification for {path}"
             );
         }
+    }
+
+    #[test]
+    fn rust_fixture_and_production_parse_warnings_are_distinguished() {
+        for (production_broken, fixture_broken, expected) in [
+            (false, false, "lower-level syntax"),
+            (true, false, "at least one production input"),
+            (false, true, "no production-source parse gap"),
+            (true, true, "production inputs and fixture inputs both"),
+        ] {
+            let repo = TempDir::new().unwrap();
+            fs::create_dir_all(repo.path().join("src")).unwrap();
+            fs::create_dir_all(repo.path().join("testdata/fixtures")).unwrap();
+            fs::write(
+                repo.path().join("Cargo.toml"),
+                "[package]\nname = \"fixture-scope\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::write(repo.path().join("src/lib.rs"), "pub fn healthy() {}\n").unwrap();
+            let source = |broken| {
+                if broken {
+                    "pub fn malformed( {\n"
+                } else {
+                    "pub fn healthy() {}\n"
+                }
+            };
+            fs::write(repo.path().join("src/broken.rs"), source(production_broken)).unwrap();
+            fs::write(
+                repo.path().join("testdata/fixtures/broken.rs"),
+                source(fixture_broken),
+            )
+            .unwrap();
+
+            let output = generate(
+                repo.path(),
+                &ScaffoldOptions {
+                    languages: BTreeSet::from(["rust".into()]),
+                },
+                &default_extractors(),
+                &mut Registry::new(),
+            )
+            .unwrap();
+            for (path, broken) in [
+                ("src/broken.rs", production_broken),
+                ("testdata/fixtures/broken.rs", fixture_broken),
+            ] {
+                assert_eq!(
+                    output
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.starts_with(&format!("{path}:"))
+                            && warning.contains("cannot parse")),
+                    broken
+                );
+            }
+            let fixture = output.records.iter().find_map(|record| match record {
+                Record::Element(element)
+                    if element.semantic_locator.as_ref().is_some_and(|locator| {
+                        locator.repo_relative_path == "testdata/fixtures/broken.rs"
+                    }) =>
+                {
+                    Some(element)
+                }
+                _ => None,
+            });
+            let fixture = fixture.expect("malformed Rust fixture is retained");
+            assert_eq!(fixture.tags, vec!["test", "fixture"]);
+            assert!(output.semantic_records.iter().any(|record| {
+            matches!(
+                record,
+                V6Record::ObservationCoverage(coverage)
+                    if coverage.relationship_type_id.as_ref().is_some_and(|id| id.as_str() == "elements.core/lexically_declares")
+                        && coverage.state == CoverageState::Partial
+                        && coverage.limitations.as_deref().is_some_and(|text| text.contains(expected))
+            )
+        }));
+        }
+    }
+
+    #[test]
+    fn rust_module_collisions_warn_in_fixture_and_production_paths() {
+        for package_path in ["app", "testdata/fixtures/app"] {
+            let repo = TempDir::new().unwrap();
+            let package = repo.path().join(package_path);
+            fs::create_dir_all(package.join("src/collision")).unwrap();
+            fs::write(
+                package.join("Cargo.toml"),
+                "[package]\nname=\"collision-app\"\nversion=\"0.1.0\"\n",
+            )
+            .unwrap();
+            for (path, source) in [
+                ("src/lib.rs", "mod collision;\n"),
+                ("src/collision.rs", "pub fn first() {}\n"),
+                ("src/collision/mod.rs", "pub fn second() {}\n"),
+            ] {
+                fs::write(package.join(path), source).unwrap();
+            }
+            let output = generate(
+                repo.path(),
+                &ScaffoldOptions::default(),
+                &default_extractors(),
+                &mut Registry::new(),
+            )
+            .unwrap();
+            assert!(
+                output
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.starts_with(package_path)
+                        && warning
+                            .contains("ambiguous Rust module ownership for crate::collision")),
+                "{:?}",
+                output.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn rust_shared_source_targets_do_not_report_duplicate_module_ownership() {
+        let repo = TempDir::new().unwrap();
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"shared-target\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/shared.rs\"\n\n[[bin]]\nname = \"shared-bin\"\npath = \"src/shared.rs\"\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("src/shared.rs"), "pub fn shared() {}\n").unwrap();
+
+        let output = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["rust".into()]),
+            },
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .unwrap();
+        assert!(
+            !output
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ambiguous Rust module ownership"))
+        );
     }
 
     #[test]
