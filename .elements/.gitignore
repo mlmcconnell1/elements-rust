@@ -1,0 +1,5 @@
+  /elements.structural.sqlite3
+  /elements.structural.sqlite3-*
+  /snapshots/
+  /*.lock
+  
