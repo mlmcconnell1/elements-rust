@@ -1820,7 +1820,7 @@ static OPERATIONS: &[OperationDescriptor] = &[
     descriptor(
         OperationId::StructuralGraph,
         "elements.structural.graph.request/1.0",
-        "elements.structural.graph.response/2.0",
+        "elements.structural.graph.response/3.0",
         MutabilityClass::ReadOnly,
         OperationBounds::collection(),
         FreshnessPolicy::DetectAndReport,

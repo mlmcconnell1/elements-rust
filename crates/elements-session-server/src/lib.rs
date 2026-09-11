@@ -1732,31 +1732,81 @@ impl<W: Write, P: Write> Server<W, P> {
                 let p: protocol::GraphParams = parse(message.params)?;
                 self.require_session(&p.view.session_id)?;
                 self.require_revision(p.view.revision)?;
-                let offset = decode_offset_token("graph-v1:", p.view.page.page_token.as_deref())
-                    .map_err(machine_io)?;
-                let value = graph_page(
-                    &self.context()?.model,
-                    &graph_filter(&p.view, Some(self.context()?)),
-                    p.root_id.as_deref(),
-                    p.depth.unwrap_or(1).min(20) as usize,
-                    offset,
-                    p.view.page.page_size.unwrap_or(200).clamp(1, 1000) as usize,
-                );
-                if offset > value.total_nodes {
-                    return Err(machine_io(
-                        MachineError::new(
-                            elements_app::ErrorKind::InvalidInput,
-                            "graph page token is beyond the available nodes",
-                            true,
+                {
+                    let context = self.context()?;
+                    let value = graph_page(
+                        &context.model,
+                        &graph_filter(&p.view, Some(context)),
+                        p.root_id.as_deref(),
+                        p.depth.unwrap_or(1).min(20) as usize,
+                        0,
+                        usize::MAX,
+                    );
+                    let authoritative = serde_json::to_value(&value).map_err(io::Error::other)?;
+                    let max_page_items =
+                        u32::try_from(operation_registry::MAX_PAGE_ITEMS).unwrap_or(u32::MAX);
+                    let page_size = p
+                        .view
+                        .page
+                        .page_size
+                        .unwrap_or(max_page_items)
+                        .clamp(1, max_page_items) as usize;
+                    let mut query = p.clone();
+                    query.view.page.page_token = None;
+                    let query = serde_json::to_value(query).map_err(io::Error::other)?;
+                    let projection =
+                        elements_app::structural_output::project_structural_query_at_snapshot(
+                            OperationId::StructuralGraph.as_str(),
+                            &authoritative,
+                            &context.structural_freshness,
+                            &StructuralProjectionRequest {
+                                detail: StructuralDetail::Concise,
+                                maximum_items: Some(page_size),
+                                maximum_bytes: operation_registry::operation(
+                                    OperationId::StructuralGraph.as_str(),
+                                )
+                                .expect("registered structural.graph operation")
+                                .bounds
+                                .maximum_output_bytes,
+                                continuation: p.view.page.page_token,
+                            },
+                            &structural_snapshot_binding(context),
+                            &query,
                         )
-                        .with_detail("page_token", p.view.page.page_token.unwrap_or_default()),
-                    ));
+                        .map_err(machine_io)?;
+                    let boundary_node_ids = projection
+                        .result
+                        .get("page_boundary_node_ids")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                    let returned_nodes = projection.result["returned_nodes"]
+                        .as_u64()
+                        .unwrap_or_default();
+                    let returned_edges = projection.result["returned_edges"]
+                        .as_u64()
+                        .unwrap_or_default();
+                    let returned_containments = projection.result["returned_containments"]
+                        .as_u64()
+                        .unwrap_or_default();
+                    self.cancel_checkpoint(request_id.as_ref())?;
+                    self.result(
+                        message.id,
+                        json!({
+                            "revision": self.revision,
+                            "data": projection.result,
+                            "total_nodes": value.total_nodes,
+                            "total_edges": value.total_edges,
+                            "total_containments": value.total_containments,
+                            "returned_nodes": returned_nodes,
+                            "returned_edges": returned_edges,
+                            "returned_containments": returned_containments,
+                            "boundary_node_ids": boundary_node_ids,
+                            "result_witness": projection.result_witness,
+                            "next_page_token": projection.continuation,
+                            "truncated": projection.bounds.truncated
+                        }),
+                    )?;
                 }
-                self.cancel_checkpoint(request_id.as_ref())?;
-                self.result(
-                    message.id,
-                    json!({"revision": self.revision, "data": value.graph, "total_nodes":value.total_nodes,"next_page_token":value.next_page_offset.map(|offset|format!("graph-v1:{offset}")),"truncated":value.truncated}),
-                )?;
             }
             method::GRAPH_PATH => {
                 let p: protocol::PathParams = parse(message.params)?;
@@ -5629,6 +5679,232 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn both_graph_routes_reconstruct_dense_filtered_and_rooted_graphs() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = root.path().join("graph.jsonl");
+        let mut records = vec![
+            json!({"record_type":"model", "id":"model:dense", "name":"dense", "version":"0.1.0"}),
+            json!({"record_type":"element", "id":"isolated", "kind":"file", "name":"isolated", "semantic_locator":{"kind":"file", "repo_relative_path":"isolated"}}),
+        ];
+        for parent in ["parent", "secondary"] {
+            records.push(
+                json!({"record_type":"element", "id":parent, "kind":"package", "name":parent, "semantic_locator":{"kind":"package", "language":"rust", "package_path":parent}}),
+            );
+        }
+        for source in 0..16 {
+            let id = format!("node-{source:02}");
+            records.push(json!({"record_type":"element", "id":id, "kind":"file", "name":id, "semantic_locator":{"kind":"file", "repo_relative_path":id}}));
+            for parent in ["parent", "secondary"] {
+                records.push(json!({"record_type":"containment", "id":format!("{parent}-{id}"), "parent":parent, "child":id, "is_primary":parent == "parent"}));
+            }
+            for target in 0..16 {
+                if source != target {
+                    records.push(json!({"record_type":"dependency", "id":format!("edge-{source}-{target}"), "source":id, "target":format!("node-{target:02}"), "kind":"import"}));
+                }
+            }
+        }
+        fs::write(
+            &dataset,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let initialize = request(
+            1,
+            method::INITIALIZE,
+            json!({"protocol_name":protocol::PROTOCOL_NAME, "supported_versions":protocol::SUPPORTED_VERSIONS, "client":{"name":"test", "version":"1"}, "capabilities":{}}),
+        );
+        let open = request(2, method::OPEN, json!({"input":dataset}));
+        let context = DatasetContext::load(Some(&dataset), root.path()).unwrap();
+        let fetch = |route: &str, params: Value| {
+            let messages = replies(&[initialize.clone(), open.clone(), request(3, route, params)]);
+            let opened = messages
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(2)))
+                .unwrap();
+            assert!(opened.error.is_none(), "{:?}", opened.error);
+            let reply = messages
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(3)))
+                .unwrap();
+            assert!(reply.error.is_none(), "{:?}", reply.error);
+            serde_json::from_value::<protocol::GraphResult>(reply.result.clone().unwrap()).unwrap()
+        };
+        for route in [canonical_method::STRUCTURAL_GRAPH, method::GRAPH] {
+            for (root_id, kinds, expected) in [
+                (None, vec![], (19, 240, 32)),
+                (Some("node-00"), vec!["file"], (16, 240, 0)),
+                (Some("parent"), vec![], (17, 240, 16)),
+                (Some("missing"), vec![], (0, 0, 0)),
+            ] {
+                let mut params = json!({"session_id":"session-1", "revision":1, "root_id":root_id, "depth":1, "kinds":kinds, "page_size":7});
+                let mut nodes = BTreeSet::new();
+                let mut edges = Vec::new();
+                let mut containments = Vec::new();
+                let mut pages = 0;
+                loop {
+                    let page = fetch(route, params.clone());
+                    assert!(!page.result_witness.is_empty());
+                    assert_eq!(
+                        (page.total_nodes, page.total_edges, page.total_containments),
+                        expected
+                    );
+                    assert!(
+                        page.returned_nodes + page.returned_edges + page.returned_containments <= 7
+                    );
+                    assert_eq!(page.boundary_node_ids, page.data.page_boundary_node_ids);
+                    let present = page
+                        .data
+                        .nodes
+                        .iter()
+                        .map(|node| node.id.as_str())
+                        .collect::<BTreeSet<_>>();
+                    assert!(
+                        page.data
+                            .edges
+                            .iter()
+                            .all(|edge| present.contains(edge.source_id.as_str())
+                                && present.contains(edge.target_id.as_str()))
+                    );
+                    assert!(
+                        page.data
+                            .containments
+                            .iter()
+                            .all(|edge| present.contains(edge.parent_id.as_str())
+                                && present.contains(edge.child_id.as_str()))
+                    );
+                    for node in &page.data.nodes {
+                        if node.page_role == "node_page" {
+                            assert!(nodes.insert(node.id.clone()));
+                        } else {
+                            assert_eq!(node.page_role, "relationship_endpoint");
+                        }
+                    }
+                    if pages == 1 {
+                        assert_eq!(page, fetch(route, params.clone()));
+                    }
+                    edges.extend(page.data.edges);
+                    containments.extend(page.data.containments);
+                    pages += 1;
+                    assert!(pages < 100);
+                    if let Some(token) = page.next_page_token {
+                        assert!(page.truncated);
+                        params["page_token"] = json!(token);
+                    } else {
+                        assert!(!page.truncated);
+                        break;
+                    }
+                }
+                assert_eq!((nodes.len(), edges.len(), containments.len()), expected);
+                params["page_token"] = Value::Null;
+                let params: protocol::GraphParams = serde_json::from_value(params).unwrap();
+                let complete = graph_page(
+                    &context.model,
+                    &graph_filter(&params.view, Some(&context)),
+                    params.root_id.as_deref(),
+                    1,
+                    0,
+                    usize::MAX,
+                );
+                let complete: protocol::GraphProjection =
+                    serde_json::from_value(serde_json::to_value(complete.graph).unwrap()).unwrap();
+                assert_eq!(
+                    nodes,
+                    complete.nodes.into_iter().map(|node| node.id).collect()
+                );
+                assert_eq!(edges, complete.edges);
+                assert_eq!(containments, complete.containments);
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_graph_pages_bind_continuations_to_request_and_snapshot() {
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
+        let initialize = request(
+            1,
+            method::INITIALIZE,
+            json!({
+                "protocol_name": protocol::PROTOCOL_NAME,
+                "supported_versions": protocol::SUPPORTED_VERSIONS,
+                "client": {"name": "viewer", "version": "1"},
+                "capabilities": {}
+            }),
+        );
+        let open = request(2, method::OPEN, json!({"input": dataset}));
+        let first = request(
+            3,
+            protocol::canonical_method::STRUCTURAL_GRAPH,
+            json!({
+                "session_id": "session-1",
+                "revision": 1,
+                "root_id": "repo",
+                "depth": 2,
+                "page_size": 1
+            }),
+        );
+        let first_reply = replies(&[initialize.clone(), open.clone(), first]);
+        let first_result = first_reply
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(3)))
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        let token = first_result["next_page_token"].as_str().unwrap().to_owned();
+        assert!(token.starts_with("elements-session-page-v2."));
+
+        let second = request(
+            4,
+            protocol::canonical_method::STRUCTURAL_GRAPH,
+            json!({
+                "session_id": "session-1",
+                "revision": 1,
+                "root_id": "repo",
+                "depth": 2,
+                "page_size": 1,
+                "page_token": token
+            }),
+        );
+        let second_reply = replies(&[initialize.clone(), open.clone(), second]);
+        assert!(
+            second_reply
+                .iter()
+                .find(|message| message.id == Some(RequestId::Number(4)))
+                .unwrap()
+                .error
+                .is_none()
+        );
+
+        let mismatched = request(
+            5,
+            protocol::canonical_method::STRUCTURAL_GRAPH,
+            json!({
+                "session_id": "session-1",
+                "revision": 1,
+                "root_id": "repo",
+                "depth": 20,
+                "page_size": 1,
+                "page_token": first_result["next_page_token"]
+            }),
+        );
+        let mismatched_reply = replies(&[initialize, open, mismatched]);
+        let error = mismatched_reply
+            .iter()
+            .find(|message| message.id == Some(RequestId::Number(5)))
+            .unwrap()
+            .error
+            .as_ref()
+            .unwrap();
+        assert_eq!(error.data.as_ref().unwrap().kind, "stale_state");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn canonical_structural_current_dispatches_the_read_only_overlay() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join(".elements")).unwrap();
@@ -7549,13 +7825,18 @@ mod tests {
             .iter()
             .find(|m| m.id == Some(RequestId::Number(6)))
             .unwrap()
-            .result
+            .error
             .as_ref()
             .unwrap();
         assert_eq!(graph_first["data"]["nodes"].as_array().unwrap().len(), 1);
         assert_eq!(graph_first["truncated"], true);
-        assert_eq!(graph_first["next_page_token"], "graph-v1:1");
-        assert_ne!(graph_first["data"]["nodes"], graph_second["data"]["nodes"]);
+        assert!(
+            graph_first["next_page_token"]
+                .as_str()
+                .unwrap()
+                .starts_with("elements-session-page-v2.")
+        );
+        assert_eq!(graph_second.data.as_ref().unwrap().kind, "invalid_input");
         let invalid_graph = replies
             .iter()
             .find(|m| m.id == Some(RequestId::Number(7)))

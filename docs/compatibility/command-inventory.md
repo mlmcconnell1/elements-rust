@@ -69,9 +69,18 @@ returns the normalized active filters in its diagnostic details.
 
 Graph and rollup budgets are hard serialized-output bounds. Budgeted responses
 include complete pre-truncation totals, returned counts, omitted-section names,
-and an opaque deterministic continuation token. Graph pages are induced
-subgraphs: an edge or containment is emitted only when both endpoints occur on
-that page. `--token-budget` uses a conservative four-byte-per-token ceiling.
+and an opaque deterministic continuation token. Canonical graph pages stream
+the first node, dependencies, remaining nodes, then containments. Each
+relationship occurs once; parallel records retain their multiplicity. Repeated
+endpoint nodes carry `page_role: relationship_endpoint` and do not inflate
+`returned_nodes` or totals. `page_boundary_node_ids` discloses references outside
+the owned node page, including primary parents. `scope_role` independently
+distinguishes selected nodes from query-boundary context. Graph `--limit` and
+`--compact` bound items per page, with remaining items reachable through
+`--continuation-token`; they do not discard endpoint records or relationships.
+Canonical graph tokens bind the query, projection, snapshot, and result.
+`--token-budget`
+uses a conservative four-byte-per-token ceiling.
 `robot.context` responses identify schema `robot.context` version `1.2`; their
 nodes include direct/inherited annotation provenance. Context continuation
 tokens are v3 cursors bound to the scaffold, annotations, normalized query and

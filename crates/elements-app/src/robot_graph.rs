@@ -79,7 +79,11 @@ pub struct GraphNode {
     pub language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_parent_id: Option<String>,
-    /// `in_scope` for selected nodes, `boundary` for dependency endpoints retained for context.
+    /// `node_page` identifies the page's node population; relationship
+    /// endpoints may be repeated as `relationship_endpoint` records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_role: Option<&'static str>,
+    /// `in_scope` for selected nodes, `boundary` for relationship endpoints retained for context.
     pub scope_role: &'static str,
 }
 
@@ -113,6 +117,8 @@ pub struct GraphResponse {
     pub in_scope_nodes: usize,
     /// Dependency edges with exactly one selected endpoint.
     pub boundary_edges: usize,
+    /// Containment relationships with exactly one selected endpoint.
+    pub boundary_containments: usize,
     /// Total graph units before an explicit CLI result limit was applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_total_items: Option<usize>,
@@ -127,6 +133,23 @@ pub struct GraphPage {
     #[serde(flatten)]
     pub graph: GraphResponse,
     pub total_nodes: usize,
+    /// Number of dependency relationships in the complete selected graph.
+    pub total_edges: usize,
+    /// Number of containment relationships in the complete selected graph.
+    pub total_containments: usize,
+    /// Number of selected node records owned by this page.
+    pub returned_nodes: usize,
+    /// Number of dependency relationships owned by this page.
+    pub returned_edges: usize,
+    /// Number of containment relationships owned by this page.
+    pub returned_containments: usize,
+    /// Selected node IDs referenced by this page's relationships but owned by
+    /// another node page. These IDs describe page boundaries and do not expand
+    /// the query scope.
+    pub boundary_node_ids: Vec<String>,
+    /// Digest of the complete selected graph. Every continuation page carries
+    /// the same value so pages cannot be mixed across snapshots or queries.
+    pub result_witness: String,
     pub next_page_offset: Option<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
@@ -248,6 +271,7 @@ fn graph_unit_slice(complete: &GraphResponse, offset: usize, count: usize) -> Gr
             .collect(),
         in_scope_nodes: complete.in_scope_nodes,
         boundary_edges: complete.boundary_edges,
+        boundary_containments: complete.boundary_containments,
         selection_total_items: complete.selection_total_items,
         selection_limit: complete.selection_limit,
         selection_truncated: complete.selection_truncated,
@@ -546,7 +570,13 @@ pub fn indexed_cycles_response(
 }
 
 /// Return a deterministic bounded graph neighborhood for long-lived viewers.
+///
+/// # Panics
+///
+/// Panics only if the in-memory graph response cannot be serialized while
+/// computing its deterministic result witness.
 #[must_use]
+#[allow(clippy::too_many_lines)] // Selection, witness, paging, and relationship ownership stay together.
 pub fn graph_page(
     model: &ArchitectureModel,
     filter: &GraphFilter,
@@ -604,6 +634,13 @@ pub fn graph_page(
         },
     );
     let total_nodes = allowed.len();
+    let complete = graph_for_allowed(model, &graph, &allowed, false);
+    let result_witness = format!(
+        "sha256:{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&complete).expect("graph result witness is serializable")
+        )
+    );
     let page_ids = allowed
         .iter()
         .skip(offset.min(total_nodes))
@@ -612,14 +649,152 @@ pub fn graph_page(
         .collect::<BTreeSet<_>>();
     let end = offset.saturating_add(page_ids.len()).min(total_nodes);
     let truncated = end < total_nodes;
+    let graph_page = graph_for_page(model, &graph, &allowed, &page_ids);
+    let returned_nodes = graph_page.nodes.len();
+    let returned_edges = graph_page.edges.len();
+    let returned_containments = graph_page.containments.len();
+    let boundary_node_ids = graph_page
+        .edges
+        .iter()
+        .flat_map(|edge| [edge.source_id.as_str(), edge.target_id.as_str()])
+        .chain(
+            graph_page
+                .containments
+                .iter()
+                .flat_map(|edge| [edge.parent_id.as_str(), edge.child_id.as_str()]),
+        )
+        .filter(|id| allowed.contains(*id) && !page_ids.contains(*id))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let total_edges = graph
+        .dependency_edges()
+        .filter(|edge| allowed.contains(edge.source()) && allowed.contains(edge.target()))
+        .count();
+    let total_containments = graph
+        .containment_edges()
+        .filter(|edge| allowed.contains(edge.source()) && allowed.contains(edge.target()))
+        .count();
     GraphPage {
-        graph: graph_for_allowed(model, &graph, &page_ids, false),
+        total_edges,
+        total_containments,
+        graph: graph_page,
         total_nodes,
+        returned_nodes,
+        returned_edges,
+        returned_containments,
+        boundary_node_ids,
+        result_witness,
         next_page_offset: truncated.then_some(end),
         truncated,
     }
 }
 
+/// Project one node page while assigning every selected relationship to one
+/// deterministic owner page. Dependency relationships belong to their source
+/// node; containment relationships belong to their child node. A relationship
+/// whose endpoints are on different node pages is represented
+/// by its stable IDs and disclosed in the page boundary metadata. This gives
+/// every selected relationship exactly one page owner without changing the
+/// query scope.
+fn graph_for_page(
+    model: &ArchitectureModel,
+    graph: &ArchitectureGraph,
+    selected: &BTreeSet<String>,
+    page_ids: &BTreeSet<String>,
+) -> GraphResponse {
+    let nodes = page_ids
+        .iter()
+        .filter_map(|id| graph.node(id))
+        .map(|n| GraphNode {
+            id: n.common.id.clone(),
+            id_abbreviation: None,
+            kind: n.kind,
+            path: element_path(n),
+            language: n.language.clone(),
+            primary_parent_id: model
+                .primary_parent(&n.common.id)
+                .filter(|containment| selected.contains(&containment.parent))
+                .map(|containment| containment.parent.clone()),
+            page_role: Some("node_page"),
+            scope_role: "in_scope",
+        })
+        .collect::<Vec<_>>();
+
+    let mut edges = graph
+        .dependency_edges()
+        .filter(|edge| {
+            let source_selected = selected.contains(edge.source());
+            let target_selected = selected.contains(edge.target());
+            let owner = match (source_selected, target_selected) {
+                (true, true) => Some(edge.source()),
+                _ => None,
+            };
+            owner.is_some_and(|id| page_ids.contains(id))
+        })
+        .filter_map(|edge| model.dependency(edge.id()))
+        .map(|edge| DependencyRef {
+            source_id: edge.source.clone(),
+            target_id: edge.target.clone(),
+            kind: dependency_kind(model, edge),
+            confidence: edge.common.confidence.unwrap_or(1.0),
+            source: provenance(edge.common.provenance),
+            import_scope: edge
+                .extensions
+                .get("import_scope")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned),
+        })
+        .collect::<Vec<_>>();
+    edges.sort_by(|a, b| {
+        a.source_id
+            .cmp(&b.source_id)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+
+    let mut containments = graph
+        .containment_edges()
+        .filter(|edge| {
+            let parent_selected = selected.contains(edge.source());
+            let child_selected = selected.contains(edge.target());
+            let owner = match (parent_selected, child_selected) {
+                (true, true) => Some(edge.target()),
+                _ => None,
+            };
+            owner.is_some_and(|id| page_ids.contains(id))
+        })
+        .filter_map(|edge| model.containment(edge.id()))
+        .map(|edge| ContainmentRef {
+            parent_id: edge.parent.clone(),
+            child_id: edge.child.clone(),
+            is_primary: edge.is_primary,
+            confidence: edge.common.confidence.unwrap_or(1.0),
+            source: provenance(edge.common.provenance),
+        })
+        .collect::<Vec<_>>();
+    containments.sort_by(|a, b| {
+        a.parent_id
+            .cmp(&b.parent_id)
+            .then_with(|| a.child_id.cmp(&b.child_id))
+            .then_with(|| a.is_primary.cmp(&b.is_primary))
+    });
+
+    GraphResponse {
+        nodes,
+        edges,
+        containments,
+        in_scope_nodes: selected.len(),
+        boundary_edges: 0,
+        boundary_containments: 0,
+        selection_total_items: None,
+        selection_limit: None,
+        selection_truncated: false,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Query-scope boundary assembly remains one ordered projection.
 fn graph_for_allowed(
     model: &ArchitectureModel,
     graph: &ArchitectureGraph,
@@ -642,8 +817,25 @@ fn graph_for_allowed(
             }
         })
         .collect::<BTreeSet<_>>();
+    let boundary_containment_ids = graph
+        .containment_edges()
+        .filter_map(|edge| {
+            if !retain_boundary {
+                return None;
+            }
+            match (
+                allowed.contains(edge.source()),
+                allowed.contains(edge.target()),
+            ) {
+                (true, false) => Some(edge.target().to_owned()),
+                (false, true) => Some(edge.source().to_owned()),
+                _ => None,
+            }
+        })
+        .collect::<BTreeSet<_>>();
     let visible = allowed
         .union(&boundary_ids)
+        .chain(boundary_containment_ids.iter())
         .cloned()
         .collect::<BTreeSet<_>>();
     let nodes = visible
@@ -657,8 +849,9 @@ fn graph_for_allowed(
             language: n.language.clone(),
             primary_parent_id: model
                 .primary_parent(&n.common.id)
-                .filter(|c| allowed.contains(&c.parent))
+                .filter(|c| visible.contains(&c.parent))
                 .map(|c| c.parent.clone()),
+            page_role: None,
             scope_role: if allowed.contains(&n.common.id) {
                 "in_scope"
             } else {
@@ -691,7 +884,10 @@ fn graph_for_allowed(
     edges.sort_by(|a, b| a.source_id.cmp(&b.source_id));
     let mut containments = graph
         .containment_edges()
-        .filter(|e| allowed.contains(e.source()) && allowed.contains(e.target()))
+        .filter(|e| {
+            allowed.contains(e.source()) && allowed.contains(e.target())
+                || retain_boundary && (allowed.contains(e.source()) || allowed.contains(e.target()))
+        })
         .filter_map(|e| model.containment(e.id()))
         .map(|e| ContainmentRef {
             parent_id: e.parent.clone(),
@@ -714,6 +910,14 @@ fn graph_for_allowed(
         boundary_edges: if retain_boundary {
             graph
                 .dependency_edges()
+                .filter(|edge| allowed.contains(edge.source()) != allowed.contains(edge.target()))
+                .count()
+        } else {
+            0
+        },
+        boundary_containments: if retain_boundary {
+            graph
+                .containment_edges()
                 .filter(|edge| allowed.contains(edge.source()) != allowed.contains(edge.target()))
                 .count()
         } else {
@@ -1126,6 +1330,34 @@ mod tests {
     }
 
     #[test]
+    fn graph_pages_assign_cross_page_dependencies_and_containments_once() {
+        let m = model(&[
+            r#"{"record_type":"element","id":"a","kind":"file","name":"a"}"#,
+            r#"{"record_type":"element","id":"b","kind":"file","name":"b"}"#,
+            r#"{"record_type":"element","id":"parent","kind":"package","name":"parent"}"#,
+            r#"{"record_type":"element","id":"parent-secondary","kind":"package","name":"parent-secondary"}"#,
+            r#"{"record_type":"dependency","id":"a-b","source":"a","target":"b","kind":"import"}"#,
+            r#"{"record_type":"containment","id":"parent-a","parent":"parent","child":"a","is_primary":true}"#,
+            r#"{"record_type":"containment","id":"parent-secondary-a","parent":"parent-secondary","child":"a","is_primary":false}"#,
+        ]);
+        let filter = GraphFilter::default();
+        let first = graph_page(&m, &filter, None, 0, 0, 1);
+        let second = graph_page(&m, &filter, None, 0, 1, 1);
+
+        assert_eq!(first.total_nodes, 4);
+        assert_eq!(first.total_edges, 1);
+        assert_eq!(first.total_containments, 2);
+        assert_eq!(first.returned_nodes, 1);
+        assert_eq!(first.returned_edges, 1);
+        assert_eq!(first.returned_containments, 2);
+        assert_eq!(first.graph.edges[0].source_id, "a");
+        assert_eq!(first.graph.containments.len(), 2);
+        assert_eq!(first.boundary_node_ids, ["b", "parent", "parent-secondary"]);
+        assert!(second.graph.edges.is_empty());
+        assert!(second.graph.containments.is_empty());
+    }
+
+    #[test]
     fn exact_codebase_root_bypasses_ordinary_graph_visibility() {
         let m = model(&[
             r#"{"record_type":"element","id":"repo","kind":"codebase","name":"repo"}"#,
@@ -1250,7 +1482,15 @@ mod tests {
                 .iter()
                 .map(|node| node.id.as_str())
                 .collect::<Vec<_>>(),
-            ["dir-app", "dir-org", "dir-src", "file-lib", "pkg-app"]
+            [
+                "dir-app",
+                "dir-org",
+                "dir-src",
+                "file-lib",
+                "pkg-app",
+                "repo",
+                "target-app",
+            ]
         );
         let directory = complete
             .nodes
@@ -1276,13 +1516,31 @@ mod tests {
                 ("dir-org", "dir-app", true),
                 ("dir-src", "file-lib", true),
                 ("pkg-app", "dir-src", true),
+                ("pkg-app", "target-app", true),
+                ("repo", "dir-org", true),
             ]
+        );
+        assert_eq!(complete.boundary_containments, 2);
+        assert!(
+            complete
+                .nodes
+                .iter()
+                .filter(|node| node.scope_role == "boundary")
+                .all(|node| ["repo", "target-app"].contains(&node.id.as_str()))
         );
 
         let neighborhood = graph_page(&m, &filter, Some("dir-org"), 4, 0, 20);
         assert_eq!(neighborhood.total_nodes, 5);
         assert!(!neighborhood.truncated);
-        assert_eq!(neighborhood.graph.containments, complete.containments);
+        assert_eq!(
+            neighborhood.graph.containments,
+            complete
+                .containments
+                .iter()
+                .filter(|edge| edge.child_id != "target-app" && edge.parent_id != "repo")
+                .cloned()
+                .collect::<Vec<_>>()
+        );
         assert!(
             neighborhood
                 .graph

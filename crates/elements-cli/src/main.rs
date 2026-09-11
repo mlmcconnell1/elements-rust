@@ -2903,18 +2903,24 @@ fn execute_structural(
             // The indexed graph was filtered before the bounded model was
             // constructed. Preserve the historical default-kind behavior for
             // canonical fallback above.
-            if let Some(limit) = invocation
-                .options
-                .limit
-                .or(invocation.options.compact.then_some(25))
-            {
-                bound_graph_units(&mut graph, limit);
-            }
+            let total_nodes = graph.nodes.len();
+            let total_edges = graph.edges.len();
+            let total_containments = graph.containments.len();
             annotate_graph_abbreviations_with_registry(
                 invocation.dataset.identity_registry.as_ref(),
                 &mut graph,
             );
-            serde_json::to_value(graph)
+            let mut graph = serde_json::to_value(graph).map_err(|error| {
+                MachineError::new(
+                    arch_app::ErrorKind::Internal,
+                    format!("serialize canonical graph response: {error}"),
+                    false,
+                )
+            })?;
+            graph["total_nodes"] = serde_json::json!(total_nodes);
+            graph["total_edges"] = serde_json::json!(total_edges);
+            graph["total_containments"] = serde_json::json!(total_containments);
+            Ok(graph)
         }
         StructuralCommand::Cycles => {
             let filter = graph_filter_without_context(&invocation.options);
@@ -3076,42 +3082,6 @@ fn annotate_graph_abbreviations_with_registry(
     for node in &mut graph.nodes {
         node.id_abbreviation = registry.abbreviation_for(&node.id);
     }
-}
-
-fn bound_graph_units(graph: &mut GraphResponse, limit: usize) {
-    let total_items = graph.nodes.len() + graph.edges.len() + graph.containments.len();
-    graph.selection_total_items = Some(total_items);
-    graph.selection_limit = Some(limit);
-    graph.selection_truncated = total_items > limit;
-    let mut remaining = limit;
-    let keep_anchor = usize::from(!graph.nodes.is_empty() && remaining > 0);
-    remaining = remaining.saturating_sub(keep_anchor);
-    graph.edges.truncate(remaining);
-    remaining -= graph.edges.len();
-    graph.nodes.truncate(keep_anchor + remaining);
-    remaining = remaining.saturating_sub(graph.nodes.len().saturating_sub(keep_anchor));
-    graph.containments.truncate(remaining);
-    graph.in_scope_nodes = graph
-        .nodes
-        .iter()
-        .filter(|node| node.scope_role == "in_scope")
-        .count();
-    graph.boundary_edges = graph
-        .edges
-        .iter()
-        .filter(|edge| {
-            graph
-                .nodes
-                .iter()
-                .find(|node| node.id == edge.source_id)
-                .map(|node| node.scope_role == "in_scope")
-                != graph
-                    .nodes
-                    .iter()
-                    .find(|node| node.id == edge.target_id)
-                    .map(|node| node.scope_role == "in_scope")
-        })
-        .count();
 }
 
 fn graph_anchor_filter(
@@ -3473,33 +3443,77 @@ fn primary_dispatch(
     stdout: &mut impl io::Write,
     stderr: &mut impl io::Write,
 ) -> Result<(), MachineError> {
+    let graph_snapshot = matches!(invocation.command, StructuralCommand::Graph(_))
+        .then(|| graph_snapshot_binding(&invocation.dataset.dataset_path))
+        .transpose()?;
     let value = execute_structural(invocation)?;
     let output_freshness = invocation.output_freshness.borrow();
     let freshness = output_freshness
         .as_ref()
         .unwrap_or(&invocation.dataset.structural_freshness);
-    let response = arch_app::structural_output::project_structural_result(
-        projection.operation_id,
-        &value,
-        freshness,
-        &arch_app::structural_output::StructuralProjectionRequest {
-            detail: if projection.evidence {
-                arch_app::structural_output::StructuralDetail::Evidence
-            } else {
-                arch_app::structural_output::StructuralDetail::Concise
-            },
-            maximum_items: (projection.operation_id == "structural.current").then(|| {
+    let request = arch_app::structural_output::StructuralProjectionRequest {
+        detail: if projection.evidence {
+            arch_app::structural_output::StructuralDetail::Evidence
+        } else {
+            arch_app::structural_output::StructuralDetail::Concise
+        },
+        maximum_items: if projection.operation_id == "structural.graph" {
+            Some(
+                invocation
+                    .options
+                    .limit
+                    .or(invocation.options.compact.then_some(25))
+                    .unwrap_or(arch_app::operation_registry::MAX_PAGE_ITEMS),
+            )
+        } else {
+            (projection.operation_id == "structural.current").then(|| {
                 arch_app::operation_registry::operation(projection.operation_id)
                     .expect("registered structural.current operation")
                     .bounds
                     .maximum_items
-            }),
-            maximum_bytes: projection
-                .maximum_bytes
-                .unwrap_or(arch_app::structural_output::DEFAULT_STRUCTURAL_OUTPUT_BYTES),
-            continuation: projection.continuation.clone(),
+            })
         },
-    )?;
+        maximum_bytes: projection
+            .maximum_bytes
+            .unwrap_or(arch_app::structural_output::DEFAULT_STRUCTURAL_OUTPUT_BYTES),
+        continuation: projection.continuation.clone(),
+    };
+    let response = if let StructuralCommand::Graph(anchor) = &invocation.command {
+        let snapshot = graph_snapshot
+            .as_ref()
+            .expect("graph queries capture a snapshot before selection");
+        if *snapshot != graph_snapshot_binding(&invocation.dataset.dataset_path)? {
+            return Err(MachineError::new(
+                arch_app::ErrorKind::StaleState,
+                "graph dataset changed during selection",
+                true,
+            ));
+        }
+        let options = &invocation.options;
+        let query = serde_json::json!({
+            "anchor": anchor, "scope": scope_name(options.scope),
+            "kinds": options.kinds.0, "path_prefix": options.path_prefix,
+            "language": options.language, "is_test": options.is_test,
+            "is_generated": options.is_generated, "layer": options.layer,
+            "in_cycle": options.in_cycle, "package": options.package,
+            "tags": options.tags,
+        });
+        arch_app::structural_output::project_structural_query_at_snapshot(
+            projection.operation_id,
+            &value,
+            freshness,
+            &request,
+            snapshot,
+            &query,
+        )?
+    } else {
+        arch_app::structural_output::project_structural_result(
+            projection.operation_id,
+            &value,
+            freshness,
+            &request,
+        )?
+    };
     let response = serde_json::to_value(response).map_err(|error| {
         MachineError::new(
             arch_app::ErrorKind::Internal,
@@ -3508,6 +3522,21 @@ fn primary_dispatch(
         )
     })?;
     write_output(&response, invocation.options.format, stdout, stderr)
+}
+
+fn graph_snapshot_binding(
+    path: &Path,
+) -> Result<arch_app::session_cache::SnapshotBinding, MachineError> {
+    let mut file =
+        fs::File::open(path).map_err(|error| invalid(&format!("open graph snapshot: {error}")))?;
+    let mut digest = ArtifactWitnessWriter::new();
+    io::copy(&mut file, &mut digest)
+        .map_err(|error| invalid(&format!("read graph snapshot: {error}")))?;
+    let witness = digest.finish();
+    Ok(arch_app::session_cache::SnapshotBinding {
+        snapshot_id: format!("dataset:{witness}"),
+        content_witness: witness,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13521,7 +13550,73 @@ mod tests {
     }
 
     #[test]
-    fn compact_graph_reports_implicit_selection_bounds() {
+    fn graph_limit_pages_preserve_all_relationships_and_endpoints() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ccsm/minimal.jsonl");
+        let mut token = None;
+        let mut nodes = BTreeSet::new();
+        let mut edges = 0;
+        let mut containments = 0;
+        let mut pages = 0;
+        loop {
+            let mut args = vec![
+                "x".to_owned(),
+                "graph".into(),
+                "file:pkg/loader/ccsm.go".into(),
+                "--dataset".into(),
+                dataset.to_string_lossy().into_owned(),
+                "--limit".into(),
+                "2".into(),
+            ];
+            if let Some(token) = token {
+                args.extend(["--continuation-token".into(), token]);
+            }
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                run_from(args, root.path(), &mut stdout, &mut stderr),
+                ExitStatus::Success,
+                "{}",
+                String::from_utf8_lossy(&stderr)
+            );
+            let response: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            let graph = &response["result"];
+            let page_nodes = graph["nodes"].as_array().unwrap();
+            let present = page_nodes
+                .iter()
+                .map(|node| node["id"].as_str().unwrap())
+                .collect::<BTreeSet<_>>();
+            for edge in graph["edges"].as_array().unwrap() {
+                assert!(present.contains(edge["source_id"].as_str().unwrap()));
+                assert!(present.contains(edge["target_id"].as_str().unwrap()));
+                edges += 1;
+            }
+            for edge in graph["containments"].as_array().unwrap() {
+                assert!(present.contains(edge["parent_id"].as_str().unwrap()));
+                assert!(present.contains(edge["child_id"].as_str().unwrap()));
+                containments += 1;
+            }
+            for node in page_nodes {
+                if node["page_role"] == "node_page" {
+                    assert!(nodes.insert(node["id"].as_str().unwrap().to_owned()));
+                }
+            }
+            assert_eq!(graph["total_nodes"], 3);
+            assert_eq!(graph["total_edges"], 1);
+            assert_eq!(graph["total_containments"], 1);
+            pages += 1;
+            assert!(pages <= 3);
+            token = response["continuation"].as_str().map(str::to_owned);
+            if token.is_none() {
+                break;
+            }
+        }
+        assert_eq!((nodes.len(), edges, containments, pages), (3, 1, 1, 3));
+    }
+
+    #[test]
+    fn compact_graph_preserves_endpoints_and_continuation() {
         let root = tempfile::tempdir().unwrap();
         let mut records = vec![
             serde_json::json!({"record_type":"element","id":"anchor","kind":"file","name":"anchor.py","semantic_locator":{"kind":"file","language":"python","repo_relative_path":"anchor.py"}}).to_string(),
@@ -13557,11 +13652,16 @@ mod tests {
             String::from_utf8_lossy(&stderr)
         );
         let graph: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert!(graph["continuation"].is_string());
+        assert_eq!(graph["bounds"]["total_items"], 61);
+        assert_eq!(graph["bounds"]["returned_items"], 25);
         let graph = &graph["result"];
-        assert_eq!(graph["selection_limit"], 25, "{graph:#}");
-        assert_eq!(graph["selection_total_items"], 61);
-        assert_eq!(graph["selection_truncated"], true);
-        assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(graph["total_nodes"], 31);
+        assert_eq!(graph["total_edges"], 30);
+        assert_eq!(graph["total_containments"], 0);
+        assert_eq!(graph["truncated"], true);
+        assert_eq!(graph["returned_nodes"], 1);
+        assert_eq!(graph["nodes"].as_array().unwrap().len(), 25);
         assert_eq!(graph["edges"].as_array().unwrap().len(), 24);
         assert!(stderr.is_empty());
     }

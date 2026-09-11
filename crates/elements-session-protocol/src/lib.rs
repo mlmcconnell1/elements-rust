@@ -1401,6 +1401,9 @@ pub struct GraphProjection {
     pub nodes: Vec<GraphNodeProjection>,
     pub edges: Vec<GraphEdgeProjection>,
     pub containments: Vec<GraphContainmentProjection>,
+    /// Selected IDs referenced by this page but owned by another node page.
+    #[serde(default)]
+    pub page_boundary_node_ids: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphNodeProjection {
@@ -1411,6 +1414,12 @@ pub struct GraphNodeProjection {
     #[serde(default)]
     pub language: String,
     pub primary_parent_id: Option<String>,
+    /// `in_scope` identifies the selected query population; `boundary`
+    /// identifies an endpoint retained only to resolve a relationship.
+    #[serde(default)]
+    pub scope_role: String,
+    #[serde(default)]
+    pub page_role: String,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphEdgeProjection {
@@ -1440,7 +1449,22 @@ pub struct GraphResult {
     pub revision: u64,
     pub data: GraphProjection,
     #[serde(default)]
+    pub result_witness: String,
+    #[serde(default)]
     pub total_nodes: usize,
+    #[serde(default)]
+    pub total_edges: usize,
+    #[serde(default)]
+    pub total_containments: usize,
+    #[serde(default)]
+    pub returned_nodes: usize,
+    #[serde(default)]
+    pub returned_edges: usize,
+    #[serde(default)]
+    pub returned_containments: usize,
+    /// Selected IDs referenced by this page but owned by another node page.
+    #[serde(default)]
+    pub boundary_node_ids: Vec<String>,
     #[serde(default)]
     pub next_page_token: Option<String>,
     #[serde(default)]
@@ -1892,6 +1916,29 @@ mod tests {
                 .contains(&serde_json::json!("status"))
         );
         assert_eq!(contract["methods"][method::GRAPH]["result"], "GraphResult");
+        for field in [
+            "result_witness",
+            "total_edges",
+            "total_containments",
+            "returned_nodes",
+            "returned_edges",
+            "returned_containments",
+            "boundary_node_ids",
+        ] {
+            assert!(
+                contract["schemas"]["GraphResult"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(field)),
+                "missing graph field {field}"
+            );
+        }
+        assert!(
+            contract["schemas"]["GraphProjection"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("page_boundary_node_ids"))
+        );
         assert_eq!(
             contract["legacy"]["capability_contracts"]["v6_workflows"]["since_version"],
             serde_json::json!({"major": 1, "minor": 2})
@@ -2030,6 +2077,10 @@ mod tests {
         let graph: GraphResult =
             serde_json::from_value(messages[5].result.clone().unwrap()).unwrap();
         assert_eq!(graph.data.nodes.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&graph).unwrap(),
+            messages[5].result.clone().unwrap()
+        );
         let freshness: FreshnessChangedEvent =
             serde_json::from_value(messages[6].params.clone().unwrap()).unwrap();
         assert!(!freshness.report.current);

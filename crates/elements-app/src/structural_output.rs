@@ -4,7 +4,7 @@
 //! disclosure, paging, and the common authority/freshness envelope; it never
 //! re-runs selection, traversal, reconciliation, or ranking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -139,7 +139,14 @@ pub fn project_structural_result(
     freshness: &StructuralFreshness,
     request: &StructuralProjectionRequest,
 ) -> Result<StructuralResponseEnvelope, MachineError> {
-    project_structural_result_inner(operation_id, authoritative_result, freshness, request, None)
+    project_structural_result_inner(
+        operation_id,
+        authoritative_result,
+        freshness,
+        request,
+        None,
+        None,
+    )
 }
 
 /// Project a result with a continuation bound to an exact structural snapshot.
@@ -166,6 +173,31 @@ pub fn project_structural_result_at_snapshot(
         freshness,
         request,
         Some(snapshot),
+        None,
+    )
+}
+
+/// Project a graph query with continuations bound to its complete parameters and snapshot.
+///
+/// The query must exclude its continuation token and include every selection parameter.
+///
+/// # Errors
+/// Returns a typed error for invalid bounds, stale continuations, or serialization failures.
+pub fn project_structural_query_at_snapshot(
+    operation_id: &str,
+    authoritative_result: &Value,
+    freshness: &StructuralFreshness,
+    request: &StructuralProjectionRequest,
+    snapshot: &SnapshotBinding,
+    query: &Value,
+) -> Result<StructuralResponseEnvelope, MachineError> {
+    project_structural_result_inner(
+        operation_id,
+        authoritative_result,
+        freshness,
+        request,
+        Some(snapshot),
+        Some(query),
     )
 }
 
@@ -175,6 +207,7 @@ fn project_structural_result_inner(
     freshness: &StructuralFreshness,
     request: &StructuralProjectionRequest,
     snapshot: Option<&SnapshotBinding>,
+    query: Option<&Value>,
 ) -> Result<StructuralResponseEnvelope, MachineError> {
     let operation = operation_registry::operation(operation_id).ok_or_else(|| {
         invalid_projection(
@@ -205,7 +238,11 @@ fn project_structural_result_inner(
     let request_digest = {
         let mut normalized = request.clone();
         normalized.continuation = None;
-        session_cache::request_digest(&normalized)?
+        if let Some(query) = query {
+            session_cache::request_digest(&(normalized, query))?
+        } else {
+            session_cache::request_digest(&normalized)?
+        }
     };
     let offset = request.continuation.as_deref().map_or(Ok(0), |token| {
         decode_continuation(
@@ -248,7 +285,11 @@ fn bounded_page(
 ) -> Result<StructuralResponseEnvelope, MachineError> {
     let collection_keys = collection_keys(projected);
     let units = collection_units(operation_id, projected, &collection_keys);
-    let total_items = if units.is_empty() { 1 } else { units.len() };
+    let total_items = if units.is_empty() && operation_id != "structural.graph" {
+        1
+    } else {
+        units.len()
+    };
     if offset > total_items || (units.is_empty() && offset != 0) {
         return Err(invalid_projection(
             "STRUCTURAL_CONTINUATION_RANGE",
@@ -258,14 +299,21 @@ fn bounded_page(
 
     let maximum_items = request.maximum_items.unwrap_or(usize::MAX);
     let mut returned_items = if units.is_empty() {
-        1
+        total_items
     } else {
         total_items.saturating_sub(offset).min(maximum_items)
     };
     loop {
         let next_offset = offset.saturating_add(returned_items);
         let truncated = next_offset < total_items;
-        let result = page_result(projected, &collection_keys, &units, offset, returned_items)?;
+        let result = page_result(
+            operation_id,
+            projected,
+            &collection_keys,
+            &units,
+            offset,
+            returned_items,
+        )?;
         let continuation = truncated.then(|| {
             encode_continuation(
                 operation_id,
@@ -319,6 +367,7 @@ fn bounded_page(
 }
 
 fn page_result(
+    operation_id: &str,
     projected: &Value,
     collection_keys: &[&str],
     units: &[(&str, usize)],
@@ -326,7 +375,15 @@ fn page_result(
     returned_items: usize,
 ) -> Result<Value, MachineError> {
     if units.is_empty() {
-        return Ok(projected.clone());
+        let mut result = projected.clone();
+        if operation_id == "structural.graph" {
+            result["returned_nodes"] = Value::from(0);
+            result["returned_edges"] = Value::from(0);
+            result["returned_containments"] = Value::from(0);
+            result["truncated"] = Value::Bool(false);
+            decorate_graph_page(&mut result, projected)?;
+        }
+        return Ok(result);
     }
     let mut result = projected.clone();
     let end = offset
@@ -352,7 +409,122 @@ fn page_result(
             .ok_or_else(|| internal_projection("selected collection is not an array"))?
             .push(item);
     }
+    if operation_id == "structural.graph" {
+        result["truncated"] = Value::Bool(offset.saturating_add(returned_items) < units.len());
+        let page_units = units
+            .get(offset..offset.saturating_add(returned_items).min(units.len()))
+            .unwrap_or_default();
+        for (field, key) in [
+            ("returned_nodes", "nodes"),
+            ("returned_edges", "edges"),
+            ("returned_containments", "containments"),
+        ] {
+            result[field] = Value::from(page_units.iter().filter(|(unit, _)| *unit == key).count());
+        }
+        decorate_graph_page(&mut result, projected)?;
+    }
     Ok(result)
+}
+
+fn decorate_graph_page(result: &mut Value, complete: &Value) -> Result<(), MachineError> {
+    // Native stream metadata supersedes the internal node-page cursor and witness.
+    if let Some(object) = result.as_object_mut() {
+        object.remove("next_page_offset");
+        object.remove("boundary_node_ids");
+        object.remove("result_witness");
+    }
+    result
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| internal_projection("graph page is missing its node collection"))?;
+    let complete_nodes = complete
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| internal_projection("graph result is missing its node collection"))?;
+    let mut endpoint_ids = BTreeSet::new();
+    for key in ["edges", "containments"] {
+        if let Some(items) = result.get(key).and_then(Value::as_array) {
+            for item in items {
+                let fields = if key == "edges" {
+                    ["source_id", "target_id"]
+                } else {
+                    ["parent_id", "child_id"]
+                };
+                for field in fields {
+                    if let Some(id) = item.get(field).and_then(Value::as_str) {
+                        endpoint_ids.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut page_boundary_ids = Vec::new();
+    let nodes = result
+        .get_mut("nodes")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| internal_projection("graph page is missing its node collection"))?;
+    for node in nodes.iter_mut() {
+        if let Some(object) = node.as_object_mut() {
+            object.insert("page_role".into(), Value::String("node_page".into()));
+        }
+    }
+    for id in endpoint_ids {
+        if result
+            .get("nodes")
+            .and_then(Value::as_array)
+            .is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|node| node.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            })
+        {
+            continue;
+        }
+        let Some(source) = complete_nodes
+            .iter()
+            .find(|node| node.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        else {
+            return Err(internal_projection(format!(
+                "graph relationship endpoint {id:?} is missing"
+            )));
+        };
+        let mut boundary = source.clone();
+        if let Some(object) = boundary.as_object_mut() {
+            object.insert(
+                "page_role".into(),
+                Value::String("relationship_endpoint".into()),
+            );
+        }
+        result
+            .get_mut("nodes")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| internal_projection("graph page is missing its node collection"))?
+            .push(boundary);
+        page_boundary_ids.push(id);
+    }
+    let nodes = result["nodes"]
+        .as_array()
+        .expect("graph nodes remain an array");
+    let present_ids = nodes
+        .iter()
+        .filter_map(|node| node["id"].as_str())
+        .collect::<BTreeSet<_>>();
+    // Parent references remain resolvable across the stream without recursively
+    // expanding a page to include an arbitrarily deep ancestry chain.
+    for parent in nodes
+        .iter()
+        .filter_map(|node| node.get("primary_parent_id").and_then(Value::as_str))
+    {
+        if !present_ids.contains(parent) {
+            page_boundary_ids.push(parent.to_owned());
+        }
+    }
+    page_boundary_ids.sort();
+    page_boundary_ids.dedup();
+    result["page_boundary_node_ids"] =
+        Value::Array(page_boundary_ids.into_iter().map(Value::String).collect());
+    Ok(())
 }
 
 fn collection_units<'a>(
@@ -680,16 +852,21 @@ mod tests {
 
     #[test]
     fn graph_pages_advance_across_nodes_edges_and_containments() {
-        let source = serde_json::json!({
+        let mut source = serde_json::json!({
             "nodes": (0..40).map(|index| serde_json::json!({"id": format!("node:{index}"), "detail": "x".repeat(80)})).collect::<Vec<_>>(),
-            "edges": (0..40).map(|index| serde_json::json!({"source_id": format!("node:{index}"), "target_id": format!("node:{}", (index + 1) % 40), "kind": "direct_import"})).collect::<Vec<_>>(),
-            "containments": (0..40).map(|index| serde_json::json!({"parent_id": "root", "child_id": format!("node:{index}")})).collect::<Vec<_>>(),
+            "edges": (0..40).flat_map(|source| (0..40).map(move |target| serde_json::json!({"source_id": format!("node:{source}"), "target_id": format!("node:{target}"), "kind": "direct_import"}))).collect::<Vec<_>>(),
+            "containments": (0..40).map(|index| serde_json::json!({"parent_id": "node:0", "child_id": format!("node:{index}")})).collect::<Vec<_>>(),
         });
+        let parallel_edge = source["edges"][0].clone();
+        source["edges"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, parallel_edge);
         let request = StructuralProjectionRequest {
             maximum_bytes: 2_000,
             ..StructuralProjectionRequest::default()
         };
-        let mut returned = [0; 3];
+        let mut returned = [(); 3].map(|()| Vec::new());
         let mut continuation = None;
         loop {
             let page = project_structural_result(
@@ -704,14 +881,23 @@ mod tests {
             .unwrap();
             assert!(serde_json::to_vec_pretty(&page).unwrap().len() < request.maximum_bytes);
             for (slot, key) in returned.iter_mut().zip(["nodes", "edges", "containments"]) {
-                *slot += page.result[key].as_array().unwrap().len();
+                for item in page.result[key].as_array().unwrap() {
+                    if key == "nodes" && item["page_role"] != "node_page" {
+                        continue;
+                    }
+                    let mut item = item.clone();
+                    item.as_object_mut().unwrap().remove("page_role");
+                    slot.push(item);
+                }
             }
             continuation = page.continuation;
             if continuation.is_none() {
                 break;
             }
         }
-        assert_eq!(returned, [40, 40, 40]);
+        for (items, key) in returned.into_iter().zip(["nodes", "edges", "containments"]) {
+            assert_eq!(items, *source[key].as_array().unwrap());
+        }
     }
 
     #[test]
@@ -731,8 +917,20 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(graph_page.result["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            graph_page.result["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|node| node["page_role"] == "node_page")
+                .count(),
+            1
+        );
         assert_eq!(graph_page.result["nodes"][0]["id"], "node:0");
+        assert_eq!(
+            graph_page.result["nodes"][1]["page_role"],
+            "relationship_endpoint"
+        );
         assert!(!graph_page.result["edges"].as_array().unwrap().is_empty());
 
         let node = serde_json::json!({
@@ -765,6 +963,186 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn graph_query_tokens_bind_even_identical_results_and_primary_parent_references() {
+        let graph = serde_json::json!({
+            "nodes": [{"id":"child", "primary_parent_id":"parent"}, {"id":"parent"}],
+            "edges": [], "containments": [{"parent_id":"parent", "child_id":"child", "is_primary":true}]
+        });
+        let snapshot = SnapshotBinding {
+            snapshot_id: "snapshot:1".into(),
+            content_witness: "source:1".into(),
+        };
+        let query = serde_json::json!({"depth":2});
+        let request = StructuralProjectionRequest {
+            maximum_items: Some(1),
+            maximum_bytes: 4_000,
+            ..Default::default()
+        };
+        let first = project_structural_query_at_snapshot(
+            "structural.graph",
+            &graph,
+            &freshness(),
+            &request,
+            &snapshot,
+            &query,
+        )
+        .unwrap();
+        assert_eq!(
+            first.result["page_boundary_node_ids"],
+            serde_json::json!(["parent"])
+        );
+        let continuation = StructuralProjectionRequest {
+            continuation: first.continuation,
+            ..request
+        };
+        let replay = project_structural_query_at_snapshot(
+            "structural.graph",
+            &graph,
+            &freshness(),
+            &continuation,
+            &snapshot,
+            &query,
+        )
+        .unwrap();
+        assert_eq!(
+            replay,
+            project_structural_query_at_snapshot(
+                "structural.graph",
+                &graph,
+                &freshness(),
+                &continuation,
+                &snapshot,
+                &query
+            )
+            .unwrap()
+        );
+        for (snapshot, query, request) in [
+            (
+                snapshot.clone(),
+                serde_json::json!({"depth":20}),
+                continuation.clone(),
+            ),
+            (
+                SnapshotBinding {
+                    snapshot_id: "snapshot:2".into(),
+                    ..snapshot.clone()
+                },
+                query.clone(),
+                continuation.clone(),
+            ),
+            (
+                snapshot.clone(),
+                query.clone(),
+                StructuralProjectionRequest {
+                    maximum_bytes: 5_000,
+                    ..continuation.clone()
+                },
+            ),
+        ] {
+            let error = project_structural_query_at_snapshot(
+                "structural.graph",
+                &graph,
+                &freshness(),
+                &request,
+                &snapshot,
+                &query,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::StaleState);
+        }
+    }
+
+    #[test]
+    fn graph_pages_repeat_cross_page_dependency_and_containment_endpoints() {
+        let graph = serde_json::json!({
+            "nodes": [
+                {"id": "a", "kind": "file"},
+                {"id": "b", "kind": "file"},
+                {"id": "parent", "kind": "package"}
+            ],
+            "edges": [{"source_id": "a", "target_id": "b", "kind": "direct_import"}],
+            "containments": [{"parent_id": "parent", "child_id": "a", "is_primary": false}]
+        });
+        let request = StructuralProjectionRequest {
+            maximum_items: Some(1),
+            maximum_bytes: 2_000,
+            ..StructuralProjectionRequest::default()
+        };
+        let mut continuation = None;
+        let mut dependency_page = None;
+        let mut containment_page = None;
+        let mut pages = 0;
+        loop {
+            let page = project_structural_result(
+                "structural.graph",
+                &graph,
+                &freshness(),
+                &StructuralProjectionRequest {
+                    continuation,
+                    ..request.clone()
+                },
+            )
+            .unwrap();
+            pages += 1;
+            if page.result["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["source_id"] == "a" && edge["target_id"] == "b")
+            {
+                dependency_page = Some(page.result.clone());
+            }
+            if page.result["containments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|containment| {
+                    containment["parent_id"] == "parent" && containment["child_id"] == "a"
+                })
+            {
+                containment_page = Some(page.result.clone());
+            }
+            continuation = page.continuation;
+            if continuation.is_none() {
+                break;
+            }
+        }
+        assert_eq!(pages, 5);
+        let dependency_page = dependency_page.unwrap();
+        assert_eq!(
+            dependency_page["page_boundary_node_ids"],
+            serde_json::json!(["a", "b"])
+        );
+        for id in ["a", "b"] {
+            assert!(
+                dependency_page["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|node| {
+                        node["id"] == id && node["page_role"] == "relationship_endpoint"
+                    })
+            );
+        }
+        let containment_page = containment_page.unwrap();
+        assert_eq!(
+            containment_page["page_boundary_node_ids"],
+            serde_json::json!(["a", "parent"])
+        );
+        for id in ["a", "parent"] {
+            assert!(
+                containment_page["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|node| {
+                        node["id"] == id && node["page_role"] == "relationship_endpoint"
+                    })
+            );
+        }
     }
 
     #[test]

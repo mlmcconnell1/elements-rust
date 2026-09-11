@@ -199,12 +199,31 @@ and the primary parent identity. The default graph filter includes directories;
 explicit kind filters may include or exclude them without reclassifying them as
 packages or files.
 
-Graph pages are revision-scoped induced subgraphs. `root_id` and `depth` first
-select a deterministic neighborhood, then the opaque `graph-v1` token pages its
-sorted node IDs. Edges are emitted only when both endpoints occur on the same
-page; consumers must not infer that omitted cross-page edges do not exist.
-Tokens become invalid after revision changes, and offsets beyond the selected
-neighborhood return a structured `invalid_input` error.
+Both `structural.graph` and its `view/graph` alias select a deterministic
+neighborhood from `root_id`, `depth`, and the view filters, then page one item
+stream: the first sorted node, all sorted dependencies, the remaining sorted
+nodes, and all sorted containments. Relationships occur exactly once in this
+stream, including parallel records; consumers must preserve their multiplicity.
+Node records owned by the stream have `page_role: node_page`. A relationship's
+endpoints are repeated as needed with `page_role: relationship_endpoint`;
+merge nodes by ID without counting these repeats as additional selected nodes.
+`returned_nodes` counts only owned nodes. The three totals describe the full
+selected graph, independently of page size. `page_size` bounds owned items
+(nodes plus relationships); repeated endpoints also count against the byte
+budget. Pages may contain only relationships and their endpoint context.
+
+Outer `boundary_node_ids` and `data.page_boundary_node_ids` identify references
+absent from the page's owned nodes, including primary parents. Primary-parent
+references can resolve on other pages without recursively including ancestors.
+These page boundaries do not expand the query scope. Session queries select an
+induced graph and omit primary parents outside that scope. The CLI can retain
+query-boundary context, distinguished by `scope_role: boundary`; page roles
+remain independent of query scope.
+
+Opaque continuations bind the revision, complete query, projection settings,
+exact snapshot, and result witness. Changed queries or snapshots fail with
+`stale_state`; malformed and obsolete numeric `graph-v1` tokens are rejected.
+Each page exposes `result_witness`, `truncated`, and `next_page_token`.
 
 The client may send `$/cancelRequest` with the original string or integer request ID. Cancellation is best effort: a response that won the race remains valid; otherwise the server returns `request_cancelled`. Progress notifications use `$/progress` and are enabled only when negotiated.
 

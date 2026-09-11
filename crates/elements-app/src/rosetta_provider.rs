@@ -4,13 +4,14 @@
 //! must not recreate structural selection, traversal, reconciliation, or
 //! provenance semantics. Caller task prose is accepted only as ignored metadata.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fs};
 
 use elements_schema::{
     ApplicabilityContext, ElementChangeLedgerRecord, RetainedCheckpointQueryRequest, V6Record,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     DatasetContext, ErrorKind, MachineError,
@@ -21,7 +22,8 @@ use crate::{
     robot_impact::{ChangeMode, ChangeSource, GitChangeSource, ImpactService},
     robot_read::{self, RobotFilter},
     structural_output::{
-        StructuralProjectionRequest, StructuralResponseEnvelope, project_structural_result,
+        StructuralProjectionRequest, StructuralResponseEnvelope,
+        project_structural_query_at_snapshot, project_structural_result,
     },
     workflow_v6::{self, V6ArchitectureEvaluator, WorkflowDataset, WorkflowItem, WorkflowRequest},
     working_intent_workflow,
@@ -468,17 +470,40 @@ pub fn execute(
         Err(error) => return from_machine_error(operation_id, &error),
     };
     let mut projection = request.projection.clone();
+    if let RosettaOperationRequest::Graph { limit, .. } = &request.operation
+        && projection.maximum_items.is_none()
+    {
+        projection.maximum_items = Some(*limit);
+    }
     if operation_id == OperationId::StructuralCurrent.as_str() && projection.maximum_items.is_none()
     {
         projection.maximum_items = operation_registry::operation(operation_id)
             .map(|operation| operation.bounds.maximum_items);
     }
-    let output = match project_structural_result(
-        operation_id,
-        &authoritative,
-        &context.structural_freshness,
-        &projection,
-    ) {
+    let output = if let RosettaOperationRequest::Graph {
+        anchor,
+        depth,
+        limit,
+    } = &request.operation
+    {
+        let query = serde_json::json!({"anchor": anchor, "depth": depth, "limit": limit});
+        project_structural_query_at_snapshot(
+            operation_id,
+            &authoritative,
+            &context.structural_freshness,
+            &projection,
+            &structural_snapshot_binding(context),
+            &query,
+        )
+    } else {
+        project_structural_result(
+            operation_id,
+            &authoritative,
+            &context.structural_freshness,
+            &projection,
+        )
+    };
+    let output = match output {
         Ok(output) => output,
         Err(error) => return from_machine_error(operation_id, &error),
     };
@@ -492,6 +517,32 @@ pub fn execute(
         output: Some(output),
         retained_output: None,
         output_value: None,
+    }
+}
+
+fn structural_snapshot_binding(context: &DatasetContext) -> crate::session_cache::SnapshotBinding {
+    if let Ok(Some(cache)) = context.selected_structural_cache()
+        && let Ok(Some(snapshot)) = cache.selected_snapshot()
+    {
+        return crate::session_cache::SnapshotBinding {
+            snapshot_id: snapshot.snapshot_id,
+            content_witness: snapshot.content_witness,
+        };
+    }
+
+    let bytes = fs::read(&context.dataset_path).unwrap_or_default();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.provider.dataset-snapshot/1\0");
+    digest.update(bytes.len().to_be_bytes());
+    digest.update(bytes);
+    let dataset_witness = format!("sha256:{:x}", digest.finalize());
+    crate::session_cache::SnapshotBinding {
+        snapshot_id: format!("dataset:{dataset_witness}"),
+        content_witness: context
+            .structural_freshness
+            .recorded_witness
+            .clone()
+            .unwrap_or(dataset_witness),
     }
 }
 
@@ -639,7 +690,7 @@ fn authoritative_result(
                 root_id.as_deref(),
                 *depth,
                 0,
-                *limit,
+                usize::MAX,
             ))
         }
         RosettaOperationRequest::Impact {
@@ -1465,6 +1516,45 @@ mod tests {
         assert_eq!(result["nodes"].as_array().unwrap().len(), 1);
         assert_eq!(result["nodes"][0]["id"], "file:a");
         assert_eq!(result["truncated"], true);
+    }
+
+    #[test]
+    fn provider_graph_continuation_preserves_edges_and_rejects_changed_query() {
+        let (_root, context) = context();
+        let mut graph = provider_request(
+            &serde_json::json!({"operation":"structural.graph", "anchor":"file:a", "depth":1, "limit":1}),
+        );
+        let dataset = || RosettaProviderDataset {
+            context: Some(&context),
+            ..RosettaProviderDataset::default()
+        };
+        let first = execute(dataset(), &graph).output.unwrap();
+        graph.projection.continuation = first.continuation;
+        let second = execute(dataset(), &graph).output.unwrap();
+        assert_eq!(second.result["returned_nodes"], 0);
+        assert_eq!(second.result["returned_edges"], 1);
+        assert_eq!(second.result["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(second.result["total_nodes"], 2);
+        graph.operation = RosettaOperationRequest::Graph {
+            anchor: Some("file:a".into()),
+            depth: 2,
+            limit: 1,
+        };
+        let changed = execute(dataset(), &graph);
+        assert!(changed.output.is_none());
+        assert_eq!(
+            changed.degradation.unwrap().code,
+            "STRUCTURAL_CONTINUATION_STALE"
+        );
+        graph.operation = RosettaOperationRequest::Graph {
+            anchor: Some("file:a".into()),
+            depth: 1,
+            limit: 1,
+        };
+        graph.projection.continuation = second.continuation;
+        let last = execute(dataset(), &graph).output.unwrap();
+        assert_eq!(last.result["returned_nodes"], 1);
+        assert!(last.continuation.is_none());
     }
 
     #[test]
