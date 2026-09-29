@@ -1702,7 +1702,7 @@ impl StructuralCache {
             .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))?;
         let page_sql = format!(
             "{INDEXED_SEARCH_WINNERS_CTE}
-             SELECT w.element_id
+             SELECT w.source_snapshot_id, w.element_id
              FROM winners AS w
              JOIN elements AS e
                ON e.snapshot_id = w.source_snapshot_id AND e.element_id = w.element_id
@@ -1716,23 +1716,25 @@ impl StructuralCache {
         let page_keys = {
             let mut statement = self.connection.prepare(&page_sql)?;
             statement
-                .query_map(rusqlite::params_from_iter(bind_values), |row| row.get(0))?
-                .collect::<Result<Vec<String>, _>>()?
+                .query_map(rusqlite::params_from_iter(bind_values), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<Vec<(String, String)>, _>>()?
         };
         // Keep the potentially large record JSON out of the sorted query. The
-        // exact visible row is then fetched by its stable key, retaining
-        // snapshot lineage and tombstone semantics without a second sorted
-        // materialization of `visible_elements`.
+        // exact winning source row is then fetched by its stable primary key,
+        // retaining snapshot lineage and tombstone semantics without a second
+        // materialization of `visible_elements` for every page item.
         let mut record_statement = self.connection.prepare(
             "SELECT element_id, kind, name, parent_id, locator, path,
                     record_content_witness, record_json
-             FROM visible_elements
+             FROM elements
              WHERE snapshot_id = ?1 AND element_id = ?2",
         )?;
         let mut items = Vec::with_capacity(page_keys.len());
-        for element_id in page_keys {
+        for (source_snapshot_id, element_id) in page_keys {
             let (id, kind, name, parent, locator, path, witness, bytes) = record_statement
-                .query_row(params![snapshot_id, element_id], |row| {
+                .query_row(params![source_snapshot_id, element_id], |row| {
                     Ok((
                         row.get(0)?,
                         row.get(1)?,
