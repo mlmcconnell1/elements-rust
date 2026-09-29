@@ -22,7 +22,7 @@ use arch_app::robot_reconcile::IntentEvaluationOptions;
 use arch_app::{DatasetContext, ExitStatus, LazyDatasetContext, MachineError};
 use arch_schema::ElementKind;
 use chrono::{SecondsFormat, Utc};
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use elements_app as arch_app;
 use elements_schema as arch_schema;
 use elements_session_protocol as arch_protocol;
@@ -7867,6 +7867,10 @@ where
     T: Into<OsString> + Clone,
 {
     let arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+    if let Some(message) = prefixed_subcommand_diagnostic(&arguments) {
+        let _ = writeln!(stderr, "error: {message}");
+        return ExitStatus::Failure;
+    }
     let first = arguments.get(1).and_then(|value| value.to_str());
     match first {
         Some("merge") => run_merge(arguments, working_directory, stdout, stderr),
@@ -7886,6 +7890,27 @@ where
         Some("query") => run_primary_query(arguments, working_directory, stdout, stderr),
         Some(_) | None => run_primary(arguments, working_directory, stdout, stderr),
     }
+}
+
+fn prefixed_subcommand_diagnostic(arguments: &[OsString]) -> Option<String> {
+    let command = PrimaryCli::command();
+    let mut current = &command;
+    let mut invocation = String::from("elr");
+    for argument in arguments.iter().skip(1) {
+        let argument = argument.to_str()?;
+        if let Some(name) = argument.strip_prefix("--") {
+            let subcommand = current.find_subcommand(name)?;
+            return Some(format!(
+                "'{name}' is a subcommand; run it without '--': `{invocation} {}`",
+                subcommand.get_name()
+            ));
+        }
+        // Only inspect the command path, never positional arguments or option values.
+        current = current.find_subcommand(argument)?;
+        invocation.push(' ');
+        invocation.push_str(argument);
+    }
+    None
 }
 
 fn run_enrich(
@@ -10372,7 +10397,7 @@ mod tests {
             addition.proposals[0].revision_id.as_str(),
             "assertion-revision:new:1"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.2");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
 
         stdout.clear();
         assert_eq!(
@@ -11988,6 +12013,49 @@ mod tests {
                 .unwrap()
                 .0
         );
+    }
+
+    #[test]
+    fn prefixed_subcommands_explain_correct_invocation() {
+        let cases = [
+            (vec!["elr", "--doctor"], "doctor", "elr doctor"),
+            (vec!["elr", "--summary"], "summary", "elr summary"),
+            (
+                vec!["elr", "doctor", "--repair"],
+                "repair",
+                "elr doctor repair",
+            ),
+            (vec!["elr", "intent", "--view"], "view", "elr intent view"),
+        ];
+        for (arguments, name, invocation) in cases {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                run_from(arguments, Path::new("."), &mut stdout, &mut stderr),
+                ExitStatus::Failure
+            );
+            assert!(stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!("error: '{name}' is a subcommand; run it without '--': `{invocation}`\n")
+            );
+        }
+    }
+
+    #[test]
+    fn subcommand_diagnostic_ignores_options_and_values() {
+        for arguments in [
+            vec!["elr", "--help"],
+            vec!["elr", "--version"],
+            vec!["elr", "--unknown"],
+            vec!["elr", "doctor", "--human"],
+            vec!["elr", "doctor", "--repo", "--repair"],
+            vec!["elr", "search", "--", "--doctor"],
+            vec!["elr", "search", "doctor", "--summary"],
+        ] {
+            let arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+            assert_eq!(prefixed_subcommand_diagnostic(&arguments), None);
+        }
     }
 
     #[test]
