@@ -689,8 +689,7 @@ fn unique_temporary_path(parent: &Path, target: &Path) -> PathBuf {
 }
 
 fn sync_directory(path: &Path) -> Result<(), MachineError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
+    crate::sync_directory(path)
         .map_err(|error| io_error("sync chunk store directory", path, &error))
 }
 

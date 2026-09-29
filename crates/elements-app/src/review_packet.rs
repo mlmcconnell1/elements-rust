@@ -599,8 +599,7 @@ fn retain_packet(
     write_packet_pending(&paths.pending, &complete)?;
     fs::rename(&paths.pending, &paths.canonical)
         .map_err(|error| io_error("install packet store", &paths.canonical, error))?;
-    File::open(&paths.directory)
-        .and_then(|directory| directory.sync_all())
+    crate::sync_directory(&paths.directory)
         .map_err(|error| io_error("sync packet directory", &paths.directory, error))?;
     Ok("retained")
 }
@@ -651,8 +650,7 @@ impl ReviewPacketPaths {
                         return Err(io_error("create packet directory", &directory, error));
                     }
                 }
-                File::open(repository_root)
-                    .and_then(|root| root.sync_all())
+                crate::sync_directory(repository_root)
                     .map_err(|error| io_error("sync repository root", repository_root, error))?;
             }
             Err(error) => return Err(io_error("inspect packet directory", &directory, error)),
@@ -731,8 +729,7 @@ fn recover_packet_pending(paths: &ReviewPacketPaths) -> Result<(), MachineError>
         .map_err(|error| io_error("sync packet recovery state", &paths.pending, error))?;
     fs::rename(&paths.pending, &paths.canonical)
         .map_err(|error| io_error("recover packet store", &paths.canonical, error))?;
-    File::open(&paths.directory)
-        .and_then(|directory| directory.sync_all())
+    crate::sync_directory(&paths.directory)
         .map_err(|error| io_error("sync packet directory", &paths.directory, error))
 }
 

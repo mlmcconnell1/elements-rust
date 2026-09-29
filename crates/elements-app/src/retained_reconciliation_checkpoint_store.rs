@@ -511,8 +511,7 @@ fn acquire_lock(path: &Path) -> Result<File, MachineError> {
 }
 
 fn sync_directory(path: &Path) -> Result<(), MachineError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
+    crate::sync_directory(path)
         .map_err(|error| io_error("synchronize checkpoint directory", path, &error))
 }
 

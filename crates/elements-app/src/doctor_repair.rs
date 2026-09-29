@@ -1103,8 +1103,7 @@ fn relative(root: &Path, path: &Path) -> String {
 }
 
 fn sync_directory(path: &Path) -> Result<(), MachineError> {
-    fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
+    crate::sync_directory(path)
         .map_err(|error| io_error("sync doctor repair directory", path, &error))
 }
 

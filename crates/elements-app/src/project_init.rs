@@ -1,7 +1,7 @@
 //! Safe, explicit bootstrap of canonical Elements project storage.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -193,8 +193,7 @@ fn initialize_with_observer(
     )?;
     validate_complete_directory(&staging, &expected)?;
 
-    File::open(&staging)
-        .and_then(|directory| directory.sync_all())
+    crate::sync_directory(&staging)
         .map_err(|error| io_error("sync bootstrap staging directory", &staging, &error))?;
     observe(WriteBoundary::StagingDirectorySynced)?;
 
@@ -202,8 +201,7 @@ fn initialize_with_observer(
         .map_err(|error| io_error("publish canonical Elements directory", &canonical, &error))?;
     observe(WriteBoundary::CanonicalDirectoryPublished)?;
 
-    File::open(repository_root)
-        .and_then(|directory| directory.sync_all())
+    crate::sync_directory(repository_root)
         .map_err(|error| io_error("sync repository directory", repository_root, &error))?;
     observe(WriteBoundary::RepositoryDirectorySynced)?;
 
@@ -628,6 +626,24 @@ mod tests {
             assert!(descriptor.canonical);
             assert!(!descriptor.compatibility_only);
             assert_eq!(descriptor.path, initialized.path);
+        }
+    }
+
+    #[test]
+    fn directory_sync_accepts_existing_directories_and_reports_missing_paths() {
+        let root = tempfile::tempdir().unwrap();
+        crate::sync_directory(root.path()).unwrap();
+        assert!(crate::sync_directory(&root.path().join("missing")).is_err());
+        let file = root.path().join("file");
+        fs::write(&file, b"not a directory").unwrap();
+        assert!(crate::sync_directory(&file).is_err());
+
+        #[cfg(unix)]
+        {
+            let target = tempfile::tempdir().unwrap();
+            let link = root.path().join("directory-link");
+            std::os::unix::fs::symlink(target.path(), &link).unwrap();
+            crate::sync_directory(&link).unwrap();
         }
     }
 }

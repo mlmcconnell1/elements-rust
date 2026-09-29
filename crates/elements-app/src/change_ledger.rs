@@ -304,8 +304,8 @@ fn append_durable(path: &Path, record: &ElementChangeLedgerRecord) -> Result<(),
         .map_err(|error| io_error("append Element change ledger", path, &error))?;
     file.sync_all()
         .map_err(|error| io_error("synchronize Element change ledger", path, &error))?;
-    if !existed && let Ok(directory) = fs::File::open(parent) {
-        directory.sync_all().map_err(|error| {
+    if !existed {
+        crate::sync_directory(parent).map_err(|error| {
             io_error(
                 "synchronize Element change ledger directory",
                 parent,

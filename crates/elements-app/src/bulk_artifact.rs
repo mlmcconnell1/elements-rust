@@ -922,9 +922,7 @@ fn unique_temporary_path(parent: &Path, target: &Path) -> PathBuf {
 }
 
 fn sync_directory(path: &Path) -> Result<(), MachineError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| io_error("sync bulk directory", path, &error))
+    crate::sync_directory(path).map_err(|error| io_error("sync bulk directory", path, &error))
 }
 
 fn filename_token(value: &str) -> String {

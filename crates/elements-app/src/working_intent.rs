@@ -565,8 +565,7 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), MachineError> {
         fail_before_publish()?;
         fs::rename(&temporary, path)
             .map_err(|error| io_error("publish working intent", path, error))?;
-        fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
+        crate::sync_directory(parent)
             .map_err(|error| io_error("sync working intent directory", parent, error))
     })();
     if result.is_err() {

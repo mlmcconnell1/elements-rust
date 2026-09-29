@@ -86,6 +86,38 @@ pub const DEFAULT_SCAFFOLD: &str = ".elements/elements.scaffold.jsonl";
 pub const SCAFFOLD_AUTHORITY_SCHEMA_VERSION: &str = "elements.scaffold/8.0";
 pub const SCAFFOLD_AUTHORITY_CONTRACT: &str = "native Specification 8 scaffold authority";
 
+/// Flush a directory after an atomic publication.
+///
+/// Unix can synchronize a directory through an ordinary file descriptor. On
+/// Windows, opening a directory requires `FILE_FLAG_BACKUP_SEMANTICS`, and
+/// `FlushFileBuffers` requires write access. The platform-specific handle is
+/// kept here so every durable directory publication uses the same semantics.
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    if !fs::metadata(path)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory sync target must be a directory",
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .and_then(|directory| directory.sync_all())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path).and_then(|directory| directory.sync_all())
+    }
+}
+
 /// Fully initialized, reusable state for one-shot commands and future sessions.
 #[derive(Debug)]
 pub struct DatasetContext {
