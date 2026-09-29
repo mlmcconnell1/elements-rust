@@ -166,6 +166,76 @@ fn indexed_queries_preserve_exact_records_and_page_from_storage() {
 }
 
 #[test]
+fn indexed_search_page_preserves_visible_lineage_and_order() {
+    let root = tempdir().unwrap();
+    let mut cache = StructuralCache::open(root.path().join("cache.sqlite3")).unwrap();
+    let mut base = input();
+    base.source_inputs.push(source("src/two.rs"));
+    cache.refresh(&base).unwrap();
+
+    let initial = cache.search_elements("", None, &[], 0, 10).unwrap();
+    let initial_ids = initial
+        .items
+        .iter()
+        .map(|record| match record {
+            Record::Element(element) => element.common.id.clone(),
+            _ => panic!("search returned a non-element record"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(initial.total_matches, 3);
+    assert_eq!(
+        initial_ids,
+        vec!["element:one", "element:package", "element:two"]
+    );
+
+    let mut changed = base;
+    changed
+        .source_inputs
+        .retain(|source| source.relative_path != "src/two.rs");
+    changed.scaffold_records.retain(
+        |record| !matches!(record, Record::Element(element) if element.common.id == "element:two"),
+    );
+    if let Some(Record::Element(element)) = changed.scaffold_records.iter_mut().find(
+        |record| matches!(record, Record::Element(element) if element.common.id == "element:one"),
+    ) {
+        element.name = "one-replaced".into();
+        element.summary = "Changed searchable value".into();
+    }
+    changed.source_inputs[0].content_witness = witness('d');
+    changed.source_content_witness = witness('8');
+    changed.scaffold_content_witness = witness('9');
+    let refreshed = cache.refresh(&changed).unwrap();
+    assert_eq!(
+        cache
+            .snapshot_lineage_depth(&refreshed.snapshot.snapshot_id)
+            .unwrap(),
+        1
+    );
+
+    let page = cache.search_elements("", None, &[], 0, 10).unwrap();
+    let ids = page
+        .items
+        .iter()
+        .map(|record| match record {
+            Record::Element(element) => element.common.id.clone(),
+            _ => panic!("search returned a non-element record"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(page.total_matches, 2);
+    assert_eq!(ids, vec!["element:one", "element:package"]);
+    assert_eq!(cache.element_by_id("element:two").unwrap(), None);
+    let replaced = cache.element_by_id("element:one").unwrap().unwrap();
+    assert_ne!(replaced, initial.items[0]);
+    assert_eq!(
+        cache
+            .search_elements("changed searchable", None, &[], 0, 10)
+            .unwrap()
+            .items,
+        vec![replaced]
+    );
+}
+
+#[test]
 #[allow(clippy::unicode_not_nfc)] // Kelvin sign proves Unicode folding can match ASCII queries.
 fn indexed_search_preserves_unicode_case_folding_and_case_sensitive_prefixes() {
     let root = tempdir().unwrap();

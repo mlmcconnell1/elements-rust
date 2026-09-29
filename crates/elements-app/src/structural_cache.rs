@@ -1694,32 +1694,50 @@ impl StructuralCache {
             .prepare(&count_sql)?
             .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))?;
         let page_sql = format!(
-            "SELECT element_id, kind, name, parent_id, locator, path, record_content_witness, record_json FROM visible_elements WHERE {where_sql} ORDER BY (kind != 'file'), path, element_id LIMIT ? OFFSET ?"
+            "SELECT element_id
+             FROM visible_elements
+             WHERE {where_sql}
+             ORDER BY (kind != 'file'), path, element_id
+             LIMIT ? OFFSET ?"
         );
-        let mut statement = self.connection.prepare(&page_sql)?;
         let mut bind_values = values;
         bind_values.push(limit.min(i64::MAX as u64).to_string());
         bind_values.push(offset.min(i64::MAX as u64).to_string());
-        let rows = statement
-            .query_map(rusqlite::params_from_iter(bind_values), |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let items = rows
-            .into_iter()
-            .map(|(id, kind, name, parent, locator, path, witness, bytes)| {
-                validate_element_row(id, kind, name, parent, locator, path, witness, bytes)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let page_keys = {
+            let mut statement = self.connection.prepare(&page_sql)?;
+            statement
+                .query_map(rusqlite::params_from_iter(bind_values), |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?
+        };
+        // Keep the potentially large record JSON out of the sorted query. The
+        // exact visible row is then fetched by its stable key, retaining
+        // snapshot lineage and tombstone semantics without a second sorted
+        // materialization of `visible_elements`.
+        let mut record_statement = self.connection.prepare(
+            "SELECT element_id, kind, name, parent_id, locator, path,
+                    record_content_witness, record_json
+             FROM visible_elements
+             WHERE snapshot_id = ?1 AND element_id = ?2",
+        )?;
+        let mut items = Vec::with_capacity(page_keys.len());
+        for element_id in page_keys {
+            let (id, kind, name, parent, locator, path, witness, bytes) = record_statement
+                .query_row(params![snapshot_id, element_id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                })?;
+            items.push(validate_element_row(
+                id, kind, name, parent, locator, path, witness, bytes,
+            )?);
+        }
         let total_matches = nonnegative_count(total_matches, 0)?;
         let next_offset = (offset.saturating_add(items.len() as u64) < total_matches)
             .then(|| offset.saturating_add(items.len() as u64));
