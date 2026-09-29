@@ -607,7 +607,18 @@ pub fn view(
     let default_page = WorkingIntentViewPageRequest::default();
     let page_request = request.page.as_ref().unwrap_or(&default_page);
     if request.page.is_some() && is_pinned_request(request) {
-        let (page, view) = select_pinned_page(repository_root, request, page_request)?;
+        let (page, view) =
+            select_completed_page(repository_root, request, page_request, "pinned-view")?;
+        return Ok(WorkingIntentViewResponse {
+            schema_version: WORKING_INTENT_VIEW_RESPONSE_SCHEMA,
+            operation: "intent.view",
+            view,
+            page: Some(page),
+        });
+    }
+    if request.page.is_some() && chunked_source(repository_root, request)?.is_none() {
+        let (page, view) =
+            select_completed_page(repository_root, request, page_request, "current-view")?;
         return Ok(WorkingIntentViewResponse {
             schema_version: WORKING_INTENT_VIEW_RESPONSE_SCHEMA,
             operation: "intent.view",
@@ -645,10 +656,11 @@ fn is_pinned_request(request: &WorkingIntentViewRequest) -> bool {
 /// page witness, and slice every value-bearing projection by the exact page
 /// identities. The continuation is bound to that witness and page size, so a
 /// later request cannot silently switch to current content or another pin.
-fn select_pinned_page(
+fn select_completed_page(
     repository_root: &Path,
     request: &WorkingIntentViewRequest,
     page_request: &WorkingIntentViewPageRequest,
+    token_kind: &str,
 ) -> Result<
     (
         crate::chunked_intent_store::IntentCompositionPage,
@@ -660,12 +672,8 @@ fn select_pinned_page(
         return Err(invalid("intent view page limit must be positive"));
     }
     let complete = select_view(repository_root, request)?;
-    let binding = view_page_binding(&complete.view_witness, page_request.limit);
-    let offset = decode_offset(
-        page_request.continuation.as_deref(),
-        "pinned-view",
-        &binding,
-    )?;
+    let binding = view_page_binding(&complete.view_witness, request, page_request.limit);
+    let offset = decode_offset(page_request.continuation.as_deref(), token_kind, &binding)?;
     let total_elements = complete.elements.len() as u64;
     if offset > total_elements {
         return Err(stale(
@@ -716,7 +724,7 @@ fn select_pinned_page(
     let mut roots = complete.roots.clone();
     roots.truncate(limit);
     let next_offset = (end < complete.elements.len()).then_some(end as u64);
-    let continuation = next_offset.map(|next| encode_offset("pinned-view", &binding, next));
+    let continuation = next_offset.map(|next| encode_offset(token_kind, &binding, next));
     let page = crate::chunked_intent_store::IntentCompositionPage {
         snapshot_ids: Vec::new(),
         elements: elements.clone(),
@@ -998,22 +1006,76 @@ fn chunked_source(
 }
 
 fn view_from_chunked_page(
+    store: &crate::chunked_intent_store::ChunkedIntentStore,
     source: &crate::chunked_intent_store::IndexedIntentSource,
     page: &crate::chunked_intent_store::IntentCompositionPage,
-) -> EffectiveIntentView {
+    request: &WorkingIntentViewRequest,
+) -> Result<EffectiveIntentView, MachineError> {
     let mut value_source = source.source.clone();
-    value_source.elements.clone_from(&page.elements);
-    EffectiveIntentView {
+    let mut history = BTreeMap::new();
+    if request.include_history {
+        let page_ids = page
+            .elements
+            .iter()
+            .map(|element| element.intent_element_id.clone())
+            .collect::<BTreeSet<_>>();
+        let mut entries = store.lookup_identities(
+            &source.manifest,
+            &page_ids.iter().cloned().collect::<Vec<_>>(),
+        )?;
+        entries.sort_by(|left, right| {
+            left.stable_id
+                .cmp(&right.stable_id)
+                .then(left.recorded_at.cmp(&right.recorded_at))
+                .then(left.revision_id.cmp(&right.revision_id))
+                .then(left.order_key.cmp(&right.order_key))
+        });
+        let values = store.load_entries(&source.manifest, &entries)?;
+        let mut loaded = entries.into_iter().zip(values).collect::<Vec<_>>();
+        loaded.sort_by(|(_, left), (_, right)| {
+            left.intent_element_id
+                .cmp(&right.intent_element_id)
+                .then(left.recorded_at.cmp(&right.recorded_at))
+                .then(left.revision_id.cmp(&right.revision_id))
+                .then_with(|| {
+                    serde_json::to_vec(left)
+                        .unwrap_or_default()
+                        .cmp(&serde_json::to_vec(right).unwrap_or_default())
+                })
+        });
+        value_source.elements = loaded.iter().map(|(_, value)| value.clone()).collect();
+        for (entry, value) in loaded {
+            if crate::chunked_intent_store::entry_matches_version(&entry, request.version.as_ref())
+                && crate::chunked_intent_store::entry_matches_version(
+                    &entry,
+                    source.source.version.as_ref(),
+                )
+                && crate::chunked_intent_store::scope_matches(
+                    &entry,
+                    &source.source.scope,
+                    request.scope.as_ref(),
+                )
+            {
+                history
+                    .entry(value.intent_element_id.to_string())
+                    .or_insert_with(Vec::new)
+                    .push(value);
+            }
+        }
+    } else {
+        value_source.elements.clone_from(&page.elements);
+    }
+    Ok(EffectiveIntentView {
         schema_version: elements_schema::V8_INTENT_VIEW_SCHEMA_VERSION,
         sources: vec![value_source],
         elements: page.elements.clone(),
-        history: BTreeMap::new(),
+        history,
         assembly: page.assembly.clone(),
         conflicts: page.conflicts.clone(),
         roots: page.roots.clone(),
         scope: page.scope.clone(),
         view_witness: page.view_witness.clone(),
-    }
+    })
 }
 
 fn select_chunked_page(
@@ -1042,12 +1104,17 @@ fn select_chunked_page(
             limit: page_request.limit,
         },
     )?;
-    let binding = view_page_binding(&first.view_witness, page_request.limit);
+    let binding = view_page_binding(&first.view_witness, request, page_request.limit);
     let offset = decode_offset(
         page_request.continuation.as_deref(),
         "chunked-view",
         &binding,
     )?;
+    if offset > first.total_elements {
+        return Err(stale(
+            "chunked intent continuation is beyond the selected snapshot",
+        ));
+    }
     let mut page = if offset == 0 && page_request.continuation.is_none() {
         first
     } else {
@@ -1063,7 +1130,7 @@ fn select_chunked_page(
     page.continuation = page
         .next_offset
         .map(|next| encode_offset("chunked-view", &binding, next));
-    let view = view_from_chunked_page(&source, &page);
+    let view = view_from_chunked_page(&store, &source, &page, request)?;
     Ok(Some((page, view)))
 }
 
@@ -1092,7 +1159,7 @@ fn find_chunked_correspondence(
                 limit: page_limit,
             },
         )?;
-        let view = view_from_chunked_page(source, &page);
+        let view = view_from_chunked_page(store, source, &page, request)?;
         if view
             .elements
             .iter()
@@ -1161,7 +1228,7 @@ fn resolve_chunked_batch_with_view(
             limit: chunk_page_limit,
         },
     )?;
-    let first_view = view_from_chunked_page(source, &first_page);
+    let first_view = view_from_chunked_page(store, source, &first_page, request)?;
     let binding = batch_page_binding(&first_view, applicability, observed, options, page.limit);
     let offset = decode_offset(page.continuation.as_deref(), "chunked-batch", &binding)?;
     if offset > first_page.total_elements {
@@ -1188,7 +1255,7 @@ fn resolve_chunked_batch_with_view(
                 },
             )?
         };
-        let view = view_from_chunked_page(source, &chunk_page);
+        let view = view_from_chunked_page(store, source, &chunk_page, request)?;
         let planned = planned_correspondences_for_view(&view, applicability);
         for (index, correspondence) in planned.iter().enumerate() {
             let result = resolve_v8_correspondence(&view, correspondence, observed, options)
@@ -1246,8 +1313,21 @@ fn witness<T: Serialize>(value: &T) -> ContentWitness {
     ContentWitness::new(format!("sha256:{:x}", digest.finalize())).expect("sha256 witness is valid")
 }
 
-fn view_page_binding(view_witness: &str, limit: u64) -> String {
-    format!("{view_witness}:{limit}")
+fn view_page_binding(view_witness: &str, request: &WorkingIntentViewRequest, limit: u64) -> String {
+    let bytes = serde_json::to_vec(&(
+        view_witness,
+        &request.version,
+        &request.scope,
+        request.include_history,
+        &request.pin_id,
+        &request.snapshot,
+        limit,
+    ))
+    .unwrap_or_default();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.intent-view-page/1\0");
+    digest.update(bytes);
+    format!("sha256:{:x}", digest.finalize())
 }
 
 fn batch_page_binding(
@@ -1499,8 +1579,9 @@ mod tests {
     use super::*;
     use elements_schema::{
         ContentWitness, IntentScope, IntentViewSource, IntentViewSourceKind, PlannedCorrespondence,
-        PlannedCorrespondenceRevision, RootOrigin, V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION,
-        V8Finding, V8IntentElement, WorkingIntentLifecycle, compute_planned_correspondence_witness,
+        PlannedCorrespondenceRevision, ProjectId, RootOrigin, SnapshotCompatibility,
+        SnapshotQuotas, V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8Finding, V8IntentElement,
+        WorkingIntentLifecycle, compute_planned_correspondence_witness,
     };
     use serde_json::json;
     use std::fs;
@@ -1898,6 +1979,24 @@ mod tests {
             witness: receipt.view_witness.clone(),
             object_id: Some(receipt.object_id),
         };
+        let selected_request = WorkingIntentViewRequest {
+            version: Some(selection.clone()),
+            pin_id: Some(receipt.pin_id.clone()),
+            include_history: true,
+            ..WorkingIntentViewRequest::default()
+        };
+        let selected_binding =
+            view_page_binding(receipt.view_witness.as_str(), &selected_request, 128);
+        let mut changed_selector = selected_request.clone();
+        if let Some(IntentVersionSelection::Pinned { object_id, .. }) =
+            changed_selector.version.as_mut()
+        {
+            *object_id = Some(V6Identity::new("intent-object:other").unwrap());
+        }
+        assert_ne!(
+            selected_binding,
+            view_page_binding(receipt.view_witness.as_str(), &changed_selector, 128)
+        );
         let first = view(
             root.path(),
             &WorkingIntentViewRequest {
@@ -2043,6 +2142,230 @@ mod tests {
                 .join(crate::working_intent::DEFAULT_WORKING_INTENT_STORE)
                 .exists()
         );
+    }
+
+    #[test]
+    fn legacy_jsonl_pages_are_bounded_and_history_is_exact() {
+        let root = tempdir().unwrap();
+        let mut elements = Vec::with_capacity(129);
+        for index in 0..129 {
+            let mut value = element();
+            value.intent_element_id = V6Identity::new(format!("intent:jsonl:{index:03}")).unwrap();
+            value.revision_id = V6Identity::new(format!("revision:jsonl:{index:03}")).unwrap();
+            value.content_witness =
+                Some(ContentWitness::new(format!("sha256:{:064x}", index + 1)).unwrap());
+            value.name = Some(format!("jsonl-{index:03}"));
+            value.explicit_root = index == 0;
+            elements.push(value);
+        }
+        let mut workspace =
+            WorkingIntentWorkspace::in_memory(root.path(), elements.clone()).unwrap();
+        workspace.replace_all(elements).unwrap();
+
+        let mut request = WorkingIntentViewRequest {
+            include_history: true,
+            page: Some(WorkingIntentViewPageRequest {
+                continuation: None,
+                limit: 64,
+            }),
+            ..WorkingIntentViewRequest::default()
+        };
+        let first = view(root.path(), &request).unwrap();
+        let first_page = first.page.as_ref().unwrap();
+        assert_eq!(first_page.total_elements, 129);
+        assert_eq!(first_page.total_history, 129);
+        assert_eq!(first.view.elements.len(), 64);
+        assert_eq!(first.view.history.len(), 64);
+        assert!(
+            first
+                .view
+                .sources
+                .iter()
+                .all(|source| source.elements.len() == 64)
+        );
+        let first_continuation = first_page.continuation.clone().unwrap();
+        assert!(first_continuation.starts_with("current-view:"));
+        for element in &first.view.elements {
+            let history = first
+                .view
+                .history
+                .get(element.intent_element_id.as_str())
+                .unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0], *element);
+        }
+
+        request.page.as_mut().unwrap().continuation = Some(first_continuation.clone());
+        let second = view(root.path(), &request).unwrap();
+        assert_eq!(second.view.elements.len(), 64);
+        assert_eq!(second.view.history.len(), 64);
+        assert_ne!(
+            first.view.elements[0].intent_element_id,
+            second.view.elements[0].intent_element_id
+        );
+        let final_token = second.page.as_ref().unwrap().continuation.clone().unwrap();
+
+        request.page.as_mut().unwrap().continuation = Some(final_token);
+        let last = view(root.path(), &request).unwrap();
+        assert_eq!(last.view.elements.len(), 1);
+        assert_eq!(last.view.history.len(), 1);
+        assert!(last.page.as_ref().unwrap().continuation.is_none());
+
+        request.page.as_mut().unwrap().continuation = Some(first_continuation.clone());
+        request.page.as_mut().unwrap().limit = 32;
+        let wrong_limit = view(root.path(), &request).unwrap_err();
+        assert_eq!(wrong_limit.kind, ErrorKind::StaleState);
+
+        request.page.as_mut().unwrap().limit = 64;
+        request.include_history = false;
+        let changed_history = view(root.path(), &request).unwrap_err();
+        assert_eq!(changed_history.kind, ErrorKind::StaleState);
+
+        request.include_history = true;
+        request.page.as_mut().unwrap().continuation =
+            Some(first_continuation.replacen("current-view:", "pinned-view:", 1));
+        let wrong_context = view(root.path(), &request).unwrap_err();
+        assert_eq!(wrong_context.kind, ErrorKind::StaleState);
+    }
+
+    #[test]
+    fn chunked_history_matches_canonical_selection_for_roots_tombstones_and_scope() {
+        let root = tempdir().unwrap();
+        let mut root_old = element();
+        root_old.intent_element_id = V6Identity::new("intent:root").unwrap();
+        root_old.revision_id = V6Identity::new("revision:root:01").unwrap();
+        root_old.lifecycle = WorkingIntentLifecycle::Retired;
+        root_old.explicit_root = true;
+        root_old.recorded_at = "2026-09-01T00:00:00Z".into();
+        let mut root_current = root_old.clone();
+        root_current.revision_id = V6Identity::new("revision:root:02").unwrap();
+        root_current.lifecycle = WorkingIntentLifecycle::Working;
+        root_current.name = Some("root-current".into());
+
+        let mut second_root = element();
+        second_root.intent_element_id = V6Identity::new("intent:second-root").unwrap();
+        second_root.revision_id = V6Identity::new("revision:second-root:01").unwrap();
+        second_root.explicit_root = true;
+        second_root.recorded_at = "2026-09-02T00:00:00Z".into();
+
+        let mut gone_old = element();
+        gone_old.intent_element_id = V6Identity::new("intent:gone").unwrap();
+        gone_old.revision_id = V6Identity::new("revision:gone:01").unwrap();
+        gone_old.recorded_at = "2026-09-03T00:00:00Z".into();
+        let mut gone = gone_old.clone();
+        gone.revision_id = V6Identity::new("revision:gone:02").unwrap();
+        gone.lifecycle = WorkingIntentLifecycle::Superseded;
+        gone.tombstone = true;
+        gone.content = serde_json::Value::Null;
+
+        let mut scoped = element();
+        scoped.intent_element_id = V6Identity::new("intent:scoped").unwrap();
+        scoped.revision_id = V6Identity::new("revision:scoped:01").unwrap();
+        scoped.scope.path_patterns = vec![V6Identity::new("src/selected/*").unwrap()];
+        scoped.repo_relative_path = Some(V6Identity::new("src/selected/item.rs").unwrap());
+        scoped.recorded_at = "2026-09-04T00:00:00Z".into();
+
+        let elements = vec![root_old, root_current, second_root, gone_old, gone, scoped];
+        let store = crate::chunked_intent_store::ChunkedIntentStore::open(
+            root.path()
+                .join(crate::chunked_snapshot_store::DEFAULT_CHUNKED_SNAPSHOT_STORE),
+        )
+        .unwrap();
+        let source = IntentViewSource {
+            source_id: V6Identity::new("source:history-parity").unwrap(),
+            kind: IntentViewSourceKind::Working,
+            precedence: 1,
+            version: Some(IntentVersionSelection::Current),
+            lifecycle: Some(WorkingIntentLifecycle::Working),
+            elements: elements.clone(),
+            scope: IntentScope::default(),
+        };
+        let draft = crate::chunked_intent_store::IntentSnapshotDraft {
+            manifest_id: V6Identity::new("manifest:history-parity").unwrap(),
+            snapshot_id: V6Identity::new("snapshot:history-parity").unwrap(),
+            project_id: ProjectId::new("project:history-parity").unwrap(),
+            source,
+            parent_snapshot: None,
+            producer_id: V6Identity::new("producer:history-parity").unwrap(),
+            producer_version: V6Identity::new("version:1").unwrap(),
+            created_at: V6Identity::new("2026-09-05T00:00:00Z").unwrap(),
+            input_witnesses: BTreeMap::new(),
+            compatibility: SnapshotCompatibility {
+                reader_schema_version: elements_schema::SNAPSHOT_MANIFEST_SCHEMA_VERSION.into(),
+                export_formats: Vec::new(),
+                features: Vec::new(),
+            },
+            quotas: SnapshotQuotas {
+                max_chunk_items: 2,
+                ..SnapshotQuotas::default()
+            },
+        };
+        store.publish_source(&draft, None).unwrap();
+
+        let request = WorkingIntentViewRequest {
+            include_history: true,
+            page: Some(WorkingIntentViewPageRequest {
+                continuation: None,
+                limit: 8,
+            }),
+            ..WorkingIntentViewRequest::default()
+        };
+        let expected = store
+            .compose(
+                &[store.selected_source().unwrap().unwrap()],
+                &core_view_request(&request),
+            )
+            .unwrap();
+        let actual = view(root.path(), &request).unwrap();
+        assert_eq!(actual.view.elements, expected.elements);
+        assert_eq!(actual.view.history, expected.history);
+        assert_eq!(actual.view.roots, expected.roots);
+        assert_eq!(actual.view.assembly, expected.assembly);
+        assert_eq!(actual.page.as_ref().unwrap().total_history, 6);
+        assert_eq!(
+            actual.view.history["intent:root"][0].revision_id.as_str(),
+            "revision:root:01"
+        );
+        assert_eq!(
+            actual.view.history["intent:root"][1].revision_id.as_str(),
+            "revision:root:02"
+        );
+        assert!(actual.view.history["intent:gone"][1].tombstone);
+
+        let scoped_request = WorkingIntentViewRequest {
+            include_history: true,
+            scope: Some(IntentScope {
+                path_patterns: vec![V6Identity::new("src/selected/*").unwrap()],
+                ..IntentScope::default()
+            }),
+            page: Some(WorkingIntentViewPageRequest {
+                continuation: None,
+                limit: 8,
+            }),
+            ..WorkingIntentViewRequest::default()
+        };
+        let scoped_expected = store
+            .compose(
+                &[store.selected_source().unwrap().unwrap()],
+                &core_view_request(&scoped_request),
+            )
+            .unwrap();
+        let scoped_actual = view(root.path(), &scoped_request).unwrap();
+        assert_eq!(scoped_actual.view.elements, scoped_expected.elements);
+        assert_eq!(scoped_actual.view.history, scoped_expected.history);
+        assert_eq!(scoped_actual.view.roots, scoped_expected.roots);
+        assert_eq!(scoped_actual.page.as_ref().unwrap().total_history, 1);
+
+        let mut beyond = scoped_request.clone();
+        let page = scoped_actual.page.as_ref().unwrap();
+        let binding = view_page_binding(&page.view_witness, &beyond, 8);
+        beyond.page.as_mut().unwrap().continuation = Some(encode_offset(
+            "chunked-view",
+            &binding,
+            page.total_elements + 1,
+        ));
+        let beyond_error = view(root.path(), &beyond).unwrap_err();
+        assert_eq!(beyond_error.kind, ErrorKind::StaleState);
     }
 
     #[test]

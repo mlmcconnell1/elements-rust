@@ -23,8 +23,8 @@ use elements_app::{
     robot_layers::{LayersOptions, layers},
     robot_plan::{PlanOptions, plan, plan_node},
     robot_read::{
-        RobotFilter, filter_facets, filtered_ids, hierarchy, legacy_hierarchy, node,
-        search_cancellable,
+        RobotFilter, filter_facets, filtered_ids, hierarchy, indexed_search_page, legacy_hierarchy,
+        node, search_cancellable,
     },
     robot_reconcile::{IntentEvaluationOptions, reconciliation},
     scaffold::{self, ScaffoldOptions},
@@ -1724,39 +1724,68 @@ impl<W: Write, P: Write> Server<W, P> {
                 self.require_revision(p.view.revision)?;
                 self.progress("search", "searching", 0, 1)?;
                 let mut search_filter = filter(&p.view);
-                search_filter.limit = None;
-                let cancellation = Arc::clone(&self.cancelled);
-                let search_id = request_id.clone();
-                let mut value =
-                    search_cancellable(self.context()?, &p.query, &search_filter, || {
-                        search_id
-                            .as_ref()
-                            .is_some_and(|id| cancellation.lock().unwrap().contains(id))
-                    })
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::Interrupted, "request_cancelled")
-                    })?;
+                let page_size = p.view.page.page_size.unwrap_or(200).clamp(1, 1000) as usize;
                 let offset =
                     decode_search_token(p.view.page.page_token.as_deref()).map_err(machine_io)?;
-                if offset > value.results.len() {
-                    return Err(machine_io(
-                        MachineError::new(
-                            elements_app::ErrorKind::InvalidInput,
-                            "search page token is beyond the available matches",
-                            true,
-                        )
-                        .with_detail("page_token", p.view.page.page_token.unwrap_or_default()),
-                    ));
-                }
-                let page_size = p.view.page.page_size.unwrap_or(200).clamp(1, 1000) as usize;
-                let end = offset.saturating_add(page_size).min(value.results.len());
-                value.results = value.results.drain(offset..end).collect();
-                let truncated = end < value.total_matches;
+                let cancellation = Arc::clone(&self.cancelled);
+                let search_id = request_id.clone();
                 self.cancel_checkpoint(request_id.as_ref())?;
-                self.result(
-                    message.id,
-                    json!({"revision": self.revision, "data": value, "next_page_token":truncated.then(||format!("search-v1:{end}")), "truncated":truncated}),
-                )?;
+                if let Some(value) = indexed_search_page(
+                    self.context()?,
+                    &p.query,
+                    &search_filter,
+                    offset as u64,
+                    page_size,
+                )
+                .map_err(machine_io)?
+                {
+                    self.cancel_checkpoint(request_id.as_ref())?;
+                    if offset > value.total_matches {
+                        return Err(machine_io(
+                            MachineError::new(
+                                elements_app::ErrorKind::InvalidInput,
+                                "search page token is beyond the available matches",
+                                true,
+                            )
+                            .with_detail("page_token", p.view.page.page_token.unwrap_or_default()),
+                        ));
+                    }
+                    let end = offset.saturating_add(value.results.len());
+                    let truncated = end < value.total_matches;
+                    self.result(
+                        message.id,
+                        json!({"revision": self.revision, "data": value, "next_page_token":truncated.then(||format!("search-v1:{end}")), "truncated":truncated}),
+                    )?;
+                } else {
+                    search_filter.limit = None;
+                    let mut value =
+                        search_cancellable(self.context()?, &p.query, &search_filter, || {
+                            search_id
+                                .as_ref()
+                                .is_some_and(|id| cancellation.lock().unwrap().contains(id))
+                        })
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::Interrupted, "request_cancelled")
+                        })?;
+                    if offset > value.results.len() {
+                        return Err(machine_io(
+                            MachineError::new(
+                                elements_app::ErrorKind::InvalidInput,
+                                "search page token is beyond the available matches",
+                                true,
+                            )
+                            .with_detail("page_token", p.view.page.page_token.unwrap_or_default()),
+                        ));
+                    }
+                    let end = offset.saturating_add(page_size).min(value.results.len());
+                    value.results = value.results.drain(offset..end).collect();
+                    let truncated = end < value.total_matches;
+                    self.cancel_checkpoint(request_id.as_ref())?;
+                    self.result(
+                        message.id,
+                        json!({"revision": self.revision, "data": value, "next_page_token":truncated.then(||format!("search-v1:{end}")), "truncated":truncated}),
+                    )?;
+                }
                 self.progress("search", "complete", 1, 1)?;
             }
             method::FILTERS => {
@@ -7992,6 +8021,11 @@ mod tests {
                 method::SEARCH,
                 json!({"session_id":"session-1","revision":1,"query":"","page_token":"not-a-token"}),
             ),
+            request(
+                6,
+                method::SEARCH,
+                json!({"session_id":"session-1","revision":1,"query":"","page_size":1,"page_token":"search-v1:999999"}),
+            ),
         ];
         let mut output = Vec::new();
         Server::new(&mut output, PathBuf::from("."))
@@ -8040,6 +8074,18 @@ mod tests {
         assert_eq!(
             invalid.data.as_ref().unwrap().details.as_ref().unwrap()["page_token"],
             "not-a-token"
+        );
+        let beyond = replies
+            .iter()
+            .find(|m| m.id == Some(RequestId::Number(6)))
+            .unwrap()
+            .error
+            .as_ref()
+            .unwrap();
+        assert_eq!(beyond.data.as_ref().unwrap().kind, "invalid_input");
+        assert_eq!(
+            beyond.data.as_ref().unwrap().details.as_ref().unwrap()["page_token"],
+            "search-v1:999999"
         );
         assert!(
             replies

@@ -1029,6 +1029,42 @@ impl ChunkedIntentStore {
         self.query_entries(source, "stable_id = ?2", Some(stable_id.to_string()))
     }
 
+    /// Returns all indexed revisions for the requested stable identities.
+    /// Values remain unloaded so bounded view callers can select the page
+    /// identities first and materialize only their retained history.
+    pub fn lookup_identities(
+        &self,
+        source: &SnapshotManifest,
+        stable_ids: &[V6Identity],
+    ) -> Result<Vec<IntentIndexEntry>, MachineError> {
+        if stable_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_index(source)?;
+        let connection = self.open_index()?;
+        let placeholders = (0..stable_ids.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {INDEX_ENTRY_COLUMNS} FROM intent_entries
+             WHERE root_witness = ?1 AND stable_id IN ({placeholders})
+             ORDER BY order_key"
+        );
+        let mut values = Vec::with_capacity(stable_ids.len() + 1);
+        values.push(source.root_witness.to_string());
+        values.extend(stable_ids.iter().map(ToString::to_string));
+        let mut statement = connection.prepare(&sql).map_err(sql_error)?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(values))
+            .map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            entries.push(entry_from_row(row)?);
+        }
+        Ok(entries)
+    }
+
     pub fn lookup_parent(
         &self,
         source: &SnapshotManifest,
@@ -1196,14 +1232,7 @@ impl ChunkedIntentStore {
             })
             .collect::<Vec<_>>();
         if roots.is_empty() {
-            let mut digest = Sha256::new();
-            digest.update(b"elements.chunked-intent-virtual-root/1\0");
-            digest.update(view_witness_seed(sources, request));
-            roots.push(elements_core::intent_view::IntentViewRoot {
-                root_id: format!("virtual-root:{:x}", digest.finalize()),
-                origin: RootOrigin::Virtual,
-                element_id: None,
-            });
+            roots.push(canonical_virtual_root(sources, request));
         }
         roots.sort_by(|left, right| left.root_id.cmp(&right.root_id));
         let total_roots = roots.len() as u64;
@@ -1294,14 +1323,10 @@ impl ChunkedIntentStore {
             })
             .collect::<Vec<_>>();
         let roots = if total_roots == 0 {
-            let mut digest = Sha256::new();
-            digest.update(b"elements.chunked-intent-virtual-root/1\0");
-            digest.update(view_witness_seed(std::slice::from_ref(source), request));
-            vec![elements_core::intent_view::IntentViewRoot {
-                root_id: format!("virtual-root:{:x}", digest.finalize()),
-                origin: RootOrigin::Virtual,
-                element_id: None,
-            }]
+            vec![canonical_virtual_root(
+                std::slice::from_ref(source),
+                request,
+            )]
         } else {
             roots
                 .into_iter()
@@ -2434,7 +2459,7 @@ fn validate_pinned_availability(
     Ok(())
 }
 
-fn entry_matches_version(
+pub(crate) fn entry_matches_version(
     entry: &IntentIndexEntry,
     selection: Option<&IntentVersionSelection>,
 ) -> bool {
@@ -2448,7 +2473,7 @@ fn entry_matches_version(
     }
 }
 
-fn scope_matches(
+pub(crate) fn scope_matches(
     entry: &IntentIndexEntry,
     source: &IntentScope,
     request: Option<&IntentScope>,
@@ -2559,23 +2584,38 @@ fn bounded_composition_witness(
     format!("sha256:{:x}", digest.finalize())
 }
 
-fn view_witness_seed(sources: &[IndexedIntentSource], request: &IntentViewRequest) -> Vec<u8> {
-    serde_json::to_vec(&(
-        sources
-            .iter()
-            .map(|source| {
-                (
-                    &source.manifest.snapshot_id,
-                    &source.manifest.root_witness,
-                    &source.source.source_id,
-                )
+fn canonical_virtual_root(
+    sources: &[IndexedIntentSource],
+    request: &IntentViewRequest,
+) -> elements_core::intent_view::IntentViewRoot {
+    let mut ordered = sources.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        left.source
+            .precedence
+            .cmp(&right.source.precedence)
+            .then(left.source.source_id.cmp(&right.source.source_id))
+            .then_with(|| {
+                serde_json::to_vec(&left.source)
+                    .unwrap_or_default()
+                    .cmp(&serde_json::to_vec(&right.source).unwrap_or_default())
             })
+    });
+    let seed = (
+        request.scope.as_ref(),
+        ordered
+            .iter()
+            .map(|source| (&source.source.source_id, &source.source.scope))
             .collect::<Vec<_>>(),
-        &request.version,
-        &request.scope,
-        request.include_history,
-    ))
-    .unwrap_or_default()
+    );
+    let bytes = serde_json::to_vec(&seed).unwrap_or_default();
+    let mut digest = Sha256::new();
+    digest.update(b"elements.intent-view/8\0");
+    digest.update(bytes);
+    elements_core::intent_view::IntentViewRoot {
+        root_id: format!("virtual-root:{:x}", digest.finalize()),
+        origin: RootOrigin::Virtual,
+        element_id: None,
+    }
 }
 
 fn witness_placeholder() -> elements_schema::ContentWitness {

@@ -1169,6 +1169,35 @@ pub fn indexed_search(
     )
 }
 
+/// Query one bounded indexed search page without materializing all matches.
+/// The selected cache remains an accelerator; callers receive `None` whenever
+/// filters or annotation overlays require canonical model semantics.
+///
+/// # Errors
+///
+/// Returns an internal error if the selected indexed page cannot be read or
+/// decoded.
+pub fn indexed_search_page(
+    ctx: &DatasetContext,
+    q: &str,
+    f: &RobotFilter,
+    offset: u64,
+    limit: usize,
+) -> Result<Option<SearchResponse>, MachineError> {
+    if !ctx.overlay.annotated_ids().is_empty() {
+        return Ok(None);
+    }
+    indexed_search_parts_page(
+        ctx.selected_structural_cache().unwrap_or_default().as_ref(),
+        &ctx.annotation_path,
+        ctx.identity_registry.as_ref(),
+        q,
+        f,
+        offset,
+        limit,
+    )
+}
+
 /// Cache-first counterpart used before a canonical model exists.
 ///
 /// # Errors
@@ -1194,6 +1223,26 @@ fn indexed_search_parts(
     q: &str,
     f: &RobotFilter,
 ) -> Result<Option<SearchResponse>, MachineError> {
+    indexed_search_parts_page(
+        cache,
+        annotation_path,
+        identity_registry,
+        q,
+        f,
+        0,
+        f.limit.unwrap_or(256),
+    )
+}
+
+fn indexed_search_parts_page(
+    cache: Option<&crate::structural_cache::StructuralCache>,
+    annotation_path: &std::path::Path,
+    identity_registry: Option<&elements_core::registry::Registry>,
+    q: &str,
+    f: &RobotFilter,
+    offset: u64,
+    limit: usize,
+) -> Result<Option<SearchResponse>, MachineError> {
     if f.scope != "all"
         || !f.language.is_empty()
         || f.is_test.is_some()
@@ -1209,13 +1258,13 @@ fn indexed_search_parts(
     let Some(cache) = cache else {
         return Ok(None);
     };
-    let limit = f.limit.unwrap_or(256) as u64;
+    let limit = limit as u64;
     let page = cache
         .search_elements(
             q,
             (!f.path_prefix.is_empty()).then_some(f.path_prefix.as_str()),
             &f.kinds,
-            0,
+            offset,
             limit,
         )
         .map_err(|error| {
@@ -2546,8 +2595,127 @@ where
 mod hierarchy_tests {
     use super::*;
     use crate::scaffold::{ScaffoldOptions, default_extractors, generate};
+    #[cfg(unix)]
+    use crate::structural_cache::{SnapshotInput, SourceInput, StructuralCache};
     use elements_core::registry::{Kind, Locator, Registry};
     use std::{fs, path::Path};
+
+    #[cfg(unix)]
+    fn scaffold_signature(path: &Path) -> String {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = fs::metadata(path).expect("scaffold metadata");
+        let modified = metadata
+            .modified()
+            .expect("scaffold modified time")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("scaffold modified time is after epoch");
+        format!(
+            "metadata-v2:size:{};mtime:{}:{};ctime:{}:{};dev:{};ino:{}",
+            metadata.len(),
+            modified.as_secs(),
+            modified.subsec_nanos(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+            metadata.dev(),
+            metadata.ino(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn indexed_search_records() -> Vec<serde_json::Value> {
+        let mut records = vec![serde_json::json!({
+            "record_type": "element",
+            "id": "pkg",
+            "kind": "package",
+            "name": "fixture",
+            "language": "rust",
+            "semantic_locator": {"kind": "package", "language": "rust", "package_path": "src"}
+        })];
+        for index in 0..7 {
+            records.push(serde_json::json!({
+                "record_type": "element",
+                "id": format!("file-{index}"),
+                "kind": "file",
+                "name": format!("file-{index}.rs"),
+                "summary": format!("needle {index}"),
+                "language": "rust",
+                "semantic_locator": {"kind": "file", "language": "rust", "repo_relative_path": format!("src/file-{index}.rs")}
+            }));
+            records.push(serde_json::json!({
+                "record_type": "containment",
+                "id": format!("contains-{index}"),
+                "parent": "pkg",
+                "child": format!("file-{index}"),
+                "is_primary": true,
+                "containment_type": "file"
+            }));
+        }
+        records
+    }
+
+    #[cfg(unix)]
+    fn indexed_search_snapshot(scaffold: &Path, records: &[serde_json::Value]) -> SnapshotInput {
+        let witness = |fill: char| format!("sha256:{}", fill.to_string().repeat(64));
+        let source_inputs = (0..7)
+            .map(|index| SourceInput {
+                relative_path: format!("src/file-{index}.rs"),
+                identity_id: Some(format!("file-{index}")),
+                language: "rust".into(),
+                content_witness: witness('a'),
+                context_witness: witness('b'),
+                extractor_version: "fixture/1".into(),
+                config_witness: witness('c'),
+                package_boundary_witness: witness('d'),
+                facts_json: br#"{"facts":[]}"#.to_vec(),
+            })
+            .collect();
+        SnapshotInput {
+            project_id: "project:indexed-search-fixture".into(),
+            source_content_witness: witness('1'),
+            registry_content_witness: witness('2'),
+            scaffold_content_witness: witness('3'),
+            scaffold_file_signature: scaffold_signature(scaffold),
+            observation_content_witness: witness('4'),
+            extractor_registry_witness: witness('6'),
+            extractor_config_witness: witness('5'),
+            scaffold_schema_version: "elements.scaffold/8.0".into(),
+            observation_schema_version: elements_schema::V6_SEMANTIC_GRAPH_SCHEMA_VERSION.into(),
+            source_inputs,
+            scaffold_records: records
+                .iter()
+                .cloned()
+                .map(|record| serde_json::from_value(record).expect("fixture record"))
+                .collect(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn indexed_search_fixture() -> (tempfile::TempDir, DatasetContext) {
+        let root = tempfile::tempdir().expect("fixture root");
+        let elements_dir = root.path().join(".elements");
+        fs::create_dir_all(&elements_dir).expect("elements directory");
+        let scaffold = elements_dir.join("elements.scaffold.jsonl");
+        let records = indexed_search_records();
+        let mut scaffold_text = String::new();
+        for record in &records {
+            writeln!(
+                scaffold_text,
+                "{}",
+                serde_json::to_string(record).expect("record JSON")
+            )
+            .expect("scaffold line");
+        }
+        fs::write(&scaffold, scaffold_text).expect("scaffold file");
+        let context = DatasetContext::load(Some(&scaffold), root.path()).expect("load fixture");
+        let mut cache = StructuralCache::open(elements_dir.join("elements.structural.sqlite3"))
+            .expect("open fixture cache");
+        cache
+            .refresh(&indexed_search_snapshot(&scaffold, &records))
+            .expect("refresh fixture cache");
+        drop(cache);
+        (root, context)
+    }
 
     fn python_fixture_context(name: &str) -> DatasetContext {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3642,6 +3810,72 @@ mod hierarchy_tests {
         });
         assert!(result.is_none());
         assert!(checkpoints >= 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_search_pages_match_canonical_results_and_fall_back_for_enrichment() {
+        let (_root, context) = indexed_search_fixture();
+        assert!(
+            context
+                .selected_structural_cache()
+                .expect("selected cache probe")
+                .is_some(),
+            "fixture cache did not match scaffold"
+        );
+        let filter = RobotFilter {
+            scope: "all".into(),
+            ..RobotFilter::default()
+        };
+        assert!(context.overlay.annotated_ids().is_empty());
+        assert!(!context.annotation_path.is_file());
+        let canonical = search(&context, "needle", &filter);
+        let mut paged_results = Vec::new();
+        let mut offset = 0_u64;
+        let mut page_count = 0;
+        loop {
+            let page = indexed_search_page(&context, "needle", &filter, offset, 2)
+                .expect("indexed page")
+                .expect("eligible cache route");
+            assert_eq!(page.total_matches, canonical.total_matches);
+            assert!(page.results.len() <= 2);
+            paged_results.extend(
+                page.results
+                    .into_iter()
+                    .map(|result| serde_json::to_value(result).expect("search result JSON")),
+            );
+            page_count += 1;
+            if paged_results.len() >= canonical.total_matches {
+                break;
+            }
+            offset = paged_results.len() as u64;
+        }
+        assert_eq!(page_count, 4);
+        assert_eq!(
+            paged_results,
+            canonical
+                .results
+                .iter()
+                .map(|result| serde_json::to_value(result).expect("search result JSON"))
+                .collect::<Vec<_>>()
+        );
+
+        let filtered = RobotFilter {
+            scope: "all".into(),
+            language: "rust".into(),
+            ..RobotFilter::default()
+        };
+        assert!(
+            indexed_search_page(&context, "needle", &filtered, 0, 2)
+                .expect("indexed filter probe")
+                .is_none()
+        );
+        fs::write(&context.annotation_path, "{}\n").expect("annotation sidecar");
+        assert!(
+            indexed_search_page(&context, "needle", &filter, 0, 2)
+                .expect("indexed annotation probe")
+                .is_none()
+        );
     }
 
     #[test]
