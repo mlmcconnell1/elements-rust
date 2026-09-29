@@ -1396,7 +1396,7 @@ impl ChunkedIntentStore {
     }
 
     #[allow(clippy::map_entry)]
-    fn load_entries(
+    pub(crate) fn load_entries(
         &self,
         manifest: &SnapshotManifest,
         entries: &[IntentIndexEntry],

@@ -1390,11 +1390,8 @@ fn select_view_for_pin(
     let total_history = page.total_history;
     let page_witness = page.view_witness.clone();
     let page_snapshots = page.snapshot_ids.clone();
-    let all_values = store
-        .indexed_entries(&source.manifest)?
-        .into_iter()
-        .map(|entry| store.read_entry(&source.manifest, &entry))
-        .collect::<Result<Vec<_>, _>>()?;
+    let all_entries = store.indexed_entries(&source.manifest)?;
+    let all_values = store.load_entries(&source.manifest, &all_entries)?;
     if all_values.len() as u64 != source.manifest.counts.item_count {
         return Err(stale("chunked pin source changed during bounded assembly"));
     }
