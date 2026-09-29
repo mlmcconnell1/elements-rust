@@ -233,6 +233,14 @@ fn indexed_search_page_preserves_visible_lineage_and_order() {
             .items,
         vec![replaced]
     );
+    assert!(
+        cache
+            .search_elements("Alpha needle", None, &[], 0, 10)
+            .unwrap()
+            .items
+            .is_empty(),
+        "a nonmatching child winner must hide a matching parent record"
+    );
 }
 
 #[test]
