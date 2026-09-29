@@ -1699,29 +1699,56 @@ impl StructuralCache {
         let snapshot_id = self.selected_snapshot_id()?.ok_or_else(|| {
             CacheError::Unavailable("cannot query an unpopulated structural cache".into())
         })?;
-        let (where_sql, values) = indexed_search_predicate(&snapshot_id, query, path_prefix, kinds);
-        let count_sql = format!(
-            "{INDEXED_SEARCH_WINNERS_CTE}
-             SELECT COUNT(*)
-             FROM winners AS w
-             JOIN elements AS e
-               ON e.snapshot_id = w.source_snapshot_id AND e.element_id = w.element_id
-             WHERE {where_sql}"
+        let flat_snapshot = snapshot_has_flat_visibility(&self.connection, &snapshot_id)?;
+        let (root_alias, element_alias) = if flat_snapshot {
+            ("e", "e")
+        } else {
+            ("w", "e")
+        };
+        let (where_sql, values) = indexed_search_predicate(
+            &snapshot_id,
+            query,
+            path_prefix,
+            kinds,
+            root_alias,
+            element_alias,
         );
+        let count_sql = if flat_snapshot {
+            format!("SELECT COUNT(*) FROM elements AS e WHERE {where_sql}")
+        } else {
+            format!(
+                "{INDEXED_SEARCH_WINNERS_CTE}
+                 SELECT COUNT(*)
+                 FROM winners AS w
+                 JOIN elements AS e
+                   ON e.snapshot_id = w.source_snapshot_id AND e.element_id = w.element_id
+                 WHERE {where_sql}"
+            )
+        };
         let total_matches: i64 = self
             .connection
             .prepare(&count_sql)?
             .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))?;
-        let page_sql = format!(
-            "{INDEXED_SEARCH_WINNERS_CTE}
-             SELECT w.source_snapshot_id, w.element_id
-             FROM winners AS w
-             JOIN elements AS e
-               ON e.snapshot_id = w.source_snapshot_id AND e.element_id = w.element_id
-             WHERE {where_sql}
-             ORDER BY (e.kind != 'file'), e.path, w.element_id
-             LIMIT ? OFFSET ?"
-        );
+        let page_sql = if flat_snapshot {
+            format!(
+                "SELECT e.snapshot_id, e.element_id
+                 FROM elements AS e
+                 WHERE {where_sql}
+                 ORDER BY (e.kind != 'file'), e.path, e.element_id
+                 LIMIT ? OFFSET ?"
+            )
+        } else {
+            format!(
+                "{INDEXED_SEARCH_WINNERS_CTE}
+                 SELECT w.source_snapshot_id, w.element_id
+                 FROM winners AS w
+                 JOIN elements AS e
+                   ON e.snapshot_id = w.source_snapshot_id AND e.element_id = w.element_id
+                 WHERE {where_sql}
+                 ORDER BY (e.kind != 'file'), e.path, w.element_id
+                 LIMIT ? OFFSET ?"
+            )
+        };
         let mut bind_values = values;
         bind_values.push(limit.min(i64::MAX as u64).to_string());
         bind_values.push(offset.min(i64::MAX as u64).to_string());
@@ -2817,6 +2844,25 @@ fn validate_relationship_row(
     Ok(record)
 }
 
+fn snapshot_has_flat_visibility(
+    connection: &Connection,
+    snapshot_id: &str,
+) -> Result<bool, CacheError> {
+    let flat: i64 = connection.query_row(
+        "SELECT parent_snapshot_id IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM snapshot_tombstones
+                    WHERE snapshot_id = snapshots.snapshot_id
+                      AND table_name = 'elements'
+                )
+         FROM snapshots
+         WHERE snapshot_id = ?1",
+        params![snapshot_id],
+        |row| row.get(0),
+    )?;
+    Ok(flat != 0)
+}
+
 // This mirrors the visibility and winner selection in `visible_elements` but
 // keeps record_json out of the lineage window. Search predicates must remain
 // after `candidate_rank = 1`; filtering candidates first can resurrect a
@@ -2857,22 +2903,26 @@ fn indexed_search_predicate(
     query: &str,
     path_prefix: Option<&str>,
     kinds: &[String],
+    root_alias: &str,
+    element_alias: &str,
 ) -> (String, Vec<String>) {
-    let mut predicates = vec!["w.snapshot_id = ?1".to_owned()];
+    let mut predicates = vec![format!("{root_alias}.snapshot_id = ?1")];
     let mut values = vec![snapshot_id.to_owned()];
     let lower_query = format!("%{}%", escape_like(query.to_lowercase()));
-    predicates.push("(unicode_lower(COALESCE(e.path, '')) LIKE ?2 ESCAPE '\\' OR unicode_lower(e.name) LIKE ?3 ESCAPE '\\' OR unicode_lower(COALESCE(json_extract(e.record_json, '$.summary'), '')) LIKE ?4 ESCAPE '\\' OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(e.record_json, '$.tags'), '[]')) WHERE unicode_lower(value) LIKE ?5 ESCAPE '\\'))".into());
+    predicates.push(format!(
+        "(unicode_lower(COALESCE({element_alias}.path, '')) LIKE ?2 ESCAPE '\\' OR unicode_lower({element_alias}.name) LIKE ?3 ESCAPE '\\' OR unicode_lower(COALESCE(json_extract({element_alias}.record_json, '$.summary'), '')) LIKE ?4 ESCAPE '\\' OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract({element_alias}.record_json, '$.tags'), '[]')) WHERE unicode_lower(value) LIKE ?5 ESCAPE '\\'))"
+    ));
     values.extend([
         lower_query.clone(),
         lower_query.clone(),
         lower_query.clone(),
         lower_query,
     ]);
-    predicates.push("e.kind != 'codebase'".into());
+    predicates.push(format!("{element_alias}.kind != 'codebase'"));
     if let Some(path_prefix) = path_prefix.filter(|value| !value.is_empty()) {
         let placeholder = values.len() + 1;
         predicates.push(format!(
-            "substr(e.path, 1, length(?{placeholder})) = ?{placeholder}"
+            "substr({element_alias}.path, 1, length(?{placeholder})) = ?{placeholder}"
         ));
         values.push(path_prefix.to_owned());
     }
@@ -2882,7 +2932,10 @@ fn indexed_search_predicate(
             .enumerate()
             .map(|(index, _)| format!("?{}", values.len() + index + 1))
             .collect::<Vec<_>>();
-        predicates.push(format!("e.kind IN ({})", placeholders.join(", ")));
+        predicates.push(format!(
+            "{element_alias}.kind IN ({})",
+            placeholders.join(", ")
+        ));
         values.extend(kinds.iter().cloned());
     }
     (predicates.join(" AND "), values)

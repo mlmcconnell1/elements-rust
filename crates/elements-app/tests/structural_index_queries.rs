@@ -188,7 +188,22 @@ fn indexed_search_page_preserves_visible_lineage_and_order() {
         vec!["element:one", "element:package", "element:two"]
     );
 
-    let mut changed = base;
+    let mut layered = base.clone();
+    layered.source_inputs[0].facts_json = br#"{"layered":true}"#.to_vec();
+    layered.source_content_witness = witness('7');
+    layered.scaffold_content_witness = witness('8');
+    let layered_refresh = cache.refresh(&layered).unwrap();
+    assert_eq!(
+        cache
+            .snapshot_lineage_depth(&layered_refresh.snapshot.snapshot_id)
+            .unwrap(),
+        1
+    );
+    let layered_page = cache.search_elements("", None, &[], 0, 10).unwrap();
+    assert_eq!(layered_page.total_matches, initial.total_matches);
+    assert_eq!(layered_page.items, initial.items);
+
+    let mut changed = layered;
     changed
         .source_inputs
         .retain(|source| source.relative_path != "src/two.rs");
@@ -209,7 +224,7 @@ fn indexed_search_page_preserves_visible_lineage_and_order() {
         cache
             .snapshot_lineage_depth(&refreshed.snapshot.snapshot_id)
             .unwrap(),
-        1
+        2
     );
 
     let page = cache.search_elements("", None, &[], 0, 10).unwrap();
