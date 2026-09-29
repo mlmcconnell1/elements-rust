@@ -1243,7 +1243,7 @@ fn indexed_search_parts_page(
     offset: u64,
     limit: usize,
 ) -> Result<Option<SearchResponse>, MachineError> {
-    if f.scope != "all"
+    if !(f.scope.is_empty() || f.scope == "all")
         || !f.language.is_empty()
         || f.is_test.is_some()
         || f.is_generated.is_some()
@@ -3830,6 +3830,14 @@ mod hierarchy_tests {
         assert!(context.overlay.annotated_ids().is_empty());
         assert!(!context.annotation_path.is_file());
         let canonical = search(&context, "needle", &filter);
+        let omitted_scope = indexed_search_page(&context, "needle", &RobotFilter::default(), 0, 2)
+            .expect("omitted-scope indexed page")
+            .expect("the session default scope must use the eligible index");
+        assert_eq!(omitted_scope.total_matches, canonical.total_matches);
+        assert_eq!(
+            serde_json::to_value(&omitted_scope.results).unwrap(),
+            serde_json::to_value(&canonical.results[..2]).unwrap()
+        );
         let mut paged_results = Vec::new();
         let mut offset = 0_u64;
         let mut page_count = 0;
