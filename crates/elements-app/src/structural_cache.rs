@@ -46,6 +46,7 @@ pub const MINIMUM_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
 /// Maximum rows returned by one indexed page.
 pub const MAX_QUERY_PAGE_ROWS: u64 = 256;
 const CACHE_SCHEMA_NAME: &str = "elements.structural_cache/5.0";
+const SCAFFOLD_CONTENT_WITNESS_DOMAIN: &[u8] = b"elements.structural-cache/scaffold/1\0";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTION_FACTS_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of delta snapshots retained in one visible lineage.
@@ -428,10 +429,7 @@ impl SnapshotInput {
                 b"elements.structural-cache/registry/1\0",
                 &[&registry_bytes],
             ),
-            scaffold_content_witness: digest(
-                b"elements.structural-cache/scaffold/1\0",
-                &[&scaffold_bytes],
-            ),
+            scaffold_content_witness: digest(SCAFFOLD_CONTENT_WITNESS_DOMAIN, &[&scaffold_bytes]),
             scaffold_file_signature: file_signature(&paths.scaffold)?,
             observation_content_witness: digest(
                 b"elements.structural-cache/observations/1\0",
@@ -1277,10 +1275,24 @@ impl StructuralCache {
         let Some(snapshot) = self.selected_snapshot()? else {
             return Ok(false);
         };
-        Ok(snapshot
+        let scaffold_path = scaffold_path.as_ref();
+        if snapshot
             .scaffold_file_signature
             .starts_with("metadata-v2:size:")
-            && snapshot.scaffold_file_signature == file_signature(scaffold_path.as_ref())?)
+        {
+            return Ok(snapshot.scaffold_file_signature == file_signature(scaffold_path)?);
+        }
+        if snapshot
+            .scaffold_file_signature
+            .starts_with("metadata-v2-weak:size:")
+        {
+            // Windows does not expose the Unix device/inode identity through
+            // the stable metadata API. Verify the canonical content witness
+            // instead; this is O(scaffold size) I/O with a fixed 64 KiB buffer.
+            return Ok(snapshot.scaffold_content_witness
+                == file_content_witness(scaffold_path, SCAFFOLD_CONTENT_WITNESS_DOMAIN)?);
+        }
+        Ok(false)
     }
 
     /// Find one element by its exact canonical ID in the selected snapshot.
@@ -4786,6 +4798,36 @@ fn file_signature(path: &Path) -> Result<String, CacheError> {
     ))
 }
 
+fn file_content_witness(path: &Path, domain: &[u8]) -> Result<String, CacheError> {
+    const BUFFER_SIZE: usize = 64 * 1024;
+
+    let mut file = fs::File::open(path)?;
+    let expected_length = file.metadata()?.len();
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(expected_length.to_be_bytes());
+    let mut buffer = vec![0_u8; BUFFER_SIZE];
+    let mut actual_length = 0_u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        actual_length = actual_length
+            .checked_add(read as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file length overflow"))?;
+        hasher.update(&buffer[..read]);
+    }
+    if actual_length != expected_length {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file changed while computing content witness",
+        )
+        .into());
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
 fn version_at_least(value: &str, minimum: (u32, u32, u32)) -> bool {
     let mut parts = value
         .split('.')
@@ -4900,6 +4942,28 @@ mod tests {
         let cache = StructuralCache::open(&path).unwrap();
         assert_eq!(cache.selected_snapshot().unwrap(), Some(first.snapshot));
         assert!(path.exists());
+    }
+
+    #[test]
+    fn weak_scaffold_signature_requires_matching_content_witness() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("cache.sqlite3");
+        let scaffold = root.path().join("elements.scaffold.jsonl");
+        let bytes = (0_u8..=250)
+            .cycle()
+            .take(128 * 1024 + 17)
+            .collect::<Vec<_>>();
+        fs::write(&scaffold, &bytes).unwrap();
+
+        let mut input = input("one");
+        input.scaffold_file_signature = format!("metadata-v2-weak:size:{}", bytes.len());
+        input.scaffold_content_witness = digest(SCAFFOLD_CONTENT_WITNESS_DOMAIN, &[&bytes]);
+        let mut cache = StructuralCache::open(&path).unwrap();
+        cache.refresh(&input).unwrap();
+        assert!(cache.selected_snapshot_matches_scaffold(&scaffold).unwrap());
+
+        fs::write(&scaffold, vec![b'x'; bytes.len()]).unwrap();
+        assert!(!cache.selected_snapshot_matches_scaffold(&scaffold).unwrap());
     }
 
     #[test]
