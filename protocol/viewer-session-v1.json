@@ -169,7 +169,7 @@
     "GraphProjection": ["nodes:GraphNodeProjection[]", "edges", "containments", "page_boundary_node_ids"],
     "GraphNodeProjection": ["id", "kind", "path", "language", "primary_parent_id?", "scope_role", "page_role"],
     "ViewResult": ["revision", "data"],
-    "ProgressEvent": ["token", "message?", "current?", "total?"],
+    "ProgressEvent": ["token", "message?", "current?", "total?", "session_id?", "revision?", "request_id?", "operation?"],
     "RevisionEvent": ["session_id", "revision"], "ChangeEvent": ["session_id", "revision", "changed_ids?"],
     "DiagnosticsEvent": ["session_id", "revision", "diagnostics"],
     "RefreshCompleteEvent": ["session_id", "revision", "fresh"],

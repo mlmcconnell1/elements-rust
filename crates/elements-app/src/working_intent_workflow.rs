@@ -19,8 +19,8 @@ use elements_core::{
     resolve_v8_correspondence,
 };
 use elements_schema::{
-    ApplicabilityContext, ContentWitness, IntentScope, IntentVersionSelection, V6Identity,
-    V8CorrespondenceResult, V8IntentElement, validate_v8_intent_element,
+    ApplicabilityContext, ContentWitness, IntentScope, IntentVersionSelection, RootOrigin,
+    V6Identity, V8CorrespondenceResult, V8IntentElement, validate_v8_intent_element,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -606,6 +606,15 @@ pub fn view(
 ) -> Result<WorkingIntentViewResponse, MachineError> {
     let default_page = WorkingIntentViewPageRequest::default();
     let page_request = request.page.as_ref().unwrap_or(&default_page);
+    if request.page.is_some() && is_pinned_request(request) {
+        let (page, view) = select_pinned_page(repository_root, request, page_request)?;
+        return Ok(WorkingIntentViewResponse {
+            schema_version: WORKING_INTENT_VIEW_RESPONSE_SCHEMA,
+            operation: "intent.view",
+            view,
+            page: Some(page),
+        });
+    }
     if (request.page.is_some() || chunked_source(repository_root, request)?.is_some())
         && let Some((page, view)) = select_chunked_page(repository_root, request, page_request)?
     {
@@ -623,6 +632,118 @@ pub fn view(
         view,
         page: None,
     })
+}
+
+fn is_pinned_request(request: &WorkingIntentViewRequest) -> bool {
+    request.pin_id.is_some()
+        || matches!(request.version, Some(IntentVersionSelection::Pinned { .. }))
+}
+
+/// Pinned views are immutable objects rather than indexed chunk sources. They
+/// still need the same bounded response contract as current views when a
+/// caller asks for a page. Reconstruct the pin once, retain its witness as the
+/// page witness, and slice every value-bearing projection by the exact page
+/// identities. The continuation is bound to that witness and page size, so a
+/// later request cannot silently switch to current content or another pin.
+fn select_pinned_page(
+    repository_root: &Path,
+    request: &WorkingIntentViewRequest,
+    page_request: &WorkingIntentViewPageRequest,
+) -> Result<
+    (
+        crate::chunked_intent_store::IntentCompositionPage,
+        EffectiveIntentView,
+    ),
+    MachineError,
+> {
+    if page_request.limit == 0 {
+        return Err(invalid("intent view page limit must be positive"));
+    }
+    let complete = select_view(repository_root, request)?;
+    let binding = view_page_binding(&complete.view_witness, page_request.limit);
+    let offset = decode_offset(
+        page_request.continuation.as_deref(),
+        "pinned-view",
+        &binding,
+    )?;
+    let total_elements = complete.elements.len() as u64;
+    if offset > total_elements {
+        return Err(stale(
+            "pinned intent continuation is beyond the selected pin",
+        ));
+    }
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let limit = usize::try_from(page_request.limit).unwrap_or(usize::MAX);
+    let end = start.saturating_add(limit).min(complete.elements.len());
+    let elements = if start < complete.elements.len() {
+        complete.elements[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let page_ids = elements
+        .iter()
+        .map(|element| element.intent_element_id.to_string())
+        .collect::<BTreeSet<_>>();
+    let assembly = complete
+        .assembly
+        .iter()
+        .filter(|entry| page_ids.contains(&entry.intent_element_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let history = complete
+        .history
+        .iter()
+        .filter(|(identity, _)| page_ids.contains(identity.as_str()))
+        .map(|(identity, revisions)| (identity.clone(), revisions.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let sources = complete
+        .sources
+        .iter()
+        .cloned()
+        .map(|mut source| {
+            source
+                .elements
+                .retain(|element| page_ids.contains(&element.intent_element_id.to_string()));
+            source
+        })
+        .collect::<Vec<_>>();
+    let total_history = complete
+        .history
+        .values()
+        .map(|revisions| revisions.len() as u64)
+        .sum();
+    let total_roots = complete.roots.len() as u64;
+    let mut roots = complete.roots.clone();
+    roots.truncate(limit);
+    let next_offset = (end < complete.elements.len()).then_some(end as u64);
+    let continuation = next_offset.map(|next| encode_offset("pinned-view", &binding, next));
+    let page = crate::chunked_intent_store::IntentCompositionPage {
+        snapshot_ids: Vec::new(),
+        elements: elements.clone(),
+        assembly: assembly.clone(),
+        conflicts: complete.conflicts.clone(),
+        roots: roots.clone(),
+        scope: complete.scope.clone(),
+        total_elements,
+        total_roots,
+        total_history,
+        roots_truncated: total_roots > roots.len() as u64,
+        next_offset,
+        continuation,
+        view_witness: complete.view_witness.clone(),
+    };
+    let view = EffectiveIntentView {
+        schema_version: complete.schema_version,
+        sources,
+        elements,
+        history,
+        assembly,
+        conflicts: complete.conflicts,
+        roots,
+        scope: complete.scope,
+        view_witness: complete.view_witness,
+    };
+    Ok((page, view))
 }
 
 pub fn derive(
@@ -1184,7 +1305,7 @@ pub fn pin(
     repository_root: &Path,
     request: &WorkingIntentPinRequest,
 ) -> Result<IntentPinReceipt, MachineError> {
-    let view = select_view(repository_root, &request.view)?;
+    let view = select_view_for_pin(repository_root, &request.view)?;
     pin_intent_view(repository_root, &view, request.provenance.clone())
 }
 
@@ -1228,6 +1349,142 @@ fn select_view(
     .map_err(|error| invalid(format!("compose working intent view: {error}")))
 }
 
+/// Pinning a chunked current source must not fall back to the legacy 4096
+/// element compositor. Assemble the immutable source through bounded pages,
+/// then compute the canonical whole-view witness before writing the pin. The
+/// paged path is deliberately restricted to a lossless one-record-per-
+/// identity source: the page contract carries winning values, while a pin
+/// must retain every source value and every requested history record.
+#[allow(clippy::too_many_lines)]
+fn select_view_for_pin(
+    repository_root: &Path,
+    request: &WorkingIntentViewRequest,
+) -> Result<EffectiveIntentView, MachineError> {
+    let Some((store, source)) = chunked_source(repository_root, request)? else {
+        return select_view(repository_root, request);
+    };
+    let intent_request = core_view_request(request);
+    let page_limit = elements_schema::MAX_V8_ELEMENTS as u64;
+    let mut page = store.compose_page(
+        std::slice::from_ref(&source),
+        &intent_request,
+        crate::chunked_intent_store::IntentPageRequest {
+            offset: 0,
+            limit: page_limit,
+        },
+    )?;
+    if page.next_offset.is_none() {
+        return select_view(repository_root, request);
+    }
+    if !large_pin_source_is_lossless(
+        source.manifest.counts.item_count,
+        page.total_elements,
+        request.scope.is_some(),
+    ) {
+        return Err(invalid(
+            "large pinned intent views require a lossless unscoped source without tombstones or replaced revisions",
+        ));
+    }
+    let total_elements = page.total_elements;
+    let total_roots = page.total_roots;
+    let total_history = page.total_history;
+    let page_witness = page.view_witness.clone();
+    let page_snapshots = page.snapshot_ids.clone();
+    let all_values = store
+        .indexed_entries(&source.manifest)?
+        .into_iter()
+        .map(|entry| store.read_entry(&source.manifest, &entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    if all_values.len() as u64 != source.manifest.counts.item_count {
+        return Err(stale("chunked pin source changed during bounded assembly"));
+    }
+    let history = if request.include_history {
+        if all_values.len() as u64 != total_history {
+            return Err(invalid(
+                "large pinned history requires one retained revision per identity",
+            ));
+        }
+        all_values
+            .iter()
+            .cloned()
+            .fold(BTreeMap::new(), |mut history, value| {
+                history
+                    .entry(value.intent_element_id.to_string())
+                    .or_insert_with(Vec::new)
+                    .push(value);
+                history
+            })
+    } else {
+        BTreeMap::new()
+    };
+    let mut elements = std::mem::take(&mut page.elements);
+    let mut assembly = std::mem::take(&mut page.assembly);
+    let conflicts = page.conflicts;
+    let first_roots = page.roots;
+    let mut next = page.next_offset;
+    while let Some(offset) = next {
+        page = store.compose_page(
+            std::slice::from_ref(&source),
+            &intent_request,
+            crate::chunked_intent_store::IntentPageRequest {
+                offset,
+                limit: page_limit,
+            },
+        )?;
+        if page.total_elements != total_elements
+            || page.total_roots != total_roots
+            || page.total_history != total_history
+            || page.view_witness != page_witness
+            || page.snapshot_ids != page_snapshots
+        {
+            return Err(stale("chunked pin source changed during bounded assembly"));
+        }
+        elements.extend(page.elements);
+        assembly.extend(page.assembly);
+        next = page.next_offset;
+    }
+    if elements.len() as u64 != total_elements {
+        return Err(stale("chunked pin source changed during bounded assembly"));
+    }
+    let mut roots = elements
+        .iter()
+        .filter(|element| element.explicit_root)
+        .map(|element| elements_core::intent_view::IntentViewRoot {
+            root_id: element.intent_element_id.to_string(),
+            origin: RootOrigin::Explicit,
+            element_id: Some(element.intent_element_id.to_string()),
+        })
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        roots = first_roots;
+    }
+    roots.sort_by(|left, right| left.root_id.cmp(&right.root_id));
+    let mut value_source = source.source.clone();
+    value_source.elements = all_values;
+    let mut view = EffectiveIntentView {
+        schema_version: elements_schema::V8_INTENT_VIEW_SCHEMA_VERSION,
+        sources: vec![value_source],
+        elements,
+        history,
+        assembly,
+        conflicts,
+        roots,
+        scope: intent_request.scope,
+        view_witness: String::new(),
+    };
+    if view.roots.len() as u64 != total_roots && total_roots != 0 {
+        return Err(invalid(
+            "large pinned intent roots changed during bounded assembly",
+        ));
+    }
+    view.view_witness = view.expected_view_witness();
+    Ok(view)
+}
+
+fn large_pin_source_is_lossless(source_items: u64, effective_items: u64, has_scope: bool) -> bool {
+    !has_scope && source_items == effective_items
+}
+
 fn not_found(kind: &str, id: &str) -> MachineError {
     MachineError::new(
         ErrorKind::NotFound,
@@ -1244,9 +1501,9 @@ fn invalid(message: impl Into<String>) -> MachineError {
 mod tests {
     use super::*;
     use elements_schema::{
-        ContentWitness, IntentScope, PlannedCorrespondence, PlannedCorrespondenceRevision,
-        V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION, V8Finding, V8IntentElement,
-        WorkingIntentLifecycle, compute_planned_correspondence_witness,
+        ContentWitness, IntentScope, IntentViewSource, IntentViewSourceKind, PlannedCorrespondence,
+        PlannedCorrespondenceRevision, RootOrigin, V6Record, V8_INTENT_ELEMENT_SCHEMA_VERSION,
+        V8Finding, V8IntentElement, WorkingIntentLifecycle, compute_planned_correspondence_witness,
     };
     use serde_json::json;
     use std::fs;
@@ -1575,6 +1832,194 @@ mod tests {
             WorkingIntentLifecycle::Working
         );
         assert!(!snapshot.content_witness.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pinned_view_pages_exactly_across_more_than_the_legacy_limit() {
+        let root = tempdir().unwrap();
+        let mut elements = Vec::with_capacity(4097);
+        for index in 0..4097 {
+            let mut value = element();
+            value.intent_element_id = V6Identity::new(format!("intent:item:{index:04}")).unwrap();
+            value.revision_id = V6Identity::new(format!("revision:item:{index:04}")).unwrap();
+            value.content_witness =
+                Some(ContentWitness::new(format!("sha256:{:064x}", index + 1)).unwrap());
+            value.name = Some(format!("item-{index:04}"));
+            value.explicit_root = index == 0;
+            elements.push(value);
+        }
+        let source = IntentViewSource {
+            source_id: V6Identity::new("source:pinned-large").unwrap(),
+            kind: IntentViewSourceKind::Working,
+            precedence: 1,
+            version: Some(IntentVersionSelection::Current),
+            lifecycle: Some(WorkingIntentLifecycle::Working),
+            elements: elements.clone(),
+            scope: IntentScope::default(),
+        };
+        let history = [0_usize, 4095, 4096]
+            .into_iter()
+            .map(|index| {
+                let mut revision = element();
+                revision.intent_element_id =
+                    V6Identity::new(format!("intent:item:{index:04}")).unwrap();
+                revision.revision_id =
+                    V6Identity::new(format!("revision:item:{index:04}:history")).unwrap();
+                revision.content_witness =
+                    Some(ContentWitness::new(format!("sha256:{:064x}", index + 10000)).unwrap());
+                (format!("intent:item:{index:04}"), vec![revision])
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut pinned_view = EffectiveIntentView {
+            schema_version: elements_schema::V8_INTENT_VIEW_SCHEMA_VERSION,
+            sources: vec![source],
+            elements,
+            history,
+            assembly: Vec::new(),
+            conflicts: Vec::new(),
+            roots: vec![elements_core::intent_view::IntentViewRoot {
+                root_id: "intent:item:0000".into(),
+                origin: RootOrigin::Explicit,
+                element_id: Some("intent:item:0000".into()),
+            }],
+            scope: None,
+            view_witness: String::new(),
+        };
+        pinned_view.view_witness = pinned_view.expected_view_witness();
+        let receipt = pin_intent_view(
+            root.path(),
+            &pinned_view,
+            crate::intent_pinning::IntentPinProvenance {
+                actor: V6Identity::new("agent:test").unwrap(),
+                pinned_at: V6Identity::new("2026-09-29T00:00:00Z").unwrap(),
+            },
+        )
+        .unwrap();
+        let selection = IntentVersionSelection::Pinned {
+            revision_id: receipt.pin_id.clone(),
+            witness: receipt.view_witness.clone(),
+            object_id: Some(receipt.object_id),
+        };
+        let first = view(
+            root.path(),
+            &WorkingIntentViewRequest {
+                version: Some(selection.clone()),
+                pin_id: Some(receipt.pin_id.clone()),
+                page: Some(WorkingIntentViewPageRequest {
+                    continuation: None,
+                    limit: 128,
+                }),
+                include_history: true,
+                ..WorkingIntentViewRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(first.page.as_ref().unwrap().total_elements, 4097);
+        assert_eq!(first.view.elements.len(), 128);
+        assert_eq!(first.view.view_witness, receipt.view_witness.to_string());
+        assert_eq!(
+            first.view.elements[0].intent_element_id.as_str(),
+            "intent:item:0000"
+        );
+        assert_eq!(first.view.history.len(), 1);
+        assert!(
+            first
+                .view
+                .sources
+                .iter()
+                .all(|source| source.elements.len() <= 128)
+        );
+        let mut seen = first.view.elements.len();
+        let mut seen_ids = first
+            .view
+            .elements
+            .iter()
+            .map(|element| element.intent_element_id.to_string())
+            .collect::<BTreeSet<_>>();
+        let mut continuation = first.page.as_ref().unwrap().continuation.clone();
+        while let Some(token) = continuation {
+            let requested_token = token.clone();
+            let response = view(
+                root.path(),
+                &WorkingIntentViewRequest {
+                    version: Some(selection.clone()),
+                    pin_id: Some(receipt.pin_id.clone()),
+                    page: Some(WorkingIntentViewPageRequest {
+                        continuation: Some(token),
+                        limit: 128,
+                    }),
+                    include_history: true,
+                    ..WorkingIntentViewRequest::default()
+                },
+            )
+            .unwrap();
+            assert!(response.view.elements.len() <= 128);
+            assert_eq!(response.view.view_witness, receipt.view_witness.to_string());
+            assert!(
+                response
+                    .view
+                    .sources
+                    .iter()
+                    .all(|source| source.elements.len() <= 128)
+            );
+            assert!(response.view.assembly.len() <= 128);
+            assert!(response.view.history.len() <= 1);
+            for element in &response.view.elements {
+                assert!(seen_ids.insert(element.intent_element_id.to_string()));
+            }
+            if response
+                .view
+                .elements
+                .iter()
+                .any(|element| element.intent_element_id.as_str() == "intent:item:4095")
+            {
+                assert_eq!(response.view.history.len(), 1);
+                assert_eq!(
+                    response.view.history["intent:item:4095"][0]
+                        .revision_id
+                        .as_str(),
+                    "revision:item:4095:history"
+                );
+            }
+            if response
+                .view
+                .elements
+                .iter()
+                .any(|element| element.intent_element_id.as_str() == "intent:item:4096")
+            {
+                assert_eq!(response.view.history.len(), 1);
+                assert_eq!(
+                    response.view.history["intent:item:4096"][0]
+                        .content_witness
+                        .as_ref()
+                        .unwrap()
+                        .to_string(),
+                    format!("sha256:{:064x}", 14096)
+                );
+            }
+            seen += response.view.elements.len();
+            continuation = response.page.unwrap().continuation;
+            if continuation.is_none() {
+                let wrong_limit = view(
+                    root.path(),
+                    &WorkingIntentViewRequest {
+                        version: Some(selection.clone()),
+                        pin_id: Some(receipt.pin_id.clone()),
+                        page: Some(WorkingIntentViewPageRequest {
+                            continuation: Some(requested_token),
+                            limit: 64,
+                        }),
+                        include_history: true,
+                        ..WorkingIntentViewRequest::default()
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(wrong_limit.kind, ErrorKind::StaleState);
+            }
+        }
+        assert_eq!(seen, 4097);
+        assert_eq!(seen_ids.len(), 4097);
     }
 
     #[test]

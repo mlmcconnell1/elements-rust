@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::{self, BufRead, BufReader, Read, Write},
+    sync::OnceLock,
 };
 
 use chrono::{DateTime, Utc};
@@ -276,6 +277,7 @@ impl fmt::Display for Ambiguity {
 pub struct Registry {
     entries: BTreeMap<String, Entry>,
     dirty: bool,
+    abbreviation_lengths: OnceLock<BTreeMap<String, Option<usize>>>,
 }
 impl Registry {
     #[must_use]
@@ -634,6 +636,7 @@ impl Registry {
                 updated_at: now,
             },
         );
+        self.abbreviation_lengths.take();
         self.dirty = true;
         Ok((
             self.entries.get(&id).expect("inserted"),
@@ -927,15 +930,41 @@ fn abbreviation_prefix(query: &str) -> Option<&str> {
 
 impl Registry {
     fn minimum_unique_prefix_length(&self, token: &str) -> Option<usize> {
-        (1..=token.len()).find(|length| {
-            self.entries
+        let lengths = self.abbreviation_lengths.get_or_init(|| {
+            let mut tokens = self
+                .entries
                 .keys()
                 .filter_map(|id| id_token(id))
-                .filter(|candidate| candidate.len() >= *length)
-                .filter(|candidate| candidate.starts_with(&token[..*length]))
-                .count()
-                == 1
-        })
+                .collect::<Vec<_>>();
+            tokens.sort_unstable();
+            tokens
+                .iter()
+                .enumerate()
+                .map(|(index, token)| {
+                    // The longest shared prefix is with a lexicographic neighbor.
+                    // Preserve duplicate tokens: neither has a unique abbreviation.
+                    let shared = [index.checked_sub(1), index.checked_add(1)]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|neighbor| tokens.get(neighbor))
+                        .map(|neighbor| {
+                            token
+                                .bytes()
+                                .zip(neighbor.bytes())
+                                .take_while(|(a, b)| a == b)
+                                .count()
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let minimum = shared + 1;
+                    (
+                        (*token).to_owned(),
+                        (minimum <= token.len()).then_some(minimum),
+                    )
+                })
+                .collect()
+        });
+        lengths.get(token).copied().flatten()
     }
 }
 fn mint_id(kind: Kind, l: &Locator) -> String {
@@ -1223,6 +1252,83 @@ mod tests {
                 "directory path {path:?}"
             );
         }
+    }
+
+    #[test]
+    fn abbreviation_index_preserves_shortest_prefixes_and_duplicate_tokens() {
+        let mut registry = Registry::new();
+        for (index, token) in [
+            "abcdef000000",
+            "abcdef111111",
+            "abc000000000",
+            "z00000000000",
+            "z00000000000",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("el:file-{index}-{token}");
+            registry.entries.insert(
+                id.clone(),
+                Entry {
+                    id,
+                    kind: Kind::File,
+                    current_locator: file(&format!("file{index}.go")),
+                    alias_locators: vec![],
+                    fingerprint: String::new(),
+                    minted_at: Utc::now(),
+                    updated_at: Utc::now(),
+                },
+            );
+        }
+        for entry in registry.entries() {
+            let token = id_token(&entry.id).unwrap();
+            let shortest = (1..=token.len()).find(|length| {
+                registry
+                    .entries()
+                    .filter(|candidate| {
+                        id_token(&candidate.id)
+                            .unwrap()
+                            .starts_with(&token[..*length])
+                    })
+                    .count()
+                    == 1
+            });
+            assert_eq!(
+                registry.abbreviation_for(&entry.id),
+                shortest.map(|length| format!("el:{}", &token[..length]))
+            );
+        }
+    }
+
+    #[test]
+    fn abbreviations_include_newly_minted_identities_after_cached_reads() {
+        let mut registry = Registry::new();
+        let first = registry
+            .resolve(Kind::File, file("first.go"), "first")
+            .unwrap()
+            .0
+            .id
+            .clone();
+        assert!(registry.abbreviation_for(&first).is_some());
+        let second = registry
+            .resolve(Kind::File, file("second.go"), "second")
+            .unwrap()
+            .0
+            .id
+            .clone();
+        let second_abbreviation = registry.abbreviation_for(&second).unwrap();
+        assert_eq!(
+            registry.resolve_abbreviation(&second_abbreviation).unwrap(),
+            Some(second)
+        );
+        let mut bytes = Vec::new();
+        registry.save(&mut bytes).unwrap();
+        let reloaded = Registry::load(bytes.as_slice()).unwrap();
+        assert_eq!(
+            registry.abbreviation_for(&first),
+            reloaded.abbreviation_for(&first)
+        );
     }
 
     #[test]

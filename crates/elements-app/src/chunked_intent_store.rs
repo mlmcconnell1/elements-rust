@@ -1095,9 +1095,15 @@ impl ChunkedIntentStore {
         if page.limit == 0 {
             return Err(invalid("intent page limit must be positive"));
         }
+        for source in sources {
+            if self.source_has_duplicate_revisions(&source.manifest)? {
+                return Err(invalid(
+                    "indexed intent source contains duplicate revision identities",
+                ));
+            }
+        }
         let can_use_single_source_page = sources.len() == 1
             && request.scope.is_none()
-            && !request.include_history
             && request
                 .version
                 .as_ref()
@@ -1110,7 +1116,11 @@ impl ChunkedIntentStore {
                 .source
                 .version
                 .as_ref()
-                .is_none_or(|version| matches!(version, IntentVersionSelection::Current));
+                .is_none_or(|version| matches!(version, IntentVersionSelection::Current))
+            && (matches!(
+                sources[0].source.kind,
+                IntentViewSourceKind::Accepted | IntentViewSourceKind::Historical
+            ) || !self.source_has_duplicate_identities(&sources[0].manifest)?);
         if can_use_single_source_page {
             self.ensure_index(&sources[0].manifest)?;
             let connection = self.open_index()?;
@@ -1245,8 +1255,15 @@ impl ChunkedIntentStore {
         let limit = i64::try_from(requested_limit)
             .map_err(|_| invalid("intent page limit exceeds SQLite range"))?;
         let connection = self.open_index()?;
-        let current_entries = current_entry_query(&connection, &source.manifest, limit, offset)?;
-        let total_elements = current_entry_count(&connection, &source.manifest)?;
+        let current_entries = current_entry_query(
+            &connection,
+            &source.manifest,
+            limit,
+            offset,
+            request.include_history,
+        )?;
+        let total_elements =
+            current_entry_count(&connection, &source.manifest, request.include_history)?;
         let total_history = connection
             .query_row(
                 "SELECT COUNT(*) FROM intent_entries WHERE root_witness = ?1",
@@ -1256,8 +1273,14 @@ impl ChunkedIntentStore {
             .map_err(sql_error)?;
         let total_history = u64::try_from(total_history)
             .map_err(|_| invalid("intent history count is negative"))?;
-        let total_roots = current_root_count(&connection, &source.manifest)?;
-        let roots = current_roots(&connection, &source.manifest, limit)?;
+        let total_roots =
+            current_root_count(&connection, &source.manifest, request.include_history)?;
+        let roots = current_roots(
+            &connection,
+            &source.manifest,
+            limit,
+            request.include_history,
+        )?;
         let elements = self.load_entries(&source.manifest, &current_entries)?;
         let assembly = current_entries
             .iter()
@@ -1317,6 +1340,40 @@ impl ChunkedIntentStore {
             continuation: None,
             view_witness: bounded_composition_witness(&snapshot_roots, request, total_elements),
         })
+    }
+
+    fn source_has_duplicate_identities(
+        &self,
+        manifest: &SnapshotManifest,
+    ) -> Result<bool, MachineError> {
+        self.ensure_index(manifest)?;
+        let connection = self.open_index()?;
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM intent_entries WHERE root_witness = ?1 GROUP BY stable_id HAVING COUNT(*) > 1)",
+                params![manifest.root_witness.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)
+    }
+
+    /// Revision identities are authoritative and are rejected during
+    /// publication. Keep the page path defensive as well: a manually
+    /// corrupted index must not let `SQLite`'s order-key tie-breaker select a
+    /// payload differently from the canonical JSON tie-breaker.
+    fn source_has_duplicate_revisions(
+        &self,
+        manifest: &SnapshotManifest,
+    ) -> Result<bool, MachineError> {
+        self.ensure_index(manifest)?;
+        let connection = self.open_index()?;
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM intent_entries WHERE root_witness = ?1 GROUP BY revision_id HAVING COUNT(*) > 1)",
+                params![manifest.root_witness.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)
     }
 
     /// Reads and validates the value addressed by one persistent index row.
@@ -1444,9 +1501,15 @@ fn current_entry_query(
     manifest: &SnapshotManifest,
     limit: i64,
     offset: i64,
+    include_history: bool,
 ) -> Result<Vec<IntentIndexEntry>, MachineError> {
+    let lifecycle_filter = if include_history {
+        ""
+    } else {
+        " AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')"
+    };
     let sql = format!(
-        "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1 AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')) SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1 AND tombstone = 0 ORDER BY stable_id LIMIT ?2 OFFSET ?3"
+        "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1{lifecycle_filter}) SELECT {INDEX_ENTRY_COLUMNS} FROM ranked WHERE row_number = 1 AND tombstone = 0 ORDER BY stable_id LIMIT ?2 OFFSET ?3"
     );
     let mut statement = connection.prepare(&sql).map_err(sql_error)?;
     let mut rows = statement
@@ -1462,13 +1525,20 @@ fn current_entry_query(
 fn current_entry_count(
     connection: &Connection,
     manifest: &SnapshotManifest,
+    include_history: bool,
 ) -> Result<u64, MachineError> {
+    let lifecycle_filter = if include_history {
+        ""
+    } else {
+        " AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')"
+    };
+    let sql = format!(
+        "WITH ranked AS (SELECT tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1{lifecycle_filter}) SELECT COUNT(*) FROM ranked WHERE row_number = 1 AND tombstone = 0"
+    );
     let count = connection
-        .query_row(
-            "WITH ranked AS (SELECT tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1 AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')) SELECT COUNT(*) FROM ranked WHERE row_number = 1 AND tombstone = 0",
-            params![manifest.root_witness.as_str()],
-            |row| row.get::<_, i64>(0),
-        )
+        .query_row(&sql, params![manifest.root_witness.as_str()], |row| {
+            row.get::<_, i64>(0)
+        })
         .map_err(sql_error)?;
     u64::try_from(count).map_err(|_| invalid("intent element count is negative"))
 }
@@ -1476,13 +1546,20 @@ fn current_entry_count(
 fn current_root_count(
     connection: &Connection,
     manifest: &SnapshotManifest,
+    include_history: bool,
 ) -> Result<u64, MachineError> {
+    let lifecycle_filter = if include_history {
+        ""
+    } else {
+        " AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')"
+    };
+    let sql = format!(
+        "WITH ranked AS (SELECT explicit_root, tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1{lifecycle_filter}) SELECT COUNT(*) FROM ranked WHERE row_number = 1 AND tombstone = 0 AND explicit_root = 1"
+    );
     let count = connection
-        .query_row(
-            "WITH ranked AS (SELECT explicit_root, tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1 AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')) SELECT COUNT(*) FROM ranked WHERE row_number = 1 AND tombstone = 0 AND explicit_root = 1",
-            params![manifest.root_witness.as_str()],
-            |row| row.get::<_, i64>(0),
-        )
+        .query_row(&sql, params![manifest.root_witness.as_str()], |row| {
+            row.get::<_, i64>(0)
+        })
         .map_err(sql_error)?;
     u64::try_from(count).map_err(|_| invalid("intent root count is negative"))
 }
@@ -1491,11 +1568,18 @@ fn current_roots(
     connection: &Connection,
     manifest: &SnapshotManifest,
     limit: i64,
+    include_history: bool,
 ) -> Result<Vec<String>, MachineError> {
+    let lifecycle_filter = if include_history {
+        ""
+    } else {
+        " AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')"
+    };
+    let sql = format!(
+        "WITH ranked AS (SELECT stable_id, explicit_root, tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1{lifecycle_filter}) SELECT stable_id FROM ranked WHERE row_number = 1 AND tombstone = 0 AND explicit_root = 1 ORDER BY stable_id LIMIT ?2"
+    );
     connection
-        .prepare(
-            "WITH ranked AS (SELECT stable_id, explicit_root, tombstone, ROW_NUMBER() OVER (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC) AS row_number FROM intent_entries WHERE root_witness = ?1 AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')) SELECT stable_id FROM ranked WHERE row_number = 1 AND tombstone = 0 AND explicit_root = 1 ORDER BY stable_id LIMIT ?2",
-        )
+        .prepare(&sql)
         .map_err(sql_error)?
         .query_map(params![manifest.root_witness.as_str(), limit], |row| {
             row.get::<_, String>(0)
@@ -2833,6 +2917,70 @@ mod tests {
         assert_eq!(page.elements.len(), 2);
         assert_eq!(page.elements[0].intent_element_id, id("intent:2"));
         assert_eq!(page.next_offset, Some(4));
+    }
+
+    #[test]
+    fn history_page_matches_effective_selection_and_assembly() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let mut retired = element(
+            "intent:retired",
+            "revision:a",
+            WorkingIntentLifecycle::Retired,
+        );
+        retired.recorded_at = "1".into();
+        let mut old = element(
+            "intent:service",
+            "revision:b",
+            WorkingIntentLifecycle::Superseded,
+        );
+        old.recorded_at = "1".into();
+        let mut current = element(
+            "intent:service",
+            "revision:c",
+            WorkingIntentLifecycle::Accepted,
+        );
+        // Equal timestamps are valid when revision IDs differ; the indexed
+        // fast path must choose the same revision as canonical composition.
+        current.recorded_at = "1".into();
+        current.explicit_root = true;
+        let mut source_draft = draft(vec![retired, old, current], SnapshotQuotas::default());
+        source_draft.source.kind = IntentViewSourceKind::Accepted;
+        source_draft.source.lifecycle = Some(WorkingIntentLifecycle::Accepted);
+        let published = store.publish_source(&source_draft, None).unwrap();
+        let source = store.source(&published.manifest_id).unwrap();
+        let request = IntentViewRequest {
+            include_history: true,
+            ..IntentViewRequest::default()
+        };
+        let expected = store
+            .compose(std::slice::from_ref(&source), &request)
+            .unwrap();
+        let page = store
+            .compose_page(
+                std::slice::from_ref(&source),
+                &request,
+                IntentPageRequest {
+                    offset: 0,
+                    limit: 128,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(page.total_elements, expected.elements.len() as u64);
+        assert_eq!(page.total_history, 3);
+        assert_eq!(page.elements, expected.elements);
+        let service = page
+            .elements
+            .iter()
+            .find(|element| element.intent_element_id == id("intent:service"))
+            .unwrap();
+        assert_eq!(service.revision_id, id("revision:c"));
+        assert_eq!(page.assembly, expected.assembly);
+        assert_eq!(page.conflicts, expected.conflicts);
+        assert_eq!(page.roots, expected.roots);
+        assert_eq!(page.total_roots, expected.roots.len() as u64);
+        assert!(page.next_offset.is_none());
     }
 
     #[test]

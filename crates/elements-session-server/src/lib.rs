@@ -510,6 +510,45 @@ fn storage_role_diagnostics() -> Vec<protocol::Diagnostic> {
         .collect()
 }
 
+fn structural_cache_diagnostic(context: &DatasetContext) -> protocol::Diagnostic {
+    use elements_app::structural_cache::{CacheErrorKind, DEFAULT_CACHE_PATH};
+
+    let (state, message) = match context.selected_structural_cache() {
+        Ok(Some(_)) => ("warm", "using the current derived structural cache"),
+        Ok(None) if context.artifact_root.join(DEFAULT_CACHE_PATH).is_file() => (
+            "stale",
+            "derived structural cache is stale; using authoritative scaffold projections",
+        ),
+        Ok(None) => (
+            "cold",
+            "derived structural cache is absent; using authoritative scaffold projections",
+        ),
+        Err(error) => match error.kind() {
+            CacheErrorKind::Incompatible => (
+                "incompatible",
+                "derived structural cache is incompatible; using authoritative scaffold projections",
+            ),
+            CacheErrorKind::Corrupt => (
+                "corrupt",
+                "derived structural cache is corrupt; using authoritative scaffold projections",
+            ),
+            CacheErrorKind::InvalidInput
+            | CacheErrorKind::Unavailable
+            | CacheErrorKind::Sqlite
+            | CacheErrorKind::Io => (
+                "unavailable",
+                "derived structural cache is unavailable; using authoritative scaffold projections",
+            ),
+        },
+    };
+    protocol::Diagnostic {
+        severity: "information".into(),
+        code: format!("structural_cache.{state}"),
+        message: message.into(),
+        node_id: None,
+    }
+}
+
 fn freshness_label(report: &elements_app::freshness::FreshnessReport) -> &'static str {
     use elements_app::freshness::{ArtifactKind, FreshnessState};
 
@@ -613,6 +652,8 @@ pub struct Server<W, P = io::Sink> {
     progress_enabled: bool,
     invalidation_enabled: bool,
     progressive_hierarchy_enabled: bool,
+    active_request_id: Option<RequestId>,
+    active_operation: Option<String>,
 }
 
 impl<W: Write> Server<W, io::Sink> {
@@ -657,6 +698,8 @@ impl<W: Write, P: Write> Server<W, P> {
             progress_enabled: false,
             invalidation_enabled: false,
             progressive_hierarchy_enabled: false,
+            active_request_id: None,
+            active_operation: None,
         }
     }
 
@@ -758,7 +801,12 @@ impl<W: Write, P: Write> Server<W, P> {
 
     fn handle(&mut self, message: Message) -> io::Result<bool> {
         let id = message.id.clone();
-        match self.handle_inner(message) {
+        self.active_request_id.clone_from(&id);
+        self.active_operation.clone_from(&message.method);
+        let outcome = self.handle_inner(message);
+        self.active_request_id = None;
+        self.active_operation = None;
+        match outcome {
             Ok(exit) => Ok(exit),
             Err(error) => {
                 let text = error.to_string();
@@ -2236,6 +2284,10 @@ impl<W: Write, P: Write> Server<W, P> {
                     message: Some("ready".into()),
                     current: Some(1),
                     total: Some(1),
+                    session_id: self.session_id.clone(),
+                    revision: self.session_id.as_ref().map(|_| self.revision),
+                    request_id: self.active_request_id.clone(),
+                    operation: self.active_operation.clone(),
                 },
             )?;
         }
@@ -3200,6 +3252,8 @@ impl<W: Write, P: Write> Server<W, P> {
 
     fn open(&mut self, message: Message) -> io::Result<()> {
         let params: OpenParams = parse(message.params)?;
+        self.progress("open", "opening repository projections", 0, 1)?;
+        self.cancel_checkpoint(message.id.as_ref())?;
         let conventional = params.input.trim().is_empty();
         let context = if conventional {
             DatasetContext::discover_session(&self.working_directory)
@@ -3227,6 +3281,7 @@ impl<W: Write, P: Write> Server<W, P> {
             elements_app::working_intent::WorkingIntentWorkspace::load(repository_root)
                 .map_err(machine_io)?;
         }
+        self.cancel_checkpoint(message.id.as_ref())?;
         self.context = Some(context);
         self.native_v6_cache = None;
         self.structural_read_cache.clear();
@@ -3252,12 +3307,14 @@ impl<W: Write, P: Write> Server<W, P> {
                 },
             )?;
         }
+        let mut diagnostics = storage_role_diagnostics();
+        diagnostics.push(structural_cache_diagnostic(self.context()?));
         self.notify(
             event::DIAGNOSTICS,
             &protocol::DiagnosticsEvent {
                 session_id: id.clone(),
                 revision: self.revision,
-                diagnostics: storage_role_diagnostics(),
+                diagnostics,
             },
         )?;
         let report = assess(self.context()?, &FreshnessOptions::default());
@@ -3273,13 +3330,14 @@ impl<W: Write, P: Write> Server<W, P> {
                 "report": report,
             }),
         )?;
-        Ok(())
+        self.progress("open", "repository projections ready", 1, 1)
     }
 
     #[allow(clippy::too_many_lines)] // Keep the single explicit refresh transaction auditable.
     fn refresh(&mut self, message: Message) -> io::Result<()> {
         let params: protocol::RefreshParams = parse(message.params)?;
         self.require_session(&params.session_id)?;
+        self.cancel_checkpoint(message.id.as_ref())?;
         self.progress("refresh", "generating deterministic scaffold", 0, 2)?;
         if !self.conventional_session {
             return Err(machine_io(
@@ -3337,6 +3395,7 @@ impl<W: Write, P: Write> Server<W, P> {
                     .with_detail("registry", registry.display().to_string()),
                 )
             })?;
+        self.cancel_checkpoint(message.id.as_ref())?;
         scaffold::write_artifact(&output, &dataset).map_err(|error| {
             machine_io(
                 MachineError::new(
@@ -3359,6 +3418,14 @@ impl<W: Write, P: Write> Server<W, P> {
         self.structural_read_cache.clear();
         self.revision += 1;
         let id = self.session_id.clone().unwrap_or_default();
+        self.notify(
+            event::DIAGNOSTICS,
+            &protocol::DiagnosticsEvent {
+                session_id: id.clone(),
+                revision: self.revision,
+                diagnostics: vec![structural_cache_diagnostic(self.context()?)],
+            },
+        )?;
         let report = assess(self.context()?, &FreshnessOptions::default());
         let fresh = report.current;
         let freshness = freshness_label(&report).to_owned();
@@ -3403,6 +3470,10 @@ impl<W: Write, P: Write> Server<W, P> {
                     message: Some(message.into()),
                     current: Some(current),
                     total: Some(total),
+                    session_id: self.session_id.clone(),
+                    revision: self.session_id.as_ref().map(|_| self.revision),
+                    request_id: self.active_request_id.clone(),
+                    operation: self.active_operation.clone(),
                 },
             )?;
         }
@@ -4454,6 +4525,36 @@ mod tests {
             result: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn cache_diagnostics_distinguish_cold_and_corrupt_without_writes() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let context = DatasetContext::discover_session(root.path()).unwrap();
+        assert_eq!(
+            structural_cache_diagnostic(&context).code,
+            "structural_cache.cold"
+        );
+        let cache = root
+            .path()
+            .join(elements_app::structural_cache::DEFAULT_CACHE_PATH);
+        assert!(!cache.exists());
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let corrupt = b"invalid derived cache bytes";
+        fs::write(&cache, corrupt).unwrap();
+        assert_eq!(
+            structural_cache_diagnostic(&context).code,
+            "structural_cache.corrupt"
+        );
+        assert_eq!(fs::read(&cache).unwrap(), corrupt);
     }
 
     #[test]
@@ -7440,6 +7541,23 @@ mod tests {
             .iter()
             .find(|m| m.id == Some(RequestId::Number(4)))
             .unwrap();
+        let progress = replies
+            .iter()
+            .filter(|message| message.method.as_deref() == Some(event::PROGRESS))
+            .map(|message| message.params.as_ref().unwrap())
+            .collect::<Vec<_>>();
+        let open_started = progress
+            .iter()
+            .find(|value| value["token"] == "open" && value["current"] == 0)
+            .unwrap();
+        assert_eq!(open_started["request_id"], 2);
+        assert_eq!(open_started["operation"], method::OPEN);
+        for value in progress.iter().filter(|value| value["token"] == "refresh") {
+            assert_eq!(value["request_id"], 4);
+            assert_eq!(value["operation"], method::REFRESH);
+            assert_eq!(value["session_id"], "session-1");
+            assert!(value["revision"] == 1 || value["revision"] == 2);
+        }
         assert!(
             refresh_reply.error.is_none(),
             "conventional refresh failed: {:?}",
@@ -7510,6 +7628,7 @@ mod tests {
                 "storage_role.persistent_structural_identity",
                 "storage_role.regenerable_observed_facts",
                 "storage_role.append_only_history",
+                "structural_cache.cold",
             ]
         );
     }
