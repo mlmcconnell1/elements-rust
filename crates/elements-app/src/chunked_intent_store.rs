@@ -24,7 +24,7 @@ use elements_schema::{
     V8IntentElement, V8PlannedCorrespondence, WorkingIntentLifecycle,
     compute_content_chunk_witness, compute_snapshot_root_witness, validate_v8_intent_element,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -33,7 +33,7 @@ use crate::{ErrorKind, MachineError, chunked_snapshot_store::ChunkedSnapshotStor
 
 /// Conventional location of the rebuildable intent index within a chunk store.
 pub const DEFAULT_INTENT_INDEX_PATH: &str = "intent/index.sqlite3";
-pub const INTENT_INDEX_SCHEMA_VERSION: i64 = 2;
+pub const INTENT_INDEX_SCHEMA_VERSION: i64 = 3;
 const SOURCE_EXTENSION: &str = "x-elements/intent-source";
 
 /// Version of the bounded cross-chunk intent validation report.
@@ -303,6 +303,7 @@ pub struct IntentIndexEntry {
     pub explicit_root: bool,
     pub tombstone: bool,
     pub project_id: Option<ProjectId>,
+    pub scope_project_id: Option<ProjectId>,
     pub repository: Option<V6Identity>,
     pub path: Option<V6Identity>,
     pub scope_element_ids: Vec<V6Identity>,
@@ -314,8 +315,14 @@ pub struct IntentIndexEntry {
 /// A bounded effective page selected from one or more indexed sources.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct IntentCompositionPage {
+    pub projection: crate::working_intent_workflow::WorkingIntentViewProjection,
+    pub selection: crate::working_intent_workflow::WorkingIntentViewPageSelection,
+    pub total_items: u64,
     pub snapshot_ids: Vec<V6Identity>,
     pub elements: Vec<V8IntentElement>,
+    pub children: Vec<V8IntentElement>,
+    pub history_items: Vec<V8IntentElement>,
+    pub history_truncated: bool,
     pub assembly: Vec<ViewAssemblyEntry>,
     pub conflicts: Vec<IntentViewConflict>,
     pub roots: Vec<elements_core::intent_view::IntentViewRoot>,
@@ -328,6 +335,12 @@ pub struct IntentCompositionPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
     pub view_witness: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct IntentPageEntries {
+    pub entries: Vec<IntentIndexEntry>,
+    pub total: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -369,6 +382,12 @@ struct SelectedEntry {
     pinned: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
+enum ProjectionEntry {
+    Root(elements_core::intent_view::IntentViewRoot),
+    Element(SelectedEntry),
+}
+
 impl ChunkedIntentStore {
     /// Opens the generic chunk store and its rebuildable `SQLite` index.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, MachineError> {
@@ -379,7 +398,7 @@ impl ChunkedIntentStore {
                 .map_err(|error| io_error("create intent index directory", parent, &error))?;
         }
         let store = Self { chunks, index_path };
-        let connection = store.open_index()?;
+        let mut connection = store.open_index()?;
         connection
             .execute_batch(INDEX_SCHEMA_SQL)
             .map_err(sql_error)?;
@@ -391,9 +410,51 @@ impl ChunkedIntentStore {
             )
             .optional()
             .map_err(sql_error)?;
-        if version.is_some_and(|value| value != INTENT_INDEX_SCHEMA_VERSION) {
+        if version == Some(2) {
+            // Version 3 adds authored project scope to each rebuildable row.
+            // The immutable chunks remain authoritative, so discard only the
+            // derived rows and let ensure_index rebuild them on demand.
+            // Serialize migration writers and recheck after acquiring the
+            // write lock. Another opener may have migrated the index after
+            // the initial fast-path version read above.
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            let version = transaction
+                .query_row(
+                    "SELECT value FROM intent_index_meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            if version == Some(2) {
+                transaction
+                    .execute_batch(
+                        "ALTER TABLE intent_entries ADD COLUMN scope_project_id TEXT;
+                         DELETE FROM indexed_intent_manifests;
+                         DELETE FROM intent_entries;
+                         DROP INDEX IF EXISTS intent_entries_scope;
+                         CREATE INDEX intent_entries_scope_project
+                           ON intent_entries(root_witness, project_id, scope_project_id,
+                                             repository, path);
+                         UPDATE intent_index_meta SET value = 3 WHERE key = 'schema_version';",
+                    )
+                    .map_err(sql_error)?;
+            } else if version.is_some_and(|value| value != INTENT_INDEX_SCHEMA_VERSION) {
+                return Err(invalid("intent index schema version is unsupported"));
+            }
+            transaction.commit().map_err(sql_error)?;
+        } else if version.is_some_and(|value| value != INTENT_INDEX_SCHEMA_VERSION) {
             return Err(invalid("intent index schema version is unsupported"));
         }
+        connection
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS intent_entries_scope_project
+                   ON intent_entries(root_witness, project_id, scope_project_id,
+                                     repository, path);",
+            )
+            .map_err(sql_error)?;
         connection
             .execute(
                 "INSERT OR IGNORE INTO intent_index_meta(key, value) VALUES ('schema_version', ?1)",
@@ -444,6 +505,33 @@ impl ChunkedIntentStore {
         manifest: &SnapshotManifest,
     ) -> Result<Vec<IntentIndexEntry>, MachineError> {
         self.all_entries(manifest)
+    }
+
+    /// Reports whether any indexed element carries authored scope predicates.
+    /// Scoped hierarchy queries use the shared metadata selector when this is
+    /// true so they retain canonical scope and witness semantics.
+    pub fn has_authored_scope(&self, manifest: &SnapshotManifest) -> Result<bool, MachineError> {
+        self.ensure_index(manifest)?;
+        let connection = self.open_index()?;
+        let indexed = connection
+            .query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM intent_entries
+                   WHERE root_witness = ?1
+                     AND (scope_element_ids <> '[]'
+                          OR scope_paths <> '[]'
+                          OR scope_project_id IS NOT NULL
+                          OR repository IS NOT NULL)
+                 )",
+                params![manifest.root_witness.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|value| value != 0)
+            .map_err(sql_error)?;
+        if indexed {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Publishes a source, splitting its values at the configured chunk item
@@ -953,10 +1041,12 @@ impl ChunkedIntentStore {
                     "INSERT INTO intent_entries(
                          root_witness, snapshot_id, manifest_id, source_id, stable_id,
                          revision_id, order_key, chunk_ordinal, item_offset, lifecycle,
-                         parent_id, explicit_root, tombstone, project_id, repository, path,
-                         scope_element_ids, scope_paths, recorded_at, content_witness
+                         parent_id, explicit_root, tombstone, project_id, scope_project_id,
+                         repository, path, scope_element_ids, scope_paths, recorded_at,
+                         content_witness
                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                                   ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                                   ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                                   ?21)",
                     params![
                         source.root_witness.as_str(),
                         source.snapshot_id.as_str(),
@@ -974,6 +1064,7 @@ impl ChunkedIntentStore {
                         element.explicit_root,
                         element.tombstone,
                         element.project_id.as_ref().map(ProjectId::as_str),
+                        element.scope.project_id.as_ref().map(ProjectId::as_str),
                         element.scope.repository.as_ref().map(V6Identity::as_str),
                         element.repo_relative_path.as_ref().map(V6Identity::as_str),
                         scope_element_ids,
@@ -1073,6 +1164,183 @@ impl ChunkedIntentStore {
         self.query_entries(source, "parent_id = ?2", Some(parent_id.to_string()))
     }
 
+    /// Returns one bounded page of retained revisions for one stable identity.
+    /// The count is obtained from `SQLite` so callers can expose incomplete
+    /// history without loading the identity's complete revision chain.
+    pub fn lookup_identity_page(
+        &self,
+        source: &SnapshotManifest,
+        stable_id: &V6Identity,
+        offset: u64,
+        limit: u64,
+    ) -> Result<IntentPageEntries, MachineError> {
+        self.ensure_index(source)?;
+        let connection = self.open_index()?;
+        let total = connection
+            .query_row(
+                "SELECT COUNT(*) FROM intent_entries WHERE root_witness = ?1 AND stable_id = ?2",
+                params![source.root_witness.as_str(), stable_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(sql_error)?;
+        let total =
+            u64::try_from(total).map_err(|_| invalid("intent history count is negative"))?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {INDEX_ENTRY_COLUMNS} FROM intent_entries
+                 WHERE root_witness = ?1 AND stable_id = ?2
+                 ORDER BY recorded_at, revision_id, order_key LIMIT ?3 OFFSET ?4"
+            ))
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![
+                source.root_witness.as_str(),
+                stable_id.as_str(),
+                i64::try_from(limit)
+                    .map_err(|_| invalid("intent history limit exceeds SQLite range"))?,
+                i64::try_from(offset)
+                    .map_err(|_| invalid("intent history offset exceeds SQLite range"))?,
+            ])
+            .map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            entries.push(entry_from_row(row)?);
+        }
+        Ok(IntentPageEntries { entries, total })
+    }
+
+    /// Returns only history revisions that participate in the selected view.
+    /// Filtering precedes the limit so out-of-scope or differently pinned
+    /// revisions cannot consume a page's global history budget.
+    pub fn lookup_identity_page_for_view(
+        &self,
+        source: &IndexedIntentSource,
+        stable_id: &V6Identity,
+        request: &IntentViewRequest,
+        limit: u64,
+    ) -> Result<IntentPageEntries, MachineError> {
+        let mut entries = self.lookup_identity(&source.manifest, stable_id)?;
+        entries.retain(|entry| {
+            entry_matches_version(entry, request.version.as_ref())
+                && entry_matches_version(entry, source.source.version.as_ref())
+                && scope_matches(entry, &source.source.scope, request.scope.as_ref())
+        });
+        entries.sort_by(|left, right| {
+            left.stable_id
+                .cmp(&right.stable_id)
+                .then(left.recorded_at.cmp(&right.recorded_at))
+                .then(left.revision_id.cmp(&right.revision_id))
+                .then(left.order_key.cmp(&right.order_key))
+        });
+        let total = entries.len() as u64;
+        entries.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(IntentPageEntries { entries, total })
+    }
+
+    /// Returns one bounded page of effective children for a parent identity.
+    pub fn lookup_children_page(
+        &self,
+        source: &SnapshotManifest,
+        parent_id: &V6Identity,
+        offset: u64,
+        limit: u64,
+        include_history: bool,
+    ) -> Result<IntentPageEntries, MachineError> {
+        self.ensure_index(source)?;
+        let connection = self.open_index()?;
+        let lifecycle_filter = if include_history {
+            ""
+        } else {
+            " AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')"
+        };
+        let ranked = format!(
+            "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER
+             (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC)
+             AS row_number FROM intent_entries WHERE root_witness = ?1{lifecycle_filter})"
+        );
+        let total = connection
+            .query_row(
+                &format!("{ranked} SELECT COUNT(*) FROM ranked WHERE row_number = 1 AND tombstone = 0 AND parent_id = ?2"),
+                params![source.root_witness.as_str(), parent_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(sql_error)?;
+        let total = u64::try_from(total).map_err(|_| invalid("intent child count is negative"))?;
+        let mut statement = connection
+            .prepare(&format!(
+                "{ranked} SELECT {INDEX_ENTRY_COLUMNS} FROM ranked
+                 WHERE row_number = 1 AND tombstone = 0 AND parent_id = ?2
+                 ORDER BY stable_id LIMIT ?3 OFFSET ?4"
+            ))
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![
+                source.root_witness.as_str(),
+                parent_id.as_str(),
+                i64::try_from(limit)
+                    .map_err(|_| invalid("intent child limit exceeds SQLite range"))?,
+                i64::try_from(offset)
+                    .map_err(|_| invalid("intent child offset exceeds SQLite range"))?,
+            ])
+            .map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            entries.push(entry_from_row(row)?);
+        }
+        Ok(IntentPageEntries { entries, total })
+    }
+
+    /// Returns one bounded page of effective explicit roots.
+    pub fn lookup_roots_page(
+        &self,
+        source: &SnapshotManifest,
+        offset: u64,
+        limit: u64,
+        include_history: bool,
+    ) -> Result<IntentPageEntries, MachineError> {
+        self.ensure_index(source)?;
+        let connection = self.open_index()?;
+        let lifecycle_filter = if include_history {
+            ""
+        } else {
+            " AND lifecycle IN ('\"working\"', '\"proposed\"', '\"accepted\"', '\"unknown\"')"
+        };
+        let ranked = format!(
+            "WITH ranked AS (SELECT {INDEX_ENTRY_COLUMNS}, ROW_NUMBER() OVER
+             (PARTITION BY stable_id ORDER BY recorded_at DESC, revision_id DESC, order_key DESC)
+             AS row_number FROM intent_entries WHERE root_witness = ?1{lifecycle_filter})"
+        );
+        let total = connection
+            .query_row(
+                &format!("{ranked} SELECT COUNT(*) FROM ranked WHERE row_number = 1 AND tombstone = 0 AND explicit_root = 1"),
+                params![source.root_witness.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(sql_error)?;
+        let total = u64::try_from(total).map_err(|_| invalid("intent root count is negative"))?;
+        let mut statement = connection
+            .prepare(&format!(
+                "{ranked} SELECT {INDEX_ENTRY_COLUMNS} FROM ranked
+                 WHERE row_number = 1 AND tombstone = 0 AND explicit_root = 1
+                 ORDER BY stable_id LIMIT ?2 OFFSET ?3"
+            ))
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![
+                source.root_witness.as_str(),
+                i64::try_from(limit)
+                    .map_err(|_| invalid("intent root limit exceeds SQLite range"))?,
+                i64::try_from(offset)
+                    .map_err(|_| invalid("intent root offset exceeds SQLite range"))?,
+            ])
+            .map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            entries.push(entry_from_row(row)?);
+        }
+        Ok(IntentPageEntries { entries, total })
+    }
+
     pub fn lookup_lifecycle(
         &self,
         source: &SnapshotManifest,
@@ -1162,7 +1430,7 @@ impl ChunkedIntentStore {
             let connection = self.open_index()?;
             let authored_scope = connection
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM intent_entries WHERE root_witness = ?1 AND (scope_element_ids <> '[]' OR scope_paths <> '[]'))",
+                    "SELECT EXISTS(SELECT 1 FROM intent_entries WHERE root_witness = ?1 AND (scope_element_ids <> '[]' OR scope_paths <> '[]' OR scope_project_id IS NOT NULL OR repository IS NOT NULL))",
                     params![sources[0].manifest.root_witness.as_str()],
                     |row| row.get::<_, bool>(0),
                 )
@@ -1171,20 +1439,7 @@ impl ChunkedIntentStore {
                 return self.compose_single_source_page(&sources[0], request, page);
             }
         }
-        let mut indexed = Vec::with_capacity(sources.len());
-        for source in sources {
-            self.ensure_index(&source.manifest)?;
-            let mut entries = self.all_entries(&source.manifest)?;
-            entries.sort_by(|left, right| {
-                left.stable_id
-                    .cmp(&right.stable_id)
-                    .then(left.recorded_at.cmp(&right.recorded_at))
-                    .then(left.revision_id.cmp(&right.revision_id))
-                    .then(left.order_key.cmp(&right.order_key))
-            });
-            indexed.push((source.clone(), entries));
-        }
-        let selected = select_entries(&indexed, request)?;
+        let (_, selected) = self.indexed_selection(sources, request)?;
         let mut effective = selected
             .values
             .values()
@@ -1255,8 +1510,14 @@ impl ChunkedIntentStore {
             .collect::<Vec<_>>();
         let view_witness = composition_witness(&snapshot_roots, request, &selected, total_elements);
         Ok(IntentCompositionPage {
+            projection: crate::working_intent_workflow::WorkingIntentViewProjection::Elements,
+            selection: crate::working_intent_workflow::WorkingIntentViewPageSelection::default(),
+            total_items: total_elements,
             snapshot_ids,
             elements,
+            children: Vec::new(),
+            history_items: Vec::new(),
+            history_truncated: false,
             assembly,
             conflicts: selected.conflicts(),
             roots,
@@ -1269,6 +1530,250 @@ impl ChunkedIntentStore {
             continuation: None,
             view_witness,
         })
+    }
+
+    /// Selects one bounded hierarchy/history projection from the same full
+    /// metadata selection used by [`compose_page`]. Values are materialized
+    /// only after scope, version, lifecycle, and precedence selection, so a
+    /// projection has the same witness as an elements page even for sources
+    /// larger than the v8 value bound.
+    #[allow(clippy::too_many_lines)]
+    pub fn compose_projection_page(
+        &self,
+        sources: &[IndexedIntentSource],
+        request: &IntentViewRequest,
+        projection: crate::working_intent_workflow::WorkingIntentViewProjection,
+        parent_id: Option<&V6Identity>,
+        intent_element_id: Option<&V6Identity>,
+        page: IntentPageRequest,
+    ) -> Result<IntentCompositionPage, MachineError> {
+        if page.limit == 0 {
+            return Err(invalid("intent page limit must be positive"));
+        }
+        let (indexed, selected) = self.indexed_selection(sources, request)?;
+        let mut effective = selected
+            .values
+            .values()
+            .filter(|value| !value.entry_is_tombstone())
+            .cloned()
+            .collect::<Vec<_>>();
+        effective.sort_by(|left, right| left.entry.stable_id.cmp(&right.entry.stable_id));
+
+        let requested_limit = page.limit.min(
+            sources
+                .iter()
+                .map(|source| source.manifest.quotas.max_page_items)
+                .min()
+                .unwrap_or(page.limit),
+        );
+        let snapshot_ids = sources
+            .iter()
+            .map(|source| source.manifest.snapshot_id.clone())
+            .collect::<Vec<_>>();
+        let snapshot_roots = sources
+            .iter()
+            .map(|source| {
+                (
+                    source.manifest.snapshot_id.clone(),
+                    source.manifest.root_witness.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let view_witness =
+            composition_witness(&snapshot_roots, request, &selected, effective.len() as u64);
+
+        let mut roots = effective
+            .iter()
+            .filter(|value| value.entry.explicit_root)
+            .map(|value| elements_core::intent_view::IntentViewRoot {
+                root_id: value.entry.stable_id.to_string(),
+                origin: RootOrigin::Explicit,
+                element_id: Some(value.entry.stable_id.to_string()),
+            })
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            roots.push(canonical_virtual_root(sources, request));
+        }
+        roots.sort_by(|left, right| left.root_id.cmp(&right.root_id));
+        let total_roots = roots.len() as u64;
+
+        let (total_items, values) = match projection {
+            crate::working_intent_workflow::WorkingIntentViewProjection::Roots => {
+                let total = roots.len() as u64;
+                let start = usize::try_from(page.offset).unwrap_or(usize::MAX);
+                let end = start
+                    .saturating_add(usize::try_from(requested_limit).unwrap_or(usize::MAX))
+                    .min(roots.len());
+                let values = if start < roots.len() {
+                    roots[start..end]
+                        .iter()
+                        .cloned()
+                        .map(ProjectionEntry::Root)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (total, values)
+            }
+            crate::working_intent_workflow::WorkingIntentViewProjection::Children => {
+                let parent_id =
+                    parent_id.ok_or_else(|| invalid("children projection requires parent_id"))?;
+                let children = effective
+                    .iter()
+                    .filter(|value| value.entry.parent_id.as_ref() == Some(parent_id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let total = children.len() as u64;
+                let start = usize::try_from(page.offset).unwrap_or(usize::MAX);
+                let end = start
+                    .saturating_add(usize::try_from(requested_limit).unwrap_or(usize::MAX))
+                    .min(children.len());
+                let values = if start < children.len() {
+                    children[start..end]
+                        .iter()
+                        .map(|value| ProjectionEntry::Element(value.clone()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (total, values)
+            }
+            crate::working_intent_workflow::WorkingIntentViewProjection::History => {
+                let identity = intent_element_id
+                    .ok_or_else(|| invalid("history projection requires intent_element_id"))?;
+                let mut history = indexed
+                    .iter()
+                    .flat_map(|(source, entries)| {
+                        entries
+                            .iter()
+                            .filter(|entry| {
+                                entry.stable_id == *identity
+                                    && entry_matches_version(entry, request.version.as_ref())
+                                    && entry_matches_version(entry, source.source.version.as_ref())
+                                    && scope_matches(
+                                        entry,
+                                        &source.source.scope,
+                                        request.scope.as_ref(),
+                                    )
+                            })
+                            .map(|entry| SelectedEntry {
+                                entry: entry.clone(),
+                                source: source.clone(),
+                                pinned: false,
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                history.sort_by(|left, right| {
+                    left.entry
+                        .stable_id
+                        .cmp(&right.entry.stable_id)
+                        .then(left.entry.recorded_at.cmp(&right.entry.recorded_at))
+                        .then(left.entry.revision_id.cmp(&right.entry.revision_id))
+                        .then(left.entry.order_key.cmp(&right.entry.order_key))
+                });
+                let total = history.len() as u64;
+                let start = usize::try_from(page.offset).unwrap_or(usize::MAX);
+                let end = start
+                    .saturating_add(usize::try_from(requested_limit).unwrap_or(usize::MAX))
+                    .min(history.len());
+                let values = if start < history.len() {
+                    history[start..end]
+                        .iter()
+                        .map(|value| ProjectionEntry::Element(value.clone()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (total, values)
+            }
+            crate::working_intent_workflow::WorkingIntentViewProjection::Elements => {
+                return Err(invalid("element projection uses compose_page"));
+            }
+        };
+
+        let mut page_roots = Vec::new();
+        let mut children = Vec::new();
+        let mut history_items = Vec::new();
+        for value in values {
+            match value {
+                ProjectionEntry::Root(root) => page_roots.push(root),
+                ProjectionEntry::Element(selected) => {
+                    let element = self.read_entry(&selected.source.manifest, &selected.entry)?;
+                    if projection
+                        == crate::working_intent_workflow::WorkingIntentViewProjection::History
+                    {
+                        history_items.push(element);
+                    } else {
+                        children.push(element);
+                    }
+                }
+            }
+        }
+        let returned = (page_roots.len() + children.len() + history_items.len()) as u64;
+        let next_offset = (page.offset.saturating_add(returned) < total_items)
+            .then_some(page.offset.saturating_add(returned));
+        Ok(IntentCompositionPage {
+            projection,
+            selection: crate::working_intent_workflow::WorkingIntentViewPageSelection {
+                parent_id: parent_id.cloned(),
+                intent_element_id: intent_element_id.cloned(),
+            },
+            total_items,
+            snapshot_ids,
+            elements: Vec::new(),
+            children,
+            history_items,
+            history_truncated: projection
+                == crate::working_intent_workflow::WorkingIntentViewProjection::History
+                && next_offset.is_some(),
+            assembly: Vec::new(),
+            conflicts: selected.conflicts(),
+            roots: page_roots,
+            scope: request.scope.clone(),
+            total_elements: effective.len() as u64,
+            total_roots,
+            total_history: selected.history_count,
+            roots_truncated: projection
+                == crate::working_intent_workflow::WorkingIntentViewProjection::Roots
+                && next_offset.is_some(),
+            next_offset,
+            continuation: None,
+            view_witness,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn indexed_selection(
+        &self,
+        sources: &[IndexedIntentSource],
+        request: &IntentViewRequest,
+    ) -> Result<
+        (
+            Vec<(IndexedIntentSource, Vec<IntentIndexEntry>)>,
+            SelectedEntries,
+        ),
+        MachineError,
+    > {
+        let mut indexed = Vec::with_capacity(sources.len());
+        for source in sources {
+            if self.source_has_duplicate_revisions(&source.manifest)? {
+                return Err(invalid(
+                    "indexed intent source contains duplicate revision identities",
+                ));
+            }
+            self.ensure_index(&source.manifest)?;
+            let mut entries = self.all_entries(&source.manifest)?;
+            entries.sort_by(|left, right| {
+                left.stable_id
+                    .cmp(&right.stable_id)
+                    .then(left.recorded_at.cmp(&right.recorded_at))
+                    .then(left.revision_id.cmp(&right.revision_id))
+                    .then(left.order_key.cmp(&right.order_key))
+            });
+            indexed.push((source.clone(), entries));
+        }
+        let selected = select_entries(&indexed, request)?;
+        Ok((indexed, selected))
     }
 
     fn compose_single_source_page(
@@ -1351,8 +1856,14 @@ impl ChunkedIntentStore {
             source.manifest.root_witness.clone(),
         )];
         Ok(IntentCompositionPage {
+            projection: crate::working_intent_workflow::WorkingIntentViewProjection::Elements,
+            selection: crate::working_intent_workflow::WorkingIntentViewPageSelection::default(),
+            total_items: total_elements,
             snapshot_ids,
             elements,
+            children: Vec::new(),
+            history_items: Vec::new(),
+            history_truncated: false,
             assembly,
             conflicts: Vec::new(),
             roots,
@@ -1367,7 +1878,7 @@ impl ChunkedIntentStore {
         })
     }
 
-    fn source_has_duplicate_identities(
+    pub(crate) fn source_has_duplicate_identities(
         &self,
         manifest: &SnapshotManifest,
     ) -> Result<bool, MachineError> {
@@ -1474,8 +1985,8 @@ impl ChunkedIntentStore {
         let sql = format!(
             "SELECT snapshot_id, manifest_id, source_id, stable_id, revision_id, order_key,
                     chunk_ordinal, item_offset, lifecycle, parent_id, explicit_root,
-                    tombstone, project_id, repository, path, scope_element_ids, scope_paths,
-                    recorded_at, content_witness
+                    tombstone, project_id, scope_project_id, repository, path,
+                    scope_element_ids, scope_paths, recorded_at, content_witness
              FROM intent_entries WHERE root_witness = ?1 AND {predicate}
              ORDER BY order_key"
         );
@@ -1519,7 +2030,7 @@ impl ChunkedIntentStore {
     }
 }
 
-const INDEX_ENTRY_COLUMNS: &str = "snapshot_id, manifest_id, source_id, stable_id, revision_id, order_key, chunk_ordinal, item_offset, lifecycle, parent_id, explicit_root, tombstone, project_id, repository, path, scope_element_ids, scope_paths, recorded_at, content_witness";
+const INDEX_ENTRY_COLUMNS: &str = "snapshot_id, manifest_id, source_id, stable_id, revision_id, order_key, chunk_ordinal, item_offset, lifecycle, parent_id, explicit_root, tombstone, project_id, scope_project_id, repository, path, scope_element_ids, scope_paths, recorded_at, content_witness";
 
 fn current_entry_query(
     connection: &Connection,
@@ -1624,7 +2135,7 @@ CREATE TABLE IF NOT EXISTS intent_entries (\
     source_id TEXT NOT NULL, stable_id TEXT NOT NULL, revision_id TEXT NOT NULL,\
     order_key TEXT NOT NULL, chunk_ordinal INTEGER NOT NULL, item_offset INTEGER NOT NULL,\
     lifecycle TEXT NOT NULL, parent_id TEXT, explicit_root INTEGER NOT NULL,\
-    tombstone INTEGER NOT NULL, project_id TEXT, repository TEXT, path TEXT, scope_element_ids TEXT NOT NULL,\
+    tombstone INTEGER NOT NULL, project_id TEXT, scope_project_id TEXT, repository TEXT, path TEXT, scope_element_ids TEXT NOT NULL,\
     scope_paths TEXT NOT NULL, recorded_at TEXT NOT NULL, content_witness TEXT,\
     UNIQUE(root_witness, order_key)\
 );\
@@ -2245,13 +2756,18 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> Result<IntentIndexEntry, MachineEr
             .map_err(sql_error)?
             .map(|value| ProjectId::new(value).map_err(|error| invalid(error.to_string())))
             .transpose()?,
-        repository: optional_identity(row.get(13).map_err(sql_error)?)?,
-        path: optional_identity(row.get(14).map_err(sql_error)?)?,
-        scope_element_ids: decode_identity_list(&row.get::<_, String>(15).map_err(sql_error)?)?,
-        scope_paths: decode_identity_list(&row.get::<_, String>(16).map_err(sql_error)?)?,
-        recorded_at: row.get(17).map_err(sql_error)?,
+        scope_project_id: row
+            .get::<_, Option<String>>(13)
+            .map_err(sql_error)?
+            .map(|value| ProjectId::new(value).map_err(|error| invalid(error.to_string())))
+            .transpose()?,
+        repository: optional_identity(row.get(14).map_err(sql_error)?)?,
+        path: optional_identity(row.get(15).map_err(sql_error)?)?,
+        scope_element_ids: decode_identity_list(&row.get::<_, String>(16).map_err(sql_error)?)?,
+        scope_paths: decode_identity_list(&row.get::<_, String>(17).map_err(sql_error)?)?,
+        recorded_at: row.get(18).map_err(sql_error)?,
         content_witness: row
-            .get::<_, Option<String>>(18)
+            .get::<_, Option<String>>(19)
             .map_err(sql_error)?
             .map(|value| {
                 elements_schema::ContentWitness::new(value)
@@ -2492,7 +3008,7 @@ pub(crate) fn scope_matches(
         element_ids: entry.scope_element_ids.clone(),
         path_patterns: entry.scope_paths.clone(),
         repository: None,
-        project_id: None,
+        project_id: entry.scope_project_id.clone(),
     };
     if !membership(entry, &authored_scope)
         || !membership(entry, source)
@@ -2506,11 +3022,15 @@ pub(crate) fn scope_matches(
             .repository
             .as_ref()
             .is_some_and(|expected| value != expected)
-    }) || request_repository.is_some_and(|expected| entry.repository.as_ref() != Some(expected))
-    {
+    }) || request_repository.is_some_and(|expected| {
+        entry.repository.as_ref().or(source.repository.as_ref()) != Some(expected)
+    }) {
         return false;
     }
-    let entry_project = entry.project_id.as_ref();
+    let entry_project = entry
+        .project_id
+        .as_ref()
+        .or(entry.scope_project_id.as_ref());
     let source_project = source.project_id.as_ref();
     if entry_project.is_some() && source_project.is_some() && entry_project != source_project {
         return false;
@@ -2658,6 +3178,10 @@ fn sql_error(error: rusqlite::Error) -> MachineError {
 mod tests {
     use super::*;
     use elements_schema::V8_INTENT_ELEMENT_SCHEMA_VERSION;
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
     use tempfile::tempdir;
 
     fn id(value: &str) -> V6Identity {
@@ -2667,6 +3191,128 @@ mod tests {
     fn witness(byte: char) -> elements_schema::ContentWitness {
         elements_schema::ContentWitness::new(format!("sha256:{}", byte.to_string().repeat(64)))
             .unwrap()
+    }
+
+    fn create_v2_index(root: &std::path::Path) {
+        let index_root = root.join("intent");
+        std::fs::create_dir_all(&index_root).unwrap();
+        let connection = Connection::open(index_root.join("index.sqlite3")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE intent_index_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                 CREATE TABLE indexed_intent_manifests (
+                   root_witness TEXT PRIMARY KEY, manifest_id TEXT NOT NULL,
+                   item_count INTEGER NOT NULL
+                 );
+                 CREATE TABLE intent_entries (
+                   root_witness TEXT NOT NULL, snapshot_id TEXT NOT NULL,
+                   manifest_id TEXT NOT NULL, source_id TEXT NOT NULL,
+                   stable_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+                   order_key TEXT NOT NULL, chunk_ordinal INTEGER NOT NULL,
+                   item_offset INTEGER NOT NULL, lifecycle TEXT NOT NULL,
+                   parent_id TEXT, explicit_root INTEGER NOT NULL,
+                   tombstone INTEGER NOT NULL, project_id TEXT,
+                   repository TEXT, path TEXT, scope_element_ids TEXT NOT NULL,
+                   scope_paths TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                   content_witness TEXT,
+                   UNIQUE(root_witness, order_key)
+                 );
+                 INSERT INTO intent_index_meta(key, value)
+                   VALUES ('schema_version', 2);",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn reopens_v2_index_and_rebuilds_authored_project_scope_column() {
+        let root = tempdir().unwrap();
+        create_v2_index(root.path());
+
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let migrated = store.open_index().unwrap();
+        let has_scope_project = migrated
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('intent_entries')
+                               WHERE name = 'scope_project_id')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
+        assert!(has_scope_project);
+        assert_eq!(
+            migrated
+                .query_row(
+                    "SELECT value FROM intent_index_meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            INTENT_INDEX_SCHEMA_VERSION
+        );
+        let index_exists = migrated
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                               WHERE type = 'index' AND name = 'intent_entries_scope_project')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
+        assert!(index_exists);
+    }
+
+    #[test]
+    fn concurrent_v2_index_openers_serialize_migration() {
+        let root = tempdir().unwrap();
+        create_v2_index(root.path());
+        let root_path = root.path().to_path_buf();
+        let barrier = Arc::new(Barrier::new(4));
+
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let barrier = Arc::clone(&barrier);
+                let root_path = root_path.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    ChunkedIntentStore::open(root_path)
+                }));
+            }
+            for handle in handles {
+                assert!(handle.join().unwrap().is_ok());
+            }
+        });
+
+        let connection = Connection::open(root.path().join("intent/index.sqlite3")).unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT value FROM intent_index_meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            INTENT_INDEX_SCHEMA_VERSION
+        );
+        assert!(
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('intent_entries')
+                               WHERE name = 'scope_project_id')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        );
+        assert!(
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                               WHERE type = 'index' AND name = 'intent_entries_scope_project')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        );
     }
 
     fn element(

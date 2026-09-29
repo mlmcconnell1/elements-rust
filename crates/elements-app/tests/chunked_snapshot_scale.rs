@@ -21,7 +21,8 @@ use elements_app::{
     chunked_snapshot_store::ChunkedSnapshotStore,
     structural_cache::{SnapshotSummary, publish_structural_snapshot},
     working_intent_workflow::{
-        WorkingIntentSnapshotSelector, WorkingIntentViewPageRequest, WorkingIntentViewRequest, view,
+        WorkingIntentSnapshotSelector, WorkingIntentViewPageRequest, WorkingIntentViewProjection,
+        WorkingIntentViewRequest, view,
     },
 };
 use elements_schema::{
@@ -301,8 +302,11 @@ fn large_intent_pages_delta_and_workflow_are_conservative() {
             &WorkingIntentViewRequest {
                 snapshot: Some(selector.clone()),
                 page: Some(WorkingIntentViewPageRequest {
+                    projection: WorkingIntentViewProjection::Elements,
                     continuation: continuation.clone(),
-                    limit: PAGE_ITEMS,
+                    limit: elements_app::operation_registry::MAX_PAGE_ITEMS as u64,
+                    parent_id: None,
+                    intent_element_id: None,
                 }),
                 ..WorkingIntentViewRequest::default()
             },

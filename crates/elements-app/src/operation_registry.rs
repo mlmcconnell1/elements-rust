@@ -557,8 +557,8 @@ impl OperationBounds {
 
     const fn intent_view() -> Self {
         Self {
-            default_items: elements_schema::MAX_V8_ELEMENTS,
-            maximum_items: elements_schema::MAX_V8_ELEMENTS,
+            default_items: MAX_PAGE_ITEMS,
+            maximum_items: MAX_PAGE_ITEMS,
             maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
             maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
             supports_continuation: true,
@@ -2890,7 +2890,7 @@ mod tests {
             crate::working_intent_workflow::WORKING_INTENT_RECONCILE_RESPONSE_SCHEMA
         );
         let view = operation("architecture.intent.view").unwrap();
-        assert_eq!(view.bounds.maximum_items, elements_schema::MAX_V8_ELEMENTS);
+        assert_eq!(view.bounds.maximum_items, MAX_PAGE_ITEMS);
         assert!(view.bounds.supports_continuation);
     }
 

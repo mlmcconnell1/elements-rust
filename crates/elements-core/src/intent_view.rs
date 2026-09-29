@@ -833,7 +833,46 @@ pub fn compose_intent_view(
     sources: &[IntentViewSource],
     request: &IntentViewRequest,
 ) -> Result<EffectiveIntentView, IntentViewError> {
-    let validation = validate_v8_intent_sources(sources);
+    compose_intent_view_with_limit(sources, request, Some(MAX_V8_ELEMENTS))
+}
+
+/// Compose a complete immutable view for engine-owned pin materialization.
+///
+/// This keeps the same source ordering, selection, conflict, scope, history,
+/// assembly, and witness rules as [`compose_intent_view`].  Only the transport
+/// collection bound is relaxed: the returned view is intentionally retained
+/// as a complete pin, while ordinary session projections remain bounded.
+///
+/// # Errors
+/// Returns the same validation, pin-availability, conflict, and selection
+/// errors as [`compose_intent_view`].
+pub fn compose_intent_view_for_pin(
+    sources: &[IntentViewSource],
+    request: &IntentViewRequest,
+) -> Result<EffectiveIntentView, IntentViewError> {
+    compose_intent_view_with_limit(sources, request, None)
+}
+
+fn validate_sources(
+    sources: &[IntentViewSource],
+    allow_large_elements: bool,
+) -> V8ValidationReport {
+    let mut validation = validate_v8_intent_sources(sources);
+    if allow_large_elements {
+        validation
+            .issues
+            .retain(|issue| !(issue.code == "v8.bound_exceeded" && issue.field == "elements"));
+    }
+    validation
+}
+
+#[allow(clippy::too_many_lines)]
+fn compose_intent_view_with_limit(
+    sources: &[IntentViewSource],
+    request: &IntentViewRequest,
+    max_elements: Option<usize>,
+) -> Result<EffectiveIntentView, IntentViewError> {
+    let validation = validate_sources(sources, max_elements.is_none());
     if !validation.is_valid() {
         return Err(IntentViewError::InvalidInput(validation));
     }
@@ -987,10 +1026,12 @@ pub fn compose_intent_view(
             tombstoned,
         });
     }
-    if elements.len() > MAX_V8_ELEMENTS {
+    if let Some(limit) = max_elements
+        && elements.len() > limit
+    {
         return Err(IntentViewError::TooManyElements {
             total: elements.len(),
-            limit: MAX_V8_ELEMENTS,
+            limit,
         });
     }
     elements.sort_by(|left, right| left.intent_element_id.cmp(&right.intent_element_id));
@@ -1683,6 +1724,12 @@ mod tests {
             &IntentViewRequest::default(),
         )
         .unwrap();
+        let unbounded = compose_intent_view_for_pin(
+            &[base.clone(), overlay.clone()],
+            &IntentViewRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(first, unbounded);
         let mut reversed_base = base;
         reversed_base.elements.reverse();
         let mut reversed_overlay = overlay;
@@ -1701,6 +1748,98 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["base", "overlay"]
         );
+    }
+
+    #[test]
+    fn pin_compositor_relaxes_only_the_collection_bound() {
+        let mut elements = (0..=MAX_V8_ELEMENTS)
+            .map(|index| {
+                element_with_id(
+                    &format!("intent:large:{index:04}"),
+                    "large",
+                    &format!("revision:large:{index:04}"),
+                    WorkingIntentLifecycle::Accepted,
+                )
+            })
+            .collect::<Vec<_>>();
+        elements[0].explicit_root = true;
+        let source = source("accepted", 0, elements, IntentViewSourceKind::Accepted);
+
+        let bounded =
+            compose_intent_view(std::slice::from_ref(&source), &IntentViewRequest::default())
+                .unwrap_err();
+        assert!(matches!(bounded, IntentViewError::InvalidInput(_)));
+
+        let mut invalid_source = source.clone();
+        invalid_source.elements[1].record_type = "invalid_record".into();
+        assert!(matches!(
+            compose_intent_view_for_pin(
+                std::slice::from_ref(&invalid_source),
+                &IntentViewRequest::default(),
+            ),
+            Err(IntentViewError::InvalidInput(_))
+        ));
+
+        let unbounded = compose_intent_view_for_pin(
+            std::slice::from_ref(&source),
+            &IntentViewRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(unbounded.elements.len(), MAX_V8_ELEMENTS + 1);
+        assert_eq!(unbounded.sources[0].elements.len(), MAX_V8_ELEMENTS + 1);
+        assert_eq!(unbounded.assembly.len(), MAX_V8_ELEMENTS + 1);
+    }
+
+    #[test]
+    fn pin_compositor_preserves_large_scoped_history_and_tombstones() {
+        let mut elements = (0..=MAX_V8_ELEMENTS)
+            .map(|index| {
+                element_with_id(
+                    &format!("intent:outside:{index:04}"),
+                    "outside",
+                    &format!("revision:outside:{index:04}"),
+                    WorkingIntentLifecycle::Accepted,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut previous = element_with_id(
+            "intent:scoped",
+            "previous",
+            "revision:scoped:1",
+            WorkingIntentLifecycle::Accepted,
+        );
+        previous.repo_relative_path = Some(id("src/selected/item.rs"));
+        previous.recorded_at = "2026-09-01T00:00:00Z".into();
+        let mut tombstone = previous.clone();
+        tombstone.revision_id = id("revision:scoped:2");
+        tombstone.recorded_at = "2026-09-02T00:00:00Z".into();
+        tombstone.lifecycle = WorkingIntentLifecycle::Retired;
+        tombstone.tombstone = true;
+        tombstone.content = serde_json::Value::Null;
+        elements.extend([previous, tombstone]);
+        let source = source("accepted", 0, elements, IntentViewSourceKind::Accepted);
+        let request = IntentViewRequest {
+            scope: Some(IntentScope {
+                path_patterns: vec![id("src/selected/*")],
+                ..IntentScope::default()
+            }),
+            include_history: true,
+            ..IntentViewRequest::default()
+        };
+
+        let view = compose_intent_view_for_pin(std::slice::from_ref(&source), &request).unwrap();
+        assert_eq!(view.sources[0].elements.len(), MAX_V8_ELEMENTS + 3);
+        assert!(view.elements.is_empty());
+        assert_eq!(view.history["intent:scoped"].len(), 2);
+        assert!(view.history["intent:scoped"][1].tombstone);
+        assert_eq!(view.assembly.len(), 1);
+        assert!(view.assembly[0].tombstoned);
+        assert_eq!(view.scope, request.scope);
+
+        let mut reversed = source;
+        reversed.elements.reverse();
+        let repeated = compose_intent_view_for_pin(&[reversed], &request).unwrap();
+        assert_eq!(view, repeated);
     }
 
     #[test]
