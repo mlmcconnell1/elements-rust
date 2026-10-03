@@ -379,6 +379,12 @@ fn validate_observed_state(observed: &V8ObservedState) -> Result<(), V8Resolutio
     Ok(())
 }
 
+/// A proof that one observed state passed the snapshot consistency check.
+/// The borrowed state keeps the proof bound to the input that was checked.
+pub struct ValidatedV8ObservedState<'state> {
+    observed: &'state V8ObservedState,
+}
+
 fn candidate(element: &ObservedElementRecord) -> V8CorrespondenceCandidate {
     V8CorrespondenceCandidate {
         element_id: element.id.clone(),
@@ -672,8 +678,56 @@ pub fn resolve_v8_correspondence(
     observed: &V8ObservedState,
     options: &V8ResolutionOptions,
 ) -> Result<V8CorrespondenceResult, V8ResolutionError> {
+    resolve_v8_correspondence_and_validate(view, planned, observed, options)
+        .map(|(result, _)| result)
+}
+
+/// Resolves the first item in a batch and returns proof that the shared
+/// observation passed validation. Selection is performed first to preserve
+/// the standalone resolver's error precedence.
+///
+/// # Errors
+/// Returns the same intent-selection or observed-state validation errors as
+/// [`resolve_v8_correspondence`].
+pub fn resolve_v8_correspondence_and_validate<'state>(
+    view: &EffectiveIntentView,
+    planned: &V8PlannedCorrespondence,
+    observed: &'state V8ObservedState,
+    options: &V8ResolutionOptions,
+) -> Result<(V8CorrespondenceResult, ValidatedV8ObservedState<'state>), V8ResolutionError> {
     let (intent, pinned) = select_intent(view, planned)?;
     validate_observed_state(observed)?;
+    let validated = ValidatedV8ObservedState { observed };
+    let result = resolve_selected_intent(planned, &validated, options, intent, pinned)?;
+    Ok((result, validated))
+}
+
+/// Resolves another item against an observation already validated for this
+/// batch. The proof carries the exact borrowed observation to prevent reuse
+/// with a different state.
+///
+/// # Errors
+/// Returns an intent-selection error when the requested intent version is
+/// unavailable or mismatched.
+pub fn resolve_v8_correspondence_with_validated_state(
+    view: &EffectiveIntentView,
+    planned: &V8PlannedCorrespondence,
+    validated: &ValidatedV8ObservedState<'_>,
+    options: &V8ResolutionOptions,
+) -> Result<V8CorrespondenceResult, V8ResolutionError> {
+    let (intent, pinned) = select_intent(view, planned)?;
+    resolve_selected_intent(planned, validated, options, intent, pinned)
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_selected_intent(
+    planned: &V8PlannedCorrespondence,
+    validated: &ValidatedV8ObservedState<'_>,
+    options: &V8ResolutionOptions,
+    intent: &V8IntentElement,
+    pinned: bool,
+) -> Result<V8CorrespondenceResult, V8ResolutionError> {
+    let observed = validated.observed;
     if planned
         .match_expectation
         .selector

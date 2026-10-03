@@ -20,6 +20,9 @@ use std::{
 
 use elements_core::{
     V8ObservedState, V8ResolutionOptions,
+    correspondence_v8::{
+        resolve_v8_correspondence_and_validate, resolve_v8_correspondence_with_validated_state,
+    },
     intent_view::{
         EffectiveIntentView, IntentStructureFinding, IntentStructureFindingKind, IntentViewRequest,
         IntentViewStructure, RootBindingConfidence, RootBindingEvidence, RootBindingEvidenceSource,
@@ -850,7 +853,7 @@ pub fn resolve_v8_correspondence_batch(
         .into());
     }
     let observation_witness = witness(observed);
-    let binding = continuation_binding(view, planned, observed, options, page.limit);
+    let binding = continuation_binding(view, planned, &observation_witness, options, page.limit);
     let offset = match &page.continuation {
         None => 0,
         Some(token) => decode_continuation(token, &binding)?,
@@ -859,13 +862,24 @@ pub fn resolve_v8_correspondence_batch(
         return Err(V8BatchError::StaleContinuation.into());
     }
     let mut all = Vec::with_capacity(planned.len());
+    let mut validated_observation = None;
     for correspondence in planned {
         let validation = elements_schema::validate_v8_planned_correspondence(correspondence);
         if !validation.is_valid() {
             return Err(V8BatchError::Invalid(validation.issues[0].to_string()).into());
         }
-        let result = resolve_v8_correspondence(view, correspondence, observed, options)
-            .map_err(|error| MachineError::from(elements_core::DomainError::from(error)))?;
+        let result = if let Some(validated) = &validated_observation {
+            resolve_v8_correspondence_with_validated_state(view, correspondence, validated, options)
+        } else {
+            match resolve_v8_correspondence_and_validate(view, correspondence, observed, options) {
+                Ok((result, validated)) => {
+                    validated_observation = Some(validated);
+                    Ok(result)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        .map_err(|error| MachineError::from(elements_core::DomainError::from(error)))?;
         all.push(result);
     }
     let mut by_finding = BTreeMap::new();
@@ -1205,13 +1219,13 @@ struct ContinuationBinding<'a> {
 fn continuation_binding(
     view: &EffectiveIntentView,
     planned: &[V8PlannedCorrespondence],
-    observed: &V8ObservedState,
+    observation_witness: &ContentWitness,
     options: &V8ResolutionOptions,
     limit: usize,
 ) -> String {
     witness(&ContinuationBinding {
         view: &view.view_witness,
-        observation: witness(observed).to_string(),
+        observation: observation_witness.to_string(),
         planned: witness(&planned).to_string(),
         policy: witness(options).to_string(),
         limit,
@@ -1957,6 +1971,15 @@ mod tests {
         assert_eq!(first.counts.total, 2);
         assert_eq!(first.counts.by_finding["matched"], 2);
         assert_eq!(first.returned, 1);
+        let expected_binding = super::witness(&ContinuationBinding {
+            view: &view.view_witness,
+            observation: super::witness(&observed).to_string(),
+            planned: super::witness(&planned).to_string(),
+            policy: super::witness(&V8ResolutionOptions::default()).to_string(),
+            limit: 1,
+        });
+        let expected_token = format!("v8:{expected_binding}:1");
+        assert_eq!(first.continuation.as_deref(), Some(expected_token.as_str()));
         let token = first.continuation.clone().unwrap();
         let second = resolve_v8_correspondence_batch(
             &view,
@@ -1983,6 +2006,70 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(stale.kind, ErrorKind::StaleState);
+    }
+
+    #[test]
+    fn batches_match_individual_resolution_and_preserve_validation_behavior() {
+        let selected = view();
+        let planned = vec![planned(), planned()];
+        let observed = observed();
+        let batch = resolve_v8_correspondence_batch(
+            &selected,
+            &planned,
+            &observed,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+        )
+        .unwrap();
+        let individual = planned
+            .iter()
+            .map(|correspondence| {
+                resolve_v8_correspondence(
+                    &selected,
+                    correspondence,
+                    &observed,
+                    &V8ResolutionOptions::default(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(batch.results, individual);
+
+        let mut mixed_snapshot = observed.clone();
+        let mut other_snapshot = mixed_snapshot.elements[0].clone();
+        other_snapshot.snapshot.snapshot_id = V6Identity::new("snapshot:other").unwrap();
+        mixed_snapshot.elements.push(other_snapshot);
+        let error = resolve_v8_correspondence_batch(
+            &selected,
+            &planned,
+            &mixed_snapshot,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+
+        let mut unavailable = planned[0].clone();
+        unavailable.intent_element_id = V6Identity::new("intent:missing").unwrap();
+        let error = resolve_v8_correspondence_batch(
+            &selected,
+            &[unavailable],
+            &mixed_snapshot,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+
+        let empty = resolve_v8_correspondence_batch(
+            &selected,
+            &[],
+            &mixed_snapshot,
+            &V8ResolutionOptions::default(),
+            &V8BatchPageRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(empty.counts.total, 0);
     }
 
     #[test]

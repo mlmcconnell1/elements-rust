@@ -1464,10 +1464,16 @@ impl ChunkedIntentStore {
         } else {
             &[]
         };
+        let loaded_entries = self.load_selected_entries(selected_page.iter())?;
+        let mut loaded_entries = loaded_entries.into_iter();
         let mut elements = Vec::with_capacity(selected_page.len());
         let mut assembly = Vec::with_capacity(selected_page.len());
         for value in selected_page {
-            elements.push(self.read_entry(&value.source.manifest, &value.entry)?);
+            elements.push(
+                loaded_entries
+                    .next()
+                    .ok_or_else(|| internal("selected intent page entry was not materialized"))?,
+            );
             let mut replaced = selected
                 .replaced
                 .get(value.entry.stable_id.as_str())
@@ -1694,11 +1700,22 @@ impl ChunkedIntentStore {
         let mut page_roots = Vec::new();
         let mut children = Vec::new();
         let mut history_items = Vec::new();
+        let selected_entries = values
+            .iter()
+            .filter_map(|value| match value {
+                ProjectionEntry::Root(_) => None,
+                ProjectionEntry::Element(selected) => Some(selected),
+            })
+            .collect::<Vec<_>>();
+        let loaded_entries = self.load_selected_entries(selected_entries.iter().copied())?;
+        let mut loaded_entries = loaded_entries.into_iter();
         for value in values {
             match value {
                 ProjectionEntry::Root(root) => page_roots.push(root),
-                ProjectionEntry::Element(selected) => {
-                    let element = self.read_entry(&selected.source.manifest, &selected.entry)?;
+                ProjectionEntry::Element(_selected) => {
+                    let element = loaded_entries.next().ok_or_else(|| {
+                        internal("selected intent projection entry was not materialized")
+                    })?;
                     if projection
                         == crate::working_intent_workflow::WorkingIntentViewProjection::History
                     {
@@ -1931,14 +1948,22 @@ impl ChunkedIntentStore {
         decode_element(&item.value)
     }
 
-    #[allow(clippy::map_entry)]
     pub(crate) fn load_entries(
         &self,
         manifest: &SnapshotManifest,
         entries: &[IntentIndexEntry],
     ) -> Result<Vec<V8IntentElement>, MachineError> {
+        self.load_entry_refs(manifest, entries.iter())
+    }
+
+    #[allow(clippy::map_entry)]
+    fn load_entry_refs<'entry>(
+        &self,
+        manifest: &SnapshotManifest,
+        entries: impl Iterator<Item = &'entry IntentIndexEntry> + Clone,
+    ) -> Result<Vec<V8IntentElement>, MachineError> {
         let mut by_chunk = BTreeMap::<u64, ContentChunk>::new();
-        for entry in entries {
+        for entry in entries.clone() {
             if !by_chunk.contains_key(&entry.chunk_ordinal) {
                 let reference = manifest
                     .chunks
@@ -1952,7 +1977,6 @@ impl ChunkedIntentStore {
             }
         }
         entries
-            .iter()
             .map(|entry| {
                 by_chunk
                     .get(&entry.chunk_ordinal)
@@ -1963,6 +1987,41 @@ impl ChunkedIntentStore {
                     })
                     .ok_or_else(|| invalid("intent index references a missing chunk item"))
                     .and_then(|item| decode_element(&item.value))
+            })
+            .collect()
+    }
+
+    fn load_selected_entries<'entry>(
+        &self,
+        selected: impl IntoIterator<Item = &'entry SelectedEntry>,
+    ) -> Result<Vec<V8IntentElement>, MachineError> {
+        let selected = selected.into_iter().collect::<Vec<_>>();
+        let mut groups = Vec::<(&IndexedIntentSource, Vec<(usize, &IntentIndexEntry)>)>::new();
+        for (position, value) in selected.iter().enumerate() {
+            let group_index = groups
+                .iter()
+                .position(|(source, _)| *source == &value.source)
+                .unwrap_or_else(|| {
+                    groups.push((&value.source, Vec::new()));
+                    groups.len() - 1
+                });
+            groups[group_index].1.push((position, &value.entry));
+        }
+
+        let mut loaded = std::iter::repeat_with(|| None)
+            .take(selected.len())
+            .collect::<Vec<Option<V8IntentElement>>>();
+        for (source, entries) in groups {
+            let index_entries = entries.iter().map(|(_, entry)| *entry).collect::<Vec<_>>();
+            let values = self.load_entry_refs(&source.manifest, index_entries.iter().copied())?;
+            for ((position, _), value) in entries.into_iter().zip(values) {
+                loaded[position] = Some(value);
+            }
+        }
+        loaded
+            .into_iter()
+            .map(|value| {
+                value.ok_or_else(|| internal("selected intent entry was not materialized"))
             })
             .collect()
     }
@@ -3603,6 +3662,174 @@ mod tests {
         assert_eq!(page.elements.len(), 2);
         assert_eq!(page.elements[0].intent_element_id, id("intent:2"));
         assert_eq!(page.next_offset, Some(4));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn projection_pages_keep_order_across_sources_and_chunk_boundaries() {
+        let root = tempdir().unwrap();
+        let store = ChunkedIntentStore::open(root.path()).unwrap();
+        let parent_id = id("intent:parent");
+        let mut first_child = element(
+            "intent:child-a",
+            "revision:a",
+            WorkingIntentLifecycle::Accepted,
+        );
+        first_child.parent_id = Some(parent_id.clone());
+        let mut old_shared = element(
+            "intent:shared",
+            "revision:old",
+            WorkingIntentLifecycle::Superseded,
+        );
+        old_shared.recorded_at = "1".into();
+        let mut first_draft = draft(
+            vec![
+                element(
+                    "intent:parent",
+                    "revision:parent-a",
+                    WorkingIntentLifecycle::Accepted,
+                ),
+                first_child,
+                old_shared,
+            ],
+            SnapshotQuotas {
+                max_chunk_items: 1,
+                ..SnapshotQuotas::default()
+            },
+        );
+        first_draft.source.source_id = id("source:accepted");
+        first_draft.source.kind = IntentViewSourceKind::Accepted;
+        first_draft.source.precedence = 0;
+        first_draft.source.lifecycle = Some(WorkingIntentLifecycle::Accepted);
+        first_draft.manifest_id = id("manifest:accepted");
+        first_draft.snapshot_id = id("snapshot:accepted");
+        let first = store.publish_source(&first_draft, None).unwrap();
+
+        let mut second_child = element(
+            "intent:child-b",
+            "revision:b",
+            WorkingIntentLifecycle::Working,
+        );
+        second_child.parent_id = Some(parent_id.clone());
+        let mut current_shared = element(
+            "intent:shared",
+            "revision:c",
+            WorkingIntentLifecycle::Working,
+        );
+        current_shared.recorded_at = "2".into();
+        let mut second_draft = draft(
+            vec![
+                element(
+                    "intent:parent",
+                    "revision:parent-b",
+                    WorkingIntentLifecycle::Working,
+                ),
+                second_child,
+                current_shared,
+            ],
+            SnapshotQuotas {
+                max_chunk_items: 1,
+                ..SnapshotQuotas::default()
+            },
+        );
+        second_draft.manifest_id = id("manifest:working");
+        second_draft.snapshot_id = id("snapshot:working");
+        let second = store
+            .publish_source(&second_draft, Some(&first.root_witness))
+            .unwrap();
+        let sources = [
+            store.source(&first.manifest_id).unwrap(),
+            store.source(&second.manifest_id).unwrap(),
+        ];
+
+        let children = store
+            .compose_projection_page(
+                &sources,
+                &IntentViewRequest::default(),
+                crate::working_intent_workflow::WorkingIntentViewProjection::Children,
+                Some(&parent_id),
+                None,
+                IntentPageRequest {
+                    offset: 0,
+                    limit: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(children.children[0].intent_element_id, id("intent:child-a"));
+        assert_eq!(children.next_offset, Some(1));
+        let next_children = store
+            .compose_projection_page(
+                &sources,
+                &IntentViewRequest::default(),
+                crate::working_intent_workflow::WorkingIntentViewProjection::Children,
+                Some(&parent_id),
+                None,
+                IntentPageRequest {
+                    offset: 1,
+                    limit: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            next_children.children[0].intent_element_id,
+            id("intent:child-b")
+        );
+
+        let history = store
+            .compose_projection_page(
+                &sources,
+                &IntentViewRequest {
+                    include_history: true,
+                    ..IntentViewRequest::default()
+                },
+                crate::working_intent_workflow::WorkingIntentViewProjection::History,
+                None,
+                Some(&id("intent:shared")),
+                IntentPageRequest {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(history.history_items.len(), 2);
+        assert_eq!(history.history_items[0].revision_id, id("revision:old"));
+        assert_eq!(history.history_items[1].revision_id, id("revision:c"));
+
+        let child_entry = store
+            .lookup_identity(&sources[1].manifest, &id("intent:child-b"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let child_chunk = sources[1]
+            .manifest
+            .chunks
+            .iter()
+            .find(|chunk| chunk.ordinal == child_entry.chunk_ordinal)
+            .unwrap();
+        let corrupt_path = root.path().join("intent/chunks").join(format!(
+            "{}.json",
+            child_chunk
+                .content_witness
+                .as_str()
+                .trim_start_matches("sha256:")
+        ));
+        std::fs::write(corrupt_path, b"{}").unwrap();
+        assert!(
+            store
+                .compose_projection_page(
+                    &sources,
+                    &IntentViewRequest::default(),
+                    crate::working_intent_workflow::WorkingIntentViewProjection::Children,
+                    Some(&parent_id),
+                    None,
+                    IntentPageRequest {
+                        offset: 1,
+                        limit: 1,
+                    },
+                )
+                .is_err()
+        );
     }
 
     #[test]
