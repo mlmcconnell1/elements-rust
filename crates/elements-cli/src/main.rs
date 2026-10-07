@@ -793,7 +793,7 @@ struct PrimaryInitCli {
 
 #[derive(Clone, Debug, Subcommand)]
 enum PrimaryCommand {
-    /// Safely bootstrap the minimum canonical Elements project storage.
+    /// Safely bootstrap canonical Elements storage and a local runtime ignore policy.
     Init(PrimaryInitCli),
     /// Discover the registry-derived Elements operation and contract surface.
     ///

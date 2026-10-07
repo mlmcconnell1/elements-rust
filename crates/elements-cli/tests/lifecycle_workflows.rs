@@ -120,11 +120,11 @@ impl Scenario {
     fn bootstrap(&self) {
         let first = self.json(["init", "--project-id", PROJECT_ID].map(OsStr::new));
         assert_eq!(first["status"], "initialized");
-        assert_eq!(first["artifacts"].as_array().unwrap().len(), 3);
-        let before = canonical_bootstrap_bytes(self.root());
+        assert_eq!(first["artifacts"].as_array().unwrap().len(), 4);
+        let before = bootstrap_artifact_bytes(self.root());
         let retry = self.json(["init", "--project-id", PROJECT_ID].map(OsStr::new));
         assert_eq!(retry["status"], "already_initialized");
-        assert_eq!(canonical_bootstrap_bytes(self.root()), before);
+        assert_eq!(bootstrap_artifact_bytes(self.root()), before);
     }
 
     fn scaffold(&self) {
@@ -174,11 +174,12 @@ fn guide_fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn canonical_bootstrap_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
+fn bootstrap_artifact_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
     [
         "elements.project.json",
         "elements.v6.jsonl",
         "elements.changes.jsonl",
+        ".gitignore",
     ]
     .into_iter()
     .map(|name| {

@@ -1,4 +1,4 @@
-//! Safe, explicit bootstrap of canonical Elements project storage.
+//! Safe, explicit bootstrap of canonical Elements project storage and local policy.
 
 use std::{
     fs::{self, OpenOptions},
@@ -21,10 +21,14 @@ const ELEMENTS_DIRECTORY: &str = ".elements";
 const PROJECT_METADATA_FILE: &str = "elements.project.json";
 const V6_RECORDS_FILE: &str = "elements.v6.jsonl";
 const CHANGE_LEDGER_FILE: &str = "elements.changes.jsonl";
+const CANONICAL_ARTIFACT_COUNT: usize = 3;
+const LOCAL_GITIGNORE_ARTIFACT_INDEX: usize = CANONICAL_ARTIFACT_COUNT;
+const LOCAL_GITIGNORE_FILE: &str = ".gitignore";
+const LOCAL_GITIGNORE: &[u8] = b"# Elements local runtime data. Keep authored architecture and history trackable.\n/elements.structural.sqlite3\n/elements.structural.sqlite3-journal\n/elements.structural.sqlite3-wal\n/elements.structural.sqlite3-shm\n/snapshots/\n/*.lock\n";
 
 static GENERATED_ID_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Whether bootstrap created the canonical project or found an exact prior result.
+/// Whether bootstrap created the canonical project or found an existing one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InitStatus {
@@ -32,7 +36,7 @@ pub enum InitStatus {
     AlreadyInitialized,
 }
 
-/// One canonical artifact established by bootstrap.
+/// One artifact established by bootstrap.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct InitializedArtifact {
     pub artifact_id: &'static str,
@@ -78,7 +82,8 @@ pub fn generate_project_id() -> Result<ProjectId, MachineError> {
         .map_err(|error| internal(format!("construct generated project ID: {error}")))
 }
 
-/// Creates the minimum canonical project authority and history artifacts.
+/// Creates the minimum canonical project authority and history artifacts, plus
+/// a local Git policy for rebuildable runtime data.
 ///
 /// The repository root must already exist. Bootstrap never runs any other
 /// Elements workflow and never derives identity from the repository.
@@ -106,6 +111,7 @@ enum WriteBoundary {
     ProjectMetadataWritten,
     V6RecordsWritten,
     ChangeLedgerWritten,
+    LocalGitignoreWritten,
     StagingDirectorySynced,
     CanonicalDirectoryPublished,
     RepositoryDirectorySynced,
@@ -129,13 +135,12 @@ fn initialize_with_observer(
                     "canonical .elements target must be a real directory",
                 ));
             }
-            validate_complete_directory(&canonical, &expected)?;
-            return Ok(response(
-                InitStatus::AlreadyInitialized,
+            return existing_project_response(
+                &canonical,
                 project_id,
                 generated_project_id,
-                &expected,
-            ));
+                expected,
+            );
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -191,6 +196,12 @@ fn initialize_with_observer(
         WriteBoundary::ChangeLedgerWritten,
         &mut observe,
     )?;
+    ensure_artifact(
+        &staging,
+        &expected[LOCAL_GITIGNORE_ARTIFACT_INDEX],
+        WriteBoundary::LocalGitignoreWritten,
+        &mut observe,
+    )?;
     validate_complete_directory(&staging, &expected)?;
 
     crate::sync_directory(&staging)
@@ -208,6 +219,25 @@ fn initialize_with_observer(
     validate_complete_directory(&canonical, &expected)?;
     Ok(response(
         InitStatus::Initialized,
+        project_id,
+        generated_project_id,
+        &expected,
+    ))
+}
+
+fn existing_project_response(
+    canonical: &Path,
+    project_id: ProjectId,
+    generated_project_id: bool,
+    mut expected: Vec<ExpectedArtifact>,
+) -> Result<InitResponse, MachineError> {
+    validate_complete_directory(canonical, &expected[..CANONICAL_ARTIFACT_COUNT])?;
+    ensure_local_gitignore(canonical)?;
+    let ignore_path = canonical.join(LOCAL_GITIGNORE_FILE);
+    expected[LOCAL_GITIGNORE_ARTIFACT_INDEX].bytes = fs::read(&ignore_path)
+        .map_err(|error| io_error("read local Elements ignore policy", &ignore_path, &error))?;
+    Ok(response(
+        InitStatus::AlreadyInitialized,
         project_id,
         generated_project_id,
         &expected,
@@ -245,7 +275,54 @@ fn expected_artifacts(project_id: &ProjectId) -> Result<Vec<ExpectedArtifact>, M
             file_name: CHANGE_LEDGER_FILE,
             bytes: Vec::new(),
         },
+        ExpectedArtifact {
+            artifact_id: "local_gitignore",
+            relative_path: ".elements/.gitignore",
+            file_name: LOCAL_GITIGNORE_FILE,
+            bytes: LOCAL_GITIGNORE.to_vec(),
+        },
     ])
+}
+
+fn ensure_local_gitignore(directory: &Path) -> Result<(), MachineError> {
+    let path = directory.join(LOCAL_GITIGNORE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            validate_regular_file(&path, &metadata)?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                        io_error("inspect local Elements ignore policy", &path, &error)
+                    })?;
+                    validate_regular_file(&path, &metadata)?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    return Err(io_error(
+                        "create local Elements ignore policy",
+                        &path,
+                        &error,
+                    ));
+                }
+            };
+            file.write_all(LOCAL_GITIGNORE)
+                .map_err(|error| io_error("write local Elements ignore policy", &path, &error))?;
+            file.sync_all()
+                .map_err(|error| io_error("sync local Elements ignore policy", &path, &error))?;
+            crate::sync_directory(directory)
+                .map_err(|error| io_error("sync local Elements directory", directory, &error))?;
+            Ok(())
+        }
+        Err(error) => Err(io_error(
+            "inspect local Elements ignore policy",
+            &path,
+            &error,
+        )),
+    }
 }
 
 fn ensure_artifact(
@@ -482,7 +559,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let first = initialize(root.path(), project_id("project:test"), false).unwrap();
         assert_eq!(first.status, InitStatus::Initialized);
-        assert_eq!(first.artifacts.len(), 3);
+        assert_eq!(first.artifacts.len(), 4);
         assert_eq!(
             fs::read_to_string(root.path().join(".elements/elements.project.json")).unwrap(),
             "{\"schema_version\":\"elements.project/1.0\",\"provider\":\"elements\",\"project_id\":\"project:test\"}\n"
@@ -494,6 +571,10 @@ mod tests {
         assert_eq!(
             fs::read(root.path().join(".elements/elements.changes.jsonl")).unwrap(),
             b""
+        );
+        assert_eq!(
+            fs::read(root.path().join(".elements/.gitignore")).unwrap(),
+            LOCAL_GITIGNORE
         );
 
         let second = initialize(root.path(), project_id("project:test"), false).unwrap();
@@ -548,6 +629,7 @@ mod tests {
             WriteBoundary::ProjectMetadataWritten,
             WriteBoundary::V6RecordsWritten,
             WriteBoundary::ChangeLedgerWritten,
+            WriteBoundary::LocalGitignoreWritten,
             WriteBoundary::StagingDirectorySynced,
             WriteBoundary::CanonicalDirectoryPublished,
             WriteBoundary::RepositoryDirectorySynced,
@@ -596,12 +678,82 @@ mod tests {
         fs::create_dir(&staging).unwrap();
         let metadata_prefix = &expected[0].bytes[..expected[0].bytes.len() / 2];
         fs::write(staging.join(PROJECT_METADATA_FILE), metadata_prefix).unwrap();
+        let ignore_prefix = &expected[LOCAL_GITIGNORE_ARTIFACT_INDEX].bytes
+            [..expected[LOCAL_GITIGNORE_ARTIFACT_INDEX].bytes.len() / 2];
+        fs::write(staging.join(LOCAL_GITIGNORE_FILE), ignore_prefix).unwrap();
 
         initialize(root.path(), project_id, false).unwrap();
         assert_eq!(
             fs::read(root.path().join(".elements/elements.project.json")).unwrap(),
             expected[0].bytes
         );
+        assert_eq!(
+            fs::read(root.path().join(".elements/.gitignore")).unwrap(),
+            expected[LOCAL_GITIGNORE_ARTIFACT_INDEX].bytes
+        );
+    }
+
+    #[test]
+    fn existing_initialization_receives_missing_ignore_and_preserves_custom_policy() {
+        let missing = tempfile::tempdir().unwrap();
+        create_canonical_project(missing.path());
+        fs::write(missing.path().join(".gitignore"), "root policy\n").unwrap();
+        let response = initialize(missing.path(), project_id("project:test"), false).unwrap();
+        assert_eq!(response.status, InitStatus::AlreadyInitialized);
+        assert_eq!(
+            fs::read(missing.path().join(".elements/.gitignore")).unwrap(),
+            LOCAL_GITIGNORE
+        );
+        assert_eq!(
+            fs::read(missing.path().join(".gitignore")).unwrap(),
+            b"root policy\n"
+        );
+
+        let customized = tempfile::tempdir().unwrap();
+        create_canonical_project(customized.path());
+        let contents = b"# project-specific ignore policy\n/custom-cache/\n";
+        fs::write(customized.path().join(".elements/.gitignore"), contents).unwrap();
+        initialize(customized.path(), project_id("project:test"), false).unwrap();
+        assert_eq!(
+            fs::read(customized.path().join(".elements/.gitignore")).unwrap(),
+            contents
+        );
+
+        for contents in [
+            b"".as_slice(),
+            &LOCAL_GITIGNORE[..LOCAL_GITIGNORE.len() / 2],
+        ] {
+            let customized = tempfile::tempdir().unwrap();
+            create_canonical_project(customized.path());
+            let ignore_path = customized.path().join(".elements/.gitignore");
+            fs::write(&ignore_path, contents).unwrap();
+            let response =
+                initialize(customized.path(), project_id("project:test"), false).unwrap();
+            assert_eq!(fs::read(&ignore_path).unwrap(), contents);
+            let artifact = response
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.artifact_id == "local_gitignore")
+                .unwrap();
+            assert_eq!(artifact.content_witness, witness(contents));
+        }
+    }
+
+    #[test]
+    fn existing_ignore_symlink_conflicts_without_modifying_target() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            create_canonical_project(root.path());
+            let target = outside.path().join("user-file");
+            fs::write(&target, b"preserve\n").unwrap();
+            symlink(&target, root.path().join(".elements/.gitignore")).unwrap();
+            assert!(initialize(root.path(), project_id("project:test"), false).is_err());
+            assert_eq!(fs::read(target).unwrap(), b"preserve\n");
+        }
     }
 
     #[test]
@@ -617,7 +769,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let response = initialize(root.path(), project_id("project:test"), false).unwrap();
         let manifest = crate::storage_roles::storage_manifest();
-        for initialized in response.artifacts {
+        for initialized in response
+            .artifacts
+            .iter()
+            .filter(|item| item.artifact_id != "local_gitignore")
+        {
             let descriptor = manifest
                 .artifacts
                 .iter()
@@ -627,6 +783,28 @@ mod tests {
             assert!(!descriptor.compatibility_only);
             assert_eq!(descriptor.path, initialized.path);
         }
+        let policy = manifest
+            .local_policies
+            .iter()
+            .find(|item| item.artifact_id == "local_gitignore")
+            .unwrap();
+        let initialized = response
+            .artifacts
+            .iter()
+            .find(|item| item.artifact_id == "local_gitignore")
+            .unwrap();
+        assert_eq!(policy.path, initialized.path);
+    }
+
+    fn create_canonical_project(root: &Path) {
+        fs::create_dir(root.join(ELEMENTS_DIRECTORY)).unwrap();
+        fs::write(
+            root.join(ELEMENTS_DIRECTORY).join(PROJECT_METADATA_FILE),
+            b"{\"schema_version\":\"elements.project/1.0\",\"provider\":\"elements\",\"project_id\":\"project:test\"}\n",
+        )
+        .unwrap();
+        fs::write(root.join(ELEMENTS_DIRECTORY).join(V6_RECORDS_FILE), b"").unwrap();
+        fs::write(root.join(ELEMENTS_DIRECTORY).join(CHANGE_LEDGER_FILE), b"").unwrap();
     }
 
     #[test]

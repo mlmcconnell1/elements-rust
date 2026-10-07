@@ -329,8 +329,17 @@ revision.
 
 ## Bootstrap and the strict assertion fixtures
 
-Bootstrap is explicit and creates only canonical project metadata, an empty
-native architecture stream, and an empty change ledger:
+Bootstrap is explicit and creates canonical project metadata, an empty native
+architecture stream, an empty change ledger, and `.elements/.gitignore`. The
+ignore policy covers the rebuildable structural SQLite cache and sidecars,
+snapshot storage, and local coordination locks. It leaves project identity,
+architecture records, persistent identity, and change history trackable. An
+existing `.elements/.gitignore` is preserved, as is the repository-root
+`.gitignore`. During first-time bootstrap, an interrupted ignore-file write is
+resumed from private staging. When adding the file to an already initialized
+project, an existing regular file is preserved on retry, including a partial
+file left by an interrupted write, so user policy is never guessed at or
+rewritten:
 
 ```bash
 elr init --project-id project:my-project

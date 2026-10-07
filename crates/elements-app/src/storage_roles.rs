@@ -2,7 +2,9 @@
 //!
 //! The manifest assigns every retained artifact to exactly one authority role.
 //! Compatibility artifacts remain readable and witnessed, but are never
-//! advertised as canonical workflow inputs.
+//! advertised as canonical workflow inputs. Repository policy files are listed
+//! separately because they govern Git behavior without carrying architecture
+//! authority.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,11 +29,11 @@ use sha2::{Digest, Sha256};
 use crate::{ErrorKind, MachineError};
 
 /// Stable manifest contract used by repository audits and provider discovery.
-pub const STORAGE_MANIFEST_SCHEMA_VERSION: &str = "elements.storage_manifest/1.0";
+pub const STORAGE_MANIFEST_SCHEMA_VERSION: &str = "elements.storage_manifest/1.1";
 /// Stable audit response contract.
 pub const STORAGE_AUDIT_SCHEMA_VERSION: &str = "elements.storage_audit/1.0";
 
-/// The four non-overlapping Elements storage authority roles.
+/// The five non-overlapping Elements storage authority roles.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageRole {
@@ -74,12 +76,21 @@ pub struct StorageArtifactDescriptor {
     pub purpose: &'static str,
 }
 
-/// Complete four-role storage manifest.
+/// Complete authority manifest with local policy artifacts listed separately.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct StorageManifest {
     pub schema_version: &'static str,
     pub roles: Vec<StorageRole>,
     pub artifacts: Vec<StorageArtifactDescriptor>,
+    pub local_policies: Vec<LocalStoragePolicyDescriptor>,
+}
+
+/// A local repository policy file that has no architecture authority role.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LocalStoragePolicyDescriptor {
+    pub artifact_id: &'static str,
+    pub path: &'static str,
+    pub purpose: &'static str,
 }
 
 /// Canonical storage metadata suitable for additive provider discovery.
@@ -464,6 +475,11 @@ pub fn storage_manifest() -> StorageManifest {
         schema_version: STORAGE_MANIFEST_SCHEMA_VERSION,
         roles: all_roles(),
         artifacts,
+        local_policies: vec![LocalStoragePolicyDescriptor {
+            artifact_id: "local_gitignore",
+            path: ".elements/.gitignore",
+            purpose: "ignore rebuildable local runtime data without classifying policy as architecture authority",
+        }],
     }
 }
 
@@ -630,6 +646,13 @@ fn validate_manifest(manifest: &StorageManifest) -> Result<(), MachineError> {
         if artifact.canonical && artifact.compatibility_only {
             return Err(invalid(
                 "storage artifact cannot be canonical and compatibility-only",
+            ));
+        }
+    }
+    for policy in &manifest.local_policies {
+        if !paths.insert(policy.path) || !ids.insert(policy.artifact_id) {
+            return Err(invalid(
+                "local policy artifact must remain distinct from architecture storage",
             ));
         }
     }
@@ -1146,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_assigns_every_artifact_exactly_one_of_four_roles() {
+    fn manifest_assigns_every_artifact_exactly_one_of_five_authority_roles() {
         let manifest = storage_manifest();
         assert_eq!(manifest.roles, all_roles());
         assert_eq!(
@@ -1162,6 +1185,15 @@ mod tests {
             !(artifact.canonical && artifact.compatibility_only)
                 && manifest.roles.contains(&artifact.role)
         }));
+        assert_eq!(manifest.local_policies.len(), 1);
+        assert_eq!(manifest.local_policies[0].artifact_id, "local_gitignore");
+        assert_eq!(manifest.local_policies[0].path, ".elements/.gitignore");
+        assert!(
+            !manifest
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.path == ".elements/.gitignore")
+        );
         let discovery = storage_discovery_metadata();
         assert_eq!(discovery.roles, all_roles());
         assert!(

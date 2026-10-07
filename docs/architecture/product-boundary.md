@@ -251,14 +251,18 @@ No command may present the v5 and v6 evaluators as competing current answers.
 
 ## Current storage inventory
 
-The canonical storage manifest (`elements.storage_manifest/1.0`) assigns every
-retained artifact exactly one of four authority roles. Provider discovery may
+The canonical storage manifest (`elements.storage_manifest/1.1`) assigns every
+retained artifact exactly one of five authority roles. Provider discovery may
 publish the canonical paths from this manifest; it must not publish
-compatibility lineages as normal workflow inputs.
+compatibility lineages as normal workflow inputs. Local repository policy
+artifacts such as `.elements/.gitignore` are listed separately in
+`local_policies`; they control local Git behavior and carry no architecture
+authority.
 
 | Canonical role | Authority and mutation rule |
 | --- | --- |
 | authored/retained architecture | Stable project identity and reviewed native v6 architecture. Authored annotations and layer constraints remain exact separate inputs until semantic and provenance migration is lossless. |
+| working operational intent | Mutable working intent for live views; it is never accepted as architecture authority. |
 | persistent structural identity | Registry IDs, current locators, fingerprints, and rename/move aliases. This role is persistent and cannot be regenerated from one observed snapshot. |
 | regenerable observed facts | Deterministic scaffold and replacement observed-fact projections. Only explicit refresh writes this role. |
 | append-only history | Element changes/amendments, local architecture plans/decisions/receipts, and migration links. Later results append; they do not rewrite prior evidence. |
@@ -267,7 +271,7 @@ The read-only `storage_roles::audit_storage` service witnesses every present
 artifact, validates canonical formats, reports annotations that must remain
 separate, checks registry alias continuity, and distinguishes canonical
 readiness from compatibility archival readiness. Archival remains blocked
-until all named consumers provide exact evidence for the same four-role
+until all named consumers provide exact evidence for the same five-role
 manifest. The audit never moves, deletes, rewrites, or regenerates an artifact.
 
 | Artifact at baseline | Current purpose | Classification and target role | Child |

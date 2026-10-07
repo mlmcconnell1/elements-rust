@@ -31,10 +31,10 @@ fn explicit_init_is_minimal_idempotent_and_enables_discovery_and_scaffold() {
     assert_eq!(response["status"], "initialized");
     assert_eq!(response["project_id"], "project:demo");
     assert_eq!(response["generated_project_id"], false);
-    assert_eq!(response["artifacts"].as_array().unwrap().len(), 3);
+    assert_eq!(response["artifacts"].as_array().unwrap().len(), 4);
     assert_eq!(
         fs::read_dir(root.path().join(".elements")).unwrap().count(),
-        3
+        4
     );
 
     let second = run(root.path(), &["init", "--project-id", "project:demo"]);
@@ -67,6 +67,88 @@ fn explicit_init_is_minimal_idempotent_and_enables_discovery_and_scaffold() {
         root.path()
             .join(".elements/elements.registry.jsonl")
             .is_file()
+    );
+}
+
+#[test]
+fn init_ignore_policy_hides_runtime_data_and_keeps_architecture_trackable() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join(".gitignore"), "root-only\n").unwrap();
+    let git_init = Command::new("git")
+        .current_dir(root.path())
+        .args(["init", "-q"])
+        .status()
+        .expect("run git init");
+    assert!(git_init.success());
+
+    let initialized = run(root.path(), &["init", "--project-id", "project:demo"]);
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    assert_eq!(
+        fs::read(root.path().join(".gitignore")).unwrap(),
+        b"root-only\n"
+    );
+
+    let elements = root.path().join(".elements");
+    for path in [
+        "elements.structural.sqlite3",
+        "elements.structural.sqlite3-journal",
+        "elements.structural.sqlite3-wal",
+        "elements.structural.sqlite3-shm",
+        "elements.working-intent.jsonl.lock",
+    ] {
+        fs::write(elements.join(path), b"local runtime\n").unwrap();
+        assert_git_ignored(root.path(), &format!(".elements/{path}"));
+    }
+    fs::create_dir_all(elements.join("snapshots/chunks")).unwrap();
+    fs::write(elements.join("snapshots/chunks/data"), b"snapshot\n").unwrap();
+    assert_git_ignored(root.path(), ".elements/snapshots/chunks/data");
+
+    for path in [
+        "elements.registry.jsonl",
+        "elements.scaffold.jsonl",
+        "elements.observations.jsonl",
+        "elements.working-intent.jsonl",
+    ] {
+        fs::write(elements.join(path), b"canonical or persistent data\n").unwrap();
+    }
+
+    for path in [
+        ".elements/elements.project.json",
+        ".elements/elements.v6.jsonl",
+        ".elements/elements.changes.jsonl",
+        ".elements/elements.registry.jsonl",
+        ".elements/elements.scaffold.jsonl",
+        ".elements/elements.observations.jsonl",
+        ".elements/elements.working-intent.jsonl",
+        ".elements/.gitignore",
+    ] {
+        assert_git_trackable(root.path(), path);
+    }
+}
+
+fn assert_git_ignored(root: &std::path::Path, path: &str) {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["check-ignore", "-q", "--", path])
+        .status()
+        .expect("run git check-ignore");
+    assert!(output.success(), "expected {path} to be ignored");
+}
+
+fn assert_git_trackable(root: &std::path::Path, path: &str) {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["check-ignore", "-q", "--", path])
+        .status()
+        .expect("run git check-ignore");
+    assert_eq!(
+        output.code(),
+        Some(1),
+        "expected {path} to remain trackable; git check-ignore failed unexpectedly"
     );
 }
 
