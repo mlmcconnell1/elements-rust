@@ -43,6 +43,16 @@ fn explicit_init_is_minimal_idempotent_and_enables_discovery_and_scaffold() {
     let response: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(response["status"], "already_initialized");
 
+    let plain_retry = run(root.path(), &["init"]);
+    assert!(
+        plain_retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain_retry.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&plain_retry.stdout).unwrap();
+    assert_eq!(response["status"], "already_initialized");
+    assert_eq!(response["project_id"], "project:demo");
+
     let capabilities = run(root.path(), &["capabilities", "--contract-version", "6.0"]);
     assert!(
         capabilities.status.success(),
@@ -153,32 +163,190 @@ fn assert_git_trackable(root: &std::path::Path, path: &str) {
 }
 
 #[test]
-fn init_refuses_implicit_identity_partial_state_and_conflicts_without_mutation() {
+fn init_defaults_identity_and_refuses_partial_state_and_conflicts_without_mutation() {
     let root = tempfile::tempdir().unwrap();
-    let missing_identity = run(root.path(), &["init"]);
-    assert!(!missing_identity.status.success());
-    assert!(!root.path().join(".elements").exists());
+    let default = run(root.path(), &["init"]);
+    assert!(default.status.success());
+    let default_response: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
+    assert_eq!(
+        default_response["project_id"],
+        root.path().file_name().unwrap().to_str().unwrap()
+    );
+    assert_eq!(default_response["generated_project_id"], false);
 
-    fs::create_dir(root.path().join(".elements")).unwrap();
+    let conflicting = run(root.path(), &["init", "--project-id", "project:other"]);
+    assert!(!conflicting.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&conflicting.stderr).unwrap()["error"]["kind"],
+        "conflict"
+    );
+
+    let partial_root = tempfile::tempdir().unwrap();
+    fs::create_dir(partial_root.path().join(".elements")).unwrap();
     fs::write(
-        root.path().join(".elements/elements.project.json"),
+        partial_root.path().join(".elements/elements.project.json"),
         "{\"schema_version\":\"elements.project/1.0\",\"provider\":\"elements\",\"project_id\":\"project:demo\"}\n",
     )
     .unwrap();
-    let partial = run(root.path(), &["init", "--project-id", "project:demo"]);
+    let partial = run(
+        partial_root.path(),
+        &["init", "--project-id", "project:demo"],
+    );
     assert!(!partial.status.success());
     assert!(partial.stdout.is_empty());
     let error: serde_json::Value = serde_json::from_slice(&partial.stderr).unwrap();
     assert_eq!(error["error"]["kind"], "conflict");
     assert_eq!(
-        fs::read_dir(root.path().join(".elements")).unwrap().count(),
+        fs::read_dir(partial_root.path().join(".elements"))
+            .unwrap()
+            .count(),
         1
     );
 }
 
 #[test]
+fn init_without_identity_refuses_malformed_or_partial_existing_state() {
+    for metadata in [
+        b"{ malformed\n".as_slice(),
+        b"{\"schema_version\":\"elements.project/1.0\",\"provider\":\"elements\",\"project_id\":\"project:demo\"}\n",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        fs::write(root.path().join(".elements/elements.project.json"), metadata).unwrap();
+        let output = run(root.path(), &["init"]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stderr).unwrap()["error"]["kind"],
+            "conflict"
+        );
+        assert_eq!(fs::read_dir(root.path().join(".elements")).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn init_uses_repo_target_basename_and_retains_identity_after_rename() {
+    let caller = tempfile::tempdir().unwrap();
+    let target = caller.path().join("folder-derived-target");
+    fs::create_dir(&target).unwrap();
+    let initialized = run(caller.path(), &["init", "--repo", "folder-derived-target/"]);
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&initialized.stdout).unwrap();
+    assert_eq!(response["project_id"], "folder-derived-target");
+    assert_eq!(response["generated_project_id"], false);
+
+    fs::rename(&target, caller.path().join("renamed-target")).unwrap();
+    let repeated = run(caller.path(), &["init", "--repo", "./renamed-target"]);
+    assert!(
+        repeated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&repeated.stdout).unwrap();
+    assert_eq!(response["status"], "already_initialized");
+    assert_eq!(response["project_id"], "folder-derived-target");
+}
+
+#[test]
+fn init_rejects_invalid_folder_identity_before_mutation() {
+    let parent = tempfile::tempdir().unwrap();
+    let invalid = parent.path().join("bad\nname");
+    fs::create_dir(&invalid).unwrap();
+    let output = run(parent.path(), &["init", "--repo", "bad\nname"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "invalid_input");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--project-id")
+    );
+    assert!(!invalid.join(".elements").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_rejects_non_unicode_folder_name_before_mutation() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let parent = tempfile::tempdir().unwrap();
+    let invalid = parent.path().join(OsString::from_vec(vec![b'n', 0xff]));
+    fs::create_dir(&invalid).unwrap();
+    let output = run(&invalid, &["init"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "invalid_input");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--project-id")
+    );
+    assert!(!invalid.join(".elements").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_explicit_identity_allows_invalid_or_non_unicode_folder_names() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let parent = tempfile::tempdir().unwrap();
+    let invalid = parent.path().join(OsString::from_vec(vec![b'n', 0xff]));
+    fs::create_dir(&invalid).unwrap();
+    let output = run(&invalid, &["init", "--project-id", "project:explicit"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["project_id"], "project:explicit");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_without_identity_refuses_symlinked_elements_directory() {
+    use std::os::unix::fs::symlink;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("symlink-target");
+    let outside = parent.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, root.join(".elements")).unwrap();
+
+    let output = run(&root, &["init"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stderr).unwrap()["error"]["kind"],
+        "conflict"
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
 fn generated_identity_requires_opt_in_and_is_reported() {
     let root = tempfile::tempdir().unwrap();
+    let conflicting_flags = run(
+        root.path(),
+        &[
+            "init",
+            "--project-id",
+            "project:demo",
+            "--generate-project-id",
+        ],
+    );
+    assert!(!conflicting_flags.status.success());
+    assert!(!root.path().join(".elements").exists());
+
     let output = run(root.path(), &["init", "--generate-project-id"]);
     assert!(
         output.status.success(),

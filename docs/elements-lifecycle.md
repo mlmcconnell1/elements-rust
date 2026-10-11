@@ -342,14 +342,18 @@ file left by an interrupted write, so user policy is never guessed at or
 rewritten:
 
 ```bash
-elr init --project-id project:my-project
+elr init
 elr scaffold --repo .
 elements-rust scaffold --repo . --check
 ```
 
-Use `init --generate-project-id` only when the caller intentionally wants a
-new opaque identity and will retain the returned `project_id`. Never derive a
-project identity from a path, directory name, or Git state.
+By default, `init` uses the target repository folder name as its project ID;
+`--repo PATH` selects the folder used for that default. Folder names are not
+globally unique, so use `--project-id ID` to distinguish same-named projects
+or whenever a specific identity is required. A plain retry reads and retains
+the identity from valid existing metadata, including after a directory move or
+rename. Use `init --generate-project-id` only when intentionally requesting a
+new opaque identity, and retain the returned `project_id`.
 
 The source distribution includes strict, parser-validated request fixtures for
 each assertion target:

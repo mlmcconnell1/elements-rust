@@ -31,6 +31,7 @@ pub const MAX_SNAPSHOT_MANIFEST_BYTES: usize = 1024 * 1024;
 /// Maximum encoded chunk size accepted by a bounded chunk reader.
 pub const MAX_CONTENT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const SELECTION_BYTES: usize = 64 * 1024;
+const SELECTED_READ_ATTEMPTS: usize = 8;
 const TEMP_PREFIX: &str = ".chunked-snapshot-";
 
 /// An opened repository-local chunk store.
@@ -259,6 +260,9 @@ impl ChunkedSnapshotStore {
 
     /// Reads the selected manifest, or None when this dataset has never been
     /// published.
+    ///
+    /// Retries atomic selection replacements during open. Persistent contention
+    /// returns a recoverable conflict after a bounded number of attempts.
     pub fn selected_manifest(
         &self,
         dataset: SnapshotDatasetKind,
@@ -331,7 +335,22 @@ impl ChunkedSnapshotStore {
         &self,
         dataset: SnapshotDatasetKind,
     ) -> Result<Option<SelectedManifest>, MachineError> {
-        self.read_selected_locked(dataset)
+        // Publication replaces the selection atomically, so a later attempt can
+        // safely read the new complete record without weakening validation.
+        for attempt in 0..SELECTED_READ_ATTEMPTS {
+            match self.read_selected_locked(dataset) {
+                Err(error) if selection_changed_while_opening(&error) => {
+                    if attempt + 1 == SELECTED_READ_ATTEMPTS {
+                        return Err(MachineError {
+                            recoverable: true,
+                            ..error
+                        });
+                    }
+                }
+                result => return result,
+            }
+        }
+        unreachable!("selected snapshot read loop returns on its final attempt")
     }
 
     fn read_selected_locked(
@@ -339,7 +358,7 @@ impl ChunkedSnapshotStore {
         dataset: SnapshotDatasetKind,
     ) -> Result<Option<SelectedManifest>, MachineError> {
         let path = self.selection_path(dataset);
-        let Some(bytes) = read_optional_bounded(&path, SELECTION_BYTES, "selected snapshot")?
+        let Some(bytes) = read_optional_selected(&path, SELECTION_BYTES, "selected snapshot")?
         else {
             return Ok(None);
         };
@@ -581,7 +600,7 @@ fn existing_regular_file(path: &Path, kind: &str) -> Result<Option<fs::Metadata>
     }
 }
 
-fn read_optional_bounded(
+fn read_optional_selected(
     path: &Path,
     maximum: usize,
     kind: &str,
@@ -592,13 +611,22 @@ fn read_optional_bounded(
             path,
             "authority file must not be a symlink",
         )),
-        Ok(_) => read_bounded(path, maximum, kind).map(Some),
+        Ok(_) => read_bounded_with_policy(path, maximum, kind, true).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io_error(format!("inspect {kind}"), path, &error)),
     }
 }
 
 fn read_bounded(path: &Path, maximum: usize, kind: &str) -> Result<Vec<u8>, MachineError> {
+    read_bounded_with_policy(path, maximum, kind, false)
+}
+
+fn read_bounded_with_policy(
+    path: &Path,
+    maximum: usize,
+    kind: &str,
+    retry_replacement_race: bool,
+) -> Result<Vec<u8>, MachineError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| io_error(format!("inspect {kind}"), path, &error))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -618,12 +646,18 @@ fn read_bounded(path: &Path, maximum: usize, kind: &str) -> Result<Vec<u8>, Mach
         .with_detail("maximum_bytes", maximum.to_string())
         .with_detail("actual_bytes", metadata.len().to_string()));
     }
+    #[cfg(test)]
+    replace_authority_after_metadata(path)?;
     let file = File::open(path).map_err(|error| io_error(format!("open {kind}"), path, &error))?;
     let opened = file
         .metadata()
         .map_err(|error| io_error(format!("inspect opened {kind}"), path, &error))?;
     if opened.len() != metadata.len() {
-        return Err(conflict(format!("{kind} changed while it was opened")));
+        let error = conflict(format!("{kind} changed while it was opened"));
+        if retry_replacement_race {
+            return Err(error.with_detail("selection_changed_while_opening", "true"));
+        }
+        return Err(error);
     }
     let mut bytes = Vec::new();
     file.take(maximum as u64 + 1)
@@ -639,6 +673,14 @@ fn read_bounded(path: &Path, maximum: usize, kind: &str) -> Result<Vec<u8>, Mach
         .with_detail("maximum_bytes", maximum.to_string()));
     }
     Ok(bytes)
+}
+
+fn selection_changed_while_opening(error: &MachineError) -> bool {
+    error.kind == ErrorKind::Conflict
+        && error
+            .details
+            .get("selection_changed_while_opening")
+            .is_some_and(|value| value == "true")
 }
 
 fn atomic_replace(path: &Path, bytes: &[u8], operation: &str) -> Result<(), MachineError> {
@@ -743,8 +785,50 @@ fn io_error(operation: impl Into<String>, path: &Path, error: &io::Error) -> Mac
 }
 
 #[cfg(test)]
+struct AuthorityReplacement {
+    target: PathBuf,
+    replacements: Vec<Vec<u8>>,
+    next: usize,
+}
+
+#[cfg(test)]
 thread_local! {
     static FAIL_BEFORE_SELECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REPLACE_AUTHORITY_AFTER_METADATA: std::cell::RefCell<Option<AuthorityReplacement>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn replace_authority_after_metadata(path: &Path) -> Result<(), MachineError> {
+    REPLACE_AUTHORITY_AFTER_METADATA.with(|replacement| {
+        let action = {
+            let mut replacement = replacement.borrow_mut();
+            let Some(AuthorityReplacement {
+                target,
+                replacements,
+                next,
+            }) = replacement.as_mut()
+            else {
+                return Ok(());
+            };
+            if target != path {
+                return Ok(());
+            }
+            let bytes = replacements[*next].clone();
+            if replacements.len() == 1 {
+                replacement
+                    .take()
+                    .map(|replacement| (replacement.target, bytes))
+            } else {
+                *next = (*next + 1) % replacements.len();
+                Some((target.clone(), bytes))
+            }
+        };
+        if let Some((target, bytes)) = action {
+            atomic_replace(&target, &bytes, "replace selected snapshot")
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -899,6 +983,151 @@ mod tests {
                 .unwrap(),
             first
         );
+    }
+
+    #[test]
+    fn selected_reader_retries_atomic_selection_replacement_during_open() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ChunkedSnapshotStore::open(root.path()).unwrap();
+        let first_chunk = chunk(SnapshotDatasetKind::Intent, "first");
+        let first = manifest(&first_chunk);
+        store
+            .publish_snapshot_with_chunks(&first, &[first_chunk], None)
+            .unwrap();
+
+        let second_chunk = chunk(SnapshotDatasetKind::Intent, "second");
+        let mut second = manifest(&second_chunk);
+        second.manifest_id = id("manifest:replacement-with-a-longer-id");
+        second.snapshot_id = id("snapshot:replacement-with-a-longer-id");
+        second.root_witness = compute_snapshot_root_witness(&second).unwrap();
+        store.put_chunk(&second_chunk).unwrap();
+        store.put_manifest(&second).unwrap();
+        let replacement = SelectedManifest {
+            schema_version: CHUNKED_SNAPSHOT_STORE_SCHEMA_VERSION.into(),
+            record_type: "selected_snapshot".into(),
+            dataset: SnapshotDatasetKind::Intent,
+            manifest_id: second.manifest_id.clone(),
+            root_witness: second.root_witness.clone(),
+        };
+        let selection_path = store.selection_path(SnapshotDatasetKind::Intent);
+        REPLACE_AUTHORITY_AFTER_METADATA.with(|slot| {
+            *slot.borrow_mut() = Some(AuthorityReplacement {
+                target: selection_path.clone(),
+                replacements: vec![serde_json::to_vec(&replacement).unwrap()],
+                next: 0,
+            });
+        });
+
+        let selected = store
+            .selected_manifest(SnapshotDatasetKind::Intent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, second);
+        assert!(REPLACE_AUTHORITY_AFTER_METADATA.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn selected_reader_returns_recoverable_conflict_after_bounded_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ChunkedSnapshotStore::open(root.path()).unwrap();
+        let first_chunk = chunk(SnapshotDatasetKind::Intent, "first");
+        let first = manifest(&first_chunk);
+        store
+            .publish_snapshot_with_chunks(&first, &[first_chunk], None)
+            .unwrap();
+
+        let second_chunk = chunk(SnapshotDatasetKind::Intent, "second");
+        let mut second = manifest(&second_chunk);
+        second.manifest_id = id("manifest:replacement-with-a-longer-id");
+        second.snapshot_id = id("snapshot:replacement-with-a-longer-id");
+        second.root_witness = compute_snapshot_root_witness(&second).unwrap();
+        store.put_chunk(&second_chunk).unwrap();
+        store.put_manifest(&second).unwrap();
+
+        let first_selection = SelectedManifest {
+            schema_version: CHUNKED_SNAPSHOT_STORE_SCHEMA_VERSION.into(),
+            record_type: "selected_snapshot".into(),
+            dataset: SnapshotDatasetKind::Intent,
+            manifest_id: first.manifest_id.clone(),
+            root_witness: first.root_witness.clone(),
+        };
+        let second_selection = SelectedManifest {
+            schema_version: CHUNKED_SNAPSHOT_STORE_SCHEMA_VERSION.into(),
+            record_type: "selected_snapshot".into(),
+            dataset: SnapshotDatasetKind::Intent,
+            manifest_id: second.manifest_id.clone(),
+            root_witness: second.root_witness.clone(),
+        };
+        let selection_path = store.selection_path(SnapshotDatasetKind::Intent);
+        REPLACE_AUTHORITY_AFTER_METADATA.with(|slot| {
+            *slot.borrow_mut() = Some(AuthorityReplacement {
+                target: selection_path,
+                replacements: vec![
+                    serde_json::to_vec(&second_selection).unwrap(),
+                    serde_json::to_vec(&first_selection).unwrap(),
+                ],
+                next: 0,
+            });
+        });
+
+        let error = store
+            .selected_manifest(SnapshotDatasetKind::Intent)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(error.recoverable);
+        assert_eq!(
+            error.details.get("selection_changed_while_opening"),
+            Some(&"true".to_string())
+        );
+        REPLACE_AUTHORITY_AFTER_METADATA.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[test]
+    fn selected_reader_rejects_malformed_selection_and_witness_mismatch() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ChunkedSnapshotStore::open(root.path()).unwrap();
+        let value = chunk(SnapshotDatasetKind::Intent, "selected");
+        let manifest = manifest(&value);
+        store
+            .publish_snapshot_with_chunks(&manifest, &[value], None)
+            .unwrap();
+        let selection_path = store.selection_path(SnapshotDatasetKind::Intent);
+
+        fs::write(&selection_path, b"not json").unwrap();
+        let malformed = store
+            .selected_manifest(SnapshotDatasetKind::Intent)
+            .unwrap_err();
+        assert_eq!(malformed.kind, ErrorKind::InvalidInput);
+
+        let mismatched = SelectedManifest {
+            schema_version: CHUNKED_SNAPSHOT_STORE_SCHEMA_VERSION.into(),
+            record_type: "selected_snapshot".into(),
+            dataset: SnapshotDatasetKind::Intent,
+            manifest_id: manifest.manifest_id.clone(),
+            root_witness: ContentWitness::new(format!("sha256:{}", "f".repeat(64))).unwrap(),
+        };
+        fs::write(&selection_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+        let mismatch = store
+            .selected_manifest(SnapshotDatasetKind::Intent)
+            .unwrap_err();
+        assert_eq!(mismatch.kind, ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_reader_rejects_selection_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ChunkedSnapshotStore::open(root.path()).unwrap();
+        let selection_path = store.selection_path(SnapshotDatasetKind::Intent);
+        let target = root.path().join("selection-target.json");
+        fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &selection_path).unwrap();
+
+        let error = store
+            .selected_manifest(SnapshotDatasetKind::Intent)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(error.message.contains("must not be a symlink"));
     }
 
     #[test]

@@ -778,13 +778,8 @@ struct PrimaryInitCli {
     /// Repository root where canonical `.elements` storage will be created.
     #[arg(long, default_value = ".", value_name = "PATH")]
     repo: PathBuf,
-    /// Explicit stable logical Elements project identity.
-    #[arg(
-        long,
-        value_name = "ID",
-        required_unless_present = "generate_project_id",
-        conflicts_with = "generate_project_id"
-    )]
+    /// Explicit stable logical Elements project identity; defaults to the target folder name.
+    #[arg(long, value_name = "ID", conflicts_with = "generate_project_id")]
     project_id: Option<String>,
     /// Explicitly opt in to minting and reporting a new opaque project identity.
     #[arg(long, conflicts_with = "project_id")]
@@ -7803,27 +7798,25 @@ fn run_primary_init(
         working_directory.join(&options.repo)
     };
     let (project_id, generated) = if options.generate_project_id {
-        (arch_app::project_init::generate_project_id()?, true)
+        (Some(arch_app::project_init::generate_project_id()?), true)
     } else {
-        let value = options.project_id.as_ref().ok_or_else(|| {
-            MachineError::new(
-                arch_app::ErrorKind::InvalidInput,
-                "project identity must be supplied explicitly",
-                false,
-            )
-        })?;
-        (
-            arch_schema::ProjectId::new(value.clone()).map_err(|error| {
-                MachineError::new(
-                    arch_app::ErrorKind::InvalidInput,
-                    format!("invalid project identity: {error}"),
-                    false,
-                )
-            })?,
-            false,
-        )
+        let project_id = options
+            .project_id
+            .as_ref()
+            .map(|value| {
+                arch_schema::ProjectId::new(value.clone()).map_err(|error| {
+                    MachineError::new(
+                        arch_app::ErrorKind::InvalidInput,
+                        format!("invalid project identity: {error}"),
+                        false,
+                    )
+                })
+            })
+            .transpose()?;
+        (project_id, false)
     };
-    let response = arch_app::project_init::initialize(&repository_root, project_id, generated)?;
+    let response =
+        arch_app::project_init::initialize_with_identity(&repository_root, project_id, generated)?;
     serde_json::to_writer(&mut *stdout, &response).map_err(|error| {
         MachineError::new(
             arch_app::ErrorKind::Internal,

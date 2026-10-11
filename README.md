@@ -10,7 +10,7 @@ inputs for audit and recovery.
 
 ```bash
 cargo install --path crates/elements-cli --locked
-elements-rust init --project-id project:my-project
+elements-rust init
 elements-rust scaffold --repo .
 rg -n "ReconciliationService" crates
 elements-rust node crates/elements-core/src/reconciliation_v6.rs
@@ -46,15 +46,20 @@ implement an architectural choice but may not silently make one; newly
 discovered architectural choices require an explicit reviewed Elements
 decision.
 
-Run `elements-rust init --project-id <ID>` once before the first scaffold. It
+Run `elements-rust init` once before the first scaffold. By default, it uses
+the target repository folder name as the project ID. Use
+`elements-rust init --project-id <ID>` to choose an exact identity; this is
+useful when separate projects share a folder name. Folder names are not
+globally unique. Use `--repo PATH` to select a different target folder. Init
 atomically creates only the canonical project metadata, an empty legacy
 architecture stream for explicit recovery, and the empty Element-change
 ledger. An exact retry reports
 `already_initialized`; partial, different, malformed, symlinked, or
-noncanonical targets are refused without overwrite. Identity is never inferred
-from a path or Git state. Callers that intentionally want a newly minted opaque
-identity must instead use `elements-rust init --generate-project-id` and retain
-the reported `project_id`.
+noncanonical targets are refused without overwrite. An existing project keeps
+its persisted identity on plain retries, including after a move or rename.
+Callers that intentionally want a newly minted opaque identity can use
+`elements-rust init --generate-project-id` and retain the reported
+`project_id`.
 
 `elements-rust scaffold --repo .` then refreshes two deterministic views from
 the same extractor run: `.elements/elements.scaffold.jsonl` for CCSM structural

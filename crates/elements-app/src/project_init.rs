@@ -1,4 +1,4 @@
-//! Safe, explicit bootstrap of canonical Elements project storage and local policy.
+//! Safe bootstrap of canonical Elements project storage and local policy.
 
 use std::{
     fs::{self, OpenOptions},
@@ -97,12 +97,98 @@ pub fn initialize(
     project_id: ProjectId,
     generated_project_id: bool,
 ) -> Result<InitResponse, MachineError> {
+    initialize_with_identity(repository_root, Some(project_id), generated_project_id)
+}
+
+/// Initializes a project using an explicit identity, or its directory name.
+/// Existing canonical metadata remains authoritative when no identity is
+/// supplied, so plain retries keep working after a project directory moves.
+///
+/// # Errors
+///
+/// Returns a typed conflict without changing canonical state when the target
+/// is partial, symlinked, malformed, or differs from an explicitly requested
+/// identity. A new project with no usable directory basename is rejected.
+pub fn initialize_with_identity(
+    repository_root: &Path,
+    requested_project_id: Option<ProjectId>,
+    generated_project_id: bool,
+) -> Result<InitResponse, MachineError> {
+    validate_repository_root(repository_root)?;
+    let canonical = repository_root.join(ELEMENTS_DIRECTORY);
+    let canonical_exists = match fs::symlink_metadata(&canonical) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(conflict(
+                    &canonical,
+                    "canonical .elements target must be a real directory",
+                ));
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(io_error(
+                "inspect canonical Elements directory",
+                &canonical,
+                &error,
+            ));
+        }
+    };
+    let project_id = match (requested_project_id, canonical_exists) {
+        (Some(project_id), _) => project_id,
+        (None, true) => persisted_project_id(&canonical)?,
+        (None, false) => directory_project_id(repository_root)?,
+    };
     initialize_with_observer(
         repository_root,
         project_id,
         generated_project_id,
         |_| Ok(()),
     )
+}
+
+fn persisted_project_id(canonical: &Path) -> Result<ProjectId, MachineError> {
+    let path = canonical.join(PROJECT_METADATA_FILE);
+    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            conflict(&path, "canonical project metadata is missing")
+        } else {
+            io_error("inspect canonical project metadata", &path, &error)
+        }
+    })?;
+    validate_regular_file(&path, &metadata)?;
+    let bytes = fs::read(&path)
+        .map_err(|error| io_error("read canonical project metadata", &path, &error))?;
+    let metadata: ProjectMetadata = serde_json::from_slice(&bytes).map_err(|error| {
+        conflict(
+            &path,
+            &format!("canonical project metadata is malformed: {error}"),
+        )
+    })?;
+    Ok(metadata.project_id().clone())
+}
+
+fn directory_project_id(repository_root: &Path) -> Result<ProjectId, MachineError> {
+    let resolved = fs::canonicalize(repository_root)
+        .map_err(|error| io_error("resolve repository root", repository_root, &error))?;
+    let value = resolved
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| {
+            MachineError::new(
+                ErrorKind::InvalidInput,
+                "repository directory has no usable Unicode basename; supply --project-id",
+                false,
+            )
+        })?;
+    ProjectId::new(value.to_owned()).map_err(|error| {
+        MachineError::new(
+            ErrorKind::InvalidInput,
+            format!("repository directory name is not a valid project identity ({error}); supply --project-id"),
+            false,
+        )
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -762,6 +848,14 @@ mod tests {
         let second = generate_project_id().unwrap();
         assert!(first.as_str().starts_with("project:"));
         assert_ne!(first, second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_identity_rejects_a_root_without_a_basename() {
+        let error = directory_project_id(Path::new("/")).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(error.message.contains("--project-id"));
     }
 
     #[test]
