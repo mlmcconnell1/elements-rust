@@ -155,7 +155,7 @@ pub fn plan_from_observations(
         project_id.as_ref(),
     )?;
     let effective_source_scopes = effective_source_scopes(&by_id, &parent_by_child);
-    let selected_ids = sorted
+    let mut selected_ids = sorted
         .iter()
         .filter(|element| {
             selected(
@@ -168,6 +168,16 @@ pub fn plan_from_observations(
         })
         .map(|element| element.id.clone())
         .collect::<BTreeSet<_>>();
+    let selected_elements = selected_ids.iter().cloned().collect::<Vec<_>>();
+    for selected_id in selected_elements {
+        let mut current = selected_id;
+        while let Some(parent) = parent_by_child.get(&current) {
+            if !selected_ids.insert(parent.clone()) {
+                break;
+            }
+            current = parent.clone();
+        }
+    }
     let mut omissions = sorted
         .iter()
         .filter(|element| !selected_ids.contains(&element.id))
@@ -201,7 +211,10 @@ pub fn plan_from_observations(
             "protocol_max_elements",
             elements_schema::MAX_V8_ELEMENTS.to_string(),
         )
-        .with_detail("next_action", "narrow_scope_or_raise_max_elements"));
+        .with_detail(
+            "next_action",
+            "narrow_scope_with_path_patterns_or_choose_supported_max_elements",
+        ));
     }
     let reproducible = source_snapshot.is_some()
         && selected_ids.iter().all(|id| {
@@ -1367,7 +1380,7 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.reproducible);
-        assert_eq!(first.elements.len(), 2);
+        assert_eq!(first.elements.len(), 3);
         assert_eq!(
             first
                 .elements
@@ -1378,9 +1391,67 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .as_str(),
-            "intent:as-built:observed:root"
+            "intent:as-built:observed:directory"
         );
-        assert_eq!(first.omissions[0].reason, "excluded_by_kind");
+    }
+
+    #[test]
+    fn path_scope_includes_selected_elements_ancestors_and_reports_population_bound() {
+        let root = observed("observed:root", "codebase", "", 'a');
+        let source = observed("observed:source", "directory", "src", 'b');
+        let file = observed("observed:file", "file", "src/lib.rs", 'c');
+        let docs = observed("observed:docs", "directory", "docs", 'd');
+        let guide = observed("observed:guide", "file", "docs/guide.md", 'e');
+        let relationships = vec![
+            relationship("relationship:root-source", &root, &source),
+            relationship("relationship:source-file", &source, &file),
+            relationship("relationship:root-docs", &root, &docs),
+            relationship("relationship:docs-guide", &docs, &guide),
+        ];
+        let mut scoped = request();
+        scoped.policy.source_scope.path_patterns = vec![V6Identity::new("src/*.rs").unwrap()];
+        scoped.max_elements = 3;
+
+        let plan = plan_from_observations(
+            &[
+                root.clone(),
+                source.clone(),
+                file.clone(),
+                docs.clone(),
+                guide.clone(),
+            ],
+            &relationships,
+            &scoped,
+        )
+        .unwrap();
+        let source_intent_id = V6Identity::new("intent:as-built:observed:source").unwrap();
+        let file_intent = plan
+            .elements
+            .iter()
+            .find(|element| element.kind.as_str() == "file")
+            .unwrap();
+
+        assert_eq!(plan.elements.len(), scoped.max_elements);
+        assert!(plan.reproducible);
+        assert!(plan.elements.iter().any(|element| element.explicit_root));
+        assert_eq!(file_intent.parent_id.as_ref(), Some(&source_intent_id));
+        assert_eq!(
+            plan.omissions
+                .iter()
+                .map(|omission| omission.observed_element_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["observed:docs", "observed:guide"]
+        );
+
+        scoped.max_elements = 2;
+        let error =
+            plan_from_observations(&[root, source, file, docs, guide], &relationships, &scoped)
+                .unwrap_err();
+        assert_eq!(error.details.get("selected_count"), Some(&"3".to_owned()));
+        assert_eq!(
+            error.details.get("next_action").map(String::as_str),
+            Some("narrow_scope_with_path_patterns_or_choose_supported_max_elements")
+        );
     }
 
     #[test]

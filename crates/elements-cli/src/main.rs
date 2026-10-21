@@ -14301,7 +14301,7 @@ mod tests {
         assert_eq!(error["error"]["details"]["requested_max_elements"], "1");
         assert_eq!(
             error["error"]["details"]["next_action"],
-            "narrow_scope_or_raise_max_elements"
+            "narrow_scope_with_path_patterns_or_choose_supported_max_elements"
         );
         assert!(
             error["error"]["details"]["selected_count"]

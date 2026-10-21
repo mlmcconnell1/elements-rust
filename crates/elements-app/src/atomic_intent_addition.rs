@@ -28,9 +28,11 @@ use sha2::{Digest, Sha256};
 use crate::{ErrorKind, MachineError};
 
 #[cfg(test)]
-static SIMULATE_AUTHORITY_WRITE_FAILURE: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static SIMULATE_RECEIPT_WRITE_FAILURE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    // Fault injection belongs to the invoking test, not other parallel tests.
+    static SIMULATE_AUTHORITY_WRITE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SIMULATE_RECEIPT_WRITE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub const DEFAULT_V6_AUTHORITY: &str = ".elements/elements.v6.jsonl";
 pub const DEFAULT_V6_OBSERVATIONS: &str = ".elements/elements.observations.jsonl";
@@ -545,7 +547,7 @@ pub fn apply_addition(
         return Err(invalid(format!("{}: {}", issue.field, issue.message)));
     }
     #[cfg(test)]
-    if SIMULATE_AUTHORITY_WRITE_FAILURE.swap(false, Ordering::AcqRel) {
+    if SIMULATE_AUTHORITY_WRITE_FAILURE.replace(false) {
         return Err(internal(
             "simulated atomic intent addition authority failure",
         ));
@@ -993,7 +995,7 @@ fn acquire_receipt_lock(path: &Path) -> Result<File, MachineError> {
 fn should_simulate_receipt_failure() -> bool {
     static FAILED_ONCE: AtomicBool = AtomicBool::new(false);
     #[cfg(test)]
-    if SIMULATE_RECEIPT_WRITE_FAILURE.swap(false, Ordering::AcqRel) {
+    if SIMULATE_RECEIPT_WRITE_FAILURE.replace(false) {
         return true;
     }
     match std::env::var("ELEMENTS_ATOMIC_INTENT_ADDITION_RECEIPT_FAILURE").as_deref() {
@@ -1078,6 +1080,25 @@ fn io_error(operation: &str, path: &Path, error: &io::Error) -> MachineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulated_write_failures_are_isolated_between_test_threads() {
+        SIMULATE_AUTHORITY_WRITE_FAILURE.set(true);
+        SIMULATE_RECEIPT_WRITE_FAILURE.set(true);
+
+        let other_thread = std::thread::spawn(|| {
+            (
+                SIMULATE_AUTHORITY_WRITE_FAILURE.replace(false),
+                SIMULATE_RECEIPT_WRITE_FAILURE.replace(false),
+            )
+        })
+        .join()
+        .expect("fault-isolation probe must not panic");
+
+        assert_eq!(other_thread, (false, false));
+        assert!(SIMULATE_AUTHORITY_WRITE_FAILURE.replace(false));
+        assert!(SIMULATE_RECEIPT_WRITE_FAILURE.replace(false));
+    }
     use elements_schema::{AssertionLifecycle, ProjectId, V6ProvenanceKind};
     use tempfile::tempdir;
 
@@ -1502,7 +1523,7 @@ mod tests {
             )]),
         )
         .unwrap();
-        SIMULATE_AUTHORITY_WRITE_FAILURE.store(true, Ordering::Release);
+        SIMULATE_AUTHORITY_WRITE_FAILURE.set(true);
         assert_eq!(
             apply_addition(root.path(), &plan).unwrap_err().kind,
             ErrorKind::Internal
@@ -1515,7 +1536,7 @@ mod tests {
                 .exists()
         );
 
-        SIMULATE_RECEIPT_WRITE_FAILURE.store(true, Ordering::Release);
+        SIMULATE_RECEIPT_WRITE_FAILURE.set(true);
         assert_eq!(
             apply_addition(root.path(), &plan).unwrap_err().kind,
             ErrorKind::Internal

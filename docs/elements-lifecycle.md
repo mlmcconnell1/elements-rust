@@ -47,7 +47,13 @@ elr intent view --working-intent --repo .
 
 To derive editable as-built working intent, first prepare the strict request
 for the selected source scope, then preview it. Add `--save` only when the
-working overlay should be published:
+working overlay should be published. `source_scope.path_patterns` is an
+intentional glob selector: a source element is included when any pattern
+matches one of its repository-relative paths. The derivation also retains
+each selected element's containment ancestors through the codebase root, even
+when an ancestor's kind is absent from `include_element_kinds`, so the
+selected graph keeps its ancestry. `max_elements` remains a hard ceiling of
+4,096; use a narrower path pattern when a requested scope exceeds it.
 
 ```json
 {
@@ -62,11 +68,12 @@ working overlay should be published:
       "tests": "exclude",
       "generated_code": "exclude",
       "third_party_code": "exclude",
-      "unsupported_languages": "omit"
+      "unsupported_languages": "omit",
+      "path_patterns": ["hhplab/sources/census/**"]
     }
   },
   "include_element_kinds": ["directory", "file", "package"],
-  "max_elements": 512
+  "max_elements": 4096
 }
 ```
 
