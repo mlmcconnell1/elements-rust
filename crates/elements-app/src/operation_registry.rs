@@ -153,6 +153,7 @@ pub enum OperationId {
     StructuralSearch,
     StructuralSnapshotList,
     StructuralSummary,
+    StructuralTypeUses,
 }
 
 impl OperationId {
@@ -252,6 +253,7 @@ impl OperationId {
             Self::StructuralSearch => "structural.search",
             Self::StructuralSnapshotList => "structural.snapshot.list",
             Self::StructuralSummary => "structural.summary",
+            Self::StructuralTypeUses => "structural.type_uses",
         }
     }
 
@@ -324,9 +326,10 @@ impl OperationId {
             Self::StructuralFreshness => ApplicationService::Freshness,
             Self::StructuralCurrent | Self::StructuralImpact => ApplicationService::RobotImpact,
             Self::StructuralLayers => ApplicationService::RobotLayers,
-            Self::StructuralNode | Self::StructuralSearch | Self::StructuralSummary => {
-                ApplicationService::RobotRead
-            }
+            Self::StructuralNode
+            | Self::StructuralSearch
+            | Self::StructuralSummary
+            | Self::StructuralTypeUses => ApplicationService::RobotRead,
             Self::StructuralScaffoldCheck | Self::StructuralScaffoldRefresh => {
                 ApplicationService::Scaffold
             }
@@ -545,6 +548,16 @@ impl OperationBounds {
         }
     }
 
+    const fn bounded_collection_with_default(default_items: usize, maximum_items: usize) -> Self {
+        Self {
+            default_items,
+            maximum_items,
+            maximum_input_bytes: MAX_OPERATION_INPUT_BYTES,
+            maximum_output_bytes: MAX_OPERATION_OUTPUT_BYTES,
+            supports_continuation: false,
+        }
+    }
+
     const fn as_built_working_derivation() -> Self {
         Self {
             default_items: crate::as_built_baseline::MAX_AS_BUILT_BASELINE_ASSERTIONS,
@@ -744,12 +757,32 @@ pub struct CapabilityDiscoveryOperation {
     pub detectors: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixers: Vec<crate::doctor_repair::DoctorFixerCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_query: Option<SourceQueryCapability>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<TransportBinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compatibility_aliases: Vec<CompatibilityAlias>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract: Option<CapabilityContract>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SourceQueryCapability {
+    pub default_limit: usize,
+    pub maximum_limit: usize,
+    pub requires_current: bool,
+    pub returns_source_evidence: bool,
+    pub supported_languages: Vec<&'static str>,
+    pub supported_anchors: Vec<SourceQueryAnchorCapability>,
+    pub supported_roles: Vec<elements_core::type_uses::Role>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SourceQueryAnchorCapability {
+    pub language: &'static str,
+    pub element_kinds: Vec<elements_schema::ElementKind>,
+    pub coverage: &'static str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1981,6 +2014,20 @@ static OPERATIONS: &[OperationDescriptor] = &[
             alias(Transport::Session, "view/filters", Some("filters")),
         ],
     ),
+    descriptor(
+        OperationId::StructuralTypeUses,
+        "elements.structural.type-uses.request/1.0",
+        "elements.type-uses/1.0",
+        MutabilityClass::ReadOnly,
+        OperationBounds::bounded_collection_with_default(
+            elements_core::type_uses::DEFAULT_LIMIT,
+            elements_core::type_uses::MAX_LIMIT,
+        ),
+        FreshnessPolicy::RequireCurrent,
+        EvidenceCapability::Intrinsic,
+        &[binding(Transport::DirectCli, "type-uses", None)],
+        &[],
+    ),
 ];
 
 /// Return the complete immutable registry in stable operation-ID order.
@@ -2066,6 +2113,30 @@ pub fn capability_document_for(
             } else {
                 Vec::new()
             },
+            source_query: (descriptor.id == OperationId::StructuralTypeUses).then(|| {
+                let languages = elements_core::type_uses::LANGUAGES;
+                SourceQueryCapability {
+                    default_limit: descriptor.bounds.default_items,
+                    maximum_limit: descriptor.bounds.maximum_items,
+                    requires_current: true,
+                    returns_source_evidence: true,
+                    supported_languages: languages.iter().map(|language| language.name).collect(),
+                    supported_anchors: languages
+                        .iter()
+                        .map(|language| SourceQueryAnchorCapability {
+                            language: language.name,
+                            element_kinds: language.kinds.to_vec(),
+                            coverage: language.coverage,
+                        })
+                        .collect(),
+                    supported_roles: vec![
+                        elements_core::type_uses::Role::Accepts,
+                        elements_core::type_uses::Role::Returns,
+                        elements_core::type_uses::Role::Stores,
+                        elements_core::type_uses::Role::Constructs,
+                    ],
+                }
+            }),
             routes: if include_expert_transport {
                 descriptor.transports.to_vec()
             } else {
@@ -2623,6 +2694,7 @@ mod tests {
         "structural.search",
         "structural.snapshot.list",
         "structural.summary",
+        "structural.type_uses",
     ];
 
     #[test]
@@ -2790,6 +2862,9 @@ mod tests {
     fn mutation_and_freshness_classes_preserve_read_only_boundary() {
         for descriptor in operations() {
             match descriptor.mutability {
+                MutabilityClass::ReadOnly if descriptor.id == OperationId::StructuralTypeUses => {
+                    assert_eq!(descriptor.freshness, FreshnessPolicy::RequireCurrent);
+                }
                 MutabilityClass::ReadOnly | MutabilityClass::Preview => assert!(
                     matches!(
                         descriptor.freshness,
@@ -3251,6 +3326,65 @@ mod tests {
         );
         assert!(
             capability_document_for(CapabilityDetailMode::Concise, None, Some("missing")).is_err()
+        );
+    }
+
+    #[test]
+    fn type_uses_capability_advertises_exact_source_query_contract() {
+        let descriptor = operation("structural.type_uses").unwrap();
+        assert_eq!(
+            descriptor.output_contract.as_str(),
+            "elements.type-uses/1.0"
+        );
+        assert_eq!(descriptor.bounds.default_items, 100);
+        assert_eq!(descriptor.bounds.maximum_items, 1000);
+        assert!(!descriptor.bounds.supports_continuation);
+        assert_eq!(descriptor.freshness, FreshnessPolicy::RequireCurrent);
+        assert_eq!(descriptor.evidence, EvidenceCapability::Intrinsic);
+        assert_eq!(descriptor.transports.len(), 1);
+        assert_eq!(descriptor.transports[0].transport, Transport::DirectCli);
+        assert_eq!(descriptor.transports[0].route, "type-uses");
+
+        let capabilities = capability_document_for(
+            CapabilityDetailMode::Targeted,
+            Some("structural.type_uses"),
+            None,
+        )
+        .unwrap();
+        let query = capabilities.operations[0]
+            .source_query
+            .as_ref()
+            .expect("type-uses source query details are always advertised");
+        assert_eq!(query.default_limit, 100);
+        assert_eq!(query.maximum_limit, 1000);
+        assert!(query.requires_current);
+        assert!(query.returns_source_evidence);
+        assert_eq!(
+            query.supported_languages,
+            elements_core::type_uses::LANGUAGES
+                .iter()
+                .map(|language| language.name)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            query.supported_anchors,
+            elements_core::type_uses::LANGUAGES
+                .iter()
+                .map(|language| SourceQueryAnchorCapability {
+                    language: language.name,
+                    element_kinds: language.kinds.to_vec(),
+                    coverage: language.coverage,
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            query.supported_roles,
+            vec![
+                elements_core::type_uses::Role::Accepts,
+                elements_core::type_uses::Role::Returns,
+                elements_core::type_uses::Role::Stores,
+                elements_core::type_uses::Role::Constructs,
+            ]
         );
     }
 }

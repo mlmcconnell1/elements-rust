@@ -76,6 +76,7 @@ pub mod session_cache;
 pub mod storage_roles;
 pub mod structural_cache;
 pub mod structural_output;
+pub mod type_uses;
 pub mod v6_migration;
 pub mod v8_reconciliation;
 pub mod workflow_v6;

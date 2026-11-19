@@ -811,6 +811,8 @@ enum PrimaryCommand {
     Search(PrimarySearchCli),
     /// Show the immediate structural neighborhood of one exact Element.
     Graph(PrimaryExactCli),
+    /// Find direct type-use relationships for one exact Element.
+    TypeUses(PrimaryTypeUsesCli),
     /// List structural dependency cycles.
     Cycles(PrimaryReadCli),
     /// Summarize architectural layers.
@@ -910,6 +912,19 @@ enum PrimaryCommand {
     ChangesetPlan(PrimaryPlanCli),
     /// Apply one exact digest-bound architecture changeset.
     ChangesetApply(PrimaryAtomicApplyCli),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryTypeUsesCli {
+    /// Exact Element ID to inspect.
+    #[arg(value_name = "ID")]
+    id: String,
+    /// Repository root to query. By default, discover the scaffold from the current directory.
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
+    /// Maximum number of type-use records to return (1–1000).
+    #[arg(long, default_value_t = elements_core::type_uses::DEFAULT_LIMIT, value_parser = parse_primary_type_uses_limit)]
+    limit: usize,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1958,6 +1973,17 @@ fn parse_primary_limit(value: &str) -> Result<usize, String> {
             "limit must be between 1 and {}",
             arch_app::operation_registry::MAX_PAGE_ITEMS
         ))
+    }
+}
+
+fn parse_primary_type_uses_limit(value: &str) -> Result<usize, String> {
+    let limit = value
+        .parse::<usize>()
+        .map_err(|_| "limit must be a positive integer".to_owned())?;
+    if (1..=elements_core::type_uses::MAX_LIMIT).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err("limit must be between 1 and 1000".to_owned())
     }
 }
 
@@ -7422,6 +7448,19 @@ fn run_primary(
                 Err(error) => machine_failure(stderr, error),
             };
         }
+        PrimaryCommand::TypeUses(options) => {
+            let repo = match options.repo.as_deref() {
+                Some(path) => Ok(resolve_cli_path(path, working_directory)),
+                None => arch_app::discover_dataset(None, working_directory).map(|(root, _)| root),
+            };
+            return match repo
+                .and_then(|root| arch_app::type_uses::query(&root, &options.id, options.limit))
+                .and_then(|response| write_primary_json(&response, stdout))
+            {
+                Ok(()) => ExitStatus::Success,
+                Err(error) => machine_failure(stderr, error),
+            };
+        }
         PrimaryCommand::Assertion(options) => {
             let result = match &options.command {
                 PrimaryAssertionCommand::List(options) => {
@@ -7750,6 +7789,7 @@ fn run_primary(
             &options.read,
             working_directory,
         ),
+        PrimaryCommand::TypeUses(_) => unreachable!("type-uses handled before structural dispatch"),
         PrimaryCommand::Plan(_)
         | PrimaryCommand::Assertion(_)
         | PrimaryCommand::Relationship(_)
@@ -10673,6 +10713,12 @@ mod tests {
                     .is_some_and(|schema| schema.starts_with("elements."))
                 && operation["bounds"]["maximum_output_bytes"].as_u64() == Some(8 * 1024 * 1024)
         }));
+        assert!(operations.iter().any(|operation| {
+            operation["operation_id"] == "structural.type_uses"
+                && operation["output_schema"] == "elements.type-uses/1.0"
+                && operation["bounds"]["supports_continuation"] == false
+                && operation["evidence"] == "intrinsic"
+        }));
         assert!(
             capabilities["bounds"]["maximum_output_bytes"]
                 .as_u64()
@@ -10719,6 +10765,79 @@ mod tests {
         assert_eq!(
             targeted_contract["discovery_route"],
             "elr capabilities --detail expert --operation architecture.mutation.plan"
+        );
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "capabilities",
+                    "--detail",
+                    "targeted",
+                    "--operation",
+                    "structural.type_uses",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let type_uses_capability: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        let selected_type_uses = &type_uses_capability["operations"][0];
+        assert_eq!(
+            type_uses_capability["operations"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(selected_type_uses["operation_id"], "structural.type_uses");
+        assert_eq!(
+            selected_type_uses["output_schema"],
+            "elements.type-uses/1.0"
+        );
+        assert_eq!(selected_type_uses["bounds"]["default_items"], 100);
+        assert_eq!(selected_type_uses["bounds"]["maximum_items"], 1000);
+        assert_eq!(selected_type_uses["freshness"], "require_current");
+        assert_eq!(
+            selected_type_uses["source_query"]["supported_roles"],
+            serde_json::json!(["accepts", "returns", "stores", "constructs"])
+        );
+        assert_eq!(
+            selected_type_uses["source_query"]["supported_languages"],
+            serde_json::json!(["rust", "go", "python"])
+        );
+        let anchors = selected_type_uses["source_query"]["supported_anchors"]
+            .as_array()
+            .unwrap();
+        assert!(anchors.iter().any(|a| {
+            a["language"] == "go"
+                && a["element_kinds"] == serde_json::json!(["type", "interface"])
+                && a["coverage"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("composite literals"))
+        }));
+
+        stdout.clear();
+        assert_eq!(
+            run_from(
+                [
+                    "x",
+                    "capabilities",
+                    "--detail",
+                    "expert",
+                    "--operation",
+                    "structural.type_uses",
+                ],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        let expert_type_uses: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            expert_type_uses["operations"][0]["routes"][0]["route"],
+            "type-uses"
         );
 
         stdout.clear();
@@ -12072,6 +12191,29 @@ mod tests {
                 .command,
             PrimaryCommand::Search(_)
         ));
+        assert!(matches!(
+            PrimaryCli::try_parse_from([
+                "elr",
+                "type-uses",
+                "type:Widget",
+            ])
+            .unwrap()
+            .command,
+            PrimaryCommand::TypeUses(PrimaryTypeUsesCli { id, limit: 100, repo: None })
+                if id == "type:Widget"
+        ));
+        assert!(
+            PrimaryCli::try_parse_from([
+                "elr",
+                "type-uses",
+                "type:Widget",
+                "--repo",
+                "fixture",
+                "--limit",
+                "1001",
+            ])
+            .is_err()
+        );
         assert!(
             PrimaryCli::try_parse_from(["elr", "summary", "data.jsonl"]).is_err(),
             "canonical commands must not accept a positional scaffold"

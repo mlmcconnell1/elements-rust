@@ -31,6 +31,13 @@ default. Only structural read commands (`summary`, `node`, `search`, `graph`,
 Other commands deliberately do not accept redundant `--json` or `--format`
 flags. Diagnostics always go to stderr.
 
+`elr type-uses <ID> [--repo PATH] [--limit N]` shows where code accepts,
+returns, stores, or constructs an exact Rust, Go, or Python type. Each match
+includes its source location. Ambiguous candidates appear separately. The
+command discovers the scaffold from the current directory and reports up to
+100 sites by default (maximum 1000). See the
+[type-use query contract](docs/architecture/type-uses.md).
+
 Rosetta is the agent-facing, read-only composition layer across the provider
 model:
 

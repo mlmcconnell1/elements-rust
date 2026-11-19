@@ -116,6 +116,7 @@ does not carry a JSON body itself.
 | `structural.search` | default | `search` | `structural.search` |
 | `structural.snapshot.list` | default | — | `structural.snapshot.list` |
 | `structural.summary` | default | `summary` | `structural.summary` |
+| `structural.type_uses` | default | `type-uses <ID> [--repo PATH] [--limit N]` | — |
 
 Provider bindings use the same profile as their canonical operation but are not
 CLI/session ingress paths. Compatibility aliases retain the profile of the

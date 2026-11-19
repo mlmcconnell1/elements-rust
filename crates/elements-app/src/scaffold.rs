@@ -447,9 +447,12 @@ fn generate_inner(
     let mut input_witnesses = BTreeMap::new();
     let mut warnings = Vec::new();
     let stage_started = Instant::now();
-    if rust_enabled {
-        witness_cargo_manifests(&files, &cargo_layout.manifest_inputs, &mut input_witnesses)?;
-    }
+    witness_manifests(
+        &files,
+        &cargo_layout.manifest_inputs,
+        &options.languages,
+        &mut input_witnesses,
+    )?;
     stages_us.insert("manifest_witnesses", scaffold_elapsed_us(stage_started));
     let stage_started = Instant::now();
     let rust_test_paths =
@@ -764,9 +767,12 @@ pub(crate) fn source_input_witnesses_for_repository(
     let mut input_witnesses = BTreeMap::new();
     let rust_enabled = languages.is_empty() || languages.contains("rust");
     let cargo_layout = cargo_layout(repo_root, &files, rust_enabled)?;
-    if rust_enabled {
-        witness_cargo_manifests(&files, &cargo_layout.manifest_inputs, &mut input_witnesses)?;
-    }
+    witness_manifests(
+        &files,
+        &cargo_layout.manifest_inputs,
+        languages,
+        &mut input_witnesses,
+    )?;
     for file in files {
         let candidates = extractors.candidates(&file.relative_path);
         if candidates.is_empty() {
@@ -837,7 +843,7 @@ pub fn source_snapshot_from_model(
     Ok(Some(metadata))
 }
 
-fn source_snapshot_metadata(
+pub(crate) fn source_snapshot_metadata(
     input_witnesses: &BTreeMap<String, ContentWitness>,
     languages: &BTreeSet<String>,
 ) -> SourceSnapshotMetadata {
@@ -929,13 +935,20 @@ struct CargoLayout {
     manifest_directories: BTreeSet<String>,
 }
 
-fn witness_cargo_manifests(
+fn witness_manifests(
     files: &[SourceFile],
     manifest_inputs: &BTreeSet<String>,
+    languages: &BTreeSet<String>,
     input_witnesses: &mut BTreeMap<String, ContentWitness>,
 ) -> Result<(), ScaffoldError> {
+    let go_enabled = languages.is_empty() || languages.contains("go");
     for file in files.iter().filter(|file| {
-        manifest_inputs.contains(&file.relative_path.to_string_lossy().replace('\\', "/"))
+        (go_enabled
+            && file
+                .relative_path
+                .file_name()
+                .is_some_and(|n| n == "go.mod"))
+            || manifest_inputs.contains(&file.relative_path.to_string_lossy().replace('\\', "/"))
     }) {
         let content = fs::read(&file.absolute_path).map_err(|source| ScaffoldError::Io {
             path: file.absolute_path.clone(),
@@ -3204,7 +3217,7 @@ fn finalize_v6(mut record: V6Record) -> Result<V6Record, ScaffoldError> {
     Ok(record)
 }
 
-fn witness_bytes(domain: &[u8], bytes: &[u8]) -> ContentWitness {
+pub(crate) fn witness_bytes(domain: &[u8], bytes: &[u8]) -> ContentWitness {
     witness_chunks(domain, [bytes])
 }
 
@@ -4643,7 +4656,7 @@ mod tests {
             ["go"],
             "the witness records the exact source-selection policy"
         );
-        assert_eq!(first.source_snapshot.input_count, 1);
+        assert_eq!(first.source_snapshot.input_count, 2);
         let reconciliation_snapshot =
             reconciliation_snapshot_for_repository(repo.path(), &options.languages)
                 .expect("current reconciliation snapshot");
@@ -4679,6 +4692,12 @@ mod tests {
         );
         assert!(first.records.iter().any(|record| matches!(record, Record::Element(element) if element.kind == ElementKind::Package)));
         assert!(first.records.iter().any(|record| matches!(record, Record::Element(element) if element.kind == ElementKind::Function)));
+        fs::write(repo.path().join("go.mod"), "module example.com/renamed\n")
+            .expect("rename module");
+        assert_ne!(
+            source_snapshot_for_repository(repo.path(), &options.languages).expect("live snapshot"),
+            first.source_snapshot
+        );
     }
 
     #[test]

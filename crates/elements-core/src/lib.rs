@@ -27,6 +27,7 @@ pub mod registry;
 pub mod rustextract;
 pub mod semantic_graph;
 pub mod strands;
+pub mod type_uses;
 
 pub use analysis::*;
 pub use correspondence_v8::{
