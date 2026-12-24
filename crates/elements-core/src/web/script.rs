@@ -4,6 +4,8 @@
 //! encodes each binding as `value:<name>`, `type:<name>`, optionally followed
 //! by ` as <local-name>`; namespace and side-effect imports use `value:*`.
 
+use std::collections::BTreeSet;
+
 use crate::extraction::{
     Confidence, ExtractionResult, ExtractionWarning, ImportFact, ImportKind, ImportScope,
     SymbolFact, SymbolKind,
@@ -38,10 +40,145 @@ pub(super) fn append_script(
             line: error.map(|node| node.start_position().row + line_offset + 1),
         });
     }
+    let first_import = result.facts.imports.len();
     visit(tree.root_node(), source, result, line_offset, &[], false);
+    if !tree.root_node().has_error() && source.contains("readFileSync") {
+        stylesheet_reads(tree.root_node(), source, first_import, result);
+    }
     if source.contains("astro:content") {
         super::routes::inspect_script(result, tree.root_node(), source, line_offset);
     }
+}
+
+fn stylesheet_reads(
+    root: tree_sitter::Node<'_>,
+    source: &str,
+    first_import: usize,
+    result: &mut ExtractionResult,
+) {
+    // Embedded script regions in one Astro file have separate bindings.
+    let fs_bindings: BTreeSet<_> = result.facts.imports[first_import..]
+        .iter()
+        .filter(|fact| fact.raw == "node:fs" && !fact.is_reexport)
+        .filter_map(|fact| {
+            let binding = fact.imported_name.as_deref()?.strip_prefix("value:")?;
+            let (name, local) = binding.split_once(" as ").unwrap_or((binding, binding));
+            (name == "readFileSync").then(|| local.to_owned())
+        })
+        .collect();
+    if fs_bindings.is_empty() || fs_bindings.contains("URL") {
+        return;
+    }
+    // A declaration anywhere in the file makes scope resolution uncertain. Skip the
+    // whole file rather than attributing a call to a shadowed binding.
+    if has_shadow(root, source, &fs_bindings) {
+        return;
+    }
+    collect_stylesheet_calls(root, source, &fs_bindings, result);
+}
+
+fn has_shadow(node: tree_sitter::Node<'_>, source: &str, bindings: &BTreeSet<String>) -> bool {
+    fn pattern_has(node: tree_sitter::Node<'_>, source: &str, bindings: &BTreeSet<String>) -> bool {
+        if matches!(
+            node.kind(),
+            "identifier" | "type_identifier" | "shorthand_property_identifier_pattern"
+        ) {
+            let name = &source[node.byte_range()];
+            return name == "URL" || bindings.contains(name);
+        }
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .any(|child| pattern_has(child, source, bindings))
+    }
+    let bound = match node.kind() {
+        "variable_declarator"
+        | "function_declaration"
+        | "function_expression"
+        | "generator_function_declaration"
+        | "generator_function"
+        | "enum_declaration"
+        | "class_declaration"
+        | "class"
+        | "catch_clause"
+        | "for_in_statement"
+        | "arrow_function" => node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("parameter"))
+            .or_else(|| node.child_by_field_name("left"))
+            .is_some_and(|pattern| pattern_has(pattern, source, bindings)),
+        "formal_parameters" | "namespace_import" => pattern_has(node, source, bindings),
+        "import_specifier" => node
+            .child_by_field_name("alias")
+            .or_else(|| node.child_by_field_name("name"))
+            .is_some_and(|local| &source[local.byte_range()] == "URL"),
+        "import_clause" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .filter(|child| child.kind() == "identifier")
+                .any(|child| pattern_has(child, source, bindings))
+        }
+        _ => false,
+    };
+    if bound {
+        return true;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| has_shadow(child, source, bindings))
+}
+
+fn collect_stylesheet_calls(
+    root: tree_sitter::Node<'_>,
+    source: &str,
+    bindings: &BTreeSet<String>,
+    result: &mut ExtractionResult,
+) {
+    if root.kind() == "call_expression" {
+        let function = root.child_by_field_name("function");
+        let valid_function = function.is_some_and(|function| {
+            function.kind() == "identifier" && bindings.contains(&source[function.byte_range()])
+        });
+        if valid_function
+            && let Some(args) = root.child_by_field_name("arguments")
+            && let Some(url) = args
+                .named_child(0)
+                .filter(|arg| arg.kind() == "new_expression")
+            && let Some(raw) = local_css_url(url, source)
+        {
+            push_import(
+                result,
+                &raw,
+                "style:read".into(),
+                false,
+                ImportScope::Module,
+            );
+        }
+    }
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        collect_stylesheet_calls(child, source, bindings, result);
+    }
+}
+
+fn local_css_url(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
+    let constructor = node.child_by_field_name("constructor")?;
+    if source.get(constructor.byte_range())? != "URL" {
+        return None;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    let path = args.named_child(0)?;
+    let raw = string_value(path, source)?;
+    if raw.contains(['\\', '%', '?', '#'])
+        || !(raw.starts_with("./") || raw.starts_with("../"))
+        || std::path::Path::new(&raw).extension()?.to_str()? != "css"
+    {
+        return None;
+    }
+    if args.named_child_count() != 2 {
+        return None;
+    }
+    let base = args.named_child(1)?;
+    (source.get(base.byte_range())? == "import.meta.url").then_some(raw)
 }
 
 fn first_error(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
@@ -504,5 +641,67 @@ mod tests {
         assert!(output.facts.imports.is_empty());
         assert!((output.facts.parse_confidence.get() - 0.5).abs() < f64::EPSILON);
         assert_eq!(output.warnings[0].line, Some(4));
+    }
+
+    #[test]
+    fn extracts_only_unambiguous_static_css_reads() {
+        let mut output = facts();
+        append_script(
+            &mut output,
+            "import { readFileSync as read } from 'node:fs';\nconst a = read(new URL('./review.css', import.meta.url), 'utf8');\nread(new URL('../shared.css', import.meta.url));",
+            false,
+            0,
+        );
+        let styles = output
+            .facts
+            .imports
+            .iter()
+            .filter(|fact| fact.imported_name.as_deref() == Some("style:read"))
+            .collect::<Vec<_>>();
+        assert_eq!(styles.len(), 2);
+        assert_eq!(styles[0].raw, "./review.css");
+        assert_eq!(styles[1].raw, "../shared.css");
+        assert!(
+            styles
+                .iter()
+                .all(|fact| fact.module.as_deref() == Some(fact.raw.as_str()))
+        );
+    }
+
+    #[test]
+    fn skips_dynamic_remote_escaped_and_shadowed_stylesheet_reads() {
+        let cases = [
+            "import { readFileSync } from 'node:fs'; readFileSync(new URL(path, import.meta.url));",
+            "import { readFileSync } from 'node:fs'; readFileSync(new URL('/review.css', import.meta.url));",
+            "import { readFileSync } from 'node:fs'; readFileSync(new URL('https://example.test/a.css', import.meta.url));",
+            "import { readFileSync } from 'node:fs'; readFileSync(new URL('./re\\\\view.css', import.meta.url));",
+            "import { readFileSync } from 'node:fs'; function f(readFileSync) { readFileSync(new URL('./review.css', import.meta.url)); }",
+            "import { readFileSync } from 'node:fs'; const f = (readFileSync) => readFileSync(new URL('./review.css', import.meta.url));",
+            "import { readFileSync } from 'node:fs'; const { readFileSync: local } = fs; local(new URL('./review.css', import.meta.url));",
+            "import { readFileSync } from 'node:fs'; readFileSync(new URL('./review.css', import.meta.url, extra));",
+            "import { readFileSync } from 'node:fs'; readFileSync(new URL('./review%2ecss', import.meta.url));",
+            "import { readFileSync } from 'node:fs'; readFileSync(new URL('./review.css', location));",
+            "import { readFileSync } from 'node:fs'; import URL from 'url'; readFileSync(new URL('./review.css', import.meta.url));",
+            "import type { readFileSync } from 'node:fs'; readFileSync(new URL('./review.css', import.meta.url));",
+            "import { type readFileSync } from 'node:fs'; readFileSync(new URL('./review.css', import.meta.url));",
+            "import { readFileSync } from 'node:fs/promises'; readFileSync(new URL('./review.css', import.meta.url));",
+            "import { readFileSync } from 'node:fs'; const f = ({ readFileSync }) => readFileSync(new URL('./review.css', import.meta.url));",
+            "import { readFileSync as read } from 'node:fs'; const f = read => read(new URL('./review.css', import.meta.url));",
+            "import { readFileSync } from 'node:fs'; class A { load(URL: unknown) { readFileSync(new URL('./review.css', import.meta.url)); } }",
+            "export { readFileSync } from 'node:fs'; readFileSync(new URL('./review.css', import.meta.url));",
+        ];
+        for source in cases {
+            let mut output = facts();
+            append_script(&mut output, source, true, 0);
+            assert!(output.warnings.is_empty(), "{source}");
+            assert!(
+                !output
+                    .facts
+                    .imports
+                    .iter()
+                    .any(|fact| fact.imported_name.as_deref() == Some("style:read")),
+                "{source}"
+            );
+        }
     }
 }

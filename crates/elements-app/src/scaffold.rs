@@ -703,7 +703,9 @@ fn cache_source_input(
         language: language.into(),
         content_witness: witness_bytes(b"elements.source-input/1\0", content).to_string(),
         context_witness: context_witness.to_string(),
-        extractor_version: if web::is_web_language(language) {
+        extractor_version: if matches!(language, "javascript" | "typescript" | "astro") {
+            format!("{language}@{}-web.3", env!("CARGO_PKG_VERSION"))
+        } else if web::is_web_language(language) {
             format!("{language}@{}-web.2", env!("CARGO_PKG_VERSION"))
         } else {
             format!("{language}@{}", env!("CARGO_PKG_VERSION"))

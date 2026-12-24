@@ -63,6 +63,71 @@ fn file_id(records: &[serde_json::Value], path: &str) -> String {
         .to_owned()
 }
 
+#[test]
+fn static_stylesheet_reads_are_exact_visible_and_repeatable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    write(
+        root,
+        "concepts/review.mjs",
+        r"
+        import { readFileSync } from 'node:fs';
+        const shared = readFileSync(new URL('./review.css', import.meta.url), 'utf8');
+        readFileSync(new URL('./review.css', import.meta.url));
+        readFileSync(new URL('./missing.css', import.meta.url));
+    ",
+    );
+    write(root, "concepts/review.css", "body { color: black; }");
+    write(
+        root,
+        "concepts/missing.css.js",
+        "export const decoy = true;",
+    );
+    let invoke = |args: &[&str]| {
+        let output = run(root, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    invoke(&["init", "--project-id", "project:style-read"]);
+    invoke(&["scaffold", "--language", "javascript"]);
+    assert!(
+        !records(root)
+            .iter()
+            .any(|record| record["record_type"] == "dependency")
+    );
+    invoke(&["scaffold"]);
+    let first = artifact_bytes(root);
+    let rows = records(root);
+    let edges: Vec<_> = rows
+        .iter()
+        .filter(|record| record["record_type"] == "dependency")
+        .collect();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["source"], file_id(&rows, "concepts/review.mjs"));
+    assert_eq!(edges[0]["target"], file_id(&rows, "concepts/review.css"));
+    assert_eq!(
+        edges[0]["web_import_kind"]["bindings"],
+        serde_json::json!(["style:read"])
+    );
+    assert_eq!(edges[0]["relationship_reference"]["tag"], "resource_read");
+    let graph = invoke(&["graph", "concepts/review.css"]);
+    assert!(
+        graph["result"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["path"] == "concepts/review.mjs")
+    );
+    invoke(&["scaffold"]);
+    assert_eq!(artifact_bytes(root), first);
+    invoke(&["scaffold", "--check"]);
+}
+
 fn initialized_site() -> tempfile::TempDir {
     let root = tempfile::tempdir().expect("temporary repository");
     write(

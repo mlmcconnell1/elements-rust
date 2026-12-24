@@ -71,6 +71,7 @@ referenced target. Unresolved targets do not create edges.
 | Astro `<script src>` / static component import | script or module dependency | Astro file dependency on local target |
 | Astro component tag | component use only if imported alias binds statically | Astro file dependency on component file |
 | Astro style `@import` / CSS `@import` | literal local stylesheet dependency | style-bearing file dependency on CSS file |
+| `readFileSync(new URL('./review.css', import.meta.url), 'utf8')` | named `node:fs` binding and literal relative stylesheet | `style:read` binding with a `resource_read` reference to the selected CSS file |
 | `src/pages` Astro/TS route convention | route template from relative path; compound suffixes preserved (`feed.xml.ts`) | route represented as a `File` tagged `route:<template>`; no new ElementKind |
 | exported Astro endpoint handler | existing `Function` declaration | route file contains handler; route tag comes from path |
 | Astro content collection | constant named `collections.<name>` in `src/content.config.ts` | literal `getCollection('name')` reads link to the config file with collection binding evidence |
@@ -113,6 +114,13 @@ elements, `Containment` for physical nesting, and `Dependency` with
 `Import` for module, resource, script and style links. Type-only bindings use
 `TypeReference`. The `web_import_kind` extension groups binding evidence
 by source, target and dependency kind.
+Static stylesheet reads use exact paths. The extractor never executes the
+script or opens a resource named by a URL. No module suffixes, directory
+indexes, or aliases are tried for missing stylesheets.
+Named `node:fs` imports may rename `readFileSync`. The analyzer skips the
+script region when another declaration could shadow that binding or `URL`,
+even if the declaration is nested. Escaped paths, query strings, fragments
+and computed URLs are outside this rule.
 `SourceTrace` keeps repository path, language, extractor, and line range;
 `SnapshotWitness` covers the exact selected source paths and contents. Do not
 put dynamic content roots or production content records in the witness.
@@ -142,6 +150,8 @@ cargo test -p elements-cli --test web_scaffold
 For HF-Site revision `007209a`, the fresh and upgraded scaffolds each covered
 162 inputs. They retained the 7 Python and 55 fixture files and added 29 Astro,
 22 TypeScript, 45 JavaScript, 2 CSS and 2 configuration files. Both graphs
-had 21 route templates, 170 import edges and 7 type-reference edges. Twelve
+had 21 route templates, 170 import edges and 7 type-reference edges before
+static stylesheet read support. The additional edge from `concepts/review.mjs`
+to `concepts/review.css` brings the import count to 171. Twelve
 files referenced the findings collection. These counts describe that revision
 only. Compare paths and edge endpoints when checking another revision.

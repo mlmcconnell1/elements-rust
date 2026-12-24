@@ -32,6 +32,13 @@ pub(super) fn resolve_local_imports(configs: &Configs, extracted: &mut [Extracti
             continue;
         }
         for import in &mut result.facts.imports {
+            if import.imported_name.as_deref() == Some("style:read") {
+                // A URL names a file exactly. Module extensions, aliases and
+                // directory indexes would invent targets for missing assets.
+                import.resolved_path =
+                    local_path(&result.facts.path, &import.raw).filter(|path| files.contains(path));
+                continue;
+            }
             if import.raw == "astro:content" {
                 if import
                     .imported_name
@@ -205,24 +212,29 @@ pub(super) fn project_dependencies(
         if !dependency_ids.insert(dependency_id.clone()) {
             continue;
         }
-        let bindings = bindings.into_iter().collect::<Vec<_>>();
+        let mut extensions = BTreeMap::from([(
+            "web_import_kind".into(),
+            serde_json::json!({"bindings": bindings, "type_only": type_only, "re_export": re_export}),
+        )]);
+        if bindings.contains("style:read") {
+            extensions.insert(
+                "relationship_reference".into(),
+                serde_json::json!({"tag": "resource_read", "value": "stylesheet"}),
+            );
+        }
         records.push(elements_schema::Record::Dependency(Dependency {
             common: super::dependency_common(RecordType::Dependency, dependency_id, confidence),
-            source: source.to_owned(), target,
-            kind, direction: "outbound".into(), optional: false,
-            extensions: BTreeMap::from([
-                ("web_import_kind".into(), serde_json::json!({"bindings": bindings, "type_only": type_only, "re_export": re_export})),
-            ]),
+            source: source.to_owned(),
+            target,
+            kind,
+            direction: "outbound".into(),
+            optional: false,
+            extensions,
         }));
     }
 }
 
-fn resolve_path(
-    source: &str,
-    raw: &str,
-    files: &std::collections::BTreeSet<String>,
-    allow_python: bool,
-) -> Option<String> {
+fn local_path(source: &str, raw: &str) -> Option<String> {
     if raw.contains('\\') {
         return None;
     }
@@ -240,7 +252,16 @@ fn resolve_path(
             Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    let base = base.to_string_lossy().replace('\\', "/");
+    Some(base.to_string_lossy().replace('\\', "/"))
+}
+
+fn resolve_path(
+    source: &str,
+    raw: &str,
+    files: &BTreeSet<String>,
+    allow_python: bool,
+) -> Option<String> {
+    let base = local_path(source, raw)?;
     let mut candidates = vec![base.clone()];
     if !files.contains(&base) {
         candidates.extend(
