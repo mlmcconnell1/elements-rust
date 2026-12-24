@@ -180,7 +180,7 @@ impl Walker {
             source,
         })?;
         let mut files = Vec::new();
-        self.walk_directory(&root, &root, &mut files)?;
+        self.walk_directory(&root, &root, &mut files, &mut Vec::new(), false)?;
         files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         Ok(files)
     }
@@ -190,7 +190,17 @@ impl Walker {
         root: &Path,
         directory: &Path,
         files: &mut Vec<SourceFile>,
+        rules: &mut Vec<ignore::gitignore::Gitignore>,
+        skip_web: bool,
     ) -> Result<(), DatasourceError> {
+        let ignore_path = directory.join(".gitignore");
+        let local_rules = ignore_path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file());
+        if local_rules {
+            // Only repository rules are reproducible across machines.
+            rules.push(ignore::gitignore::Gitignore::new(ignore_path).0);
+        }
         let entries = fs::read_dir(directory).map_err(|source| DatasourceError::Filesystem {
             path: directory.to_path_buf(),
             source,
@@ -215,11 +225,29 @@ impl Walker {
             if file_type.is_symlink() || is_hidden(&name) {
                 continue;
             }
+            // Established language receipts explicitly account for ignored inputs.
+            // A directory excluded by web selection can still contain those files.
+            let web_ignored = skip_web
+                || rules
+                    .iter()
+                    .rev()
+                    .map(|rule| rule.matched(&path, file_type.is_dir()))
+                    .find(|matched| !matched.is_none())
+                    .is_some_and(|matched| matched.is_ignore());
             if file_type.is_dir() {
                 if !self.ignored_directories.contains(&name) {
-                    self.walk_directory(root, &path, files)?;
+                    self.walk_directory(
+                        root,
+                        &path,
+                        files,
+                        rules,
+                        web_ignored || name == "test-results",
+                    )?;
                 }
-            } else if file_type.is_file() && (!self.skip_generated || !is_generated(&path)?) {
+            } else if file_type.is_file()
+                && (!web_ignored || crate::web::source_language(&path).is_none())
+                && (!self.skip_generated || !is_generated(&path)?)
+            {
                 files.push(SourceFile {
                     relative_path: path
                         .strip_prefix(root)
@@ -228,6 +256,9 @@ impl Walker {
                     absolute_path: path,
                 });
             }
+        }
+        if local_rules {
+            rules.pop();
         }
         Ok(())
     }
@@ -304,6 +335,12 @@ mod tests {
         );
         write(&temp.path().join("a/code_generated.go"), "package a\n");
         write(&temp.path().join("vendor/dep.go"), "package dep\n");
+        for directory in [".astro", ".wrangler", "test-results"] {
+            write(
+                &temp.path().join(directory).join("generated.js"),
+                "const x = 1;\n",
+            );
+        }
         write(&temp.path().join(".hidden/file.rs"), "fn hidden() {}\n");
         write(&temp.path().join(".env"), "SECRET=no\n");
 
@@ -314,6 +351,34 @@ mod tests {
             .map(|file| file.relative_path)
             .collect();
         assert_eq!(paths, [Path::new("a/a.go"), Path::new("z.rs")]);
+    }
+
+    #[test]
+    fn nested_repository_rules_override_parent_patterns_only_in_their_subtree() {
+        let temp = TempDir::new().expect("temp dir");
+        write(
+            &temp.path().join(".gitignore"),
+            "*.js\n/cache/\nignored.go\n",
+        );
+        write(&temp.path().join("ignored.go"), "package state\n");
+        write(&temp.path().join("cache/legacy.py"), "x = 1\n");
+        write(&temp.path().join("src/.gitignore"), "!main.js\n");
+        for path in ["cache/a.ts", "src/main.js", "src/other.js", "tests/main.js"] {
+            write(&temp.path().join(path), "");
+        }
+        let files = Walker::default().walk(temp.path()).expect("walk");
+        let paths: Vec<_> = files
+            .iter()
+            .map(|file| file.relative_path.as_path())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("cache/legacy.py"),
+                Path::new("ignored.go"),
+                Path::new("src/main.js")
+            ]
+        );
     }
 
     #[test]

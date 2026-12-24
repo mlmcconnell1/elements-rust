@@ -19,6 +19,7 @@ use elements_core::{
     registry::{Kind, Locator, Registry, RegistryError},
     rustextract::RustExtractor,
     semantic_graph::{LensDefinition, core_lenses},
+    web::WebExtractor,
 };
 use elements_schema::{
     ApplicabilityContext, CommonFields, Containment, ContainmentType, ContentWitness,
@@ -36,6 +37,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::structural_cache::{CanonicalPaths, SnapshotInput, SourceInput, StructuralCache};
+
+mod web;
 
 #[derive(Debug, Default, Deserialize)]
 struct CargoManifest {
@@ -398,6 +401,11 @@ pub fn default_extractors() -> ExtractorRegistry {
     registry
         .register(Arc::new(RustExtractor))
         .expect("built-in Rust extractor contract is valid");
+    for language in ["javascript", "typescript", "astro", "css", "web-config"] {
+        registry
+            .register(Arc::new(WebExtractor::new(language)))
+            .expect("built-in web extractor contract is valid");
+    }
     registry
 }
 
@@ -444,6 +452,7 @@ fn generate_inner(
     let cargo_layout = cargo_layout(repo_root, &files, rust_enabled)?;
     stages_us.insert("cargo_layout", scaffold_elapsed_us(stage_started));
     let mut extracted = Vec::new();
+    let mut web_configs = BTreeMap::new();
     let mut input_witnesses = BTreeMap::new();
     let mut warnings = Vec::new();
     let stage_started = Instant::now();
@@ -525,6 +534,16 @@ fn generate_inner(
             file.relative_path.to_string_lossy().replace('\\', "/"),
             witness_bytes(b"elements.source-input/1\0", &content),
         );
+        if file
+            .relative_path
+            .file_name()
+            .is_some_and(|name| name == "tsconfig.json")
+        {
+            web_configs.insert(
+                file.relative_path.clone(),
+                serde_json::from_slice(&content).unwrap_or_default(),
+            );
+        }
         let input = elements_core::extraction::ExtractionInput {
             repo_root,
             relative_path: &file.relative_path,
@@ -576,6 +595,7 @@ fn generate_inner(
     }
     stages_us.insert("extraction", scaffold_elapsed_us(extraction_started));
     extracted.sort_by(|left, right| left.facts.path.cmp(&right.facts.path));
+    web::resolve_local_imports(&web_configs, &mut extracted);
     let extracted_files = extracted.len();
     slowest_files_us.sort_by(|left, right| right.cmp(left));
     slowest_files_us.truncate(20);
@@ -683,7 +703,11 @@ fn cache_source_input(
         language: language.into(),
         content_witness: witness_bytes(b"elements.source-input/1\0", content).to_string(),
         context_witness: context_witness.to_string(),
-        extractor_version: format!("{language}@{}", env!("CARGO_PKG_VERSION")),
+        extractor_version: if web::is_web_language(language) {
+            format!("{language}@{}-web.2", env!("CARGO_PKG_VERSION"))
+        } else {
+            format!("{language}@{}", env!("CARGO_PKG_VERSION"))
+        },
         config_witness: config_witness.to_string(),
         package_boundary_witness: package_boundary_witness.to_string(),
         facts_json: Vec::new(),
@@ -1378,7 +1402,7 @@ fn records_from_facts(
                 name: symbol.qualified_name.clone(),
                 kind: format!("{:?}", symbol.kind).to_lowercase(),
                 arity: symbol.arity.unwrap_or(0),
-                is_async: false,
+                is_async: web::is_web_language(&facts.language) && symbol.is_async,
                 is_public: symbol.exported,
             })
             .collect();
@@ -1403,6 +1427,8 @@ fn records_from_facts(
             structural_level: Some(StructuralLevel::File),
             tags: if facts.language == "fixture" || is_fixture_path(Path::new(&facts.path)) {
                 vec!["test".into(), "fixture".into()]
+            } else if web::is_web_language(&facts.language) {
+                web::file_tags(facts)
             } else if facts.is_test {
                 vec!["test".into()]
             } else {
@@ -1488,6 +1514,10 @@ fn records_from_facts(
             continue;
         }
         let source = &file_ids[&result.facts.path];
+        if web::is_web_language(&result.facts.language) {
+            web::project_dependencies(result, source, &file_ids, &mut dependency_ids, &mut records);
+            continue;
+        }
         for import in &result.facts.imports {
             let runtime_target =
                 resolve_internal_import(&result.facts, import, &file_ids, &rust_modules);
@@ -3921,6 +3951,68 @@ mod tests {
     }
 
     #[test]
+    fn cached_web_imports_rebind_after_config_and_candidate_changes() {
+        let root = TempDir::new().unwrap();
+        let elements = root.path().join(".elements");
+        fs::create_dir(&elements).unwrap();
+        fs::write(
+            elements.join("elements.project.json"),
+            serde_json::to_vec(&ProjectMetadata::new(
+                ProjectId::new("project:web-cache").unwrap(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        for (path, source) in [
+            ("main.ts", "import {f} from '@/lib';"),
+            ("one.ts", "export function f() { return 1; }"),
+            ("two.ts", "export function f() { return 2; }"),
+        ] {
+            fs::write(root.path().join(path), source).unwrap();
+        }
+        let mut cache =
+            StructuralCache::open(elements.join("elements.structural.sqlite3")).unwrap();
+        let mut refresh = || {
+            refresh_with_registry_and_cache(
+                root.path(),
+                &ScaffoldOptions::default(),
+                &elements.join("elements.registry.jsonl"),
+                &elements.join("elements.scaffold.jsonl"),
+                &elements.join("elements.observations.jsonl"),
+                &mut cache,
+            )
+            .unwrap()
+        };
+        let mut initial_id = None;
+        for target in ["one", "two"] {
+            let config = serde_json::json!({"compilerOptions":{"paths":{"@/lib":[target]}}});
+            fs::write(root.path().join("tsconfig.json"), config.to_string()).unwrap();
+            let (output, _, _) = refresh();
+            let id = source_element_id(&output, ElementKind::File, "main.ts").unwrap();
+            assert_eq!(&id, initial_id.get_or_insert_with(|| id.clone()));
+            let dest =
+                source_element_id(&output, ElementKind::File, &format!("{target}.ts")).unwrap();
+            assert!(
+                output.records.iter().any(
+                    |r| matches!(r, Record::Dependency(d) if d.source == id && d.target == dest)
+                )
+            );
+            let (warm, stats, _) = refresh();
+            assert_eq!(stats.misses, 0);
+            assert_eq!(output.records, warm.records);
+        }
+        fs::write(root.path().join("two.js"), "export function f() {}").unwrap();
+        let (ambiguous, stats, _) = refresh();
+        assert!(stats.hits >= 4);
+        assert!(
+            !ambiguous
+                .records
+                .iter()
+                .any(|r| matches!(r, Record::Dependency(_)))
+        );
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn cached_refresh_reuses_unchanged_extractions() {
         let root = tempfile::tempdir().unwrap();
@@ -4697,6 +4789,154 @@ mod tests {
         assert_ne!(
             source_snapshot_for_repository(repo.path(), &options.languages).expect("live snapshot"),
             first.source_snapshot
+        );
+    }
+
+    #[test]
+    fn web_source_snapshot_matches_scaffold_selection_and_ignores_unowned_json() {
+        let repo = TempDir::new().expect("temp repo");
+        for (path, source) in [
+            ("src/main.ts", "export const main = 1;"),
+            ("src/types.json.ts", "export type Value = string;"),
+            ("src/schema.xml.ts", "export type Schema = number;"),
+            ("tests/app.test.js", "export const testCase = 1;"),
+            ("src/site.css", "body { color: red; }"),
+            ("package.json", "{}"),
+            ("tsconfig.json", "{}"),
+            ("data/ordinary.json", "{}"),
+            ("node_modules/dep/index.js", "export const vendored = 1;"),
+        ] {
+            let file = repo.path().join(path);
+            fs::create_dir_all(file.parent().expect("parent")).expect("create parent");
+            fs::write(file, source).expect("write source");
+        }
+        fs::create_dir_all(repo.path().join("testdata/fixtures")).expect("fixture dir");
+        fs::write(repo.path().join("testdata/fixtures/sample.json"), "{}").expect("fixture");
+        let options = ScaffoldOptions {
+            languages: BTreeSet::from([
+                "typescript".into(),
+                "javascript".into(),
+                "css".into(),
+                "web-config".into(),
+            ]),
+        };
+        let mut identities = Registry::new();
+        let output = generate(
+            repo.path(),
+            &options,
+            &default_extractors(),
+            &mut identities,
+        )
+        .expect("generate mixed web scaffold");
+        let live =
+            source_snapshot_for_repository(repo.path(), &options.languages).expect("live snapshot");
+        assert_eq!(output.source_snapshot, live);
+        let paths = output.source_snapshot.input_count;
+        assert_eq!(
+            paths, 8,
+            "recognized sources plus the retained JSON fixture"
+        );
+        let files = output
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Element(element) if element.kind == ElementKind::File => {
+                    Some(element.name.as_str())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(files.contains("app.test.js"));
+        assert!(!files.contains("ordinary.json"));
+        assert!(!files.contains("index.js"));
+        assert!(output.records.iter().any(
+            |record| matches!(record, Record::Element(element) if element.name == "fixtures")
+        ));
+    }
+
+    #[test]
+    fn web_dependencies_resolve_selected_targets_and_group_types_by_edge() {
+        let repo = TempDir::new().expect("temp repo");
+        fs::create_dir_all(repo.path().join("src")).expect("source dir");
+        fs::create_dir_all(repo.path().join("scripts")).expect("script dir");
+        fs::write(
+            repo.path().join("src/main.ts"),
+            "import type {Shape} from './shared';\nimport {run, other} from './shared';\nimport '../scripts/source-mode.mjs';\nimport './collision';\n",
+        ).expect("entry");
+        fs::write(
+            repo.path().join("src/shared.ts"),
+            "export type Shape = string; export const run = 1; export const other = 2;",
+        )
+        .expect("target");
+        fs::write(
+            repo.path().join("src/collision.ts"),
+            "export const first = 1;",
+        )
+        .expect("collision ts");
+        fs::write(
+            repo.path().join("src/collision.mjs"),
+            "export const second = 1;",
+        )
+        .expect("collision mjs");
+        fs::write(
+            repo.path().join("scripts/source-mode.mjs"),
+            "export const mode = 1;",
+        )
+        .expect("script");
+
+        let output = generate(
+            repo.path(),
+            &ScaffoldOptions {
+                languages: BTreeSet::from(["typescript".into(), "javascript".into()]),
+            },
+            &default_extractors(),
+            &mut Registry::new(),
+        )
+        .expect("generate scaffold");
+        let source =
+            source_element_id(&output, ElementKind::File, "src/main.ts").expect("source id");
+        let shared =
+            source_element_id(&output, ElementKind::File, "src/shared.ts").expect("shared id");
+        let script = source_element_id(&output, ElementKind::File, "scripts/source-mode.mjs")
+            .expect("script id");
+        let edges = output
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Dependency(edge) if edge.source == source => Some(edge),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let type_edge = edges
+            .iter()
+            .find(|edge| edge.target == shared && edge.kind == DependencyKind::TypeReference)
+            .expect("type edge");
+        let runtime_edge = edges
+            .iter()
+            .find(|edge| edge.target == shared && edge.kind == DependencyKind::Import)
+            .expect("runtime edge");
+        assert_eq!(
+            type_edge.extensions["web_import_kind"]["bindings"],
+            serde_json::json!(["type:Shape"])
+        );
+        assert_eq!(
+            runtime_edge.extensions["web_import_kind"]["bindings"],
+            serde_json::json!(["value:other", "value:run"])
+        );
+        assert!(edges.iter().any(|edge| edge.target == script));
+        assert!(edges.iter().all(|edge| edge.target
+            != source_element_id(&output, ElementKind::File, "src/collision.ts").unwrap()));
+        let incoming = output
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Dependency(edge) if edge.target == shared => Some(edge.source.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(
+            incoming.contains(source.as_str()),
+            "reverse impact sees the importer"
         );
     }
 

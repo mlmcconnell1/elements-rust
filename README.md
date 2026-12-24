@@ -38,6 +38,13 @@ command discovers the scaffold from the current directory and reports up to
 100 sites by default (maximum 1000). See the
 [type-use query contract](docs/architecture/type-uses.md).
 
+The default scaffold also includes Astro, TypeScript, JavaScript, CSS,
+`package.json`, and `tsconfig.json`. Run `elr scaffold --repo .` at the site
+root, then `elr graph src/pages/index.astro` to inspect the home page's
+dependencies. No Node installation or site build is needed. See the
+[web extraction contract](docs/web-extraction-contract.md) for filters,
+route conventions, and resolution limits.
+
 Rosetta is the agent-facing, read-only composition layer across the provider
 model:
 

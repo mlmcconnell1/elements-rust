@@ -218,6 +218,10 @@ impl Error for ExtractorError {}
 pub trait Extractor: Send + Sync {
     fn name(&self) -> &'static str;
     fn extensions(&self) -> &'static [&'static str];
+    /// Restricts extension candidates to paths this extractor can own.
+    fn accepts_path(&self, _path: &Path) -> bool {
+        true
+    }
     /// Returns false when content detection cannot justify ownership.
     fn detect(&self, input: ExtractionInput<'_>) -> bool;
     /// Extracts deterministic facts from one accepted input.
@@ -316,6 +320,7 @@ impl ExtractorRegistry {
             .into_iter()
             .flatten()
             .filter_map(|name| self.plugins.get(name).cloned())
+            .filter(|plugin| plugin.accepts_path(path))
             .collect()
     }
     /// Selects exactly one accepting extractor and runs it.

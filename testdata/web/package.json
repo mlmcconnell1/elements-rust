@@ -1,0 +1,6 @@
+{
+  "name": "astro-contract-fixture",
+  "scripts": {
+    "check": "node scripts/check.mjs"
+  }
+}

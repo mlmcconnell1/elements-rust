@@ -19,6 +19,76 @@ fn write(root: &std::path::Path, path: &str, body: &str) {
 }
 
 #[test]
+fn web_corpus_links_pages_endpoints_assets_and_package_commands() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/web");
+    let mut ids = Registry::new();
+    let options = ScaffoldOptions::default();
+    let extractors = default_extractors();
+    let first = generate(&repo, &options, &extractors, &mut ids).unwrap();
+    let second = generate(&repo, &options, &extractors, &mut ids).unwrap();
+    assert_eq!(first.to_jsonl().unwrap(), second.to_jsonl().unwrap());
+    let files: BTreeMap<_, _> = first
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Element(element) if element.kind == elements_schema::ElementKind::File => {
+                Some((element.common.source.as_ref()?.file.as_str(), element))
+            }
+            _ => None,
+        })
+        .collect();
+    for path in [
+        "dist/bundle.js",
+        "node_modules/pkg/index.js",
+        "src/pages/index.html",
+    ] {
+        assert!(!files.contains_key(path));
+    }
+    assert!(files.contains_key("src/controls/sample.py"));
+    assert!(files.contains_key("tests/fixtures/topic-map.synthetic.json"));
+    assert!(!files["src/pages/malformed.ts"].warnings.is_empty());
+    let page = "src/pages/findings/[slug].astro";
+    let layout = "src/layouts/FindingLayout.astro";
+    let endpoint = "src/pages/feed.xml.ts";
+    assert!(
+        files[page]
+            .tags
+            .iter()
+            .any(|tag| tag == "route:/findings/[slug]")
+    );
+    assert!(
+        files[endpoint]
+            .tags
+            .iter()
+            .any(|tag| tag == "route:/feed.xml")
+    );
+    for (from, to, binding) in [
+        (page, layout, "component:FindingLayout"),
+        (layout, "src/styles/site.css", "style:import"),
+        (layout, "src/scripts/client.ts", "script:client"),
+        (page, "src/lib/home.ts", "value:loadHome"),
+        (
+            "src/lib/home.ts",
+            "src/lib/content.mjs",
+            "value:loadContent",
+        ),
+        (endpoint, "src/content.config.ts", "collection:findings"),
+        (
+            "src/content.config.ts",
+            "src/lib/content.mjs",
+            "value:createFindingsLoader",
+        ),
+        ("tests/pages.test.mjs", "src/lib/home.ts", "value:loadHome"),
+        ("package.json", "scripts/check.mjs", "script:check"),
+    ] {
+        assert!(first.records.iter().any(|record| matches!(record,
+            Record::Dependency(d) if d.source == files[from].common.id && d.target == files[to].common.id
+                && d.extensions["web_import_kind"]["bindings"].as_array().unwrap().iter().any(|v| v == binding)
+        )), "missing {from} -> {to} ({binding})");
+    }
+}
+
+#[test]
 fn mixed_language_corpus_is_valid_stable_and_conservative() {
     let repo = tempfile::tempdir().unwrap();
     write(repo.path(), "go.mod", "module example.test/mixed\n");

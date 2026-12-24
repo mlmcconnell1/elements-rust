@@ -1,0 +1,9 @@
+---
+import FindingLayout from '../../layouts/FindingLayout.astro';
+import { loadHome } from '../../lib/home.ts';
+export async function getStaticPaths() {
+  return (await loadHome()).map((item) => ({ params: { slug: item.slug } }));
+}
+const findings = await loadHome();
+---
+<FindingLayout findings={findings} />
