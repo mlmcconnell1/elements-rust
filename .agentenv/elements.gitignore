@@ -1,0 +1,80 @@
+# Compatibility harness outputs
+/testdata/compat/go-baseline/.reference-binary
+/testdata/compat/go-baseline/.manifest-rows.jsonl
+
+# Local structural index and snapshots
+/.elements/elements.structural.sqlite3
+/.elements/elements.structural.sqlite3-*
+/.elements/snapshots/
+
+# Repository mutation locks can sit beside any configured authority path.
+*.lock
+!/Cargo.lock
+
+# Beads runtime files beyond the shared database patterns
+.beads/last-touched
+.beads/*.db-wal-cert*
+.beads/*.db.fsqlite-migration-state
+.beads/*.corrupt*
+.beads/*.pre_repair_*
+.beads/*.repair_candidate_*
+.beads/*.bak-corrupt
+.beads/*.bad_*
+.beads/*.backup_*
+.beads/*.rebuild_*
+.beads/*.reindex_test_*
+.beads/*.vacuum_test_*
+.beads/recovery*/
+.beads.snapshot_*/
+
+# Local build, profiling and test outputs
+target*/
+.rch-target/
+.rustup/
+/coverage/
+temp_test*/
+rustc-ice-*.txt
+fuzz/artifacts/
+perf.data
+perf.data.old
+*.perf.data
+*.snap.new
+cov_*.out
+a.out
+core
+core.*
+result
+result-*
+
+# Local databases and credentials
+storage.sqlite3
+storage.sqlite3-*
+/*.db
+/*.db-wal
+/*.db-shm
+/*.sqlite
+/*.sqlite3
+*.sqlite3.bak
+*.sqlite3.corrupt*
+*.pem
+.direnv/
+
+# Editor settings and local agent sessions
+.vscode/
+.codex-local-check/
+.codex-bench/
+.codex-tmp/
+.swarm/
+.swarm_marching_orders.md
+SESSION_STATUS.md
+claude-upgrade-progress.json
+*.mcp.json
+*.mcp.json.*.bak
+opencode.json
+.opencode.json.*.bak
+.agent-mail-project-id
+.agent-mail.yaml
+.ntm/human_inbox/
+.ntm/rate_limits.json
+.ntm/spawn-state.json
+.ntm/summaries/

@@ -10,44 +10,62 @@ profiles = ["rust"]
 state_file = ".agentenv/state.toml"
 lock_file = "agentenv.lock"
 generated_header = true
-# "commit" tracks generated files in version control; "ignore" adds them to
-# .gitignore instead.
+# Tracking is manual. The gitignore entries below generate .gitignore.
 generated_files = "commit"
 
 # Guidance fragments compose into each target's guidance output. Ordering is
 # deterministic: explicit priority (descending), then declaration order.
 [[guidance]]
-root = "personal-guidance"
+root = "guidance_loc"
 source = "preamble.md"
 priority = 100
 
 [[guidance]]
-root = "personal-guidance"
+root = "guidance_loc"
 source = "RUST_BEST_PRACTICES.md"
 priority = 90
 
 [[guidance]]
-root = "personal-guidance"
+root = "guidance_loc"
 source = "elements.md"
 priority = 80
 
 [[guidance]]
-root = "personal-guidance"
+root = "guidance_loc"
 source = "beads_rust.md"
 priority = 70
 
 [[guidance]]
-root = "personal-guidance"
+root = "guidance_loc"
 source = "beads_viewer.md"
 priority = 50
 
 [[guidance]]
-root = "personal-guidance"
+root = "guidance_loc"
 source = "landing_the_plane.md"
 priority = 30
 
+[[gitignore]]
+root = "gitignore_loc"
+source = "common.gitignore"
+
+[[gitignore]]
+root = "gitignore_loc"
+source = "rust.gitignore"
+
+[[gitignore]]
+root = "gitignore_loc"
+source = "python.gitignore"
+
+[[gitignore]]
+root = "gitignore_loc"
+source = "beads.gitignore"
+
+[[gitignore]]
+source = ".agentenv/elements.gitignore"
+
 [[skills]]
-root = "personal-skills"
+root = "skills_loc"
 source = "pty-subagents"
 
 [targets.codex]
@@ -55,12 +73,10 @@ enabled = true
 guidance_output = "AGENTS.md"
 skills_output = ".agents/skills"
 
-# Claude Code is the planned second target (see
-# docs/agentenv-preliminary-spec.md section 10.3). The recipe format already
-# accepts its name so recipes can declare intent early, but no adapter is
-# implemented yet, so it must stay disabled.
 [targets.claude]
-enabled = false
+enabled = true
+guidance_output = "CLAUDE.md"
+skills_output = ".claude/skills"
 
 [[tools]]
 name = "br"
@@ -86,7 +102,7 @@ visibility = "private"
 issues = true
 wiki = false
 delete_branch_on_merge = true
-merge_methods = ["rebase","squash"]
+merge_methods = ["rebase", "squash"]
 
 [checks]
 fail_on_drift = true
