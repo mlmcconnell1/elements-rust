@@ -89,6 +89,7 @@ pub enum OperationId {
     ArchitectureAssertionShow,
     ArchitectureIntentView,
     ArchitectureIntentDerive,
+    ArchitectureIntentExport,
     ArchitectureIntentImport,
     ArchitectureIntentUpsert,
     ArchitectureIntentPin,
@@ -165,6 +166,7 @@ impl OperationId {
             Self::ArchitectureAssertionShow => "architecture.assertion.show",
             Self::ArchitectureIntentView => "architecture.intent.view",
             Self::ArchitectureIntentDerive => "architecture.intent.derive",
+            Self::ArchitectureIntentExport => "architecture.intent.export",
             Self::ArchitectureIntentImport => "architecture.intent.import",
             Self::ArchitectureIntentUpsert => "architecture.intent.upsert",
             Self::ArchitectureIntentPin => "architecture.intent.pin",
@@ -261,6 +263,7 @@ impl OperationId {
         match self {
             Self::ArchitectureIntentView
             | Self::ArchitectureIntentDerive
+            | Self::ArchitectureIntentExport
             | Self::ArchitectureIntentImport
             | Self::ArchitectureIntentUpsert
             | Self::ArchitectureIntentPin
@@ -1230,6 +1233,20 @@ static OPERATIONS: &[OperationDescriptor] = &[
             binding(Transport::Session, "architecture.intent.derive", None),
             binding(Transport::Provider, "architecture.intent.derive", None),
         ],
+        &[],
+    ),
+    descriptor(
+        OperationId::ArchitectureIntentExport,
+        crate::working_intent_workflow::WORKING_INTENT_VIEW_REQUEST_SCHEMA,
+        crate::intent_export::INTENT_EXPORT_SCHEMA_VERSION,
+        MutabilityClass::ReadOnly,
+        OperationBounds::bounded_collection_with_default(
+            elements_schema::MAX_V8_ELEMENTS,
+            elements_schema::MAX_V8_ELEMENTS,
+        ),
+        FreshnessPolicy::DetectAndReport,
+        EvidenceCapability::Intrinsic,
+        &[binding(Transport::DirectCli, "intent", Some("export"))],
         &[],
     ),
     descriptor(
@@ -2646,6 +2663,7 @@ mod tests {
         "architecture.intent.addition.apply",
         "architecture.intent.addition.plan",
         "architecture.intent.derive",
+        "architecture.intent.export",
         "architecture.intent.import",
         "architecture.intent.pin",
         "architecture.intent.upsert",

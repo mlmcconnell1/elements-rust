@@ -47,6 +47,7 @@ pub mod enrich_request;
 pub mod enrich_selection;
 pub mod enrich_views;
 pub mod freshness;
+pub mod intent_export;
 pub mod intent_migration;
 pub mod intent_mutation;
 pub mod intent_pinning;

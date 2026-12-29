@@ -69,6 +69,7 @@ does not carry a JSON body itself.
 | `architecture.intent.addition.apply` | default | `intent-addition-apply` | `architecture.intent.addition.apply` |
 | `architecture.intent.addition.plan` | default | `intent-addition-plan` | `architecture.intent.addition.plan` |
 | `architecture.intent.derive` | default | `intent derive` | `architecture.intent.derive` |
+| `architecture.intent.export` | default | `intent export` | — |
 | `architecture.intent.import` | default | `intent import` | — |
 | `architecture.intent.pin` | default | `intent pin` | `architecture.intent.pin` |
 | `architecture.intent.upsert` | default | `intent upsert` | — |

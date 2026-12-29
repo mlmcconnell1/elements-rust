@@ -1532,7 +1532,7 @@ fn core_view_request(request: &WorkingIntentViewRequest) -> IntentViewRequest {
     }
 }
 
-fn chunked_source(
+pub(crate) fn chunked_source(
     repository_root: &Path,
     request: &WorkingIntentViewRequest,
 ) -> Result<

@@ -1362,6 +1362,8 @@ enum PrimaryIntentCommand {
     Validate(PrimaryIntentValidateCli),
     /// Construct the effective current or explicitly pinned intent view.
     View(PrimaryIntentViewCli),
+    /// Export effective intents and their context for offline review.
+    Export(PrimaryIntentExportCli),
     /// Preview or save working intent derived from current observations.
     Derive(PrimaryIntentDeriveCli),
     /// Pin the selected working-intent view without accepting it.
@@ -1441,6 +1443,25 @@ struct PrimaryIntentViewCli {
     input: Option<PathBuf>,
     #[arg(long, conflicts_with = "input")]
     stdin: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+struct PrimaryIntentExportCli {
+    /// Repository containing the working intent.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Review this intent and its context. Repeat to select more targets, or omit for all.
+    #[arg(long = "id", value_name = "ID")]
+    ids: Vec<String>,
+    /// JSON working-intent view selector without pagination.
+    #[arg(long, value_name = "PATH")]
+    input: Option<PathBuf>,
+    /// Read the view selector from standard input.
+    #[arg(long, conflicts_with = "input")]
+    stdin: bool,
+    /// Create a new JSON file outside .elements (default stdout).
+    #[arg(long, value_name = "PATH")]
+    out: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -6368,6 +6389,58 @@ fn run_primary_intent_validate(
     Ok(status)
 }
 
+fn export_intent(
+    options: &PrimaryIntentExportCli,
+    cwd: &Path,
+    stdout: &mut impl io::Write,
+) -> Result<ExitStatus, MachineError> {
+    let root = primary_gate_root(&options.repo, cwd);
+    let selector = match (options.input.as_deref(), options.stdin) {
+        (None, false) => arch_app::working_intent_workflow::WorkingIntentViewRequest::default(),
+        (input, stdin) => read_primary_gate_request_for_operation(
+            input,
+            stdin,
+            cwd,
+            arch_app::operation_registry::OperationId::ArchitectureIntentExport,
+        )?,
+    };
+    let bundle = arch_app::intent_export::export(&root, &selector, &options.ids)?;
+    if let Some(out) = &options.out {
+        // Validate the complete output bound before creating anything on disk.
+        let mut bytes = Vec::new();
+        write_primary_json(&bundle, &mut bytes)?;
+        let destination = resolve_cli_path(out, cwd);
+        let file_error = |error: io::Error| {
+            invalid(&format!(
+                "write intent export to {}: {error}",
+                destination.display()
+            ))
+        };
+        let parent = destination
+            .parent()
+            .unwrap_or(cwd)
+            .canonicalize()
+            .map_err(file_error)?;
+        if parent
+            .components()
+            .any(|part| part.as_os_str() == ".elements")
+            || root
+                .join(".elements")
+                .canonicalize()
+                .is_ok_and(|store| parent.starts_with(store))
+        {
+            return Err(invalid(
+                "choose an intent export destination outside .elements",
+            ));
+        }
+        let mut file = std::fs::File::create_new(destination.as_path()).map_err(file_error)?;
+        io::Write::write_all(&mut file, &bytes).map_err(file_error)?;
+    } else {
+        write_primary_json(&bundle, stdout)?;
+    }
+    Ok(ExitStatus::Success)
+}
+
 fn run_primary_intent(
     options: &PrimaryIntentCli,
     working_directory: &Path,
@@ -6388,6 +6461,7 @@ fn run_primary_intent(
             let response = arch_app::working_intent_workflow::view(&root, &request)?;
             write_primary_json(&response, stdout).map(|()| ExitStatus::Success)
         }
+        PrimaryIntentCommand::Export(options) => export_intent(options, working_directory, stdout),
         PrimaryIntentCommand::Derive(options) => {
             let request: arch_app::as_built_working::AsBuiltWorkingDerivationRequest =
                 read_primary_gate_request(
@@ -7912,7 +7986,9 @@ where
             if arguments
                 .get(2)
                 .and_then(|value| value.to_str())
-                .is_some_and(|command| matches!(command, "validate" | "import" | "upsert")) =>
+                .is_some_and(|command| {
+                    matches!(command, "validate" | "export" | "import" | "upsert")
+                }) =>
         {
             run_primary(arguments, working_directory, stdout, stderr)
         }
@@ -8529,7 +8605,7 @@ fn write_change_mutation_response(
 }
 
 const fn intent_help() -> &'static str {
-    "Manage native Specification 8 working intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate native Specification 8 working-intent records\n  view                 Inspect the effective native v8 view; add --working-intent for live intent\n  derive               Preview or save Specification 8 working intent from observations\n  pin                  Pin a Specification 8 working-intent view without accepting it\n  accept               Accept one exact Specification 8 intent pin\n  import               Atomically merge a working-intent batch\n  upsert               Atomically insert or replace one working-intent record\n\nOptions:\n  -h, --help  Print help\n"
+    "Manage native Specification 8 working intent\n\nUsage: elr intent <COMMAND> [OPTIONS]\n\nCommands:\n  validate             Validate native Specification 8 working-intent records\n  view                 Inspect the effective native v8 view; add --working-intent for live intent\n  export               Export effective intents and their context for offline review\n  derive               Preview or save Specification 8 working intent from observations\n  pin                  Pin a Specification 8 working-intent view without accepting it\n  accept               Accept one exact Specification 8 intent pin\n  import               Atomically merge a working-intent batch\n  upsert               Atomically insert or replace one working-intent record\n\nOptions:\n  -h, --help  Print help\n"
 }
 
 fn run_intent_resolve(
@@ -11805,6 +11881,33 @@ mod tests {
     }
 
     #[test]
+    fn intent_export_cannot_create_a_repository_authority() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".elements")).unwrap();
+        fs::write(
+            root.path()
+                .join(arch_app::working_intent::DEFAULT_WORKING_INTENT_STORE),
+            working_intent_element("intent:one", "revision:one:1", "one"),
+        )
+        .unwrap();
+        let destination = ".elements/elements.registry.jsonl";
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_ne!(
+            run_from(
+                ["elr", "intent", "export", "--out", destination],
+                root.path(),
+                &mut stdout,
+                &mut stderr,
+            ),
+            ExitStatus::Success
+        );
+        assert!(String::from_utf8_lossy(&stderr).contains("outside .elements"));
+        assert!(stdout.is_empty());
+        assert!(!root.path().join(destination).exists());
+    }
+
+    #[test]
     fn intent_import_and_upsert_preserve_unrelated_records() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join(".elements")).unwrap();
@@ -13938,7 +14041,7 @@ mod tests {
         );
         let help = String::from_utf8(stdout).unwrap();
         for command in [
-            "validate", "view", "derive", "pin", "accept", "import", "upsert",
+            "validate", "view", "export", "derive", "pin", "accept", "import", "upsert",
         ] {
             assert!(help.contains(command), "intent help omitted {command}");
         }

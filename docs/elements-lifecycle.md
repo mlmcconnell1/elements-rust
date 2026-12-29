@@ -205,6 +205,68 @@ kind, or selector can exclude a candidate, and partial observation coverage
 cannot establish that the implementation is absent. Pinning and acceptance
 are optional governance steps; neither changes matching constraints.
 
+### Export intent for offline product review
+
+Run `elr intent export` from the product repository. The first command exports
+the effective working view. The second selects two example review targets and
+includes the context they depend on. Substitute IDs from your own project.
+
+```bash
+elr intent export --repo . --out review.json
+elr intent export --repo . --id intent:api --id intent:storage --out api-review.json
+jq '{project_id, scope, view_witness, counts, complete, conflicts, unresolved_references}' review.json
+```
+
+Omit `--out` to write the same JSON to stdout. File destinations must be new
+and outside `.elements`. For a specific view, pass the working-intent selector
+as JSON with `--input PATH` or `--stdin`. For example, use
+`{"scope":{"element_ids":["intent:api","intent:storage"]}}` to **restrict**
+the view to those identities. Use `--id` to select targets **within** the
+view and bring in additional context. Export follows continuations internally
+and returns effective revisions only. Omit `page` and leave `include_history`
+false. A changed view, unknown target or exceeded bound fails the command.
+The selector limit is 4 MiB, the effective view limit is 4,096 elements and
+the bundle limit is 8 MiB. Narrow the scope if the view exceeds those limits.
+
+The `elements.intent-export/1.0` JSON object carries the following evidence.
+
+| Fields | Interpretation |
+| --- | --- |
+| `project_id`, `scope`, `selector`, `view_witness` | Identify the selected view. Retain the witness when citing findings. |
+| `counts` | Compare `total_elements` in the effective view with `targets` and `context` in the bundle. |
+| `target_ids`, `context_ids` | Distinguish requested review subjects from supporting records. |
+| `elements` | Full effective native records, including revision IDs, content and extensions. Each identity appears once. |
+| `complete`, `conflicts`, `unresolved_references` | A conflict or unresolved reference sets `complete` to false. Completeness is relative to the selection. |
+
+The project ID can be null when unknown or when the view spans projects.
+To repeat a full export, run `jq '.selector' review.json | elr intent export --stdin`
+in the same product repository. For a subset, repeat the original `--id`
+flags as well. A live selector follows the current view, so compare
+`view_witness` values before treating two reviews as equivalent.
+
+Context follows `parent_id` and the explicit array of ID strings in
+`content.intent_references` transitively within scope. A cycle adds each
+identity once. A reference outside the view appears in `unresolved_references`
+with `from_id` and `reference_id`. Prose, observed code IDs and file paths
+do not imply intent references. Export creates no pin or acceptance and
+includes no source tree.
+Review the native content and extensions for sensitive details before sharing.
+
+**Example handoff.** Give the reviewer `review.json` and a separate product
+specification. Suppose R1 requires operators to export invoices as CSV and R2
+requires every export to be audited. Ask the reviewer to cite the spec clause,
+intent ID, revision and supporting content for each finding.
+
+| Requirement | Example finding |
+| --- | --- |
+| R1 | Covered by `intent:invoices`, revision `rev:3`, whose content explicitly requires operator CSV export. |
+| R2 | Gap in the reviewed intent if the full relevant view contains no audit requirement. If the audit subsystem was excluded, mark coverage unknown. |
+
+An offline reviewer can make both assessments using only those two files.
+As-built records document observed structure. A file named `audit.rs` alone
+cannot establish a requirement or demonstrate that every export is logged.
+Verify runtime behavior separately.
+
 ### Semantic and observed kinds
 
 The [Specification 8 kind contract](architecture/specification-8-working-intent-correspondence.md#31-intent-element)
