@@ -801,7 +801,7 @@ enum PrimaryCommand {
     Doctor(PrimaryDoctorCli),
     /// Author, inspect, and validate semantic annotations for observed Elements.
     Enrich(EnrichCli),
-    /// Inspect, derive, pin, and optionally accept Specification 8 working intent.
+    /// Inspect, derive, export, pin, and optionally accept Specification 8 working intent.
     Intent(PrimaryIntentCli),
     /// Summarize structure, dependency components, and statically declared packaging entry points.
     Summary(PrimaryReadCli),
@@ -14002,6 +14002,12 @@ mod tests {
         ] {
             assert!(help.contains(command), "top-level help omitted {command}");
         }
+        assert!(
+            help.lines().any(|line| {
+                line.split_whitespace().next() == Some("intent") && line.contains("export")
+            }),
+            "top-level intent help omitted export"
+        );
         for retired in ["--robot-", "context", "hotspots", "rollup"] {
             assert!(
                 !help.contains(retired),
